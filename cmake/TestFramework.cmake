@@ -220,14 +220,15 @@ function(couchbase_link_test_backend target link_client)
   endif()
 endfunction()
 
-# couchbase_add_test(<relpath> LABEL <label> [LINK_CLIENT] [LIBS <lib>...])
+# couchbase_add_test(<relpath> LABEL <label> [LINK_CLIENT] [RESOURCE_LOCK <name>] [LIBS <lib>...])
 #
 # relpath is under test/ without the extension (e.g. cng/protostellar/dispatcher). The target name
 # is that path with the separators flattened, which makes it unique by construction: keying on the
 # file stem instead would collide the moment two subsystems each have a parser.cxx. LINK_CLIENT
 # links the client library and its core header include set, for tests that exercise core code.
+# RESOURCE_LOCK is the ctest property of that name, applied to every case of the binary.
 function(couchbase_add_test relpath)
-  cmake_parse_arguments(ARG "LINK_CLIENT" "LABEL" "LIBS" ${ARGN})
+  cmake_parse_arguments(ARG "LINK_CLIENT" "LABEL;RESOURCE_LOCK" "LIBS" ${ARGN})
 
   # Every entry is a label some script in bin/ or job in .github/workflows/ selects with
   # --label-regex. A label no runner selects is worse than a typo: it configures, builds and links,
@@ -272,6 +273,11 @@ function(couchbase_add_test relpath)
 
   # The harness returns 77 when every case was skipped; map that to ctest's "Skipped".
   set(properties SKIP_RETURN_CODE 77 LABELS "${ARG_LABEL}")
+  # Cases that share external state, such as one cluster-wide setting, name a lock here so ctest
+  # never runs two of them at once under -j.
+  if(ARG_RESOURCE_LOCK)
+    list(APPEND properties RESOURCE_LOCK "${ARG_RESOURCE_LOCK}")
+  endif()
   # Sanitizers are applied per target (cmake/Sanitizers.cmake), so dependencies fetched and built
   # as ordinary packages -- gRPC and abseil among them -- carry no instrumentation, and TSan cannot
   # see the happens-before edges inside their event-engine and futex code. Without
