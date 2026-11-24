@@ -621,6 +621,30 @@ bucket_bootstrap_without_this_node_stops_session_and_completes_with_error(
   assert_true(session_closed.load(),
               "failed bootstrap session closes its socket instead of remaining alive");
 }
+
+void
+parses_conversational_query_capability([[maybe_unused]] context& ctx)
+{
+  constexpr std::string_view with_capability = R"({
+    "rev": 1,
+    "nodesExt": [ { "thisNode": true, "hostname": "10.0.0.1", "services": { "kv": 11210 } } ],
+    "clusterCapabilities": { "n1ql": [ "enhancedPreparedStatements", "conversationalQuery" ] }
+  })";
+  const auto with = couchbase::core::protocol::parse_config(with_capability, "10.0.0.1", 11210);
+  assert_true(with.capabilities.supports_conversational_query(),
+              "conversationalQuery entry is parsed");
+
+  constexpr std::string_view without_capability = R"({
+    "rev": 1,
+    "nodesExt": [ { "thisNode": true, "hostname": "10.0.0.1", "services": { "kv": 11210 } } ],
+    "clusterCapabilities": { "n1ql": [ "enhancedPreparedStatements" ] }
+  })";
+  const auto without =
+    couchbase::core::protocol::parse_config(without_capability, "10.0.0.1", 11210);
+  assert_true(!without.capabilities.supports_conversational_query(),
+              "capability is absent when the config does not list it");
+}
+
 } // namespace
 
 auto
@@ -657,6 +681,7 @@ tests() -> test_suite
         {},
         timeout::instant },
       { CASE(map_key_by_hash_matches_map_key_across_vbuckets_and_replicas), {}, timeout::instant },
+      { CASE(parses_conversational_query_capability), {}, timeout::instant },
     },
   };
 }
