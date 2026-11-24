@@ -59,6 +59,7 @@ enum class cluster_capability {
   search_scoped_search_index,
   search_score_fusion,
   search_udf_query,
+  n1ql_conversational_query,
 };
 
 struct configuration_capabilities {
@@ -84,6 +85,11 @@ struct configuration_capabilities {
   [[nodiscard]] auto supports_read_from_replica() const -> bool
   {
     return has_cluster_capability(cluster_capability::n1ql_read_from_replica);
+  }
+
+  [[nodiscard]] auto supports_conversational_query() const -> bool
+  {
+    return has_cluster_capability(cluster_capability::n1ql_conversational_query);
   }
 
   [[nodiscard]] auto supports_range_scan() const -> bool
