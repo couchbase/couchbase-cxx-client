@@ -42,6 +42,30 @@ class query_stream_impl;
 class http_response_body;
 
 /**
+ * Query stream diagnostics, which additionally carry the nested reason of the first error.
+ */
+struct query_stream_error_details : stream_error_details {
+  std::optional<std::uint64_t> first_error_reason_code{};
+  std::string first_error_reason_message{};
+};
+
+/**
+ * Stamps query stream diagnostics, including the nested reason, onto a query error context. Each
+ * field is only written when the stream reported it, as in the shared overload.
+ */
+inline void
+apply_error_details(error_context::query& ctx, const query_stream_error_details& details)
+{
+  apply_error_details<error_context::query>(ctx, details);
+  if (details.first_error_reason_code) {
+    ctx.first_error_reason_code = details.first_error_reason_code;
+  }
+  if (!details.first_error_reason_message.empty()) {
+    ctx.first_error_reason_message = details.first_error_reason_message;
+  }
+}
+
+/**
  * L3 streaming state machine for N1QL query responses.
  *
  * Wraps a row_streamer (pointed at "/results/^") and adds query-specific semantics:
@@ -86,7 +110,7 @@ public:
    * start(), the trailer once the terminal has been reached. The dispatch layer stamps these into
    * the error context so a streaming failure reports the same detail as a buffered one.
    */
-  [[nodiscard]] auto error_details() const -> stream_error_details;
+  [[nodiscard]] auto error_details() const -> query_stream_error_details;
 
   /**
    * Retrieves the next row. A populated row is delivered with a falsy error_code. An empty row

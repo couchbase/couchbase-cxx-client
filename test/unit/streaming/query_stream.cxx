@@ -440,6 +440,43 @@ a_mid_stream_query_terminal_error_is_reported_with_the_request_context(
   assert_eq(
     reported.at("first_error_message").as<std::string>(), "boom", "the service error message");
 }
+
+void
+a_mid_stream_query_terminal_error_carries_the_nested_reason([[maybe_unused]] context& ctx)
+{
+  asio::io_context io;
+  const std::string doc = R"({"requestID":"r-ctx","results":[{"a":1}],"status":"fatal",)"
+                          R"("errors":[{"code":19243,"msg":"Resume failed","reason":)"
+                          R"({"code":19240,"message":"cache is full"}}]})";
+  auto body = utils::make_cached_response_body(io, doc);
+  couchbase::core::query_stream stream{ io, std::move(body) };
+  stream.start([](std::error_code) {
+  });
+  io.run();
+
+  auto internal = std::make_shared<couchbase::internal_query_stream_result>(
+    std::move(stream), nullptr, couchbase::core::error_context::query{});
+  io.restart();
+  std::optional<couchbase::error> terminal;
+  std::function<void()> pump = [&]() {
+    internal->next([&](couchbase::error err, std::optional<couchbase::query_row> row) {
+      if (!row.has_value()) {
+        terminal = std::move(err);
+        return;
+      }
+      pump();
+    });
+  };
+  pump();
+  io.run();
+
+  assert_true(terminal.has_value(), "the consumer observes a terminal");
+  const auto reported = tao::json::from_string(terminal->ctx().to_json());
+  const auto& reason = reported.at("first_error_reason");
+  assert_eq(reason.at("code").as<std::uint64_t>(), std::uint64_t{ 19240 }, "the nested code");
+  assert_eq(reason.at("message").as<std::string>(), std::string{ "cache is full" }, "the message");
+}
+
 // The error the stream reports for doc, from the preamble (first) and at the terminal (second).
 auto
 stream_errors(const std::string& doc, std::uint32_t http_status)
@@ -532,6 +569,7 @@ tests() -> test_suite
       { CASE(re_delivers_the_terminal_on_pulls_after_the_end) },
       { CASE(reports_no_signature_when_absent) },
       { CASE(a_mid_stream_query_terminal_error_is_reported_with_the_request_context) },
+      { CASE(a_mid_stream_query_terminal_error_carries_the_nested_reason) },
     },
   };
 }

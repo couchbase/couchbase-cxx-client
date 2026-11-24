@@ -24,6 +24,7 @@
 
 #include "core/analytics_scan_consistency.hxx"
 #include "core/cluster_options.hxx"
+#include "core/impl/error.hxx"
 #include "core/io/http_context.hxx"
 #include "core/io/http_error.hxx"
 #include "core/io/http_message.hxx"
@@ -37,6 +38,7 @@
 
 #include <couchbase/error_codes.hxx>
 
+#include <tao/json/from_string.hpp>
 #include <tao/json/value.hpp>
 
 #include <cstddef>
@@ -102,6 +104,110 @@ parse_query_meta_extracts_the_fields_of_a_query_response([[maybe_unused]] contex
   assert_true(meta.warnings.has_value(), "the warnings block is carried over");
   assert_eq(meta.warnings->size(), std::size_t{ 1 }, "the number of warnings");
   assert_eq(meta.warnings->front().code, std::uint64_t{ 42 }, "the warning's code");
+}
+
+void
+nested_reason_object_keeps_code_and_message([[maybe_unused]] context& ctx)
+{
+  auto payload = couchbase::core::utils::json::parse(
+    R"({"errors":[{"code":19243,"msg":"Resume failed","reason":{"code":19240,)"
+    R"("message":"The cache for active chat sessions is full"}}],"status":"errors"})");
+
+  auto meta = ops::parse_query_meta(payload);
+
+  assert_true(meta.errors.has_value() && meta.errors->size() == 1, "one error is parsed");
+  const auto& problem = meta.errors->front();
+  assert_true(problem.reason.has_value(), "the nested code is kept");
+  assert_eq(*problem.reason, std::uint64_t{ 19240 }, "the nested code");
+  assert_true(problem.reason_message.has_value(), "the nested message is kept");
+  assert_eq(*problem.reason_message,
+            std::string{ "The cache for active chat sessions is full" },
+            "the nested message");
+}
+
+void
+a_buffered_query_error_context_carries_the_nested_reason([[maybe_unused]] context& ctx)
+{
+  // Catches the buffered query path dropping the nested reason of the first error.
+  couchbase::core::io::http_response encoded{};
+  encoded.status_code = 500;
+  encoded.body.append(
+    R"({"errors":[{"code":19243,"msg":"Resume failed","reason":{"code":19240,)"
+    R"("message":"The cache for active chat sessions is full"}}],"status":"errors"})");
+
+  auto resp = ops::query_request{ "SELECT 1" }.make_response({}, encoded);
+
+  assert_eq(resp.ctx.first_error_code, std::uint64_t{ 19243 }, "the outer code");
+  assert_true(resp.ctx.first_error_reason_code.has_value(), "the nested code is kept");
+  assert_eq(*resp.ctx.first_error_reason_code, std::uint64_t{ 19240 }, "the nested code");
+  assert_eq(resp.ctx.first_error_reason_message,
+            std::string{ "The cache for active chat sessions is full" },
+            "the nested message");
+}
+
+void
+nested_reason_fields_of_the_wrong_type_are_ignored([[maybe_unused]] context& ctx)
+{
+  // Catches a typed read of a nested reason field that throws on an unexpected JSON type and
+  // loses the whole response.
+  auto payload = couchbase::core::utils::json::parse(
+    R"({"errors":[{"code":19243,"msg":"Resume failed","reason":)"
+    R"({"code":"19240","message":{"text":"x"},"retry":"yes"}}],"status":"errors"})");
+
+  ops::query_response::query_meta_data meta{};
+  assert_no_throw(
+    [&] {
+      meta = ops::parse_query_meta(payload);
+    },
+    "a mistyped nested field does not fail the parse");
+
+  assert_true(meta.errors.has_value() && meta.errors->size() == 1, "one error is parsed");
+  const auto& problem = meta.errors->front();
+  assert_eq(problem.code, std::uint64_t{ 19243 }, "the outer code");
+  assert_false(problem.reason.has_value(), "a non-integer code is ignored");
+  assert_false(problem.reason_message.has_value(), "a non-string message is ignored");
+  assert_false(problem.retry.has_value(), "a non-boolean retry is ignored");
+}
+
+void
+string_reason_is_kept_as_message([[maybe_unused]] context& ctx)
+{
+  auto payload = couchbase::core::utils::json::parse(
+    R"({"errors":[{"code":5000,"msg":"x","reason":"plain text"}],"status":"errors"})");
+
+  auto meta = ops::parse_query_meta(payload);
+
+  assert_true(meta.errors.has_value() && meta.errors->size() == 1, "one error is parsed");
+  const auto& problem = meta.errors->front();
+  assert_false(problem.reason.has_value(), "a string reason has no code");
+  assert_true(problem.reason_message.has_value(), "a string reason is kept as the message");
+  assert_eq(*problem.reason_message, std::string{ "plain text" }, "the reason text");
+}
+
+void
+the_public_json_of_a_query_error_carries_first_error_reason([[maybe_unused]] context& ctx)
+{
+  couchbase::core::error_context::query error_ctx{};
+  error_ctx.ec = couchbase::errc::common::internal_server_failure;
+  error_ctx.first_error_code = 19243;
+  error_ctx.first_error_message = "Resume failed";
+  error_ctx.first_error_reason_code = 19240;
+  error_ctx.first_error_reason_message = "The cache for active chat sessions is full";
+
+  const auto reported =
+    tao::json::from_string(couchbase::core::impl::make_error(error_ctx).ctx().to_json());
+
+  const auto& reason = reported.at("first_error_reason");
+  assert_eq(reason.at("code").as<std::uint64_t>(), std::uint64_t{ 19240 }, "the nested code");
+  assert_eq(reason.at("message").as<std::string>(),
+            std::string{ "The cache for active chat sessions is full" },
+            "the nested message");
+
+  error_ctx.first_error_reason_code.reset();
+  error_ctx.first_error_reason_message.clear();
+  const auto bare =
+    tao::json::from_string(couchbase::core::impl::make_error(error_ctx).ctx().to_json());
+  assert_true(bare.find("first_error_reason") == nullptr, "no reason, no field");
 }
 
 void
@@ -757,6 +863,11 @@ tests() -> test_suite
     suite_name,
     {
       { CASE(parse_query_meta_extracts_the_fields_of_a_query_response) },
+      { CASE(nested_reason_object_keeps_code_and_message) },
+      { CASE(a_buffered_query_error_context_carries_the_nested_reason) },
+      { CASE(nested_reason_fields_of_the_wrong_type_are_ignored) },
+      { CASE(string_reason_is_kept_as_message) },
+      { CASE(the_public_json_of_a_query_error_carries_first_error_reason) },
       { CASE(map_query_error_classifies_n1ql_error_codes) },
       { CASE(map_query_error_reports_an_unrecognised_400_as_invalid_argument) },
       { CASE(map_query_error_keeps_the_rfc_58_ranges_on_a_400) },

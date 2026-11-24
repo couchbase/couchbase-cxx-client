@@ -327,6 +327,9 @@ query_request::make_response(error_context::query&& ctx, const encoded_response_
       if (response.meta.errors && !response.meta.errors->empty()) {
         response.ctx.first_error_code = response.meta.errors->front().code;
         response.ctx.first_error_message = response.meta.errors->front().message;
+        response.ctx.first_error_reason_code = response.meta.errors->front().reason;
+        response.ctx.first_error_reason_message =
+          response.meta.errors->front().reason_message.value_or("");
 
         // Prepared-statement codes that require cache eviction + retry must be handled
         // before delegating to the pure map_query_error classifier.

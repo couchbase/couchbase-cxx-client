@@ -53,6 +53,15 @@ struct traits<couchbase::core::error_context::query> {
     if (!ctx.first_error_message.empty()) {
       v["first_error_message"] = ctx.first_error_message;
     }
+    if (ctx.first_error_reason_code || !ctx.first_error_reason_message.empty()) {
+      v["first_error_reason"] = tao::json::empty_object;
+      if (ctx.first_error_reason_code) {
+        v["first_error_reason"]["code"] = *ctx.first_error_reason_code;
+      }
+      if (!ctx.first_error_reason_message.empty()) {
+        v["first_error_reason"]["message"] = ctx.first_error_reason_message;
+      }
+    }
     if (const auto& reasons = ctx.retry_reasons; !reasons.empty()) {
       tao::json::value reasons_json = tao::json::empty_array;
       for (const auto& reason : reasons) {
@@ -92,6 +101,16 @@ struct traits<couchbase::core::error_context::query> {
     if (const auto& first_error_message = v.find("first_error_message");
         first_error_message != nullptr && first_error_message->is_string()) {
       ctx.first_error_message = first_error_message->get_string();
+    }
+    if (const auto& reason = v.find("first_error_reason");
+        reason != nullptr && reason->is_object()) {
+      if (const auto& code = reason->find("code"); code != nullptr && code->is_integer()) {
+        ctx.first_error_reason_code = code->get_unsigned();
+      }
+      if (const auto& message = reason->find("message");
+          message != nullptr && message->is_string()) {
+        ctx.first_error_reason_message = message->get_string();
+      }
     }
     if (const auto& retry_reasons = v.find("retry_reasons");
         retry_reasons != nullptr && retry_reasons->is_array()) {

@@ -82,7 +82,7 @@ public:
   [[nodiscard]] virtual auto signature() const -> std::optional<std::string> = 0;
   [[nodiscard]] virtual auto meta_data() const
     -> std::optional<operations::query_response::query_meta_data> = 0;
-  [[nodiscard]] virtual auto error_details() const -> stream_error_details = 0;
+  [[nodiscard]] virtual auto error_details() const -> query_stream_error_details = 0;
   virtual auto set_deadline(std::chrono::time_point<std::chrono::steady_clock> deadline_tp)
     -> io::deadline_state = 0;
   virtual void cancel() = 0;
@@ -94,9 +94,9 @@ namespace
 // so whichever one carried the failure is what the error context ends up describing.
 auto
 extract_error_details(const operations::query_response::query_meta_data& meta, std::string raw)
-  -> stream_error_details
+  -> query_stream_error_details
 {
-  stream_error_details details{};
+  query_stream_error_details details{};
   details.client_context_id = meta.client_context_id;
   // Retained whether or not the section reports an error: it becomes error_context::http_body,
   // which the buffered path fills for every response, and even an error-free envelope names the
@@ -105,6 +105,8 @@ extract_error_details(const operations::query_response::query_meta_data& meta, s
   if (meta.errors && !meta.errors->empty()) {
     details.first_error_code = meta.errors->front().code;
     details.first_error_message = meta.errors->front().message;
+    details.first_error_reason_code = meta.errors->front().reason;
+    details.first_error_reason_message = meta.errors->front().reason_message.value_or("");
   }
   return details;
 }
@@ -264,7 +266,7 @@ public:
     return meta_data_;
   }
 
-  [[nodiscard]] auto error_details() const -> stream_error_details override
+  [[nodiscard]] auto error_details() const -> query_stream_error_details override
   {
     const std::scoped_lock lock{ mutex_ };
     return error_details_;
@@ -287,7 +289,7 @@ private:
   mutable std::mutex mutex_{};
   std::optional<std::string> signature_{};
   std::optional<operations::query_response::query_meta_data> meta_data_{};
-  stream_error_details error_details_{};
+  query_stream_error_details error_details_{};
   // Terminal-sticky state (guarded by mutex_): once next_row reports the terminal, it is remembered
   // so every later pull re-delivers it instead of parking on the drained channel.
   bool terminal_reached_{ false };
@@ -353,7 +355,7 @@ public:
     return meta_;
   }
 
-  [[nodiscard]] auto error_details() const -> stream_error_details override
+  [[nodiscard]] auto error_details() const -> query_stream_error_details override
   {
     // The response was parsed by the buffered path, so there is no raw JSON left to report; the
     // service's error itself still is.
@@ -408,7 +410,7 @@ query_stream::start(utils::movable_function<void(std::error_code)>&& on_ready)
 }
 
 auto
-query_stream::error_details() const -> stream_error_details
+query_stream::error_details() const -> query_stream_error_details
 {
   return impl_->error_details();
 }
