@@ -4,6 +4,7 @@ add_library(
   integration_shortcuts.cxx
   integration_test_guard.cxx
   logger.cxx
+  mock_llm.cxx
   server_version.cxx
   test_context.cxx
   test_data.cxx
