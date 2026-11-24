@@ -67,6 +67,11 @@ public:
   struct {
     std::string user{};
     std::string undesired_endpoint{};
+    // The UUID of the node the request is pinned to. When set, it takes precedence over
+    // `endpoint`. A node that is absent from the configuration, or present without an endpoint for
+    // the service, fails the request with `common::service_not_available`. One that shares its
+    // endpoint with another node fails it with `common::feature_not_available`.
+    std::string target_node_uuid{};
   } internal{};
 };
 
