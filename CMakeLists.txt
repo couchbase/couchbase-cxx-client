@@ -174,6 +174,7 @@ set(couchbase_cxx_client_FILES
     core/conversational_query/encoding.cxx
     core/conversational_query/errors.cxx
     core/conversational_query/handle.cxx
+    core/conversational_query/response.cxx
     core/conversational_query/routing.cxx
     core/core_sdk_shim.cxx
     core/crud_component.cxx

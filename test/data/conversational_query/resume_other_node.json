@@ -1,0 +1,18 @@
+{
+  "requestID": "e4c6edc0-04d9-4bb4-b08e-2e26cd2bbcb5",
+  "errors": [
+    {
+      "code": 19243,
+      "msg": "Resume failed: no paused chat with id:13dc8dbe-f593-49fb-b787-af66e708e27e found in QUERY_METADATA; it may have already been resumed (resume is a one-time operation), expired, or never existed"
+    }
+  ],
+  "status": "fatal",
+  "metrics": {
+    "elapsedTime": "4.578896ms",
+    "executionTime": "23.512µs",
+    "resultCount": 0,
+    "resultSize": 0,
+    "serviceLoad": 0,
+    "errorCount": 1
+  }
+}
