@@ -39,6 +39,8 @@ struct query_error_category : std::error_category {
         return "prepared_statement_failure (203)";
       case errc::query::dml_failure:
         return "dml_failure (204)";
+      case errc::query::conversational_chat_currently_unavailable:
+        return "conversational_chat_currently_unavailable (205)";
     }
     return "FIXME: unknown error code (recompile with newer library): couchbase.query." +
            std::to_string(ev);
