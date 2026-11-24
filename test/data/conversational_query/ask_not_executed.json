@@ -1,0 +1,25 @@
+{
+  "requestID": "d84d2505-1d34-4e0a-9f6e-65654a392044",
+  "status": "success",
+  "generated_statement": "SELECT h.name FROM `travel-sample`.inventory.hotel h WHERE h.city = \"Paris\" LIMIT 2",
+  "requestTokens": {
+    "completionTokens": 7,
+    "promptTokens": 11,
+    "totalTokens": 18
+  },
+  "chatTokens": {
+    "completionTokens": 14,
+    "promptTokens": 22,
+    "totalTokens": 36
+  },
+  "chatId": "f3b1929d-9511-4b6b-a159-41b24cbb76d7",
+  "metrics": {
+    "elapsedTime": "41.751867ms",
+    "executionTime": "0s",
+    "resultCount": 0,
+    "resultSize": 0,
+    "serviceLoad": 0,
+    "naturalLanguageProcessingTime": "41.633861ms",
+    "generatedStatementExecuted": false
+  }
+}
