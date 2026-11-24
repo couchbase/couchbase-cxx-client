@@ -1,0 +1,30 @@
+{
+  "requestID": "0345f844-fe5a-4ce4-80a3-16d252d94a8e",
+  "generated_statement": "SELECT h.name FROM `travel-sample`.inventory.hotel h WHERE h.city = \"Paris\" LIMIT 2",
+  "requestTokens": {
+    "completionTokens": 7,
+    "promptTokens": 11,
+    "totalTokens": 18
+  },
+  "signature": {
+    "name": "json"
+  },
+  "results": [
+    {
+      "name": "Hotel Le M"
+    },
+    {
+      "name": "Aloha Youth Hostel"
+    }
+  ],
+  "status": "success",
+  "metrics": {
+    "elapsedTime": "189.395847ms",
+    "executionTime": "3.771618ms",
+    "resultCount": 2,
+    "resultSize": 50,
+    "serviceLoad": 1,
+    "naturalLanguageProcessingTime": "185.425725ms",
+    "generatedStatementExecuted": true
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "requestID": "f44cbbfa-09ad-4f05-81a5-29954be5880a",
+  "status": "success",
+  "chatTokens": {
+    "completionTokens": 14,
+    "promptTokens": 22,
+    "totalTokens": 36
+  },
+  "chatId": "95272400-bfbe-433a-9f2b-0e518aa714b5",
+  "metrics": {
+    "elapsedTime": "2.379746ms",
+    "executionTime": "0s",
+    "resultCount": 0,
+    "resultSize": 0,
+    "serviceLoad": 0
+  }
+}

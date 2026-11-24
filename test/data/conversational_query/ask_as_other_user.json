@@ -1,0 +1,19 @@
+{
+  "requestID": "986ec262-3cac-4759-8126-5f9b6b58f84b",
+  "errors": [
+    {
+      "code": 19241,
+      "msg": "The non-admin user(s) provided in the request are not part of the chat session"
+    }
+  ],
+  "status": "fatal",
+  "metrics": {
+    "elapsedTime": "1.601682ms",
+    "executionTime": "25.797µs",
+    "resultCount": 0,
+    "resultSize": 0,
+    "serviceLoad": 0,
+    "errorCount": 1,
+    "naturalLanguageProcessingTime": "1.996µs"
+  }
+}

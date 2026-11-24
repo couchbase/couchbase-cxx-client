@@ -1,0 +1,12 @@
+{
+  "requestID": "ba151f34-6a2f-4574-8261-51746de17ce7",
+  "status": "success",
+  "chatId": "95272400-bfbe-433a-9f2b-0e518aa714b5",
+  "metrics": {
+    "elapsedTime": "53.013µs",
+    "executionTime": "0s",
+    "resultCount": 0,
+    "resultSize": 0,
+    "serviceLoad": 0
+  }
+}
