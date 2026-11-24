@@ -1,4 +1,5 @@
 add_subdirectory(unit/streaming)
+add_subdirectory(unit/conversational_query)
 
 add_subdirectory(unit/connection)
 

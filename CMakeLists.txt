@@ -171,6 +171,7 @@ set(couchbase_cxx_client_FILES
     core/cluster_options.cxx
     core/collections_component.cxx
     core/config_profiles.cxx
+    core/conversational_query/encoding.cxx
     core/core_sdk_shim.cxx
     core/crud_component.cxx
     core/crypto/cbcrypto.cc
