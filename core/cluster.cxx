@@ -40,6 +40,7 @@
 #include "core/analytics_stream_component.hxx"
 #include "core/app_telemetry_meter.hxx"
 #include "core/app_telemetry_reporter.hxx"
+#include "core/conversational_query/component.hxx"
 #include "core/core_sdk_shim.hxx"
 #include "core/diagnostics.hxx"
 #include "core/error.hxx"
@@ -1335,10 +1336,11 @@ public:
   }
 #endif
 
-  // True when the cluster was configured with a couchbase2:// connection string -- a property of
-  // the origin, so it holds from construction and stays true after close(). Compound /
-  // self-dispatching operations (replica reads, legacy durability) check this to reject cleanly
-  // instead of falling through to the MCBP bootstrap path, which does not exist on couchbase2.
+  // True when the cluster was configured with a couchbase2:// connection string and the build has
+  // couchbase2 support, otherwise false -- a property of the origin, so it holds from construction
+  // and stays true after close(). Compound / self-dispatching operations (replica reads, legacy
+  // durability) check this to reject cleanly instead of falling through to the MCBP bootstrap path,
+  // which does not exist on couchbase2.
   //
   // It answers "which transport was configured", never "is the transport usable". Most callers want
   // exactly the former and reject with feature_not_available, which is a capability statement and
@@ -1351,6 +1353,14 @@ public:
 #else
     return false;
 #endif
+  }
+
+  // The configured scheme, in every build: a build without couchbase2 support still refuses the
+  // operations couchbase2 does not carry.
+  [[nodiscard]] auto uses_couchbase2_scheme() const -> bool
+  {
+    const std::scoped_lock lock(origin_mutex_);
+    return origin_.uses_protostellar();
   }
 
 #ifdef COUCHBASE_CXX_CLIENT_BUILD_COUCHBASE2
@@ -2730,6 +2740,96 @@ cluster::query_stream(operations::query_request request,
     impl_->io_context(), std::move(http), default_timeout, cluster_opts.streaming
   };
   component.execute(std::move(request), std::move(handler));
+}
+
+namespace
+{
+template<typename Request, typename Handler>
+void
+run_conversational(std::shared_ptr<cluster_impl> impl,
+                   cluster self,
+                   Request request,
+                   Handler&& handler)
+{
+  if (impl->uses_couchbase2_scheme()) {
+    return conversational_query::component::reject(
+      request, errc::common::feature_not_available, std::forward<Handler>(handler));
+  }
+  const auto default_timeout = impl->default_timeout_for(service_type::query);
+  if (const auto deadline =
+        std::chrono::steady_clock::now() + request.controls.timeout.value_or(default_timeout);
+      impl->defer_until_open(
+        [&] {
+          return [impl,
+                  self,
+                  deadline,
+                  request = std::move(request),
+                  handler = std::forward<Handler>(handler)](std::error_code ec) mutable {
+            if (ec) {
+              return conversational_query::component::reject(request, ec, std::move(handler));
+            }
+            request.controls.timeout = remaining_until(deadline);
+            run_conversational(impl, self, std::move(request), std::move(handler));
+          };
+        },
+        deadline)) {
+    return;
+  }
+  const conversational_query::component component{
+    impl->io_context(), self, default_timeout, impl->origin().second.options().streaming
+  };
+  component.execute(std::move(request), std::forward<Handler>(handler));
+}
+} // namespace
+
+void
+cluster::conversational_query(
+  conversational_query::one_shot_request request,
+  utils::movable_function<void(conversational_query::stream, error_context::conversational_query)>&&
+    handler) const
+{
+  run_conversational(impl_, *this, std::move(request), std::move(handler));
+}
+
+void
+cluster::conversational_query_ask(
+  conversational_query::ask_request request,
+  utils::movable_function<void(conversational_query::stream, error_context::conversational_query)>&&
+    handler) const
+{
+  run_conversational(impl_, *this, std::move(request), std::move(handler));
+}
+
+void
+cluster::conversational_query_begin_chat(
+  conversational_query::begin_chat_request request,
+  utils::movable_function<void(conversational_query::lifecycle_result)>&& handler) const
+{
+  run_conversational(impl_, *this, std::move(request), std::move(handler));
+}
+
+void
+cluster::conversational_query_pause(
+  conversational_query::pause_request request,
+  utils::movable_function<void(conversational_query::lifecycle_result)>&& handler) const
+{
+  run_conversational(impl_, *this, std::move(request), std::move(handler));
+}
+
+void
+cluster::conversational_query_resume(
+  conversational_query::resume_request request,
+  utils::movable_function<void(conversational_query::lifecycle_result)>&& handler) const
+{
+  run_conversational(impl_, *this, std::move(request), std::move(handler));
+}
+
+void
+cluster::conversational_query_end(
+  conversational_query::end_request request,
+  utils::movable_function<void(conversational_query::lifecycle_result)>&& handler) const
+{
+  run_conversational(impl_, *this, std::move(request), std::move(handler));
 }
 
 void
