@@ -18,6 +18,13 @@
 #include "routing.hxx"
 
 #include "core/conversational_query/server_errors.hxx"
+#include "core/service_type.hxx"
+
+#include <couchbase/error_codes.hxx>
+
+#include <algorithm>
+#include <map>
+#include <vector>
 
 namespace couchbase::core::conversational_query
 {
@@ -55,5 +62,57 @@ next_owner(chat_operation op,
       break;
   }
   return previous_owner;
+}
+
+auto
+plan_chat_route(const topology::configuration& config,
+                const std::string& network,
+                bool tls,
+                chat_operation op,
+                const std::optional<std::string>& owner,
+                std::size_t selection_seed) -> chat_route
+{
+  if (config.nodes.empty()) {
+    return {};
+  }
+  if (!config.capabilities.supports_conversational_query()) {
+    return { errc::common::feature_not_available };
+  }
+
+  // Nodes with a UUID and a Query endpoint, in configuration order.
+  std::vector<const topology::configuration::node*> candidates;
+  std::map<std::string, const std::string*> uuid_by_endpoint;
+  for (const auto& node : config.nodes) {
+    const auto endpoint = node.endpoint(network, service_type::query, tls);
+    if (!endpoint) {
+      continue;
+    }
+    // Query does not forward chat requests, so a chat on one node behind a shared endpoint
+    // (Capella Private Link) is unreachable. A node without a UUID still counts as another node.
+    const auto [it, inserted] = uuid_by_endpoint.try_emplace(*endpoint, &node.node_uuid);
+    if (!inserted && *it->second != node.node_uuid) {
+      return { errc::common::feature_not_available };
+    }
+    if (node.node_uuid.empty()) {
+      continue;
+    }
+    candidates.push_back(&node);
+  }
+
+  if (op != chat_operation::begin && owner && !owner->empty()) {
+    const auto found = std::find_if(candidates.begin(), candidates.end(), [&owner](const auto* n) {
+      return n->node_uuid == *owner;
+    });
+    if (found != candidates.end()) {
+      return { {}, *owner };
+    }
+  }
+  if (op != chat_operation::begin && op != chat_operation::resume) {
+    return { errc::query::conversational_chat_currently_unavailable };
+  }
+  if (candidates.empty()) {
+    return { errc::common::service_not_available };
+  }
+  return { {}, candidates[selection_seed % candidates.size()]->node_uuid };
 }
 } // namespace couchbase::core::conversational_query
