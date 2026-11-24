@@ -20,6 +20,7 @@
 #include "core/cluster.hxx"
 
 #include "analytics.hxx"
+#include "conversational_query.hxx"
 #include "core/agent_group.hxx"
 #include "core/agent_group_config.hxx"
 #include "core/cluster_options.hxx"
@@ -665,6 +666,11 @@ public:
     return std::make_shared<transactions::transactions>(transactions_);
   }
 
+  static auto wrap(std::shared_ptr<cluster_impl> impl) -> couchbase::cluster
+  {
+    return couchbase::cluster{ std::move(impl) };
+  }
+
 private:
   void do_close()
   {
@@ -737,6 +743,20 @@ extract_core_cluster(const couchbase::cluster& cluster) -> const core::cluster&
   static_assert(sizeof(couchbase::cluster) == sizeof(std::shared_ptr<cluster_impl>),
                 "expected size of couchbase::cluster and std::shared_ptr<cluster_impl> to match");
   return reinterpret_cast<const std::shared_ptr<cluster_impl>*>(&cluster)->get()->core();
+}
+
+/*
+ * This function exists only for usage in the unit tests, and might be removed at any moment.
+ * Avoid using it unless it is absolutely necessary.
+ *
+ * A cluster that is never opened: no bootstrap, so its operations wait for an open that never
+ * comes.
+ */
+auto
+make_unopened_cluster(std::string connection_string) -> couchbase::cluster
+{
+  return cluster_impl::wrap(std::make_shared<cluster_impl>(
+    std::move(connection_string), cluster_options{ password_authenticator{ "", "" } }));
 }
 
 /*
@@ -1055,6 +1075,14 @@ auto
 cluster::search_indexes() const -> search_index_manager
 {
   return search_index_manager{ impl_->core() };
+}
+
+auto
+cluster::conversational_query() const -> couchbase::conversational_query
+{
+  return couchbase::conversational_query{ std::make_shared<core::impl::conversational_query_impl>(
+    impl_->core(),
+    core::utils::parse_connection_string(impl_->connection_string()).uses_protostellar()) };
 }
 
 namespace core
