@@ -31,6 +31,12 @@ constexpr auto step_dispatch = "dispatch_to_server";
 constexpr auto step_request_encoding = "request_encoding";
 
 constexpr auto query = "query";
+constexpr auto conversational_query = "conversational_query";
+constexpr auto conversational_query_begin_chat = "conversational_query_begin_chat";
+constexpr auto conversational_query_ask = "conversational_query_ask";
+constexpr auto conversational_query_pause = "conversational_query_pause";
+constexpr auto conversational_query_resume = "conversational_query_resume";
+constexpr auto conversational_query_end = "conversational_query_end";
 constexpr auto analytics = "analytics";
 constexpr auto search = "search";
 constexpr auto views = "views";

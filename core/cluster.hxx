@@ -46,6 +46,23 @@ class bucket;
 class query_stream;
 class analytics_stream;
 
+namespace conversational_query
+{
+class stream;
+struct one_shot_request;
+struct ask_request;
+struct begin_chat_request;
+struct pause_request;
+struct resume_request;
+struct end_request;
+struct lifecycle_result;
+} // namespace conversational_query
+
+namespace error_context
+{
+struct conversational_query;
+} // namespace error_context
+
 namespace tracing
 {
 class tracer_wrapper;
@@ -139,6 +156,27 @@ public:
    */
   void analytics_query_stream(o::analytics_request request,
                               mf<void(analytics_stream, error_context::analytics)>&& handler) const;
+
+  /**
+   * Conversational query operations. A couchbase2:// cluster completes each with
+   * feature_not_available before encoding.
+   */
+  void conversational_query(
+    conversational_query::one_shot_request request,
+    mf<void(conversational_query::stream, error_context::conversational_query)>&& handler) const;
+  void conversational_query_ask(
+    conversational_query::ask_request request,
+    mf<void(conversational_query::stream, error_context::conversational_query)>&& handler) const;
+  void conversational_query_begin_chat(
+    conversational_query::begin_chat_request request,
+    mf<void(conversational_query::lifecycle_result)>&& handler) const;
+  void conversational_query_pause(conversational_query::pause_request request,
+                                  mf<void(conversational_query::lifecycle_result)>&& handler) const;
+  void conversational_query_resume(
+    conversational_query::resume_request request,
+    mf<void(conversational_query::lifecycle_result)>&& handler) const;
+  void conversational_query_end(conversational_query::end_request request,
+                                mf<void(conversational_query::lifecycle_result)>&& handler) const;
   void execute(o::remove_request request, mf<void(o::remove_response)>&& handler) const;
   void execute(o::replace_request request, mf<void(o::replace_response)>&& handler) const;
   void execute(o::search_request request, mf<void(o::search_response)>&& handler) const;

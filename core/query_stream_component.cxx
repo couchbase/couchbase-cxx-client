@@ -22,6 +22,8 @@
 #include "impl/bootstrap_error.hxx"
 #include "logger/logger.hxx"
 #include "operations/document_query.hxx"
+#include "pending_operation.hxx"
+#include "pending_operation_connection_info.hxx"
 #include "platform/uuid.h"
 #include "service_type.hxx"
 #include "utils/json.hxx"
@@ -35,6 +37,7 @@
 #include <chrono>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -130,64 +133,19 @@ public:
     if (request.parent_span) {
       http_req.parent_span = request.parent_span;
     }
+    dispatch(std::move(http_req), std::move(base_ctx), false, std::move(handler));
+  }
 
-    auto callback_state = std::make_shared<callback_state_type>(std::move(handler));
-
-    using dispatch_error = std::error_code;
-
-    const bool read_only = request.readonly;
-    auto op = http_.do_http_request(
-      http_req,
-      [self = shared_from_this(), callback_state, timeout, read_only, base_ctx](
-        http_response resp, dispatch_error err) mutable {
-        if (auto ec = to_error_code(err)) {
-          base_ctx->ec = ec;
-          self->invoke(callback_state, {}, std::move(*base_ctx));
-          return;
-        }
-        // The response is in hand, so the context can now name the endpoint and HTTP status.
-        base_ctx->http_status = resp.status_code();
-        const auto dispatch_info = resp.dispatch_info();
-        base_ctx->hostname = dispatch_info.hostname;
-        base_ctx->port = dispatch_info.port;
-        if (!dispatch_info.remote_address.empty()) {
-          base_ctx->last_dispatched_to = dispatch_info.remote_address;
-        }
-        if (!dispatch_info.local_address.empty()) {
-          base_ctx->last_dispatched_from = dispatch_info.local_address;
-        }
-        // Use the cluster's streaming tuning, but bound the server between reads with this
-        // request's timeout: if it stalls mid-body the stream times out rather than hanging next()
-        // forever (the request timeout is otherwise released once headers arrive).
-        auto options = self->streaming_options_;
-        options.idle_timeout = timeout;
-        options.is_read_only = read_only;
-        auto stream =
-          std::make_shared<query_stream>(self->io_, resp.body(), options, resp.status_code());
-        stream->start(
-          [self, callback_state, stream, base_ctx](std::error_code early_error) mutable {
-            if (early_error) {
-              // The preamble is what carried the failure, so stamp its diagnostics before tearing
-              // the stream down.
-              base_ctx->ec = early_error;
-              apply_error_details(*base_ctx, stream->error_details());
-              // No consumer will ever take ownership of this stream, so tear the underlying body
-              // (socket + timers) down now rather than when the last handle drops.
-              stream->cancel();
-              self->invoke(callback_state, {}, std::move(*base_ctx));
-              return;
-            }
-            // Hand the base context to the consumer alongside the stream: a terminal error reached
-            // later is stamped onto it, so a mid-stream failure reports the same detail as this
-            // one.
-            self->invoke(callback_state, std::move(*stream), std::move(*base_ctx));
-          });
-      });
-
-    if (!op.has_value()) {
-      base_ctx->ec = to_error_code(op.error());
-      invoke(callback_state, {}, std::move(*base_ctx));
-    }
+  void execute(http_request http_req,
+               std::string parameters,
+               query_stream_component::handler_type&& handler)
+  {
+    auto base_ctx = std::make_shared<error_context::query>();
+    base_ctx->client_context_id = http_req.client_context_id;
+    base_ctx->method = http_req.method;
+    base_ctx->path = http_req.path;
+    base_ctx->parameters = std::move(parameters);
+    dispatch(std::move(http_req), std::move(base_ctx), true, std::move(handler));
   }
 
 private:
@@ -220,6 +178,121 @@ private:
     }
   }
 
+  // The operation do_http_request() returned, for a failed dispatch to read its endpoints from. A
+  // failure delivered before do_http_request() returns is parked here until it does.
+  struct dispatch_slot {
+    std::mutex mutex{};
+    bool returned{ false };
+    std::weak_ptr<pending_operation> op{};
+    std::optional<std::error_code> parked{};
+  };
+
+  // An empty `dispatched_to()` means the request never reached a connection.
+  void fail_dispatch(const std::shared_ptr<pending_operation>& op,
+                     std::error_code ec,
+                     const std::shared_ptr<callback_state_type>& callback_state,
+                     const std::shared_ptr<error_context::query>& base_ctx)
+  {
+    if (const auto info = std::dynamic_pointer_cast<pending_operation_connection_info>(op); info) {
+      if (auto to = info->dispatched_to(); !to.empty()) {
+        base_ctx->last_dispatched_to = std::move(to);
+        base_ctx->last_dispatched_from = info->dispatched_from();
+      }
+    }
+    base_ctx->ec = ec;
+    invoke(callback_state, {}, std::move(*base_ctx));
+  }
+
+  void dispatch(http_request http_req,
+                std::shared_ptr<error_context::query> base_ctx,
+                bool keep_raw_sections,
+                query_stream_component::handler_type&& handler)
+  {
+    const auto timeout = http_req.timeout;
+    const bool read_only = http_req.is_read_only;
+    const auto callback_state = std::make_shared<callback_state_type>(std::move(handler));
+    const auto slot = std::make_shared<dispatch_slot>();
+
+    using dispatch_error = std::error_code;
+
+    auto op = http_.do_http_request(
+      http_req,
+      [self = shared_from_this(),
+       callback_state,
+       timeout,
+       read_only,
+       keep_raw_sections,
+       base_ctx,
+       slot](http_response resp, dispatch_error err) mutable {
+        if (auto ec = to_error_code(err)) {
+          std::shared_ptr<pending_operation> dispatched{};
+          {
+            const std::scoped_lock lock{ slot->mutex };
+            if (!slot->returned) {
+              slot->parked = ec;
+              return;
+            }
+            dispatched = slot->op.lock();
+          }
+          self->fail_dispatch(dispatched, ec, callback_state, base_ctx);
+          return;
+        }
+        // The response is in hand, so the context can now name the endpoint and HTTP status.
+        base_ctx->http_status = resp.status_code();
+        const auto dispatch_info = resp.dispatch_info();
+        base_ctx->hostname = dispatch_info.hostname;
+        base_ctx->port = dispatch_info.port;
+        if (!dispatch_info.remote_address.empty()) {
+          base_ctx->last_dispatched_to = dispatch_info.remote_address;
+        }
+        if (!dispatch_info.local_address.empty()) {
+          base_ctx->last_dispatched_from = dispatch_info.local_address;
+        }
+        // Use the cluster's streaming tuning, but bound the server between reads with this
+        // request's timeout: if it stalls mid-body the stream times out rather than hanging next()
+        // forever (the request timeout is otherwise released once headers arrive).
+        auto options = self->streaming_options_;
+        options.idle_timeout = timeout;
+        options.is_read_only = read_only;
+        const auto stream = std::make_shared<query_stream>(
+          self->io_, resp.body(), options, resp.status_code(), keep_raw_sections);
+        stream->start(
+          [self, callback_state, stream, base_ctx](std::error_code early_error) mutable {
+            if (early_error) {
+              // The preamble is what carried the failure, so stamp its diagnostics before tearing
+              // the stream down.
+              base_ctx->ec = early_error;
+              apply_error_details(*base_ctx, stream->error_details());
+              // No consumer will ever take ownership of this stream, so tear the underlying body
+              // (socket + timers) down now rather than when the last handle drops.
+              stream->cancel();
+              self->invoke(callback_state, {}, std::move(*base_ctx));
+              return;
+            }
+            // Hand the base context to the consumer alongside the stream: a terminal error reached
+            // later is stamped onto it, so a mid-stream failure reports the same detail as this
+            // one.
+            self->invoke(callback_state, std::move(*stream), std::move(*base_ctx));
+          });
+      });
+
+    if (!op.has_value()) {
+      base_ctx->ec = to_error_code(op.error());
+      invoke(callback_state, {}, std::move(*base_ctx));
+      return;
+    }
+    std::optional<std::error_code> parked{};
+    {
+      const std::scoped_lock lock{ slot->mutex };
+      slot->returned = true;
+      slot->op = op.value();
+      std::swap(parked, slot->parked);
+    }
+    if (parked) {
+      fail_dispatch(op.value(), parked.value(), callback_state, base_ctx);
+    }
+  }
+
   asio::io_context& io_;
   http_component http_;
   std::chrono::milliseconds default_timeout_;
@@ -241,5 +314,13 @@ void
 query_stream_component::execute(operations::query_request request, handler_type&& handler) const
 {
   impl_->execute(std::move(request), std::move(handler));
+}
+
+void
+query_stream_component::execute(http_request request,
+                                std::string parameters,
+                                handler_type&& handler) const
+{
+  impl_->execute(std::move(request), std::move(parameters), std::move(handler));
 }
 } // namespace couchbase::core

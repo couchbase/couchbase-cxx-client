@@ -80,6 +80,8 @@ public:
   virtual void next_row(
     utils::movable_function<void(std::optional<std::string>, std::error_code)>&& handler) = 0;
   [[nodiscard]] virtual auto signature() const -> std::optional<std::string> = 0;
+  [[nodiscard]] virtual auto raw_preamble() const -> std::string = 0;
+  [[nodiscard]] virtual auto raw_metadata() const -> std::optional<std::string> = 0;
   [[nodiscard]] virtual auto meta_data() const
     -> std::optional<operations::query_response::query_meta_data> = 0;
   [[nodiscard]] virtual auto error_details() const -> query_stream_error_details = 0;
@@ -122,9 +124,11 @@ public:
   streaming_query_stream_impl(asio::io_context& io,
                               http_response_body body,
                               row_streamer_options options,
-                              std::uint32_t http_status)
+                              std::uint32_t http_status,
+                              bool keep_raw_sections)
     : streamer_{ io, std::move(body), N1QL_RESULTS_POINTER, options }
     , http_status_{ http_status }
+    , keep_raw_sections_{ keep_raw_sections }
   {
   }
   streaming_query_stream_impl(const streaming_query_stream_impl&) = delete;
@@ -158,6 +162,10 @@ public:
       if (ec) {
         return on_ready(normalize_stream_error(
           io::invalid_argument_for_undecodable_400(ec, self->http_status_, {})));
+      }
+      if (self->keep_raw_sections_) {
+        const std::scoped_lock lock{ self->mutex_ };
+        self->raw_preamble_ = preamble;
       }
       operations::query_response::query_meta_data meta{};
       try {
@@ -228,6 +236,10 @@ public:
         CB_LOG_WARNING("query_stream: end reached but row_streamer returned no metadata");
         terminal_ec = errc::common::internal_server_failure;
       } else {
+        if (self->keep_raw_sections_) {
+          const std::scoped_lock lock{ self->mutex_ };
+          self->raw_metadata_ = raw_meta;
+        }
         try {
           auto meta = operations::parse_query_meta(utils::json::parse(raw_meta.value()));
           terminal_ec = operations::map_query_error(meta, self->http_status_);
@@ -259,6 +271,18 @@ public:
     return signature_;
   }
 
+  [[nodiscard]] auto raw_preamble() const -> std::string override
+  {
+    const std::scoped_lock lock{ mutex_ };
+    return raw_preamble_;
+  }
+
+  [[nodiscard]] auto raw_metadata() const -> std::optional<std::string> override
+  {
+    const std::scoped_lock lock{ mutex_ };
+    return raw_metadata_;
+  }
+
   [[nodiscard]] auto meta_data() const
     -> std::optional<operations::query_response::query_meta_data> override
   {
@@ -286,8 +310,11 @@ public:
 private:
   row_streamer streamer_;
   std::uint32_t http_status_{};
+  bool keep_raw_sections_{ false };
   mutable std::mutex mutex_{};
   std::optional<std::string> signature_{};
+  std::string raw_preamble_{};
+  std::optional<std::string> raw_metadata_{};
   std::optional<operations::query_response::query_meta_data> meta_data_{};
   query_stream_error_details error_details_{};
   // Terminal-sticky state (guarded by mutex_): once next_row reports the terminal, it is remembered
@@ -349,6 +376,16 @@ public:
     return meta_.signature;
   }
 
+  [[nodiscard]] auto raw_preamble() const -> std::string override
+  {
+    return {};
+  }
+
+  [[nodiscard]] auto raw_metadata() const -> std::optional<std::string> override
+  {
+    return {};
+  }
+
   [[nodiscard]] auto meta_data() const
     -> std::optional<operations::query_response::query_meta_data> override
   {
@@ -389,10 +426,13 @@ private:
 query_stream::query_stream(asio::io_context& io,
                            http_response_body body,
                            row_streamer_options options,
-                           std::uint32_t http_status)
-  : impl_{
-    std::make_shared<streaming_query_stream_impl>(io, std::move(body), options, http_status)
-  }
+                           std::uint32_t http_status,
+                           bool keep_raw_sections)
+  : impl_{ std::make_shared<streaming_query_stream_impl>(io,
+                                                         std::move(body),
+                                                         options,
+                                                         http_status,
+                                                         keep_raw_sections) }
 {
 }
 
@@ -426,6 +466,18 @@ auto
 query_stream::signature() const -> std::optional<std::string>
 {
   return impl_->signature();
+}
+
+auto
+query_stream::raw_preamble() const -> std::string
+{
+  return impl_->raw_preamble();
+}
+
+auto
+query_stream::raw_metadata() const -> std::optional<std::string>
+{
+  return impl_->raw_metadata();
 }
 
 auto

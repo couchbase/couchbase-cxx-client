@@ -83,12 +83,14 @@ public:
 
   /**
    * http_status is the status of the response the body belongs to; an HTTP 400 that matches no
-   * specific error is reported as invalid_argument.
+   * specific error is reported as invalid_argument. keep_raw_sections makes raw_preamble() and
+   * raw_metadata() report the section text; otherwise the stream keeps no copy of it.
    */
   query_stream(asio::io_context& io,
                http_response_body body,
                row_streamer_options options = {},
-               std::uint32_t http_status = 0);
+               std::uint32_t http_status = 0,
+               bool keep_raw_sections = false);
 
   /**
    * Constructs a stream that replays an already-buffered response (rows are row-JSON strings,
@@ -124,6 +126,18 @@ public:
    * Signature captured from the preamble (available after start resolves).
    */
   [[nodiscard]] auto signature() const -> std::optional<std::string>;
+
+  /**
+   * The JSON text of the section before the rows, as the lexer delivered it (available after start
+   * resolves). Empty unless the stream was constructed with keep_raw_sections.
+   */
+  [[nodiscard]] auto raw_preamble() const -> std::string;
+
+  /**
+   * The JSON text of the response without its rows, once the stream has reached its end. Empty
+   * before that, and unless the stream was constructed with keep_raw_sections.
+   */
+  [[nodiscard]] auto raw_metadata() const -> std::optional<std::string>;
 
   /**
    * Trailer metadata. Valid only after the stream has reached its end.
