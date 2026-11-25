@@ -37,7 +37,7 @@ cpmaddpackage(
   GITHUB_REPOSITORY
   "couchbaselabs/fit-protocol"
   GIT_TAG
-  4f122317da8afbba1d1efb46fcc37856d14ece57
+  3aed7bd5beb634a72e3d5a3a5a94e4aebc588b1c
   DOWNLOAD_ONLY
   YES)
 
@@ -81,6 +81,8 @@ set(FIT_PERFORMER_SOURCES
     src/commands/collection_management.hxx
     src/commands/common.cxx
     src/commands/common.hxx
+    src/commands/conversational_query.cxx
+    src/commands/conversational_query.hxx
     src/commands/key_value.cxx
     src/commands/key_value.hxx
     src/commands/query.cxx

@@ -18,6 +18,7 @@
 #pragma once
 
 #include "commands/common.hxx"
+#include "commands/conversational_query.hxx"
 #include "hooks.hxx"
 #include "observability/span_owner.hxx"
 #include "performer.pb.h"
@@ -116,6 +117,8 @@ private:
   std::shared_ptr<couchbase::metrics::meter> meter_{};
 
   std::vector<std::filesystem::path> temp_files_{};
+
+  commands::conversational_query::chat_store chats_{};
 
 public:
   explicit Connection(const ::protocol::shared::ClusterConnectionCreateRequest* req)
@@ -482,6 +485,11 @@ public:
   std::shared_ptr<couchbase::cluster> cluster()
   {
     return cluster_;
+  }
+
+  auto chats() -> commands::conversational_query::chat_store&
+  {
+    return chats_;
   }
 
   const std::string& cluster_address()

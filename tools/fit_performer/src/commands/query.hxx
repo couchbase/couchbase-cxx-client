@@ -20,8 +20,12 @@
 #include "../observability/span_owner.hxx"
 #include "run.top_level.pb.h"
 #include "sdk.query.pb.h"
+#include "shared.content.pb.h"
+
+#include <core/utils/json.hxx>
 
 #include <couchbase/cluster.hxx>
+#include <couchbase/codec/tao_json_serializer.hxx>
 #include <couchbase/scope.hxx>
 
 #include <memory>
@@ -38,4 +42,50 @@ struct command_args {
 
 protocol::run::Result
 execute_command(const protocol::sdk::query::Command& cmd, const command_args& args);
+
+auto
+to_query_status(couchbase::query_status status) -> protocol::sdk::query::QueryStatus;
+
+void
+convert_query_metrics(const couchbase::query_metrics& metrics,
+                      protocol::sdk::query::QueryMetrics* proto_metrics);
+
+void
+convert_query_warning(const couchbase::query_warning& warning,
+                      protocol::sdk::query::QueryWarning* proto_warning);
+
+/// Converts the rows of any result with rows_as_binary() and rows_as<Serializer>(), as content_as
+/// asks.
+template<typename Result>
+void
+add_rows(const Result& result,
+         const protocol::shared::ContentAs& content_as,
+         google::protobuf::RepeatedPtrField<protocol::shared::ContentTypes>* content)
+{
+  if (content_as.has_as_byte_array()) {
+    for (const auto& row : result.rows_as_binary()) {
+      content->Add()->set_content_as_bytes(reinterpret_cast<const char*>(row.data()), row.size());
+    }
+  } else if (content_as.has_as_json_object() || content_as.has_as_json_array()) {
+    for (const auto& row : result.template rows_as<couchbase::codec::tao_json_serializer>()) {
+      content->Add()->set_content_as_bytes(couchbase::core::utils::json::generate(row));
+    }
+  } else if (content_as.has_as_string()) {
+    for (const auto& row : result.template rows_as<couchbase::codec::tao_json_serializer>()) {
+      content->Add()->set_content_as_string(couchbase::core::utils::json::generate(row));
+    }
+  } else if (content_as.has_as_boolean()) {
+    for (const auto& row : result.template rows_as<couchbase::codec::tao_json_serializer>()) {
+      content->Add()->set_content_as_bool(row.get_boolean());
+    }
+  } else if (content_as.has_as_integer()) {
+    for (const auto& row : result.template rows_as<couchbase::codec::tao_json_serializer>()) {
+      content->Add()->set_content_as_int64(row.get_signed());
+    }
+  } else if (content_as.has_as_floating_point()) {
+    for (const auto& row : result.template rows_as<couchbase::codec::tao_json_serializer>()) {
+      content->Add()->set_content_as_double(row.get_double());
+    }
+  }
+}
 } // namespace fit_cxx::commands::query

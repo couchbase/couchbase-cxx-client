@@ -21,6 +21,7 @@
 #include "commands/bucket_management.hxx"
 #include "commands/collection_management.hxx"
 #include "commands/common.hxx"
+#include "commands/conversational_query.hxx"
 #include "commands/key_value.hxx"
 #include "commands/query.hxx"
 #include "commands/query_index_management.hxx"
@@ -1615,6 +1616,7 @@ TxnService::performerCapsFetch(grpc::ServerContext* /*context*/,
   response->add_sdk_implementation_caps(protocol::sdk::Caps::SDK_ZONE_AWARE_READ_FROM_REPLICA);
   response->add_sdk_implementation_caps(protocol::sdk::Caps::SDK_GET_REPLICA);
   response->add_sdk_implementation_caps(protocol::sdk::Caps::SUPPORTS_AUTHENTICATOR);
+  response->add_sdk_implementation_caps(protocol::sdk::Caps::SDK_CONVERSATIONAL_QUERY);
 #ifdef COUCHBASE_CXX_CLIENT_BUILD_COUCHBASE2
   // Only a build that actually compiled the couchbase2 transport may claim
   // these. The driver decides whether a run is couchbase2 from its own
@@ -2115,6 +2117,16 @@ TxnService::execute_sdk_command(ConnectionPtr conn,
         /* .return_result = */ return_result,
       };
       auto res = fit_cxx::commands::query::execute_command(cluster_cmd.query(), cmd_args);
+      batcher->send_result(res);
+    } else if (cluster_cmd.has_conversational_query()) {
+      auto cmd_args = fit_cxx::commands::conversational_query::command_args{
+        /* .cluster = */ cluster,
+        /* .chats = */ &conn->chats(),
+        /* .spans = */ &spans_,
+        /* .return_result = */ return_result,
+      };
+      auto res = fit_cxx::commands::conversational_query::execute_command(
+        cluster_cmd.conversational_query(), cmd_args);
       batcher->send_result(res);
     } else if (cluster_cmd.has_query_index_manager()) {
       auto cmd_args = fit_cxx::commands::query_index_management::command_args{
