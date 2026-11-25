@@ -299,6 +299,10 @@ convert_error_code(const std::error_code ec, protocol::shared::Exception* except
       case static_cast<int>(couchbase::errc::query::dml_failure):
         cb_exception->set_type(protocol::shared::CouchbaseExceptionType::SDK_DML_FAILURE_EXCEPTION);
         break;
+      case static_cast<int>(couchbase::errc::query::conversational_chat_currently_unavailable):
+        cb_exception->set_type(
+          protocol::shared::CouchbaseExceptionType::SDK_CHAT_CURRENTLY_UNAVAILABLE_EXCEPTION);
+        break;
     }
   }
   if (ec.category() == couchbase::core::impl::management_category()) {

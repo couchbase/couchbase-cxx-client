@@ -156,44 +156,41 @@ convert_query_warning(const couchbase::query_warning& warning,
   proto_warning->set_message(warning.message());
 }
 
+auto
+to_query_status(couchbase::query_status status) -> protocol::sdk::query::QueryStatus
+{
+  switch (status) {
+    case couchbase::query_status::running:
+      return protocol::sdk::query::QueryStatus::RUNNING;
+    case couchbase::query_status::success:
+      return protocol::sdk::query::QueryStatus::SUCCESS;
+    case couchbase::query_status::errors:
+      return protocol::sdk::query::QueryStatus::ERRORS;
+    case couchbase::query_status::completed:
+      return protocol::sdk::query::QueryStatus::COMPLETED;
+    case couchbase::query_status::stopped:
+      return protocol::sdk::query::QueryStatus::STOPPED;
+    case couchbase::query_status::timeout:
+      return protocol::sdk::query::QueryStatus::TIMEOUT;
+    case couchbase::query_status::closed:
+      return protocol::sdk::query::QueryStatus::CLOSED;
+    case couchbase::query_status::fatal:
+      return protocol::sdk::query::QueryStatus::FATAL;
+    case couchbase::query_status::aborted:
+      return protocol::sdk::query::QueryStatus::ABORTED;
+    case couchbase::query_status::unknown:
+      return protocol::sdk::query::QueryStatus::UNKNOWN;
+  }
+  return protocol::sdk::query::QueryStatus::UNKNOWN;
+}
+
 void
 convert_query_meta_data(const couchbase::query_meta_data& meta,
                         protocol::sdk::query::QueryMetaData* proto_meta)
 {
   proto_meta->set_request_id(meta.request_id());
   proto_meta->set_client_context_id(meta.client_context_id());
-  switch (meta.status()) {
-    case couchbase::query_status::running:
-      proto_meta->set_status(protocol::sdk::query::QueryStatus::RUNNING);
-      break;
-    case couchbase::query_status::success:
-      proto_meta->set_status(protocol::sdk::query::QueryStatus::SUCCESS);
-      break;
-    case couchbase::query_status::errors:
-      proto_meta->set_status(protocol::sdk::query::QueryStatus::ERRORS);
-      break;
-    case couchbase::query_status::completed:
-      proto_meta->set_status(protocol::sdk::query::QueryStatus::COMPLETED);
-      break;
-    case couchbase::query_status::stopped:
-      proto_meta->set_status(protocol::sdk::query::QueryStatus::STOPPED);
-      break;
-    case couchbase::query_status::timeout:
-      proto_meta->set_status(protocol::sdk::query::QueryStatus::TIMEOUT);
-      break;
-    case couchbase::query_status::closed:
-      proto_meta->set_status(protocol::sdk::query::QueryStatus::CLOSED);
-      break;
-    case couchbase::query_status::fatal:
-      proto_meta->set_status(protocol::sdk::query::QueryStatus::FATAL);
-      break;
-    case couchbase::query_status::aborted:
-      proto_meta->set_status(protocol::sdk::query::QueryStatus::ABORTED);
-      break;
-    case couchbase::query_status::unknown:
-      proto_meta->set_status(protocol::sdk::query::QueryStatus::UNKNOWN);
-      break;
-  }
+  proto_meta->set_status(to_query_status(meta.status()));
   if (meta.signature().has_value()) {
     proto_meta->set_signature(reinterpret_cast<const char*>(meta.signature().value().data()),
                               meta.signature().value().size());
@@ -216,34 +213,7 @@ from_query_result(const couchbase::query_result& result,
                   const protocol::shared::ContentAs& content_as,
                   protocol::sdk::query::QueryResult* proto_result)
 {
-  if (content_as.has_as_byte_array()) {
-    for (auto row : result.rows_as_binary()) {
-      proto_result->add_content()->set_content_as_bytes(reinterpret_cast<const char*>(row.data()),
-                                                        row.size());
-    }
-  } else if (content_as.has_as_json_object() || content_as.has_as_json_array()) {
-    for (const auto& row : result.rows_as<couchbase::codec::tao_json_serializer>()) {
-      proto_result->add_content()->set_content_as_bytes(
-        couchbase::core::utils::json::generate(row));
-    }
-  } else if (content_as.has_as_string()) {
-    for (const auto& row : result.rows_as<couchbase::codec::tao_json_serializer>()) {
-      proto_result->add_content()->set_content_as_string(
-        couchbase::core::utils::json::generate(row));
-    }
-  } else if (content_as.has_as_boolean()) {
-    for (const auto& row : result.rows_as<couchbase::codec::tao_json_serializer>()) {
-      proto_result->add_content()->set_content_as_bool(row.get_boolean());
-    }
-  } else if (content_as.has_as_integer()) {
-    for (const auto& row : result.rows_as<couchbase::codec::tao_json_serializer>()) {
-      proto_result->add_content()->set_content_as_int64(row.get_signed());
-    }
-  } else if (content_as.has_as_floating_point()) {
-    for (const auto& row : result.rows_as<couchbase::codec::tao_json_serializer>()) {
-      proto_result->add_content()->set_content_as_double(row.get_double());
-    }
-  }
+  add_rows(result, content_as, proto_result->mutable_content());
   convert_query_meta_data(result.meta_data(), proto_result->mutable_meta_data());
 }
 
