@@ -37,7 +37,7 @@ cpmaddpackage(
   GITHUB_REPOSITORY
   "couchbaselabs/fit-protocol"
   GIT_TAG
-  8364cd81068f158762794979e4a881877c1f0a90
+  4f122317da8afbba1d1efb46fcc37856d14ece57
   DOWNLOAD_ONLY
   YES)
 
