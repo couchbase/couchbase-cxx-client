@@ -15,10 +15,15 @@ if(NOT listing_result EQUAL 0)
   message(FATAL_ERROR "${TEST_EXECUTABLE} --list-tests failed (${listing_result}):\n${listing_error}")
 endif()
 
-# Splitting on newlines below makes ";" the list separator, so any semicolon already in the text
-# has to be escaped first or one line becomes two entries. Case names cannot contain one -- they are
-# C++ identifiers, see the naming rule in couchbase_discover_tests() -- so this guards whatever else
-# the listing carries beside the name.
+# Each line is "<case name>\t<what it requires>". Only the name is registered -- the requirements
+# are there for whoever runs --list-tests by hand -- so the requirement text goes before the
+# listing becomes a list. A list does not split on a ";" inside an unclosed "[", and a requirement
+# such as "a cluster in [0.0.0, 8.5.0)" would otherwise merge every later line into its own entry
+# and leave those cases unregistered.
+string(REGEX REPLACE "\t[^\n]*" "" listing "${listing}")
+# Splitting on newlines below makes ";" the list separator, so any semicolon left in the text has
+# to be escaped first or one line becomes two entries. Case names cannot contain one -- they are C++
+# identifiers, see the naming rule in couchbase_discover_tests().
 string(REPLACE ";" "\\;" listing "${listing}")
 string(REPLACE "\n" ";" listing "${listing}")
 
@@ -28,10 +33,7 @@ string(REPLACE "\n" ";" listing "${listing}")
 set(script "set(properties [==[${TEST_PROPERTIES}]==])\n")
 set(case_count 0)
 foreach(line IN LISTS listing)
-  # Each line is "<case name>\t<what it requires>". Only the name is registered; the requirements
-  # are there for whoever runs --list-tests by hand.
-  string(REGEX REPLACE "\t.*$" "" case_name "${line}")
-  string(STRIP "${case_name}" case_name)
+  string(STRIP "${line}" case_name)
   if(case_name STREQUAL "")
     continue()
   endif()
