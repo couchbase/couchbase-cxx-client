@@ -53,6 +53,15 @@ struct traits<couchbase::core::query_error_context> {
     if (!ctx.first_error_message().empty()) {
       v["first_error_message"] = ctx.first_error_message();
     }
+    if (ctx.first_error_reason_code() || !ctx.first_error_reason_message().empty()) {
+      v["first_error_reason"] = tao::json::empty_object;
+      if (ctx.first_error_reason_code()) {
+        v["first_error_reason"]["code"] = *ctx.first_error_reason_code();
+      }
+      if (!ctx.first_error_reason_message().empty()) {
+        v["first_error_reason"]["message"] = ctx.first_error_reason_message();
+      }
+    }
     if (!ctx.client_context_id().empty()) {
       v["client_context_id"] = ctx.client_context_id();
     }

@@ -145,6 +145,8 @@ build_context(operations::query_response& resp) -> query_error_context
     std::move(resp.ctx.retry_reasons),
     resp.ctx.first_error_code,
     std::move(resp.ctx.first_error_message),
+    resp.ctx.first_error_reason_code,
+    std::move(resp.ctx.first_error_reason_message),
     std::move(resp.ctx.client_context_id),
     std::move(resp.ctx.statement),
     std::move(resp.ctx.parameters),

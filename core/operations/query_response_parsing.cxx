@@ -69,9 +69,21 @@ parse_query_meta(const tao::json::value& payload) -> query_response::query_meta_
       query_response::query_problem problem;
       problem.code = err.at("code").get_unsigned();
       problem.message = err.at("msg").get_string();
-      if (const auto* reason = err.find("reason"); reason != nullptr && reason->is_object()) {
-        problem.reason = reason->optional<std::uint64_t>("code");
-        problem.retry = reason->optional<bool>("retry");
+      if (const auto* reason = err.find("reason"); reason != nullptr) {
+        if (reason->is_object()) {
+          if (const auto* code = reason->find("code"); code != nullptr && code->is_unsigned()) {
+            problem.reason = code->get_unsigned();
+          }
+          if (const auto* message = reason->find("message");
+              message != nullptr && message->is_string()) {
+            problem.reason_message = message->get_string();
+          }
+          if (const auto* retry = reason->find("retry"); retry != nullptr && retry->is_boolean()) {
+            problem.retry = retry->get_boolean();
+          }
+        } else if (reason->is_string()) {
+          problem.reason_message = reason->get_string();
+        }
       }
       problems.emplace_back(problem);
     }

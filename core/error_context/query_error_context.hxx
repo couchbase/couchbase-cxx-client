@@ -48,6 +48,8 @@ public:
                       std::set<retry_reason> retry_reasons,
                       std::uint64_t first_error_code,
                       std::string first_error_message,
+                      std::optional<std::uint64_t> first_error_reason_code,
+                      std::string first_error_reason_message,
                       std::string client_context_id,
                       std::string statement,
                       std::optional<std::string> parameters,
@@ -65,6 +67,8 @@ public:
                           std::move(retry_reasons) }
     , first_error_code_{ first_error_code }
     , first_error_message_{ std::move(first_error_message) }
+    , first_error_reason_code_{ first_error_reason_code }
+    , first_error_reason_message_{ std::move(first_error_reason_message) }
     , client_context_id_{ std::move(client_context_id) }
     , statement_{ std::move(statement) }
     , parameters_{ std::move(parameters) }
@@ -85,6 +89,16 @@ public:
   [[nodiscard]] auto first_error_message() const -> const std::string&
   {
     return first_error_message_;
+  }
+
+  [[nodiscard]] auto first_error_reason_code() const -> const std::optional<std::uint64_t>&
+  {
+    return first_error_reason_code_;
+  }
+
+  [[nodiscard]] auto first_error_reason_message() const -> const std::string&
+  {
+    return first_error_reason_message_;
   }
 
   [[nodiscard]] auto client_context_id() const -> const std::string&
@@ -137,6 +151,8 @@ public:
 private:
   std::uint64_t first_error_code_{};
   std::string first_error_message_{};
+  std::optional<std::uint64_t> first_error_reason_code_{};
+  std::string first_error_reason_message_{};
   std::string client_context_id_{};
   std::string statement_{};
   std::optional<std::string> parameters_{};

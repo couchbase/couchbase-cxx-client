@@ -56,6 +56,15 @@ query_error_context::to_json() const -> std::string
   if (!first_error_message_.empty()) {
     json["first_error_message"] = first_error_message_;
   }
+  if (first_error_reason_code_ || !first_error_reason_message_.empty()) {
+    json["first_error_reason"] = tao::json::empty_object;
+    if (first_error_reason_code_) {
+      json["first_error_reason"]["code"] = *first_error_reason_code_;
+    }
+    if (!first_error_reason_message_.empty()) {
+      json["first_error_reason"]["message"] = first_error_reason_message_;
+    }
+  }
 
   if (const auto& reasons = retry_reasons(); !reasons.empty()) {
     tao::json::value reasons_json = tao::json::empty_array;

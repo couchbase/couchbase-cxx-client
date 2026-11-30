@@ -41,7 +41,9 @@ struct stream_error_details {
 
 /**
  * Stamps stream diagnostics onto a query/analytics error context. Templated on the context because
- * the two services carry structurally identical contexts under different types.
+ * both types have the members it writes: first_error_code, first_error_message and http_body.
+ * error_context::query has a richer overload in query_stream.hxx, which also writes the nested
+ * reason.
  *
  * Each field is only written when the stream actually reported it, so these diagnostics augment the
  * context rather than erasing it. That matters for the prepared-statement path, which reaches the

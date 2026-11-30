@@ -66,6 +66,7 @@ struct query_response {
     std::uint64_t code{};
     std::string message{};
     std::optional<std::uint64_t> reason{};
+    std::optional<std::string> reason_message{};
     std::optional<bool> retry{};
   };
 
