@@ -20,6 +20,7 @@
 #include "core/meta/version.hxx"
 #include "core/platform/base64.h"
 #include "core/utils/concurrent_fixed_priority_queue.hxx"
+#include "core/utils/duration_parser.hxx"
 #include "core/utils/join_strings.hxx"
 #include "core/utils/json.hxx"
 #include "core/utils/movable_function.hxx"
@@ -37,6 +38,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -554,6 +556,90 @@ a_priority_queue_over_capacity_drops_the_lowest_priorities([[maybe_unused]] cont
 
   assert_true(queue.empty(), "stealing the data empties the queue");
 }
+
+// Catches a fractional scale that wraps to zero at the 32nd digit and divides by it.
+void
+a_long_fraction_of_zeros_parses_as_zero([[maybe_unused]] context& ctx)
+{
+  const std::string zeros(31, '0');
+  assert_eq(couchbase::core::utils::parse_duration("0." + zeros + "1s").count(),
+            std::int64_t{ 0 },
+            "a digit past nanosecond precision is dropped");
+  assert_eq(couchbase::core::utils::parse_duration("1." + zeros + "1ms").count(),
+            std::int64_t{ 1'000'000 },
+            "the whole part survives a fraction past nanosecond precision");
+}
+
+// Catches a fractional scale that no longer fits in 32 bits from ten digits on.
+void
+ten_fractional_digits_keep_their_value([[maybe_unused]] context& ctx)
+{
+  assert_eq(couchbase::core::utils::parse_duration("0.1234567890s").count(),
+            std::int64_t{ 123'456'789 },
+            "ten fractional digits of a second");
+}
+
+// Catches the fraction of a large unit overflowing when converted to nanoseconds.
+void
+a_fraction_of_an_hour_keeps_its_value([[maybe_unused]] context& ctx)
+{
+  assert_eq(couchbase::core::utils::parse_duration("0.12345678h").count(),
+            std::int64_t{ 444'444'408'000 },
+            "eight fractional digits of an hour");
+}
+
+// Catches the overflow checks changing the value of an ordinary duration.
+void
+an_ordinary_duration_keeps_its_value([[maybe_unused]] context& ctx)
+{
+  assert_eq(couchbase::core::utils::parse_duration("1h2m3.004s").count(),
+            std::int64_t{ 3'723'004'000'000 },
+            "a fraction alongside whole units");
+  assert_eq(couchbase::core::utils::parse_duration("1.123456789s").count(),
+            std::int64_t{ 1'123'456'789 },
+            "nine fractional digits of a second are exact");
+}
+
+// Catches a 19-digit fraction: a scale that wraps past 32 bits, and signed overflow in the
+// fraction accumulator at its last digit, which an undefined-behaviour sanitizer reports.
+void
+a_fraction_at_the_accumulator_limit_keeps_its_value([[maybe_unused]] context& ctx)
+{
+  assert_eq(couchbase::core::utils::parse_duration("0.9223372036854775807s").count(),
+            std::int64_t{ 922'337'203 },
+            "a fraction equal to INT64_MAX");
+  assert_eq(couchbase::core::utils::parse_duration("0.9223372036854775808s").count(),
+            std::int64_t{ 922'337'203 },
+            "a fraction past INT64_MAX");
+}
+
+// Catches a duration past INT64_MAX nanoseconds wrapping instead of being rejected.
+void
+a_duration_past_the_nanosecond_range_is_rejected([[maybe_unused]] context& ctx)
+{
+  using couchbase::core::utils::duration_parse_error;
+  using couchbase::core::utils::parse_duration;
+  constexpr auto max = std::numeric_limits<std::int64_t>::max();
+
+  assert_eq(parse_duration("9223372036854775807ns").count(), max, "INT64_MAX nanoseconds");
+  assert_eq(parse_duration("9223372036.854775807s").count(), max, "INT64_MAX as seconds");
+  assert_eq(parse_duration("2562047h").count(),
+            std::int64_t{ 9'223'369'200'000'000'000 },
+            "the largest whole number of hours");
+
+  for (const auto* text : { "9223372036854775808ns",
+                            "9223372037s",
+                            "2562048h",
+                            "9223372036.854775808s",
+                            "9223372036.8547758079999999999s",
+                            "2562047h2562047h" }) {
+    assert_throws<duration_parse_error>(
+      [text]() {
+        return parse_duration(text);
+      },
+      text);
+  }
+}
 } // namespace
 
 auto
@@ -581,6 +667,12 @@ tests() -> test_suite
       { CASE(a_priority_queue_below_capacity_drops_nothing), {}, timeout::instant },
       { CASE(a_priority_queue_at_capacity_drops_nothing), {}, timeout::instant },
       { CASE(a_priority_queue_over_capacity_drops_the_lowest_priorities), {}, timeout::instant },
+      { CASE(a_long_fraction_of_zeros_parses_as_zero), {}, timeout::instant },
+      { CASE(ten_fractional_digits_keep_their_value), {}, timeout::instant },
+      { CASE(a_fraction_of_an_hour_keeps_its_value), {}, timeout::instant },
+      { CASE(an_ordinary_duration_keeps_its_value), {}, timeout::instant },
+      { CASE(a_fraction_at_the_accumulator_limit_keeps_its_value), {}, timeout::instant },
+      { CASE(a_duration_past_the_nanosecond_range_is_rejected), {}, timeout::instant },
     },
   };
 }
