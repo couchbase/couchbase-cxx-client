@@ -71,6 +71,11 @@ function(enable_sanitizers project_name)
       # runtime TSan instrumentation (-fsanitize=thread) fully active to catch actual data races.
       target_compile_options(${project_name} PUBLIC -Wno-error=tsan)
     endif()
+    if("undefined" IN_LIST SANITIZERS)
+      # By default a report is printed and execution continues, so the test passes. This aborts on
+      # the first report instead.
+      target_compile_options(${project_name} PUBLIC -fno-sanitize-recover=undefined)
+    endif()
     target_link_libraries(${project_name} PUBLIC -fsanitize=${LIST_OF_SANITIZERS})
     target_compile_definitions(${project_name} PUBLIC COUCHBASE_CXX_CLIENT_BUILD_SANITIZED=1)
     message(STATUS "Enabled sanitizers: ${LIST_OF_SANITIZERS}")
