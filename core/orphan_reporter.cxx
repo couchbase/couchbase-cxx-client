@@ -62,7 +62,7 @@ public:
   orphan_reporter_impl(asio::io_context& ctx, const orphan_reporter_options& options)
     : options_{ options }
     , orphan_queue_{ options.sample_size }
-    , emit_timer_{ ctx }
+    , ctx_{ ctx }
   {
   }
 
@@ -73,12 +73,13 @@ public:
 
   void start()
   {
+    emit_timer_.emplace(ctx_);
     rearm();
   }
 
   void stop()
   {
-    emit_timer_.cancel();
+    emit_timer_.reset();
   }
 
   auto flush_and_create_output() -> std::optional<std::string>
@@ -114,8 +115,11 @@ public:
 private:
   void rearm()
   {
-    emit_timer_.expires_after(options_.emit_interval);
-    emit_timer_.async_wait([self = shared_from_this()](std::error_code ec) -> void {
+    if (!emit_timer_) {
+      return;
+    }
+    emit_timer_->expires_after(options_.emit_interval);
+    emit_timer_->async_wait([self = shared_from_this()](std::error_code ec) -> void {
       if (ec == asio::error::operation_aborted) {
         return;
       }
@@ -130,7 +134,9 @@ private:
 
   orphan_reporter_options options_;
   utils::concurrent_fixed_priority_queue<orphan_attributes> orphan_queue_;
-  asio::steady_timer emit_timer_;
+  asio::io_context& ctx_;
+  // Exists from start() to stop(). A closed cluster keeps the reporter but not its io_context.
+  std::optional<asio::steady_timer> emit_timer_{};
 };
 
 orphan_reporter::orphan_reporter(asio::io_context& ctx, const orphan_reporter_options& options)

@@ -25,6 +25,7 @@
 
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 
 namespace couchbase::core::metrics
@@ -36,7 +37,9 @@ class logging_meter
   , public std::enable_shared_from_this<logging_meter>
 {
 private:
-  asio::steady_timer emit_report_;
+  asio::io_context& ctx_;
+  // Exists from start() to stop(). A closed cluster keeps the meter but not its io_context.
+  std::optional<asio::steady_timer> emit_report_{};
   logging_meter_options options_;
   mutable std::shared_mutex recorders_mutex_{};
   // service name -> operation name -> recorder

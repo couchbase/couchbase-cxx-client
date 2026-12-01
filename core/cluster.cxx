@@ -1917,6 +1917,9 @@ public:
   // tracer_wrapper::create_span. Same shape for the rest of the
   // observability/telemetry/orphan set.
   //
+  // Their stop() destroys their timers. The io_context dies with the outer
+  // cluster_impl, so a timer destroyed later would call into a freed timer service.
+  //
   // Members whose accessor already gates on stopped_ (e.g. session_manager_
   // via http_session_manager()) are safe to move out and intentionally
   // remain that way — callers there get a clean errc::network::cluster_closed.

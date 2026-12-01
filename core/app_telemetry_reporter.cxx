@@ -715,7 +715,7 @@ public:
     , origin_{ origin }
     , ctx_{ ctx }
     , tls_{ tls }
-    , backoff_{ ctx }
+    , backoff_{ std::in_place, ctx }
     , exponential_backoff_calculator_{
       std::chrono::milliseconds{ 100 },
       origin_.options().app_telemetry_backoff_interval,
@@ -753,7 +753,7 @@ public:
     if (auto dialer = std::move(dialer_); dialer) {
       dialer->stop();
     }
-    backoff_.cancel();
+    backoff_.reset();
     if (auto session = std::move(websocket_session_); session) {
       session->stop();
     }
@@ -772,7 +772,9 @@ public:
                     std::unique_ptr<io::stream_impl>&& stream) override
   {
     dialer_ = nullptr;
-    backoff_.cancel();
+    if (backoff_) {
+      backoff_->cancel();
+    }
 
     if (websocket_state_ == connection_state::stopped) {
       return;
@@ -849,8 +851,11 @@ public:
                      { "next_hostname", next_address.hostname },
                    }));
     if (backoff > std::chrono::milliseconds::zero()) {
-      backoff_.expires_after(backoff);
-      backoff_.async_wait([self = shared_from_this(), next_address](auto ec) {
+      if (!backoff_) {
+        return;
+      }
+      backoff_->expires_after(backoff);
+      backoff_->async_wait([self = shared_from_this(), next_address](auto ec) {
         if (ec == asio::error::operation_aborted) {
           return;
         }
@@ -895,7 +900,8 @@ private:
   origin& origin_;
   asio::io_context& ctx_;
   tls_context_provider& tls_;
-  asio::steady_timer backoff_;
+  // Released by stop(). A closed cluster keeps the reporter but not its io_context.
+  std::optional<asio::steady_timer> backoff_;
   const exponential_backoff_with_jitter exponential_backoff_calculator_;
 
   std::shared_ptr<telemetry_dialer> dialer_{ nullptr };
