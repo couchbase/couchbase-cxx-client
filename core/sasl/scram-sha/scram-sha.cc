@@ -85,7 +85,7 @@ generate_client_nonce() -> std::string
   out.reserve(nonce.size() * 2);
   for (const char byte : nonce) {
     const auto u = static_cast<unsigned char>(byte);
-    out.push_back(hex_digits[(u >> 4U) & 0x0fU]);
+    out.push_back(hex_digits[(static_cast<unsigned>(u) >> 4U) & 0x0fU]);
     out.push_back(hex_digits[u & 0x0fU]);
   }
   return out;
