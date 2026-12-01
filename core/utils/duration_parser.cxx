@@ -17,6 +17,9 @@
 
 #include "duration_parser.hxx"
 
+#include <cstdint>
+#include <limits>
+
 namespace couchbase::core::utils
 {
 namespace
@@ -36,15 +39,12 @@ leading_int(std::string& s, std::int64_t& v) -> bool
       break;
     }
 
-    if (v > static_cast<std::int64_t>((1LLU << 63U) - 1LLU) / 10) {
+    const auto digit = static_cast<std::int64_t>(c - '0');
+    if (v > (std::numeric_limits<std::int64_t>::max() - digit) / 10) {
       return false;
     }
 
-    v = (v * 10) + static_cast<std::int64_t>(c) - '0';
-
-    if (v < 0) {
-      return false;
-    }
+    v = (v * 10) + digit;
   }
   s = s.substr(i);
   return true;
@@ -57,7 +57,7 @@ leading_int(std::string& s, std::int64_t& v) -> bool
  * it just stops accumulating precision.
  */
 void
-leading_fraction(std::string& s, std::int64_t& x, std::uint32_t& scale)
+leading_fraction(std::string& s, std::int64_t& x, double& scale)
 {
   std::size_t i = 0;
   scale = 1;
@@ -75,23 +75,42 @@ leading_fraction(std::string& s, std::int64_t& x, std::uint32_t& scale)
       continue;
     }
 
-    if (x > static_cast<std::int64_t>((1LLU << 63LLU) - 1LLU) / 10) {
-      // It's possible for overflow to give a positive number, so take care.
+    const auto digit = static_cast<std::int64_t>(c - '0');
+    if (x > (std::numeric_limits<std::int64_t>::max() - digit) / 10) {
       overflow = true;
       continue;
     }
 
-    auto y = (x * 10) + static_cast<std::int64_t>(c) - '0';
-    if (y < 0) {
-      overflow = true;
-      continue;
-    }
-
-    x = y;
+    x = (x * 10) + digit;
     scale *= 10;
   }
 
   s = s.substr(i);
+}
+
+auto
+unit_nanoseconds(const std::string& u) -> std::int64_t
+{
+  if (u == "ns") {
+    return 1;
+  }
+  if (u == "us" || u == "µs" /* U+00B5 = micro symbol */ ||
+      u == "μs" /* U+03BC = Greek letter mu */) {
+    return std::chrono::nanoseconds(std::chrono::microseconds(1)).count();
+  }
+  if (u == "ms") {
+    return std::chrono::nanoseconds(std::chrono::milliseconds(1)).count();
+  }
+  if (u == "s") {
+    return std::chrono::nanoseconds(std::chrono::seconds(1)).count();
+  }
+  if (u == "m") {
+    return std::chrono::nanoseconds(std::chrono::minutes(1)).count();
+  }
+  if (u == "h") {
+    return std::chrono::nanoseconds(std::chrono::hours(1)).count();
+  }
+  return 0;
 }
 } // namespace
 
@@ -141,8 +160,8 @@ parse_duration(const std::string& text) -> std::chrono::nanoseconds
 
     const bool pre = pl != s.size(); // whether we consumed anything before a period
 
-    std::int64_t f{ 0 };      // integer after decimal point
-    std::uint32_t scale{ 1 }; // value = v + f/scale
+    std::int64_t f{ 0 }; // integer after decimal point
+    double scale{ 1 };   // value = v + f/scale
 
     // Consume (\.[0-9]*)?
     bool post = false;
@@ -173,30 +192,28 @@ parse_duration(const std::string& text) -> std::chrono::nanoseconds
     auto u = s.substr(0, i);
     s = s.substr(i);
 
-    if (u == "ns") {
-      d += std::chrono::nanoseconds(v); /* no sub-nanoseconds, ignore 'f' */
-    } else if (u == "us" || u == "µs" /* U+00B5 = micro symbol */ ||
-               u == "μs" /* U+03BC = Greek letter mu */) {
-      d +=
-        std::chrono::microseconds(v) +
-        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::microseconds(f)) / scale;
-    } else if (u == "ms") {
-      d +=
-        std::chrono::milliseconds(v) +
-        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::milliseconds(f)) / scale;
-    } else if (u == "s") {
-      d += std::chrono::seconds(v) +
-           std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::seconds(f)) / scale;
-    } else if (u == "m") {
-      d += std::chrono::minutes(v) +
-           std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::minutes(f)) / scale;
-    } else if (u == "h") {
-      d += std::chrono::hours(v) +
-           std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::hours(f)) / scale;
-    } else {
+    const auto unit = unit_nanoseconds(u);
+    if (unit == 0) {
       throw duration_parse_error(
         std::string("unknown unit ").append(u).append(" in duration ").append(text));
     }
+
+    constexpr auto max = std::numeric_limits<std::int64_t>::max();
+    if (v > max / unit) {
+      throw duration_parse_error("duration out of range: " + text);
+    }
+    auto n = v * unit;
+    // Floating point, as in Go. f/scale is at most 1 after rounding, so the product fits.
+    const auto fraction =
+      static_cast<std::int64_t>(static_cast<double>(f) * (static_cast<double>(unit) / scale));
+    if (fraction > max - n) {
+      throw duration_parse_error("duration out of range: " + text);
+    }
+    n += fraction;
+    if (n > max - d.count()) {
+      throw duration_parse_error("duration out of range: " + text);
+    }
+    d += std::chrono::nanoseconds(n);
   }
 
   return d;
