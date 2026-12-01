@@ -35,11 +35,13 @@ namespace impl
 {
 using observe_handler = utils::movable_function<void(std::error_code)>;
 
+// Polls until the mutation behind `token` meets persist_to and replicate_to, and fails with
+// ambiguous_timeout at `deadline`.
 void
 initiate_observe_poll(const cluster& core,
                       document_id id,
                       mutation_token token,
-                      std::optional<std::chrono::milliseconds> timeout,
+                      std::chrono::steady_clock::time_point deadline,
                       couchbase::persist_to persist_to,
                       couchbase::replicate_to replicate_to,
                       observe_handler&& handler);

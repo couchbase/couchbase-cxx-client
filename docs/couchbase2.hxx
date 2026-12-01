@@ -73,6 +73,12 @@
  *   specifications, and @ref couchbase::collection#mutate_in when called with @c access_deleted,
  *   @c create_as_deleted, @c revive_document, @ref couchbase::store_semantics::revive, @c flags,
  *   @c replace_body_with_xattr, macro expansion or binary XATTR specifications.
+ * * Poll-based durability, requested by passing a @ref couchbase::persist_to or
+ *   @ref couchbase::replicate_to other than @c none to @ref couchbase::common_durability_options.
+ *   Observing persistence and replication needs per-node connections, which this transport does
+ *   not open.
+ *   Level-based durability, requested with a @ref couchbase::durability_level, is served normally
+ *   and is the durability to use over this transport.
  * * Requests carrying an option or a value the transport has no equivalent for, across query,
  *   analytics, search, views and management -- a memcached bucket, for instance. The refusal
  *   depends on what the request carries rather than on the operation, so the same call may be
@@ -80,24 +86,11 @@
  *
  * ### Operations that fail without being refused
  *
- * Two things are not served either, but do not report
- * @ref couchbase::errc::common::feature_not_available and are not turned away before work begins.
- * Both need the bucket configuration and the per-node connections this transport does not open, so
- * they fail on that path instead, and the error describes that failure rather than the missing
+ * @ref couchbase::collection#scan is not served either, but does not report
+ * @ref couchbase::errc::common::feature_not_available and is not turned away before work begins. It
+ * needs the bucket configuration and the per-node connections this transport does not open, so it
+ * fails on that path instead, and the error describes that failure rather than the missing
  * feature.
- *
- * The first is @ref couchbase::collection#scan.
- *
- * The second is poll-based durability, and it is the one to know about, because the mutation is
- * already applied by the time it fails.
- *
- * It is requested by passing @ref couchbase::persist_to and @ref couchbase::replicate_to to
- * @ref couchbase::common_durability_options. The mutation is sent to the gateway and applied, and
- * only the polling that follows fails, so the document is already written when the error arrives
- * and the durability it asked for has not been established.
- *
- * Level-based durability, requested with a @ref couchbase::durability_level, is served normally and
- * is the durability to use over this transport.
  *
  * Anything not listed above is sent to the gateway, which decides whether it can serve it. An
  * operation the gateway does not implement is reported in the gateway's own terms, so the set of

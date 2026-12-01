@@ -157,6 +157,8 @@ if(COUCHBASE_CXX_CLIENT_BUILD_COUCHBASE2
   add_cng_test(protostellar/component_timeouts LINK_CLIENT LIBS couchbase_cxx_protostellar)
   # Ping / diagnostics feature_not_available over couchbase2 (CXXCBC-907).
   add_cng_test(protostellar/ping_diagnostics LINK_CLIENT LIBS couchbase_cxx_protostellar)
+  # persist_to/replicate_to refused over couchbase2 before the mutation is sent (CXXCBC-1199).
+  add_cng_test(protostellar/couchbase2_legacy_durability LINK_CLIENT LIBS couchbase_cxx_protostellar)
 
   # wait_until_ready over couchbase2 (CXXCBC-1089).
   add_cng_test(protostellar/couchbase2_wait_until_ready LINK_CLIENT LIBS couchbase_cxx_protostellar)
