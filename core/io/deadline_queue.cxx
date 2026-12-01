@@ -159,7 +159,7 @@ deadline_queue::unlink(deadline_target& target, std::shared_ptr<deadline_target>
   } else {
     auto node = heads_.extract({ hook.expiry, hook.timeout });
     list->second.head = hook.next;
-    if (hook.next != nullptr) {
+    if (hook.next != nullptr && !node.empty()) {
       // Reuses the node: a completion usually removes its list's head, so this runs per request.
       node.value().first = hook.next->deadline_hook_.expiry;
       heads_.insert(std::move(node));
