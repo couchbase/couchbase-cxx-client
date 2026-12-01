@@ -486,7 +486,7 @@ class threshold_logging_tracer_impl
 public:
   threshold_logging_tracer_impl(const threshold_logging_options& options, asio::io_context& ctx)
     : options_(options)
-    , emit_threshold_report_(ctx)
+    , ctx_(ctx)
   {
     threshold_queues_.try_emplace(service_type::key_value, options.threshold_sample_size);
     threshold_queues_.try_emplace(service_type::query, options.threshold_sample_size);
@@ -503,19 +503,18 @@ public:
 
   ~threshold_logging_tracer_impl()
   {
-    emit_threshold_report_.cancel();
-
     log_threshold_report();
   }
 
   void start()
   {
+    emit_threshold_report_.emplace(ctx_);
     rearm_threshold_reporter();
   }
 
   void stop()
   {
-    emit_threshold_report_.cancel();
+    emit_threshold_report_.reset();
   }
 
   void check_threshold(const std::shared_ptr<threshold_logging_span>& span)
@@ -560,8 +559,11 @@ public:
 private:
   void rearm_threshold_reporter()
   {
-    emit_threshold_report_.expires_after(options_.threshold_emit_interval);
-    emit_threshold_report_.async_wait([self = shared_from_this()](std::error_code ec) -> void {
+    if (!emit_threshold_report_) {
+      return;
+    }
+    emit_threshold_report_->expires_after(options_.threshold_emit_interval);
+    emit_threshold_report_->async_wait([self = shared_from_this()](std::error_code ec) -> void {
       if (ec == asio::error::operation_aborted) {
         return;
       }
@@ -602,7 +604,9 @@ private:
 
   threshold_logging_options options_;
 
-  asio::steady_timer emit_threshold_report_;
+  asio::io_context& ctx_;
+  // Exists from start() to stop(). A closed cluster keeps the tracer but not its io_context.
+  std::optional<asio::steady_timer> emit_threshold_report_{};
   std::map<service_type, fixed_span_queue> threshold_queues_{};
 };
 

@@ -172,22 +172,24 @@ logging_meter::log_report() const
 }
 
 logging_meter::logging_meter(asio::io_context& ctx, logging_meter_options options)
-  : emit_report_(ctx)
+  : ctx_(ctx)
   , options_(options)
 {
 }
 
 logging_meter::~logging_meter()
 {
-  emit_report_.cancel();
   log_report();
 }
 
 void
 logging_meter::rearm_reporter()
 {
-  emit_report_.expires_after(options_.emit_interval);
-  emit_report_.async_wait([self = shared_from_this()](std::error_code ec) {
+  if (!emit_report_) {
+    return;
+  }
+  emit_report_->expires_after(options_.emit_interval);
+  emit_report_->async_wait([self = shared_from_this()](std::error_code ec) {
     if (ec == asio::error::operation_aborted) {
       return;
     }
@@ -199,13 +201,14 @@ logging_meter::rearm_reporter()
 void
 logging_meter::start()
 {
+  emit_report_.emplace(ctx_);
   rearm_reporter();
 }
 
 void
 logging_meter::stop()
 {
-  emit_report_.cancel();
+  emit_report_.reset();
 }
 
 auto
