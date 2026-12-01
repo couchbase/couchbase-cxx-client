@@ -1,0 +1,17 @@
+libcouchbase_cxx_client.so.1.5 against previous commit 36fe6f9: no ABI change
+
+Leaf changes summary: 0 artifact changed
+Changed leaf types summary: 0 leaf type changed
+Removed/Changed/Added functions summary: 0 Removed, 0 Changed, 0 Added function
+Removed/Changed/Added variables summary: 0 Removed, 0 Changed, 0 Added variable
+Unreachable types summary: 2 removed, 0 changed, 1 added types
+
+2 removed types unreachable from any public interface:
+
+  [D] 'struct std::ratio<3600000000000,1>' at ratio:271:1
+  [D] 'struct std::ratio<60000000000,1>' at ratio:271:1
+
+1 added type unreachable from any public interface:
+
+  [A] 'struct std::__duration_common_type<std::common_type<longint,longint>,std::ratio<1,1000>,std::ratio<1,1000000000>,void>' at chrono.h:88:1
+
