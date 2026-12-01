@@ -80,14 +80,17 @@ public:
    * {@link durability_level::none}, since it is not allowed to use both mechanisms at the same
    * time.
    *
-   * @note Not served over the @ref couchbase2 "couchbase2" transport, and not refused before the
-   * mutation is applied: observing persistence and replication needs per-node connections that
-   * transport does not open, so the mutation is sent to the gateway and applied and only the
-   * polling that follows fails. The document is already written when the error arrives, and that
-   * error comes from the failed poll rather than being
-   * @ref errc::common::feature_not_available. Level-based durability, set by
-   * @c durability(durability_level), is served normally and is the durability to use over that
-   * transport.
+   * @note The operation timeout, or @ref timeout_options::key_value_durable_timeout without one,
+   * bounds the mutation and the polling together, counted from when the operation is issued. The
+   * connection string and configuration profiles also set that option. When it passes during the
+   * polling, the operation fails with @ref errc::common::ambiguous_timeout: the mutation has been
+   * applied, and whether it meets the requirement is unknown.
+   *
+   * @note Not served over the @ref couchbase2 "couchbase2" transport: observing persistence and
+   * replication needs per-node connections that transport does not open. The operation fails with
+   * @ref errc::common::feature_not_available before the mutation is sent. Level-based durability,
+   * set by @c durability(durability_level), is served normally and is the durability to use over
+   * that transport.
    *
    * @param persist_to_nodes the durability persistence requirement.
    * @param replicate_to_nodes the durability replication requirement.

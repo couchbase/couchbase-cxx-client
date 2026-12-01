@@ -20,11 +20,13 @@
 #include "core/cluster.hxx"
 #include "core/impl/observe_seqno.hxx"
 #include "core/impl/observe_status.hxx"
+#include "core/utils/deadline.hxx"
 
 #include <couchbase/error_codes.hxx>
 
 #include <asio/steady_timer.hpp>
 
+#include <algorithm>
 #include <memory>
 #include <mutex>
 #include <system_error>
@@ -94,7 +96,7 @@ public:
   observe_context(cluster core,
                   document_id id,
                   mutation_token token,
-                  std::optional<std::chrono::milliseconds> timeout,
+                  std::chrono::steady_clock::time_point deadline,
                   couchbase::persist_to persist_to,
                   couchbase::replicate_to replicate_to,
                   observe_handler&& handler)
@@ -103,7 +105,7 @@ public:
     , core_{ std::move(core) }
     , id_{ std::move(id) }
     , status_{ std::move(token) }
-    , timeout_{ timeout }
+    , deadline_{ deadline }
     , persist_to_{ persist_to }
     , replicate_to_{ replicate_to }
     , handler_{ std::move(handler) }
@@ -144,7 +146,7 @@ public:
 
   void start()
   {
-    poll_deadline_.expires_after(poll_deadline_interval_);
+    poll_deadline_.expires_at(deadline_);
     poll_deadline_.async_wait([ctx = shared_from_this()](std::error_code ec) {
       if (ec == asio::error::operation_aborted) {
         return;
@@ -168,9 +170,9 @@ public:
     return status_.token().partition_uuid();
   }
 
-  [[nodiscard]] auto timeout() const -> const std::optional<std::chrono::milliseconds>&
+  [[nodiscard]] auto deadline() const -> std::chrono::steady_clock::time_point
   {
-    return timeout_;
+    return deadline_;
   }
 
   [[nodiscard]] auto persist_to() const -> couchbase::persist_to
@@ -270,7 +272,7 @@ private:
   cluster core_;
   const document_id id_;
   observe_status status_;
-  std::optional<std::chrono::milliseconds> timeout_;
+  std::chrono::steady_clock::time_point deadline_;
   couchbase::persist_to persist_to_;
   couchbase::replicate_to replicate_to_;
   std::vector<observe_seqno_request> requests_{};
@@ -279,7 +281,6 @@ private:
   observe_handler handler_{};
   utils::movable_function<void(std::error_code)> on_last_response_{};
   std::chrono::milliseconds poll_backoff_interval_{ 500 };
-  std::chrono::milliseconds poll_deadline_interval_{ 5'000 };
 };
 
 void
@@ -308,9 +309,15 @@ observe_poll(const std::shared_ptr<observe_context>& ctx)
         return ctx->finish(err);
       }
 
+      // A round ends only when every request completes. key_value_timeout bounds each request, so
+      // an unresponsive node delays the next poll by at most that, not until the deadline.
+      const auto request_timeout =
+        std::min(utils::remaining_until(ctx->deadline()),
+                 ctx->core().origin().second.options().key_value_timeout);
+
       if (ctx->persist_to() != persist_to::none) {
         ctx->add_request(
-          observe_seqno_request{ ctx->id(), true, ctx->partition_uuid(), ctx->timeout() });
+          observe_seqno_request{ ctx->id(), true, ctx->partition_uuid(), request_timeout });
       }
 
       if (touches_replica(ctx->persist_to(), ctx->replicate_to())) {
@@ -319,7 +326,7 @@ observe_poll(const std::shared_ptr<observe_context>& ctx)
           auto replica_id = ctx->id();
           replica_id.node_index(replica_index);
           ctx->add_request(
-            observe_seqno_request{ replica_id, false, ctx->partition_uuid(), ctx->timeout() });
+            observe_seqno_request{ replica_id, false, ctx->partition_uuid(), request_timeout });
         }
       }
       ctx->execute();
@@ -331,13 +338,13 @@ void
 initiate_observe_poll(const cluster& core,
                       document_id id,
                       mutation_token token,
-                      std::optional<std::chrono::milliseconds> timeout,
+                      std::chrono::steady_clock::time_point deadline,
                       couchbase::persist_to persist_to,
                       couchbase::replicate_to replicate_to,
                       observe_handler&& handler)
 {
   auto ctx = std::make_shared<observe_context>(
-    core, std::move(id), std::move(token), timeout, persist_to, replicate_to, std::move(handler));
+    core, std::move(id), std::move(token), deadline, persist_to, replicate_to, std::move(handler));
   ctx->start();
   return observe_poll(ctx);
 }

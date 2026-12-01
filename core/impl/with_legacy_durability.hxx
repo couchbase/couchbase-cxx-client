@@ -19,13 +19,20 @@
 
 #include "observe_poll.hxx"
 
+#include "core/timeout_defaults.hxx"
+
 #include <couchbase/persist_to.hxx>
 #include <couchbase/replicate_to.hxx>
 
+#include <chrono>
 #include <memory>
+#include <utility>
 
 namespace couchbase::core::impl
 {
+// A mutation followed by an observe poll for persist_to and replicate_to. The operation timeout,
+// or key_value_durable_timeout without one, bounds both: they share one deadline, taken when the
+// operation is issued.
 template<typename mutation_request>
 struct with_legacy_durability : public mutation_request {
   couchbase::persist_to persist_to{ couchbase::persist_to::none };
@@ -34,10 +41,19 @@ struct with_legacy_durability : public mutation_request {
   template<typename Core, typename Handler>
   void execute(Core core, Handler handler)
   {
-    core.execute(*static_cast<mutation_request*>(this),
+    auto budget = mutation_request::timeout;
+    if (!budget) {
+      auto [ec, origin] = core.origin();
+      budget = ec ? timeout_defaults::key_value_durable_timeout
+                  : origin.options().key_value_durable_timeout;
+    }
+    const auto deadline = std::chrono::steady_clock::now() + *budget;
+    mutation_request::timeout = budget;
+    auto id = mutation_request::id;
+    core.execute(std::move(static_cast<mutation_request&>(*this)),
                  [core,
-                  id = mutation_request::id,
-                  timeout = mutation_request::timeout,
+                  id = std::move(id),
+                  deadline,
                   persist_to_ = persist_to,
                   replicate_to_ = replicate_to,
                   handler = std::forward<Handler>(handler)](auto&& resp) mutable {
@@ -48,7 +64,7 @@ struct with_legacy_durability : public mutation_request {
                    initiate_observe_poll(core,
                                          id,
                                          resp.token,
-                                         timeout,
+                                         deadline,
                                          persist_to_,
                                          replicate_to_,
                                          [resp = std::move(resp), handler = std::move(handler)](
@@ -61,4 +77,20 @@ struct with_legacy_durability : public mutation_request {
                  });
   }
 };
+
+// Runs `request`, followed by an observe poll when `persist` or `replicate` asks for one.
+template<typename Core, typename Request, typename Handler>
+void
+execute_with_legacy_durability(const Core& core,
+                               Request request,
+                               couchbase::persist_to persist,
+                               couchbase::replicate_to replicate,
+                               Handler&& handler)
+{
+  if (persist == couchbase::persist_to::none && replicate == couchbase::replicate_to::none) {
+    return core.execute(std::move(request), std::forward<Handler>(handler));
+  }
+  return core.execute(with_legacy_durability<Request>{ std::move(request), persist, replicate },
+                      std::forward<Handler>(handler));
+}
 } // namespace couchbase::core::impl

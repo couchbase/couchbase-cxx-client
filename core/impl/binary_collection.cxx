@@ -33,7 +33,6 @@
 #include "core/tracing/attribute_helpers.hxx"
 #include "core/tracing/constants.hxx"
 #include "core/tracing/tracer_wrapper.hxx"
-#include "observe_poll.hxx"
 
 #include <couchbase/append_options.hxx>
 #include <couchbase/decrement_options.hxx>
@@ -99,81 +98,32 @@ public:
       name_,
       std::move(document_key),
     };
-    if (options.persist_to == persist_to::none && options.replicate_to == replicate_to::none) {
-      core::operations::append_request request{
-        std::move(id),
-        std::move(data),
-        {},
-        {},
-        options.cas,
-        options.durability_level,
-        options.timeout,
-        { options.retry_strategy },
-        obs_rec->operation_span(),
-      };
-      return core_.execute(
-        std::move(request),
-        [obs_rec = std::move(obs_rec), handler = std::move(handler)](auto&& resp) mutable {
-          obs_rec->finish(resp.ctx.retry_attempts(), resp.ctx.ec());
-          if (resp.ctx.ec()) {
-            invoke_with_node_id(
-              std::move(handler), core::impl::make_error(std::move(resp.ctx)), mutation_result{});
-            return;
-          }
-          invoke_with_node_id(std::move(handler),
-                              core::impl::make_error(std::move(resp.ctx)),
-                              mutation_result{ resp.cas, std::move(resp.token) });
-        });
-    }
-
     core::operations::append_request request{
-      id,
+      std::move(id),
       std::move(data),
       {},
       {},
       options.cas,
-      durability_level::none,
+      options.durability_level,
       options.timeout,
       { options.retry_strategy },
       obs_rec->operation_span(),
     };
-    return core_.execute(
+    return core::impl::execute_with_legacy_durability(
+      core_,
       std::move(request),
-      [core = core_,
-       id = std::move(id),
-       options,
-       obs_rec = std::move(obs_rec),
-       handler = std::move(handler)](auto&& resp) mutable {
+      options.persist_to,
+      options.replicate_to,
+      [obs_rec = std::move(obs_rec), handler = std::move(handler)](auto&& resp) mutable {
+        obs_rec->finish(resp.ctx.retry_attempts(), resp.ctx.ec());
         if (resp.ctx.ec()) {
-          obs_rec->finish(resp.ctx.retry_attempts(), resp.ctx.ec());
-          invoke_with_node_id(std::move(handler),
-                              core::impl::make_error(std::move(resp.ctx)),
-                              mutation_result{ resp.cas, std::move(resp.token) });
+          invoke_with_node_id(
+            std::move(handler), core::impl::make_error(std::move(resp.ctx)), mutation_result{});
           return;
         }
-
-        auto token = resp.token;
-        core::impl::initiate_observe_poll(
-          core,
-          std::move(id),
-          token,
-          options.timeout,
-          options.persist_to,
-          options.replicate_to,
-          [obs_rec = std::move(obs_rec),
-           resp = std::forward<decltype(resp)>(resp),
-           handler = std::move(handler)](std::error_code ec) mutable {
-            obs_rec->finish(resp.ctx.retry_attempts(), ec);
-            if (ec) {
-              resp.ctx.override_ec(ec);
-              invoke_with_node_id(
-                std::move(handler), core::impl::make_error(std::move(resp.ctx)), mutation_result{});
-              return;
-            }
-            invoke_with_node_id(std::move(handler),
-                                core::impl::make_error(std::move(resp.ctx)),
-                                mutation_result{ resp.cas, std::move(resp.token) });
-          });
+        invoke_with_node_id(std::move(handler),
+                            core::impl::make_error(std::move(resp.ctx)),
+                            mutation_result{ resp.cas, std::move(resp.token) });
       });
   }
 
@@ -191,81 +141,32 @@ public:
       name_,
       std::move(document_key),
     };
-    if (options.persist_to == persist_to::none && options.replicate_to == replicate_to::none) {
-      core::operations::prepend_request request{
-        std::move(id),
-        std::move(data),
-        {},
-        {},
-        options.cas,
-        options.durability_level,
-        options.timeout,
-        { options.retry_strategy },
-        obs_rec->operation_span(),
-      };
-      return core_.execute(
-        std::move(request),
-        [obs_rec = std::move(obs_rec), handler = std::move(handler)](auto&& resp) mutable {
-          obs_rec->finish(resp.ctx.retry_attempts(), resp.ctx.ec());
-          if (resp.ctx.ec()) {
-            invoke_with_node_id(
-              std::move(handler), core::impl::make_error(std::move(resp.ctx)), mutation_result{});
-            return;
-          }
-          invoke_with_node_id(std::move(handler),
-                              core::impl::make_error(std::move(resp.ctx)),
-                              mutation_result{ resp.cas, std::move(resp.token) });
-        });
-    }
-
     core::operations::prepend_request request{
-      id,
+      std::move(id),
       std::move(data),
       {},
       {},
       options.cas,
-      durability_level::none,
+      options.durability_level,
       options.timeout,
       { options.retry_strategy },
       obs_rec->operation_span(),
     };
-    return core_.execute(
+    return core::impl::execute_with_legacy_durability(
+      core_,
       std::move(request),
-      [obs_rec = std::move(obs_rec),
-       core = core_,
-       id = std::move(id),
-       options,
-       handler = std::move(handler)](auto&& resp) mutable {
+      options.persist_to,
+      options.replicate_to,
+      [obs_rec = std::move(obs_rec), handler = std::move(handler)](auto&& resp) mutable {
+        obs_rec->finish(resp.ctx.retry_attempts(), resp.ctx.ec());
         if (resp.ctx.ec()) {
-          obs_rec->finish(resp.ctx.retry_attempts(), resp.ctx.ec());
-          invoke_with_node_id(std::move(handler),
-                              core::impl::make_error(std::move(resp.ctx)),
-                              mutation_result{ resp.cas, std::move(resp.token) });
+          invoke_with_node_id(
+            std::move(handler), core::impl::make_error(std::move(resp.ctx)), mutation_result{});
           return;
         }
-
-        auto token = resp.token;
-        core::impl::initiate_observe_poll(
-          core,
-          std::move(id),
-          token,
-          options.timeout,
-          options.persist_to,
-          options.replicate_to,
-          [obs_rec = std::move(obs_rec),
-           resp = std::forward<decltype(resp)>(resp),
-           handler = std::move(handler)](std::error_code ec) mutable {
-            obs_rec->finish(resp.ctx.retry_attempts(), ec);
-            if (ec) {
-              resp.ctx.override_ec(ec);
-              invoke_with_node_id(
-                std::move(handler), core::impl::make_error(std::move(resp.ctx)), mutation_result{});
-              return;
-            }
-            invoke_with_node_id(std::move(handler),
-                                core::impl::make_error(std::move(resp.ctx)),
-                                mutation_result{ resp.cas, std::move(resp.token) });
-          });
+        invoke_with_node_id(std::move(handler),
+                            core::impl::make_error(std::move(resp.ctx)),
+                            mutation_result{ resp.cas, std::move(resp.token) });
       });
   }
 
@@ -282,84 +183,34 @@ public:
       name_,
       std::move(document_key),
     };
-    if (options.persist_to == persist_to::none && options.replicate_to == replicate_to::none) {
-      core::operations::decrement_request request{
-        std::move(id),
-        {},
-        {},
-        options.expiry,
-        options.delta,
-        options.initial_value,
-        options.durability_level,
-        options.timeout,
-        { options.retry_strategy },
-        obs_rec->operation_span(),
-      };
-      return core_.execute(
-        std::move(request),
-        [obs_rec = std::move(obs_rec), handler = std::move(handler)](auto&& resp) mutable {
-          obs_rec->finish(resp.ctx.retry_attempts(), resp.ctx.ec());
-
-          if (resp.ctx.ec()) {
-            invoke_with_node_id(
-              std::move(handler), core::impl::make_error(std::move(resp.ctx)), counter_result{});
-            return;
-          }
-          invoke_with_node_id(std::move(handler),
-                              core::impl::make_error(std::move(resp.ctx)),
-                              counter_result{ resp.cas, std::move(resp.token), resp.content });
-        });
-    }
-
     core::operations::decrement_request request{
-      id,
+      std::move(id),
       {},
       {},
       options.expiry,
       options.delta,
       options.initial_value,
-      durability_level::none,
+      options.durability_level,
       options.timeout,
       { options.retry_strategy },
       obs_rec->operation_span(),
     };
-    return core_.execute(
+    return core::impl::execute_with_legacy_durability(
+      core_,
       std::move(request),
-      [obs_rec = std::move(obs_rec),
-       core = core_,
-       id = std::move(id),
-       options,
-       handler = std::move(handler)](auto&& resp) mutable {
+      options.persist_to,
+      options.replicate_to,
+      [obs_rec = std::move(obs_rec), handler = std::move(handler)](auto&& resp) mutable {
+        obs_rec->finish(resp.ctx.retry_attempts(), resp.ctx.ec());
+
         if (resp.ctx.ec()) {
-          obs_rec->finish(resp.ctx.retry_attempts(), resp.ctx.ec());
-          invoke_with_node_id(std::move(handler),
-                              core::impl::make_error(std::move(resp.ctx)),
-                              counter_result{ resp.cas, std::move(resp.token), resp.content });
+          invoke_with_node_id(
+            std::move(handler), core::impl::make_error(std::move(resp.ctx)), counter_result{});
           return;
         }
-
-        auto token = resp.token;
-        core::impl::initiate_observe_poll(
-          core,
-          std::move(id),
-          token,
-          options.timeout,
-          options.persist_to,
-          options.replicate_to,
-          [obs_rec = std::move(obs_rec),
-           resp = std::forward<decltype(resp)>(resp),
-           handler = std::move(handler)](std::error_code ec) mutable {
-            obs_rec->finish(resp.ctx.retry_attempts(), ec);
-            if (ec) {
-              resp.ctx.override_ec(ec);
-              invoke_with_node_id(
-                std::move(handler), core::impl::make_error(std::move(resp.ctx)), counter_result{});
-              return;
-            }
-            invoke_with_node_id(std::move(handler),
-                                core::impl::make_error(std::move(resp.ctx)),
-                                counter_result{ resp.cas, std::move(resp.token), resp.content });
-          });
+        invoke_with_node_id(std::move(handler),
+                            core::impl::make_error(std::move(resp.ctx)),
+                            counter_result{ resp.cas, std::move(resp.token), resp.content });
       });
   }
 
@@ -376,83 +227,33 @@ public:
       name_,
       std::move(document_key),
     };
-    if (options.persist_to == persist_to::none && options.replicate_to == replicate_to::none) {
-      core::operations::increment_request request{
-        std::move(id),
-        {},
-        {},
-        options.expiry,
-        options.delta,
-        options.initial_value,
-        options.durability_level,
-        options.timeout,
-        { options.retry_strategy },
-        obs_rec->operation_span(),
-      };
-      return core_.execute(
-        std::move(request),
-        [obs_rec = std::move(obs_rec), handler = std::move(handler)](auto&& resp) mutable {
-          obs_rec->finish(resp.ctx.retry_attempts(), resp.ctx.ec());
-          if (resp.ctx.ec()) {
-            invoke_with_node_id(
-              std::move(handler), core::impl::make_error(std::move(resp.ctx)), counter_result{});
-            return;
-          }
-          invoke_with_node_id(std::move(handler),
-                              core::impl::make_error(std::move(resp.ctx)),
-                              counter_result{ resp.cas, std::move(resp.token), resp.content });
-        });
-    }
-
     core::operations::increment_request request{
-      id,
+      std::move(id),
       {},
       {},
       options.expiry,
       options.delta,
       options.initial_value,
-      durability_level::none,
+      options.durability_level,
       options.timeout,
       { options.retry_strategy },
       obs_rec->operation_span(),
     };
-    return core_.execute(
+    return core::impl::execute_with_legacy_durability(
+      core_,
       std::move(request),
-      [obs_rec = std::move(obs_rec),
-       core = core_,
-       id = std::move(id),
-       options,
-       handler = std::move(handler)](auto&& resp) mutable {
+      options.persist_to,
+      options.replicate_to,
+      [obs_rec = std::move(obs_rec), handler = std::move(handler)](auto&& resp) mutable {
+        obs_rec->finish(resp.ctx.retry_attempts(), resp.ctx.ec());
         if (resp.ctx.ec()) {
-          obs_rec->finish(resp.ctx.retry_attempts(), resp.ctx.ec());
-          invoke_with_node_id(std::move(handler),
-                              core::impl::make_error(std::move(resp.ctx)),
-                              counter_result{ resp.cas, std::move(resp.token), resp.content });
+          invoke_with_node_id(
+            std::move(handler), core::impl::make_error(std::move(resp.ctx)), counter_result{});
           return;
         }
-
-        auto token = resp.token;
-        core::impl::initiate_observe_poll(
-          core,
-          std::move(id),
-          token,
-          options.timeout,
-          options.persist_to,
-          options.replicate_to,
-          [obs_rec = std::move(obs_rec),
-           resp = std::forward<decltype(resp)>(resp),
-           handler = std::move(handler)](std::error_code ec) mutable {
-            obs_rec->finish(resp.ctx.retry_attempts(), ec);
-            if (ec) {
-              resp.ctx.override_ec(ec);
-              invoke_with_node_id(
-                std::move(handler), core::impl::make_error(std::move(resp.ctx)), counter_result{});
-              return;
-            }
-            invoke_with_node_id(std::move(handler),
-                                core::impl::make_error(std::move(resp.ctx)),
-                                counter_result{ resp.cas, std::move(resp.token), resp.content });
-          });
+        invoke_with_node_id(std::move(handler),
+                            core::impl::make_error(std::move(resp.ctx)),
+                            counter_result{ resp.cas, std::move(resp.token), resp.content });
       });
   }
 

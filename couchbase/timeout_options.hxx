@@ -62,6 +62,13 @@ public:
     return *this;
   }
 
+  /**
+   * Timeout for a key/value mutation that sets durability(persist_to, replicate_to) and no timeout
+   * of its own. It bounds the mutation and the polling that follows together.
+   *
+   * @param timeout the timeout to use.
+   * @return this options builder for chaining purposes.
+   */
   auto key_value_durable_timeout(std::chrono::milliseconds timeout) -> timeout_options&
   {
     key_value_durable_timeout_ = timeout;
