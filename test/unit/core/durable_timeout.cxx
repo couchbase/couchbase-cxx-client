@@ -24,12 +24,15 @@
 #include "core/document_id.hxx"
 #include "core/impl/observe_poll.hxx"
 #include "core/impl/with_legacy_durability.hxx"
+#include "core/io/mcbp_command.hxx"
+#include "core/io/mcbp_context.hxx"
 #include "core/operations.hxx"
 #include "core/origin.hxx"
 #include "core/utils/connection_string.hxx"
 
 #include <couchbase/cluster.hxx>
 #include <couchbase/codec/tao_json_serializer.hxx>
+#include <couchbase/durability_level.hxx>
 #include <couchbase/error_codes.hxx>
 #include <couchbase/mutation_token.hxx>
 #include <couchbase/persist_to.hxx>
@@ -39,6 +42,8 @@
 #include <tao/json.hpp>
 
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <future>
 #include <memory>
 #include <optional>
@@ -147,6 +152,47 @@ start_legacy_upsert(const couchbase::core::cluster& core,
       done->set_value({ response.ctx.ec(), std::chrono::steady_clock::now() - started });
     });
   return future;
+}
+
+// A mutation with a durability level, which the server bounds and no poll follows.
+auto
+start_durable_upsert(const couchbase::core::cluster& core,
+                     couchbase::durability_level level,
+                     std::optional<std::chrono::milliseconds> timeout) -> std::future<outcome>
+{
+  auto done = std::make_shared<std::promise<outcome>>();
+  auto future = done->get_future();
+  couchbase::core::operations::upsert_request request{};
+  request.id = couchbase::core::document_id{ "default", "_default", "_default", "key" };
+  request.durability_level = level;
+  request.timeout = timeout;
+  const auto started = std::chrono::steady_clock::now();
+  core.execute(std::move(request),
+               [done, started](couchbase::core::operations::upsert_response&& response) {
+                 done->set_value({ response.ctx.ec(), std::chrono::steady_clock::now() - started });
+               });
+  return future;
+}
+
+// The durability frame timeout one dispatch carries, read from the wire.
+auto
+durability_frame_timeout(std::chrono::milliseconds timeout) -> std::uint16_t
+{
+  couchbase::core::operations::upsert_request request{};
+  request.id = couchbase::core::document_id{ "default", "_default", "_default", "key" };
+  request.durability_level = couchbase::durability_level::majority;
+  auto [ec, wire] =
+    couchbase::core::operations::encode_for_dispatch(request, { std::nullopt, 0 }, timeout);
+  assert_success(ec, "the dispatch encodes");
+  // The header, then the durability frame: its id and size, the level, the timeout in network
+  // order.
+  constexpr std::size_t frame_timeout_offset{ 24 + 2 };
+  assert_eq(std::to_integer<std::size_t>(wire.at(2)),
+            std::size_t{ 4 },
+            "one durability frame with a timeout");
+  return static_cast<std::uint16_t>(
+    (std::to_integer<unsigned>(wire.at(frame_timeout_offset)) << 8U) |
+    std::to_integer<unsigned>(wire.at(frame_timeout_offset + 1)));
 }
 
 // The operation must end within three seconds after the budget, scaled, measured from issuance.
@@ -307,6 +353,73 @@ a_public_upsert_outlives_five_seconds_when_its_timeout_is_longer([[maybe_unused]
               "a public upsert with a 7s timeout");
   cluster.close().get();
 }
+// Regression: a durable mutation without a timeout got key_value_timeout instead. Both 60s and the
+// 2.5s default fall outside the window of a 6s key_value_durable_timeout.
+void
+a_durable_mutation_without_a_timeout_ends_at_key_value_durable_timeout(
+  [[maybe_unused]] context& ctx)
+{
+  const unreachable_core cluster{
+    "couchbase://127.0.0.1:1?key_value_timeout=60s&key_value_durable_timeout=6s"
+  };
+  auto upsert =
+    start_durable_upsert(cluster.core(), couchbase::durability_level::majority, std::nullopt);
+  assert_code(assert_ends_after(upsert, 6s, "a durable upsert without a timeout"),
+              couchbase::errc::common::unambiguous_timeout,
+              "a durable upsert without a timeout");
+}
+
+// Guards the precedence: the operation timeout wins over key_value_durable_timeout.
+void
+a_durable_mutation_with_a_timeout_ends_at_that_timeout([[maybe_unused]] context& ctx)
+{
+  const unreachable_core cluster{ "couchbase://127.0.0.1:1?key_value_durable_timeout=60s" };
+  auto upsert = start_durable_upsert(cluster.core(), couchbase::durability_level::majority, 2s);
+  assert_code(assert_ends_after(upsert, 2s, "a durable upsert with a 2s timeout"),
+              couchbase::errc::common::unambiguous_timeout,
+              "a durable upsert with a 2s timeout");
+}
+
+// Guards the floor, which applies to key_value_durable_timeout as to an operation timeout.
+void
+a_durable_timeout_below_the_floor_is_raised_to_it([[maybe_unused]] context& ctx)
+{
+  const unreachable_core cluster{
+    "couchbase://127.0.0.1:1?key_value_timeout=60s&key_value_durable_timeout=500ms"
+  };
+  auto upsert =
+    start_durable_upsert(cluster.core(), couchbase::durability_level::majority, std::nullopt);
+  assert_code(assert_ends_after(upsert, 1500ms, "a durable upsert with a 500ms durable timeout"),
+              couchbase::errc::common::unambiguous_timeout,
+              "a durable upsert with a 500ms durable timeout");
+}
+
+// Guards the other mutations: one without durability keeps key_value_timeout.
+void
+a_mutation_without_durability_ends_at_key_value_timeout([[maybe_unused]] context& ctx)
+{
+  const unreachable_core cluster{
+    "couchbase://127.0.0.1:1?key_value_timeout=2s&key_value_durable_timeout=60s"
+  };
+  auto upsert =
+    start_durable_upsert(cluster.core(), couchbase::durability_level::none, std::nullopt);
+  assert_code(assert_ends_after(upsert, 2s, "an upsert without durability or a timeout"),
+              couchbase::errc::common::unambiguous_timeout,
+              "an upsert without durability or a timeout");
+}
+
+// Regression: a timeout past 72.8s overflowed the 16-bit frame. key_value_durable_timeout now
+// reaches such values. 0xffff is reserved, so the frame saturates at 0xfffe.
+void
+the_durability_frame_saturates_a_long_timeout([[maybe_unused]] context& ctx)
+{
+  assert_eq(durability_frame_timeout(10s), std::uint16_t{ 9'000 }, "the frame carries 90% of 10s");
+  assert_eq(durability_frame_timeout(72'816ms), std::uint16_t{ 65'534 }, "90% of 72816ms fits");
+  assert_eq(durability_frame_timeout(72'817ms),
+            std::uint16_t{ 65'534 },
+            "90% of 72817ms truncates to 0xffff");
+  assert_eq(durability_frame_timeout(100s), std::uint16_t{ 65'534 }, "the frame saturates at 100s");
+}
 } // namespace
 
 auto
@@ -326,6 +439,13 @@ tests() -> test_suite
         {},
         timeout::slow },
       { CASE(a_public_upsert_outlives_five_seconds_when_its_timeout_is_longer), {}, timeout::slow },
+      { CASE(a_durable_mutation_without_a_timeout_ends_at_key_value_durable_timeout),
+        {},
+        timeout::slow },
+      { CASE(a_durable_mutation_with_a_timeout_ends_at_that_timeout), {}, timeout::slow },
+      { CASE(a_durable_timeout_below_the_floor_is_raised_to_it), {}, timeout::slow },
+      { CASE(a_mutation_without_durability_ends_at_key_value_timeout), {}, timeout::slow },
+      { CASE(the_durability_frame_saturates_a_long_timeout) },
     },
   };
 }

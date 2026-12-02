@@ -63,8 +63,12 @@ public:
   }
 
   /**
-   * Timeout for a key/value mutation that sets durability(persist_to, replicate_to) and no timeout
-   * of its own. It bounds the mutation and the polling that follows together.
+   * Timeout for a durable key/value mutation that sets no timeout of its own.
+   *
+   * - With a durability level, it bounds the mutation. Over the classic transport, a value below
+   *   1.5 seconds is raised to 1.5 seconds.
+   * - With durability(persist_to, replicate_to), it bounds the mutation and the polling that
+   *   follows together.
    *
    * @param timeout the timeout to use.
    * @return this options builder for chaining purposes.

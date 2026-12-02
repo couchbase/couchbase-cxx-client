@@ -46,9 +46,11 @@
 #include <asio/strand.hpp>
 #include <spdlog/fmt/bundled/chrono.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <mutex>
 #include <type_traits>
 #include <utility>
@@ -75,9 +77,13 @@ encode_for_dispatch(Request& request, mcbp_context context, std::chrono::millise
   }
   if constexpr (io::mcbp_traits::supports_durability_v<Request>) {
     if (request.durability_level != durability_level::none) {
+      // The frame holds milliseconds in 16 bits, and the server rejects 0xffff as reserved, so a
+      // longer timeout saturates one below it.
       encoded.body().durability(
         request.durability_level,
-        static_cast<std::uint16_t>(static_cast<double>(timeout.count()) * 0.9));
+        static_cast<std::uint16_t>(
+          std::min(static_cast<double>(timeout.count()) * 0.9,
+                   static_cast<double>(std::numeric_limits<std::uint16_t>::max() - 1))));
     }
   }
   return { std::error_code{}, encoded.data(try_to_compress) };
