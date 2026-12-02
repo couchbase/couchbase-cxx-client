@@ -161,9 +161,7 @@ inline constexpr bool component_supports_v<operations::mutate_in_request> = true
 // KvDurableTimeout), the standard KV default otherwise. Free function so it is unit-testable.
 //
 // No lower bound is imposed on an explicit request timeout. The MCBP path raises a durable
-// operation's timeout to a 1500ms floor, which it needs because it has no durable default at all
-// and a durable write there inherits the 2.5s KV budget; resolving KvDurableTimeout is the
-// RFC-specified mechanism for that, and neither RFC 59 nor RFC 77 states a floor. A caller who
+// operation's timeout to a 1500ms floor, which neither RFC 59 nor RFC 77 states. A caller who
 // names a timeout gets the one they named.
 [[nodiscard]] inline auto
 resolve_kv_timeout(std::optional<std::chrono::milliseconds> request_timeout,

@@ -58,6 +58,10 @@ public:
    * {@link replicate_to::none}, since it is not allowed to use both mechanisms at the same
    * time.</p>
    *
+   * @note Without an operation timeout, @ref timeout_options::key_value_durable_timeout bounds the
+   * operation when @p level is not @ref durability_level::none. Over the classic transport, a
+   * timeout below 1.5 seconds is raised to 1.5 seconds.
+   *
    * @param level the enhanced durability requirement.
    * @return this options builder for chaining purposes.
    *

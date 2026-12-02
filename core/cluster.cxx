@@ -983,14 +983,18 @@ public:
 #endif
     auto timeout = request.timeout.value_or(default_timeout_for(service_type::key_value));
     if constexpr (io::mcbp_traits::supports_durability_v<Request>) {
-      if (request.durability_level != durability_level::none &&
-          timeout < durability_timeout_floor) {
-        CB_LOG_DEBUG(
-          R"(Timeout is too low for operation with durability, increasing to sensible value. key="{}", timeout={}ms, floor={}ms)",
-          logger::document(request.id),
-          timeout.count(),
-          durability_timeout_floor.count());
-        timeout = durability_timeout_floor;
+      if (request.durability_level != durability_level::none) {
+        if (!request.timeout) {
+          timeout = origin_.options().key_value_durable_timeout;
+        }
+        if (timeout < durability_timeout_floor) {
+          CB_LOG_DEBUG(
+            R"(Timeout is too low for operation with durability, increasing to sensible value. key="{}", timeout={}ms, floor={}ms)",
+            logger::document(request.id),
+            timeout.count(),
+            durability_timeout_floor.count());
+          timeout = durability_timeout_floor;
+        }
       }
     }
     execute_until(std::move(request),
