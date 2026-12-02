@@ -19,6 +19,7 @@
 
 #include "core/cluster.hxx"
 #include "core/impl/observe_seqno.hxx"
+#include "core/impl/observe_status.hxx"
 
 #include <couchbase/error_codes.hxx>
 
@@ -60,41 +61,6 @@ touches_replica(couchbase::persist_to persist_to, couchbase::replicate_to replic
   return false;
 }
 
-constexpr auto
-number_of_replica_nodes_required(couchbase::persist_to persist_to) -> std::uint32_t
-{
-  switch (persist_to) {
-    case persist_to::one:
-      return 1U;
-    case persist_to::two:
-      return 2U;
-    case persist_to::three:
-    case persist_to::four:
-      return 3U;
-
-    case persist_to::none:
-    case persist_to::active:
-      break;
-  }
-  return 0U;
-}
-
-constexpr auto
-number_of_replica_nodes_required(couchbase::replicate_to replicate_to) -> std::uint32_t
-{
-  switch (replicate_to) {
-    case replicate_to::one:
-      return 1U;
-    case replicate_to::two:
-      return 2U;
-    case replicate_to::three:
-      return 3U;
-    case replicate_to::none:
-      break;
-  }
-  return 0U;
-}
-
 auto
 validate_replicas(const std::shared_ptr<topology::configuration>& config,
                   couchbase::persist_to persist_to,
@@ -117,55 +83,6 @@ validate_replicas(const std::shared_ptr<topology::configuration>& config,
   }
   return { {}, 0 };
 }
-
-class observe_status
-{
-public:
-  explicit observe_status(mutation_token token)
-    : token_(std::move(token))
-  {
-  }
-
-  [[nodiscard]] auto token() const -> const mutation_token&
-  {
-    return token_;
-  }
-
-  void reset()
-  {
-    const std::scoped_lock lock(mutex_);
-    replicated_ = 0;
-    persisted_ = 0;
-    persisted_on_active_ = false;
-  }
-
-  void examine(const observe_seqno_response& response)
-  {
-    const std::scoped_lock lock(mutex_);
-    const bool replicated = response.current_sequence_number >= token_.sequence_number();
-    const bool persisted = response.last_persisted_sequence_number >= token_.sequence_number();
-
-    replicated_ += (replicated && !response.active) ? 1 : 0;
-    persisted_ += persisted ? 1 : 0;
-    persisted_on_active_ |= (response.active && persisted);
-  }
-
-  [[nodiscard]] auto meets_condition(couchbase::persist_to persist_to,
-                                     couchbase::replicate_to replicate_to) const -> bool
-  {
-    auto persistence_condition = (persist_to == persist_to::active && persisted_on_active_) ||
-                                 (persisted_ >= number_of_replica_nodes_required(persist_to));
-    auto replication_condition = replicated_ >= number_of_replica_nodes_required(replicate_to);
-    return persistence_condition && replication_condition;
-  }
-
-private:
-  mutation_token token_;
-  std::size_t replicated_{ 0 };
-  std::size_t persisted_{ 0 };
-  bool persisted_on_active_{ false };
-  mutable std::mutex mutex_{};
-};
 
 class observe_context;
 void
