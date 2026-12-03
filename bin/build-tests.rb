@@ -113,6 +113,16 @@ unless ENV.fetch("CB_COUCHBASE2", "").empty?
   CB_CMAKE_EXTRAS << "-DCOUCHBASE_CXX_CLIENT_BUILD_COUCHBASE2=ON"
 end
 
+# The FIT performer needs gRPC and OpenTelemetry's OTLP exporters need protobuf. The mingw job in
+# .github/workflows/build.yml turns both off, as the wrappers bundling the core do. The bundled
+# gRPC does not build with MinGW.
+unless ENV.fetch("CB_FIT_PERFORMER", "1").to_b
+  CB_CMAKE_EXTRAS << "-DCOUCHBASE_CXX_CLIENT_BUILD_FIT_PERFORMER=OFF"
+end
+unless ENV.fetch("CB_OPENTELEMETRY", "1").to_b
+  CB_CMAKE_EXTRAS << "-DCOUCHBASE_CXX_CLIENT_BUILD_OPENTELEMETRY=OFF"
+end
+
 BUILD_DIR = if CB_SANITIZER.empty?
               File.join(PROJECT_ROOT, "cmake-build-tests")
             else

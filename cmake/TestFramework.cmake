@@ -208,7 +208,7 @@ function(couchbase_link_test_backend target link_client)
     elseif(TARGET OpenSSL::SSL)
       target_link_libraries(${target} PRIVATE OpenSSL::SSL)
     endif()
-    if(COUCHBASE_CXX_CLIENT_STATIC_BORINGSSL AND WIN32)
+    if(COUCHBASE_CXX_CLIENT_STATIC_BORINGSSL AND MSVC)
       # Ignore the `LNK4099: PDB ['crypto.pdb'|'ssl.pdb'] was not found` warnings: the BoringSSL
       # build's *.PDB files are not kept. bin/build-tests.rb configures every Windows test build
       # with STATIC_BORINGSSL, and cmake/Testing.cmake carries the same line for each Catch2

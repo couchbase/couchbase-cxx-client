@@ -108,7 +108,7 @@ endif()
 
 propagate_public_compile_definitions(cbc spdlog::spdlog asio)
 
-if(COUCHBASE_CXX_CLIENT_STATIC_BORINGSSL AND WIN32)
+if(COUCHBASE_CXX_CLIENT_STATIC_BORINGSSL AND MSVC)
   # Ignore the `LNK4099: PDB ['crypto.pdb'|'ssl.pdb'] was not found` warnings, as we don't (atm) keep track fo the *.PDB
   # from the BoringSSL build
   set_target_properties(cbc PROPERTIES LINK_FLAGS "/ignore:4099")

@@ -76,7 +76,9 @@ include(cmake/Profiler.cmake)
 include(cmake/StaticAnalyzers.cmake)
 
 if(COUCHBASE_CXX_CLIENT_MASTER_PROJECT)
-  if(WIN32)
+  # MinGW takes the _WIN32_WINNT that cmake/ThirdPartyDependencies.cmake gives asio: GCC rejects a
+  # second, different definition under -Werror.
+  if(WIN32 AND NOT MINGW)
     add_definitions(-D_WIN32_WINNT=0x0601)
   endif()
 endif()

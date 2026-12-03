@@ -52,7 +52,7 @@ load_resolv_conf()
   ULONG buf;
   DWORD ret;
 
-  fixed_info = (FIXED_INFO*)malloc(sizeof(FIXED_INFO));
+  fixed_info = static_cast<FIXED_INFO*>(malloc(sizeof(FIXED_INFO)));
   if (fixed_info == NULL) {
     CB_LOG_WARNING("Error allocating memory needed to call GetNetworkParams");
     return {};
@@ -63,7 +63,7 @@ load_resolv_conf()
   // the necessary size into the ulOutBufLen variable
   if (GetNetworkParams(fixed_info, &buf) == ERROR_BUFFER_OVERFLOW) {
     free(fixed_info);
-    fixed_info = (FIXED_INFO*)malloc(buf);
+    fixed_info = static_cast<FIXED_INFO*>(malloc(buf));
     if (fixed_info == NULL) {
       CB_LOG_WARNING("Error allocating memory needed to call GetNetworkParams");
       return {};
