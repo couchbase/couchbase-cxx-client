@@ -269,6 +269,32 @@ struct alignas(2 * alignof(std::max_align_t)) over_aligned_functor : heap_counte
 #pragma warning(pop)
 #endif
 
+// Aligned to max_align_t, which on the usual targets is stricter than pointer alignment, so it fits
+// the inline buffer by size but not by alignment.
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4324)
+#endif
+struct alignas(std::max_align_t) max_aligned_functor : heap_counted {
+  int value{ 0 };
+
+  explicit max_aligned_functor(int v)
+    : value(v)
+  {
+  }
+  max_aligned_functor(const max_aligned_functor&) = default;
+  max_aligned_functor(max_aligned_functor&&) noexcept = default;
+  auto operator=(const max_aligned_functor&) -> max_aligned_functor& = delete;
+  auto operator=(max_aligned_functor&&) -> max_aligned_functor& = delete;
+  auto operator()() const -> int
+  {
+    return value;
+  }
+};
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+
 // A callable whose copy constructor throws but whose move is noexcept. Assigned as an lvalue it is
 // copied into the target, so emplace() throws mid-assignment -- the case that distinguishes the
 // basic from the strong exception guarantee.
@@ -613,6 +639,20 @@ an_over_aligned_functor_is_routed_to_the_heap([[maybe_unused]] context& ctx)
 }
 
 void
+a_functor_aligned_beyond_a_pointer_is_routed_to_the_heap([[maybe_unused]] context& ctx)
+{
+  heap_counted::reset();
+  movable_function<int()> f = max_aligned_functor{ 11 };
+  if constexpr (alignof(std::max_align_t) > alignof(void*)) {
+    assert_eq(heap_counted::allocations, 1, "the buffer is only pointer-aligned");
+  } else {
+    assert_eq(
+      heap_counted::allocations, 0, "max_align_t is pointer-aligned here, so it fits inline");
+  }
+  assert_eq(f(), 11, "the held target answers");
+}
+
+void
 an_assignment_whose_target_throws_preserves_the_current_one([[maybe_unused]] context& ctx)
 {
   // Strong exception guarantee: if constructing the new target throws (here, a throwing copy of an
@@ -660,6 +700,7 @@ tests() -> test_suite
       { CASE(moving_an_inline_held_target_transfers_ownership_exactly_once), {}, timeout::instant },
       { CASE(a_small_functor_whose_move_can_throw_is_routed_to_the_heap), {}, timeout::instant },
       { CASE(an_over_aligned_functor_is_routed_to_the_heap), {}, timeout::instant },
+      { CASE(a_functor_aligned_beyond_a_pointer_is_routed_to_the_heap), {}, timeout::instant },
       { CASE(an_assignment_whose_target_throws_preserves_the_current_one), {}, timeout::instant },
     },
   };

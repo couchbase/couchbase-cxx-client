@@ -124,6 +124,13 @@ class movable_function<R(Args...)>
   // bytes), so the small-buffer optimization does not silently regress to more heap allocations.
   static constexpr std::size_t buffer_size = (6 * sizeof(void*) > 48) ? (6 * sizeof(void*)) : 48;
 
+  // Pointer alignment is enough for the handlers stored inline: pointers, shared_ptr, time points.
+  // Under GCC on MinGW and Cygwin, asio's headers set #pragma pack(push, 8), so asio's handler
+  // storage can place a captured movable_function at an 8-byte offset. Code compiled outside the
+  // pragma relies on the type's own alignment, so a buffer aligned above 8 lets aligned SSE stores
+  // fault. Callables aligned beyond a pointer are held on the heap.
+  static constexpr std::size_t buffer_align = alignof(void*);
+
   struct vtable {
     R (*invoke)(void* self, Args&&... args);
     void (*move)(void* dst, void* src) noexcept; // move-construct dst from src, then destroy src
@@ -131,9 +138,8 @@ class movable_function<R(Args...)>
   };
 
   template<typename F>
-  static constexpr bool fits_inline_v =
-    sizeof(F) <= buffer_size && alignof(F) <= alignof(std::max_align_t) &&
-    std::is_nothrow_move_constructible_v<F>;
+  static constexpr bool fits_inline_v = sizeof(F) <= buffer_size && alignof(F) <= buffer_align &&
+                                        std::is_nothrow_move_constructible_v<F>;
 
   template<typename F>
   static auto inline_vtable() -> const vtable&
@@ -195,7 +201,7 @@ class movable_function<R(Args...)>
   // Zero-initialized so the object has no uninitialized members; the bytes are always overwritten
   // by emplace()/move_from() before vtable_ is set and are only ever read back through vtable_
   // (null while the buffer holds no target), so the initialization is defensive, not relied upon.
-  alignas(std::max_align_t) unsigned char buffer_[buffer_size]{};
+  alignas(buffer_align) unsigned char buffer_[buffer_size]{};
   const vtable* vtable_{ nullptr };
 
 // MSVC emits C4702 (unreachable code) during a late optimization pass, not during parsing, so a
@@ -367,5 +373,8 @@ public:
 #endif
   }
 };
+
+// Any alignment above 8 is capped by asio's MinGW pack and faults; see buffer_align.
+static_assert(alignof(movable_function<void()>) == alignof(void*));
 
 } // namespace couchbase::core::utils
