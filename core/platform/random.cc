@@ -80,7 +80,7 @@ public:
   {
     const std::scoped_lock<std::mutex> lock(mutex);
 #ifdef _WIN32
-    return CryptGenRandom(handle, (DWORD)size, static_cast<BYTE*>(dest));
+    return CryptGenRandom(handle, static_cast<DWORD>(size), static_cast<BYTE*>(dest));
 #else
 #if defined(__clang__) && defined(__clang_analyzer__)
     [[clang::suppress]]

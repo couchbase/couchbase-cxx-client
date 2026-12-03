@@ -102,3 +102,38 @@ jobs:
           # cmake/Protostellar.cmake), which nothing else in CI would exercise.
           CB_COUCHBASE2: 1
         run: ruby ./bin/build-tests.rb
+  mingw:
+    runs-on: windows-2025
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      # update: true takes the current MSYS2 toolchain, so a new gcc release is built before
+      # the wrappers that bundle the core with it ship.
+      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
+        timeout-minutes: 20
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            git
+            patch
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-go
+            mingw-w64-ucrt-x86_64-nasm
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-ruby
+            mingw-w64-ucrt-x86_64-toolchain
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Toolchain
+        run: gcc --version
+      - name: Build tests
+        timeout-minutes: 120
+        env:
+          CMAKE_GENERATOR: Ninja
+          CB_FIT_PERFORMER: 0
+          CB_OPENTELEMETRY: 0
+        run: ruby ./bin/build-tests.rb
