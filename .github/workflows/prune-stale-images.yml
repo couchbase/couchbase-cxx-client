@@ -5,28 +5,34 @@ on:
     - cron: '55 3 * * *'
   workflow_dispatch:
 
+# The cleanup action is not safe to run twice at once against one package.
+concurrency:
+  group: ${{ github.workflow }}
+
 jobs:
   prune:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       packages: write
 
     steps:
+      # Builds push an image index whose platform image and attestation are untagged children. The
+      # action deletes those children only together with their index, so pruning untagged images
+      # never breaks an image that a kept tag still points at.
       - name: Prune old temporary FIT performer images
-        uses: vlaurin/action-ghcr-prune@0cf7d39f88546edd31965acba78cdcb0be14d641 # v0.6.0
+        uses: dataaxiom/ghcr-cleanup-action@ac45a8c04b1eb4b27974ca79a0a74f344c93664b # v1.3.0
         with:
           token: ${{ github.token }}
-          organization: ${{ github.repository_owner }}
-          container: cxx-fit-performer
-          keep-younger-than: 7 # days
-          prune-untagged: true
-          # A version is pruned if any one of its tags matches, and a snapshot's SDK version tag
-          # (<x.y.z>[-<pre>]_<commits>.1.<hash>, as fit-performer-image.yml writes it) shares its
-          # version with the branch tag. So keep every version that has a tag other than these
-          # temporary ones: a version tag expires only once the branch tag has moved to a newer build.
-          keep-tags-regexes: |
-            ^(?!sha-|refs-)(?![0-9]+\.[0-9]+\.[0-9]+(-\w+(\.\w+)*)?_[0-9]+\.1\.[0-9a-f]+$)
-          prune-tags-regexes: |
-            ^refs-
-            ^sha-
-            ^[0-9]+\.[0-9]+\.[0-9]+(-\w+(\.\w+)*)?_[0-9]+\.1\.[0-9a-f]+$
+          owner: ${{ github.repository_owner }}
+          package: cxx-fit-performer
+          older-than: 7 days
+          use-regex: true
+          # Temporary tags: refs-*, sha-*, and a snapshot's SDK version tag
+          # (<x.y.z>[-<pre>]_<commits>.1.<hash>, as fit-performer-image.yml writes it).
+          delete-tags: ^((refs|sha)-.*|[0-9]+\.[0-9]+\.[0-9]+[-\w.]*_[0-9]+\.1\.[0-9a-f]+)$
+          # Any other tag protects its whole image, so a snapshot's version tag expires only once
+          # the branch tag has moved to a newer build and the older-than window has passed.
+          exclude-tags: ^(?!sha256:|((refs|sha)-.*|[0-9]+\.[0-9]+\.[0-9]+[-\w.]*_[0-9]+\.1\.[0-9a-f]+)$).*$
+          delete-untagged: true
+          validate: true
