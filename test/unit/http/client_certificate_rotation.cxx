@@ -815,12 +815,24 @@ a_refusal_followed_by_a_close_retries_until_the_request_times_out([[maybe_unused
   rotation_fixture f;
   f.endpoint.close_on_reject = true;
   f.rotate_to(f.client_expired);
-  const auto refused = f.request(scaled_budget(2s));
+  const auto budget = scaled_budget(2s);
+  const auto started = std::chrono::steady_clock::now();
+  const auto refused = f.request(budget);
+  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+    std::chrono::steady_clock::now() - started);
   assert_true(refused.has_value(), "the request with the expired certificate completes");
+  // Each failure reports how the request ended, so a platform that diverges records why.
+  const auto outcome = " (error: " + describe(*refused) +
+                       ", refusals: " + std::to_string(f.endpoint.rejected) +
+                       ", elapsed: " + std::to_string(elapsed.count()) + "ms)";
+  assert_true(f.endpoint.rejected > 0, "the server refused the expired certificate" + outcome);
+  assert_true(f.endpoint.presented.empty(), "the server accepted no certificate" + outcome);
   assert_true(*refused == couchbase::errc::common::unambiguous_timeout ||
                 *refused == couchbase::errc::common::ambiguous_timeout,
-              "the request with the expired certificate ends in a timeout");
-  assert_true(f.endpoint.rejected > 1, "the session keeps reconnecting while the server refuses");
+              "the request with the expired certificate ends in a timeout" + outcome);
+  assert_true(elapsed >= budget, "the request runs until its timeout" + outcome);
+  assert_true(f.endpoint.rejected > 1,
+              "the session keeps reconnecting while the server refuses" + outcome);
 }
 
 // A request that keeps being refused picks up a rotation to a valid certificate and succeeds.
