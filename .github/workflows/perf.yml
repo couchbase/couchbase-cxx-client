@@ -35,15 +35,15 @@ jobs:
       CCACHE_NOHASHDIR: "1"
       EVENT_BEFORE: ${{ github.event.before }}
     steps:
-      - name: Install dependencies
-        timeout-minutes: 20
-        run: sudo apt-get update && sudo apt-get install -y ccache cmake ninja-build gcc g++ libssl-dev
       # The build of a pull request runs its own code, so the token is not left in .git/config. The
       # whole history lets HEAD^1 resolve to the base of a merge commit.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Install dependencies
+        timeout-minutes: 20
+        run: ./bin/install-packages ccache cmake ninja-build gcc g++ libssl-dev
       - name: Verify bin/check-perf against its fixtures
         run: bin/check-perf --self-test
       - name: Restore ccache
@@ -84,13 +84,13 @@ jobs:
       CCACHE_NOHASHDIR: "1"
       EVENT_BEFORE: ${{ github.event.before }}
     steps:
-      - name: Install dependencies
-        timeout-minutes: 20
-        run: sudo apt-get update && sudo apt-get install -y ccache cmake ninja-build gcc g++ libssl-dev curl
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Install dependencies
+        timeout-minutes: 20
+        run: ./bin/install-packages ccache cmake ninja-build gcc g++ libssl-dev
       - name: Restore ccache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

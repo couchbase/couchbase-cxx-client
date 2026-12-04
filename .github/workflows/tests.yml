@@ -23,15 +23,13 @@ jobs:
       fail-fast: false
     runs-on: ubuntu-24.04
     steps:
-      - name: Install dependencies
-        timeout-minutes: 20
-        run: |
-          sudo apt-get update -y
-          sudo apt-get install -y libssl-dev cmake gcc g++ curl libcurl4-openssl-dev libprotobuf-dev libgrpc-dev libgrpc++-dev gdb protobuf-compiler protobuf-compiler-grpc
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
           persist-credentials: false
+      - name: Install dependencies
+        timeout-minutes: 20
+        run: ./bin/install-packages libssl-dev cmake gcc g++ libcurl4-openssl-dev libprotobuf-dev libgrpc-dev libgrpc++-dev gdb protobuf-compiler protobuf-compiler-grpc
       - name: Validate test labels
         run: ./bin/validate-test-labels
       - name: ccache
@@ -60,18 +58,16 @@ jobs:
       fail-fast: false
     runs-on: ubuntu-24.04
     steps:
-      - name: Install dependencies
-        timeout-minutes: 20
-        run: |
-          sudo apt-get update -y
-          # libgrpc++-dev/libprotobuf-dev pull in the gRPC runtime needed to *run* the gRPC-linked
-          # binaries in the prebuilt artifact -- currently cng_protostellar_codegen_smoke. (A later commit
-          # links the transport into the client library itself, which extends this to every binary.)
-          sudo apt-get install -y libssl-dev cmake gcc g++ curl gdb libprotobuf-dev libgrpc-dev libgrpc++-dev
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
           persist-credentials: false
+      # libgrpc++-dev/libprotobuf-dev pull in the gRPC runtime needed to *run* the gRPC-linked
+      # binaries in the prebuilt artifact -- currently cng_protostellar_codegen_smoke. (A later commit
+      # links the transport into the client library itself, which extends this to every binary.)
+      - name: Install dependencies
+        timeout-minutes: 20
+        run: ./bin/install-packages libssl-dev cmake gcc g++ gdb libprotobuf-dev libgrpc-dev libgrpc++-dev
       - name: Download build artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -143,18 +139,16 @@ jobs:
           - transaction
     runs-on: ubuntu-24.04
     steps:
-      - name: Install dependencies
-        timeout-minutes: 20
-        run: |
-          sudo apt-get update -y
-          # libgrpc++-dev/libprotobuf-dev pull in the gRPC runtime needed to *run* the gRPC-linked
-          # binaries in the prebuilt artifact -- currently cng_protostellar_codegen_smoke. (A later commit
-          # links the transport into the client library itself, which extends this to every binary.)
-          sudo apt-get install -y libssl-dev cmake gcc g++ curl gdb libprotobuf-dev libgrpc-dev libgrpc++-dev
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
           persist-credentials: false
+      # libgrpc++-dev/libprotobuf-dev pull in the gRPC runtime needed to *run* the gRPC-linked
+      # binaries in the prebuilt artifact -- currently cng_protostellar_codegen_smoke. (A later commit
+      # links the transport into the client library itself, which extends this to every binary.)
+      - name: Install dependencies
+        timeout-minutes: 20
+        run: ./bin/install-packages libssl-dev cmake gcc g++ gdb libprotobuf-dev libgrpc-dev libgrpc++-dev
       - name: Download build artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -204,15 +198,13 @@ jobs:
       fail-fast: false
     runs-on: ubuntu-24.04
     steps:
-      - name: Install dependencies
-        timeout-minutes: 20
-        run: |
-          sudo apt-get update -y
-          sudo apt-get install -y libssl-dev cmake gcc g++ curl gdb libprotobuf-dev libgrpc-dev libgrpc++-dev
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
           persist-credentials: false
+      - name: Install dependencies
+        timeout-minutes: 20
+        run: ./bin/install-packages libssl-dev cmake gcc g++ gdb libprotobuf-dev libgrpc-dev libgrpc++-dev
       - name: Download build artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
