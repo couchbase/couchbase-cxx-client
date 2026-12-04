@@ -34,6 +34,16 @@ jobs:
       - name: Check log annotations
         run: ./bin/check-log-annotations
 
+  install_packages:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Local servers act as a slow, a corrupt and a healthy mirror.
+      - name: Verify the package installer against fixture mirrors
+        run: bin/install-packages --self-test
+
   check_cluster:
     runs-on: ubuntu-24.04
     steps:
@@ -54,13 +64,7 @@ jobs:
           persist-credentials: false
       - name: Install dependencies
         timeout-minutes: 20
-        run: |
-          sudo apt-get update -y
-          sudo apt-get install -y wget gnupg2 git
-          wget -O - https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor --output /etc/apt/keyrings/llvm-snapshot.gpg
-          sudo bash -c "echo 'deb [signed-by=/etc/apt/keyrings/llvm-snapshot.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-${LLVM_VERSION} main' >> /etc/apt/sources.list"
-          sudo apt-get update -y
-          sudo apt-get install -y clang-format-${LLVM_VERSION}
+        run: ./bin/install-packages --llvm ${LLVM_VERSION} clang-format-${LLVM_VERSION}
       - name: Run clang-format
         run: ./bin/check-clang-format
         env:
@@ -76,13 +80,7 @@ jobs:
           persist-credentials: false
       - name: Install dependencies
         timeout-minutes: 20
-        run: |
-          sudo apt-get update -y
-          sudo apt-get install -y libssl-dev cmake curl wget gnupg2 libcurl4-openssl-dev libprotobuf-dev libgrpc-dev libgrpc++-dev gdb protobuf-compiler protobuf-compiler-grpc
-          wget -O - https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor --output /etc/apt/keyrings/llvm-snapshot.gpg
-          sudo bash -c "echo 'deb [signed-by=/etc/apt/keyrings/llvm-snapshot.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-${LLVM_VERSION} main' >> /etc/apt/sources.list"
-          sudo apt-get update -y
-          sudo apt-get install -y clang-${LLVM_VERSION} clang-tools-${LLVM_VERSION}
+        run: ./bin/install-packages --llvm ${LLVM_VERSION} libssl-dev cmake libcurl4-openssl-dev libprotobuf-dev libgrpc-dev libgrpc++-dev gdb protobuf-compiler protobuf-compiler-grpc clang-${LLVM_VERSION} clang-tools-${LLVM_VERSION}
       - name: Run scan build
         run: ./bin/check-clang-static-analyzer
         env:
@@ -105,13 +103,7 @@ jobs:
           persist-credentials: false
       - name: Install dependencies
         timeout-minutes: 20
-        run: |
-          sudo apt-get update -y
-          sudo apt-get install -y libssl-dev cmake curl wget gnupg2 cppcheck libcurl4-openssl-dev libprotobuf-dev libgrpc-dev libgrpc++-dev gdb protobuf-compiler protobuf-compiler-grpc
-          wget -O - https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor --output /etc/apt/keyrings/llvm-snapshot.gpg
-          sudo bash -c "echo 'deb [signed-by=/etc/apt/keyrings/llvm-snapshot.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-${LLVM_VERSION} main' >> /etc/apt/sources.list"
-          sudo apt-get update -y
-          sudo apt-get install -y clang-${LLVM_VERSION}
+        run: ./bin/install-packages --llvm ${LLVM_VERSION} libssl-dev cmake cppcheck libcurl4-openssl-dev libprotobuf-dev libgrpc-dev libgrpc++-dev gdb protobuf-compiler protobuf-compiler-grpc clang-${LLVM_VERSION}
       - name: Run cppcheck
         run: ./bin/check-cppcheck
         env:
@@ -129,13 +121,7 @@ jobs:
           persist-credentials: false
       - name: Install dependencies
         timeout-minutes: 20
-        run: |
-          sudo apt-get update -y
-          sudo apt-get install -y libssl-dev cmake curl wget gnupg2 libcurl4-openssl-dev libprotobuf-dev libgrpc-dev libgrpc++-dev gdb protobuf-compiler protobuf-compiler-grpc
-          wget -O - https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor --output /etc/apt/keyrings/llvm-snapshot.gpg
-          sudo bash -c "echo 'deb [signed-by=/etc/apt/keyrings/llvm-snapshot.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-${LLVM_VERSION} main' >> /etc/apt/sources.list"
-          sudo apt-get update -y
-          sudo apt-get install -y clang-${LLVM_VERSION} clang-tidy-${LLVM_VERSION} clang-tools-${LLVM_VERSION}
+        run: ./bin/install-packages --llvm ${LLVM_VERSION} libssl-dev cmake libcurl4-openssl-dev libprotobuf-dev libgrpc-dev libgrpc++-dev gdb protobuf-compiler protobuf-compiler-grpc clang-${LLVM_VERSION} clang-tidy-${LLVM_VERSION} clang-tools-${LLVM_VERSION}
       # On pull requests, analyze only the sources changed against the base branch.
       - name: Run clang-tidy (changed files)
         if: ${{ github.event_name == 'pull_request' }}
