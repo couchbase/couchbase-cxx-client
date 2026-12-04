@@ -54,6 +54,8 @@ else
         # of the cases that expect a refusal.
         MINGW*|MSYS*|CYGWIN*)
             export CB_TEST_TIMEOUT_MULTIPLIER="${CB_TEST_TIMEOUT_MULTIPLIER:-5}"
+            # A refused certificate followed by a close cancels the request on Windows (CXXCBC-1205).
+            CB_CTEST_EXTRAS="${CB_CTEST_EXTRAS} -E a_refusal_followed_by_a_close_retries_until_the_request_times_out"
             ;;
     esac
 fi
