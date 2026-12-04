@@ -1,0 +1,56 @@
+libcouchbase_cxx_client.so.1.5 against previous commit a843bfe: no ABI change
+
+Leaf changes summary: 0 artifact changed
+Changed leaf types summary: 0 leaf type changed
+Removed/Changed/Added functions summary: 0 Removed, 0 Changed, 0 Added function
+Removed/Changed/Added variables summary: 0 Removed, 0 Changed, 0 Added variable
+Unreachable types summary: 0 removed, 9 changed, 0 added types
+
+9 changed types unreachable from any public interface:
+
+  [C] 'class std::_Sp_counted_ptr_inplace<couchbase::core::impl::(anonymousnamespace)::observe_context,std::allocator<void>,(__gnu_cxx::_Lock_policy)2>' changed:
+    type size changed from 6656 to 6400 (in bits)
+    there are data member changes:
+      type 'class std::_Sp_counted_ptr_inplace<couchbase::core::impl::(anonymousnamespace)::observe_context,std::allocator<void>,(__gnu_cxx::_Lock_policy)2>::_Impl' of 'std::_Sp_counted_ptr_inplace<couchbase::core::impl::(anonymousnamespace)::observe_context,std::allocator<void>,(__gnu_cxx::_Lock_policy)2>::_M_impl' changed:
+        type size changed from 6528 to 6272 (in bits)
+        there are data member changes:
+          type 'struct __gnu_cxx::__aligned_buffer<couchbase::core::impl::(anonymousnamespace)::observe_context>' of 'std::_Sp_counted_ptr_inplace<couchbase::core::impl::(anonymousnamespace)::observe_context,std::allocator<void>,(__gnu_cxx::_Lock_policy)2>::_Impl::_M_storage' changed:
+            type size changed from 6528 to 6272 (in bits)
+            there are data member changes:
+              type 'unsigned char[816]' of '__gnu_cxx::__aligned_buffer<couchbase::core::impl::(anonymousnamespace)::observe_context>::_M_storage' changed:
+                type name changed from 'unsigned char[816]' to 'unsigned char[784]'
+                array type size changed from 6528 to 6272
+                array type subrange 1 changed length from 816 to 784
+
+  [C] 'class std::_Sp_counted_ptr_inplace<couchbase::core::impl::(anonymousnamespace)::observe_context,std::allocator<void>,(__gnu_cxx::_Lock_policy)2>::_Impl' changed:
+    details were reported earlier
+
+  [C] 'class std::_Sp_counted_ptr_inplace<couchbase::core::impl::(anonymousnamespace)::wait_until_ready_operation,std::allocator<void>,(__gnu_cxx::_Lock_policy)2>' changed:
+    type size changed from 2816 to 2688 (in bits)
+    there are data member changes:
+      type 'class std::_Sp_counted_ptr_inplace<couchbase::core::impl::(anonymousnamespace)::wait_until_ready_operation,std::allocator<void>,(__gnu_cxx::_Lock_policy)2>::_Impl' of 'std::_Sp_counted_ptr_inplace<couchbase::core::impl::(anonymousnamespace)::wait_until_ready_operation,std::allocator<void>,(__gnu_cxx::_Lock_policy)2>::_M_impl' changed:
+        type size changed from 2688 to 2560 (in bits)
+        there are data member changes:
+          type 'struct __gnu_cxx::__aligned_buffer<couchbase::core::impl::(anonymousnamespace)::wait_until_ready_operation>' of 'std::_Sp_counted_ptr_inplace<couchbase::core::impl::(anonymousnamespace)::wait_until_ready_operation,std::allocator<void>,(__gnu_cxx::_Lock_policy)2>::_Impl::_M_storage' changed:
+            type size changed from 2688 to 2560 (in bits)
+            there are data member changes:
+              type 'unsigned char[336]' of '__gnu_cxx::__aligned_buffer<couchbase::core::impl::(anonymousnamespace)::wait_until_ready_operation>::_M_storage' changed:
+                type name changed from 'unsigned char[336]' to 'unsigned char[320]'
+                array type size changed from 2688 to 2560
+                array type subrange 1 changed length from 336 to 320
+
+  [C] 'class std::_Sp_counted_ptr_inplace<couchbase::core::impl::(anonymousnamespace)::wait_until_ready_operation,std::allocator<void>,(__gnu_cxx::_Lock_policy)2>::_Impl' changed:
+    details were reported earlier
+
+  [C] 'struct __gnu_cxx::__aligned_buffer<couchbase::core::impl::(anonymousnamespace)::observe_context>' changed:
+    details were reported earlier
+
+  [C] 'struct __gnu_cxx::__aligned_buffer<couchbase::core::impl::(anonymousnamespace)::wait_until_ready_operation>' changed:
+    details were reported earlier
+
+  [C] 'struct std::__allocated_ptr<std::allocator<std::_Sp_counted_ptr_inplace<couchbase::core::(anonymousnamespace)::deferred_request,std::allocator<void>,(__gnu_cxx::_Lock_policy)2>>>' changed:
+
+  [C] 'struct std::__allocated_ptr<std::allocator<std::_Sp_counted_ptr_inplace<couchbase::core::impl::(anonymousnamespace)::observe_context,std::allocator<void>,(__gnu_cxx::_Lock_policy)2>>>' changed:
+
+  [C] 'struct std::__allocated_ptr<std::allocator<std::_Sp_counted_ptr_inplace<couchbase::core::impl::(anonymousnamespace)::wait_until_ready_operation,std::allocator<void>,(__gnu_cxx::_Lock_policy)2>>>' changed:
+
