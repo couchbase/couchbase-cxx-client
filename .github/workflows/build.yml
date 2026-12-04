@@ -102,14 +102,21 @@ jobs:
           # cmake/Protostellar.cmake), which nothing else in CI would exercise.
           CB_COUCHBASE2: 1
         run: ruby ./bin/build-tests.rb
+      - name: Run unit tests (${{ matrix.os }})
+        timeout-minutes: 30
+        shell: bash
+        env:
+          # The Visual Studio generator is multi-config, so ctest needs the configuration built above.
+          CB_CTEST_EXTRAS: -C Release
+        run: ./bin/run-unit-tests
   mingw:
     runs-on: windows-2025
     defaults:
       run:
         shell: msys2 {0}
     steps:
-      # update: true takes the current MSYS2 toolchain, so a new gcc release is built before
-      # the wrappers that bundle the core with it ship.
+      # update: true takes the current MSYS2 toolchain, so a new gcc release is built and tested
+      # before the wrappers that bundle the core with it ship.
       - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
         timeout-minutes: 20
         with:
@@ -137,3 +144,6 @@ jobs:
           CB_FIT_PERFORMER: 0
           CB_OPENTELEMETRY: 0
         run: ruby ./bin/build-tests.rb
+      - name: Run unit tests
+        timeout-minutes: 30
+        run: ./bin/run-unit-tests
