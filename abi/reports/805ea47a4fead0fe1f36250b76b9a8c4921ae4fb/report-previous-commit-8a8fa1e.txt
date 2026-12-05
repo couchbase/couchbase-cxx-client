@@ -1,0 +1,2 @@
+libcouchbase_cxx_client.so.1.5 against previous commit 8a8fa1e: no ABI change
+
