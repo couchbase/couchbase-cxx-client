@@ -171,6 +171,13 @@ set(couchbase_cxx_client_FILES
     core/cluster_options.cxx
     core/collections_component.cxx
     core/config_profiles.cxx
+    core/conversational_query/component.cxx
+    core/conversational_query/encoding.cxx
+    core/conversational_query/errors.cxx
+    core/conversational_query/handle.cxx
+    core/conversational_query/response.cxx
+    core/conversational_query/routing.cxx
+    core/conversational_query/stream.cxx
     core/core_sdk_shim.cxx
     core/crud_component.cxx
     core/crypto/cbcrypto.cc
@@ -187,12 +194,15 @@ set(couchbase_cxx_client_FILES
     core/impl/boolean_field_query.cxx
     core/impl/boolean_query.cxx
     core/impl/bucket_manager.cxx
+    core/impl/chat_state.cxx
     core/impl/collection.cxx
     core/operations/document_get_replica.cxx
     core/impl/collection_manager.cxx
     core/impl/common_error_category.cxx
     core/impl/configuration_profiles_registry.cxx
     core/impl/conjunction_query.cxx
+    core/impl/conversational_query.cxx
+    core/impl/conversational_query_chat.cxx
     core/impl/custom_script_query.cxx
     core/impl/crypto.cxx
     core/impl/date_range.cxx
@@ -241,6 +251,7 @@ set(couchbase_cxx_client_FILES
     core/impl/public_analytics_stream_result.cxx
     core/impl/public_bucket.cxx
     core/impl/public_cluster.cxx
+    core/impl/public_conversational_stream_result.cxx
     core/impl/public_logger.cxx
     core/impl/public_query_stream_result.cxx
     core/impl/public_scan_result.cxx

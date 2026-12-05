@@ -1,0 +1,19 @@
+{
+  "requestID": "a205064a-7402-4e61-8a77-0dd0b7d9ce57",
+  "status": "success",
+  "generated_statement": "SELECT h.name FROM `travel-sample`.inventory.hotel h WHERE h.city = \"Paris\" LIMIT 2",
+  "requestTokens": {
+    "completionTokens": 7,
+    "promptTokens": 11,
+    "totalTokens": 18
+  },
+  "metrics": {
+    "elapsedTime": "191.330449ms",
+    "executionTime": "0s",
+    "resultCount": 0,
+    "resultSize": 0,
+    "serviceLoad": 0,
+    "naturalLanguageProcessingTime": "191.117187ms",
+    "generatedStatementExecuted": false
+  }
+}

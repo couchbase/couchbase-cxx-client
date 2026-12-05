@@ -56,6 +56,16 @@ initialize_console_logger();
 void
 initialize_file_logger(std::string_view filename);
 
+/**
+ * Logs the raw bytes of every MCBP, HTTP and DNS exchange at trace level, to @p filename and to
+ * standard error.
+ *
+ * The bytes are not redacted. They include the cluster credentials (the HTTP `Authorization`
+ * header) and request bodies, such as conversational query `natural_cred` and `natural_config`.
+ * Treat the output as a credential store.
+ *
+ * @param filename the file to write
+ */
 void
 initialize_protocol_logger(std::string_view filename);
 

@@ -1,0 +1,22 @@
+{
+  "requestID": "00000000-0000-0000-0000-000000000001",
+  "errors": [
+    {
+      "code": 19243,
+      "msg": "Resume failed: no free slot for chat",
+      "reason": {
+        "code": 19240,
+        "msg": "no available live-chat slots"
+      }
+    }
+  ],
+  "status": "fatal",
+  "metrics": {
+    "elapsedTime": "1ms",
+    "executionTime": "1ms",
+    "resultCount": 0,
+    "resultSize": 0,
+    "serviceLoad": 0,
+    "errorCount": 1
+  }
+}

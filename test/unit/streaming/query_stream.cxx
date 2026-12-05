@@ -15,19 +15,41 @@
  *   limitations under the License.
  */
 
+#include "framework/context.hxx"
+#include "framework/errors.hxx"
 #include "framework/test_registry.hxx"
 
+#include "core/app_telemetry_meter.hxx"
 #include "core/cluster.hxx"
+#include "core/cluster_label_listener.hxx"
+#include "core/cluster_options.hxx"
+#include "core/core_sdk_shim.hxx"
+#include "core/free_form_http_request.hxx"
+#include "core/http_component.hxx"
 #include "core/impl/internal_query_stream_result.hxx"
 #include "core/impl/observability_recorder.hxx"
+#include "core/io/http_session_manager.hxx"
+#include "core/metrics/meter_wrapper.hxx"
+#include "core/metrics/noop_meter.hxx"
 #include "core/query_stream.hxx"
+#include "core/query_stream_component.hxx"
+#include "core/service_type.hxx"
+#include "core/topology/configuration.hxx"
+#include "core/tracing/noop_tracer.hxx"
+#include "core/tracing/tracer_wrapper.hxx"
 #include "test_helper_streaming.hxx"
 
 #include <couchbase/error_codes.hxx>
 
 #include <asio/io_context.hpp>
+#include <asio/ip/tcp.hpp>
+#include <asio/post.hpp>
+#include <asio/steady_timer.hpp>
 #include <tao/json/from_string.hpp>
 
+#include <array>
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -548,6 +570,255 @@ an_unrecognised_400_is_reported_as_invalid_argument([[maybe_unused]] context& ct
             "a query syntax error in the preamble of a 400 keeps its mapping");
 }
 
+// A Query node on loopback that reads one request in full, then closes the connection without a
+// reply. `requests` counts the requests read.
+struct closing_query_node {
+  explicit closing_query_node(asio::io_context& io)
+    : acceptor{ io, asio::ip::tcp::endpoint{ asio::ip::make_address("127.0.0.1"), 0 } }
+    , port{ acceptor.local_endpoint().port() }
+  {
+    accept();
+  }
+
+  void accept()
+  {
+    auto socket = std::make_shared<asio::ip::tcp::socket>(acceptor.get_executor());
+    acceptor.async_accept(*socket, [this, socket](std::error_code ec) {
+      if (ec) {
+        return;
+      }
+      read(socket, std::make_shared<std::string>());
+      accept();
+    });
+  }
+
+  void read(const std::shared_ptr<asio::ip::tcp::socket>& socket,
+            const std::shared_ptr<std::string>& received)
+  {
+    auto buffer = std::make_shared<std::array<char, 4096>>();
+    socket->async_read_some(
+      asio::buffer(*buffer),
+      [this, socket, received, buffer](std::error_code ec, std::size_t bytes) {
+        if (ec) {
+          return;
+        }
+        received->append(buffer->data(), bytes);
+        const auto end_of_headers = received->find("\r\n\r\n");
+        auto length_at = received->find("content-length: ");
+        if (length_at == std::string::npos) {
+          length_at = received->find("Content-Length: ");
+        }
+        if (end_of_headers == std::string::npos || length_at == std::string::npos ||
+            received->size() < end_of_headers + 4 + std::stoul(received->substr(length_at + 16))) {
+          return read(socket, received);
+        }
+        ++requests;
+        std::error_code ignored;
+        socket->shutdown(asio::ip::tcp::socket::shutdown_both, ignored);
+        socket->close(ignored);
+      });
+  }
+
+  void close()
+  {
+    std::error_code ignored;
+    acceptor.close(ignored);
+  }
+
+  asio::ip::tcp::acceptor acceptor;
+  std::uint16_t port;
+  std::size_t requests{};
+};
+
+// One loopback Query node behind the session manager of a cluster that is never opened.
+// `configured` false leaves the manager without a configuration.
+struct loopback_query {
+  explicit loopback_query(bool configured = true)
+  {
+    couchbase::core::cluster_options options{};
+    options.enable_tls = false;
+    options.network = "default";
+    manager = cluster.http_session_manager().second;
+    auto labels = std::make_shared<couchbase::core::cluster_label_listener>();
+    manager->set_tracer(couchbase::core::tracing::tracer_wrapper::create(
+      std::make_shared<couchbase::core::tracing::noop_tracer>(), labels));
+    manager->set_meter(couchbase::core::metrics::meter_wrapper::create(
+      std::make_shared<couchbase::core::metrics::noop_meter>(), labels));
+    manager->set_app_telemetry_meter(std::make_shared<couchbase::core::app_telemetry_meter>());
+    if (configured) {
+      couchbase::core::topology::configuration config{};
+      config.rev = 1;
+      couchbase::core::topology::configuration::node node{};
+      node.hostname = "127.0.0.1";
+      node.services_plain.query = node_a.port;
+      config.nodes.push_back(node);
+      manager->set_configuration(config, options);
+    }
+  }
+
+  // Runs one plain streaming query to completion and returns its error context.
+  auto query(std::chrono::milliseconds timeout)
+    -> std::optional<couchbase::core::error_context::query>
+  {
+    std::optional<couchbase::core::error_context::query> result{};
+    couchbase::core::operations::query_request request{};
+    request.statement = "SELECT 1";
+    request.timeout = timeout;
+    asio::steady_timer bound{ io };
+    bound.expires_after(scaled_budget(std::chrono::seconds(4)));
+    bound.async_wait([this](std::error_code ec) {
+      if (!ec) {
+        finish();
+      }
+    });
+    asio::post(io, [&]() {
+      cluster.query_stream(
+        std::move(request),
+        [&](couchbase::core::query_stream, couchbase::core::error_context::query c) {
+          ++deliveries;
+          result = std::move(c);
+          finish();
+        });
+    });
+    io.run();
+    return result;
+  }
+
+  void finish()
+  {
+    node_a.close();
+    manager->close([this]() {
+      cluster.close([this]() {
+        io.stop();
+      });
+    });
+  }
+
+  asio::io_context io{};
+  closing_query_node node_a{ io };
+  couchbase::core::cluster cluster{ io };
+  std::shared_ptr<couchbase::core::io::http_session_manager> manager{};
+  std::size_t deliveries{};
+};
+
+// Drains a stream and returns its terminal error.
+auto
+drain(asio::io_context& io, couchbase::core::query_stream& stream) -> std::error_code
+{
+  std::error_code end_ec{ make_error_code(std::errc::operation_in_progress) };
+  std::function<void()> pump = [&]() {
+    stream.next_row([&](std::optional<std::string> row, std::error_code ec) {
+      if (!row.has_value()) {
+        end_ec = ec;
+        return;
+      }
+      pump();
+    });
+  };
+  stream.start([&](std::error_code) {
+    pump();
+  });
+  io.run();
+  return end_ec;
+}
+
+const std::string raw_sections_doc = R"({"requestID":"r-raw","signature":{"a":"number"},)"
+                                     R"("results":[{"a":1}],"status":"success"})";
+
+// Catches every plain stream holding a copy of its preamble and trailer for its whole lifetime.
+void
+a_plain_stream_keeps_no_raw_sections([[maybe_unused]] context& ctx)
+{
+  asio::io_context io;
+  couchbase::core::query_stream stream{ io,
+                                        utils::make_cached_response_body(io, raw_sections_doc) };
+  assert_success(drain(io, stream), "the stream ends cleanly");
+  assert_true(stream.raw_preamble().empty(), "no preamble text is kept");
+  assert_false(stream.raw_metadata().has_value(), "no trailer text is kept");
+}
+
+void
+a_stream_asked_to_keep_raw_sections_exposes_them([[maybe_unused]] context& ctx)
+{
+  asio::io_context io;
+  couchbase::core::query_stream stream{ io,
+                                        utils::make_cached_response_body(io, raw_sections_doc),
+                                        {},
+                                        0,
+                                        /* keep_raw_sections */ true };
+  assert_success(drain(io, stream), "the stream ends cleanly");
+  assert_true(stream.raw_preamble().find(R"("requestID":"r-raw")") != std::string::npos,
+              "the preamble text is kept");
+  assert_true(stream.raw_metadata().has_value() &&
+                stream.raw_metadata()->find(R"("status":"success")") != std::string::npos,
+              "the trailer text is kept");
+}
+
+void
+a_failure_after_the_request_was_written_names_the_endpoint([[maybe_unused]] context& ctx)
+{
+  loopback_query f{};
+  const auto result = f.query(scaled_budget(std::chrono::seconds(2)));
+  assert_true(result.has_value(), "the query completes");
+  assert_eq(f.node_a.requests, std::size_t{ 1 }, "the node reads the request");
+  assert_true(static_cast<bool>(result->ec), "a closed connection is an error");
+  assert_true(result->last_dispatched_to.has_value(), "the endpoint written to is reported");
+}
+
+void
+a_refused_connection_names_no_endpoint([[maybe_unused]] context& ctx)
+{
+  loopback_query f{};
+  f.node_a.close();
+  const auto result = f.query(scaled_budget(std::chrono::milliseconds(1200)));
+  assert_true(result.has_value(), "the query completes");
+  assert_true(static_cast<bool>(result->ec), "a refused connection is an error");
+  assert_false(result->last_dispatched_to.has_value(), "nothing was written, so no endpoint");
+}
+
+// The check-out fails inside do_http_request(), so the failure is delivered before it returns.
+void
+a_failure_before_dispatch_returns_is_delivered_once([[maybe_unused]] context& ctx)
+{
+  loopback_query f{ /* configured */ false };
+  const auto result = f.query(scaled_budget(std::chrono::seconds(2)));
+  assert_true(result.has_value(), "the query completes");
+  assert_error(result->ec, errc::common::service_not_available);
+  assert_eq(f.deliveries, std::size_t{ 1 }, "the handler runs exactly once");
+  assert_false(result->last_dispatched_to.has_value(), "nothing was written, so no endpoint");
+}
+
+// Catches a prepared request's body, which can carry credentials, reaching the error context.
+void
+a_prepared_request_reports_the_parameters_it_is_given([[maybe_unused]] context& ctx)
+{
+  loopback_query f{ /* configured */ false };
+  std::optional<couchbase::core::error_context::query> result{};
+  couchbase::core::http_request request{ couchbase::core::service_type::query, "POST" };
+  request.path = "/query/service";
+  request.body = R"({"statement":"SELECT 1","natural_cred":"user:secret"})";
+  request.timeout = scaled_budget(std::chrono::seconds(2));
+  asio::post(f.io, [&]() {
+    const couchbase::core::query_stream_component component{
+      f.io,
+      couchbase::core::http_component{ f.io, couchbase::core::core_sdk_shim{ f.cluster } },
+      std::chrono::seconds(2),
+    };
+    component.execute(std::move(request),
+                      R"({"statement":"SELECT 1"})",
+                      [&](couchbase::core::query_stream, couchbase::core::error_context::query c) {
+                        result = std::move(c);
+                        f.finish();
+                      });
+  });
+  f.io.run();
+
+  assert_true(result.has_value(), "the request completes");
+  assert_true(static_cast<bool>(result->ec), "an unconfigured manager fails the request");
+  assert_eq(result->parameters,
+            std::optional<std::string>{ R"({"statement":"SELECT 1"})" },
+            "the context reports the parameters it was given, not the body");
+}
 } // namespace
 
 auto
@@ -570,6 +841,13 @@ tests() -> test_suite
       { CASE(reports_no_signature_when_absent) },
       { CASE(a_mid_stream_query_terminal_error_is_reported_with_the_request_context) },
       { CASE(a_mid_stream_query_terminal_error_carries_the_nested_reason) },
+      { CASE(a_plain_stream_keeps_no_raw_sections) },
+      { CASE(a_stream_asked_to_keep_raw_sections_exposes_them) },
+      // Loopback connects, bounded inside the case.
+      { CASE(a_failure_after_the_request_was_written_names_the_endpoint), {}, timeout::network },
+      { CASE(a_refused_connection_names_no_endpoint), {}, timeout::network },
+      { CASE(a_failure_before_dispatch_returns_is_delivered_once), {}, timeout::network },
+      { CASE(a_prepared_request_reports_the_parameters_it_is_given), {}, timeout::network },
     },
   };
 }

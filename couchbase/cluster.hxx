@@ -22,6 +22,7 @@
 #include <couchbase/bucket.hxx>
 #include <couchbase/bucket_manager.hxx>
 #include <couchbase/cluster_options.hxx>
+#include <couchbase/conversational_query.hxx>
 #include <couchbase/diagnostics_options.hxx>
 #include <couchbase/fork_event.hxx>
 #include <couchbase/ping_options.hxx>
@@ -584,6 +585,20 @@ public:
    * @committed
    */
   [[nodiscard]] auto search_indexes() const -> search_index_manager;
+
+  /**
+   * Provides access to conversational queries: natural language queries and chats over the Query
+   * service.
+   *
+   * On a `couchbase2://` cluster the accessor succeeds, and every operation on the returned object
+   * fails with errc::common::feature_not_available before sending anything.
+   *
+   * @return the conversational query entry point
+   *
+   * @since 1.6.0
+   * @committed
+   */
+  [[nodiscard]] auto conversational_query() const -> couchbase::conversational_query;
 
   /**
    * Provides access to transaction services.
