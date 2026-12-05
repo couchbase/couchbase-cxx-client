@@ -514,7 +514,9 @@ search_request::make_response(error_context::search&& ctx,
         response.ctx.ec = errc::search::index_not_ready;
         return response;
       }
-      if (response.error.find("pindex_consistency mismatched partition") != std::string::npos) {
+      // Server 8.5 writes "pindex consistency", Server 8.0 "pindex_consistency".
+      if (response.error.find("pindex_consistency mismatched partition") != std::string::npos ||
+          response.error.find("pindex consistency mismatched partition") != std::string::npos) {
         response.ctx.ec = errc::search::consistency_mismatch;
         return response;
       }
