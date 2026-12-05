@@ -576,6 +576,18 @@ public:
   }
 
 private:
+  // A node UUID pin takes precedence over an endpoint pin.
+  static auto check_out(io::http_session_manager& session_manager, const http_request& request)
+    -> std::pair<std::error_code, std::shared_ptr<io::http_session>>
+  {
+    if (!request.internal.target_node_uuid.empty()) {
+      return session_manager.check_out_by_node_uuid(request.service,
+                                                    request.internal.target_node_uuid);
+    }
+    return session_manager.check_out(
+      request.service, request.endpoint, request.internal.undesired_endpoint);
+  }
+
   void send_http_operation(const std::shared_ptr<pending_http_operation>& op,
                            const std::shared_ptr<io::http_session_manager>& session_manager,
                            free_form_http_request_callback&& callback)
@@ -585,8 +597,7 @@ private:
     });
     std::shared_ptr<io::http_session> session;
     {
-      auto [check_out_ec, s] = session_manager->check_out(
-        op->request().service, op->request().endpoint, op->request().internal.undesired_endpoint);
+      auto [check_out_ec, s] = check_out(*session_manager, op->request());
       if (check_out_ec) {
         op->invoke_response_handler(check_out_ec, {});
         return;
@@ -606,7 +617,7 @@ private:
     if (!session->is_connected()) {
       session_manager->connect_then_send_pending_op(
         session,
-        {},
+        op->request().internal.target_node_uuid,
         op->deadline_expiry(),
         [op](std::error_code ec, std::shared_ptr<io::http_session> http_session) {
           if (ec) {
@@ -626,11 +637,10 @@ private:
   {
     std::shared_ptr<io::http_session> session;
     {
-      auto [check_out_ec, s] = session_manager->check_out(
-        op->request().service, op->request().endpoint, op->request().internal.undesired_endpoint);
+      auto [check_out_ec, s] = check_out(*session_manager, op->request());
       if (check_out_ec) {
-        op->invoke_response_handler(check_out_ec, {});
-        return;
+        // op->start() has not run, so the operation holds no callback to complete.
+        return callback(buffered_http_response{ io::http_response{} }, check_out_ec);
       }
       session = std::move(s);
     }
@@ -650,7 +660,7 @@ private:
     if (!session->is_connected()) {
       session_manager->connect_then_send_pending_op(
         session,
-        {},
+        op->request().internal.target_node_uuid,
         op->deadline_expiry(),
         [op](std::error_code ec, std::shared_ptr<io::http_session> http_session) {
           if (ec) {
