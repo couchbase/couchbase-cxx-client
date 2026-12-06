@@ -1,0 +1,20 @@
+libcouchbase_cxx_client.so.1.5 against previous commit c3ff1ce: no ABI change
+
+Leaf changes summary: 2 artifacts changed
+Changed leaf types summary: 0 leaf type changed
+Removed/Changed/Added functions summary: 0 Removed, 0 Changed, 0 Added function
+Removed/Changed/Added variables summary: 0 Removed, 0 Changed, 0 Added variable
+Unreachable types summary: 0 removed, 0 changed, 2 added types
+Function symbols changes summary: 0 Removed, 2 Added function symbols not referenced by debug info
+Variable symbols changes summary: 0 Removed, 0 Added variable symbol not referenced by debug info
+
+2 Added function symbols not referenced by debug info:
+
+  [A] _ZN9couchbase15cluster_options5builtC1EOS1_
+  [A] _ZN9couchbase15cluster_options5builtC2EOS1_, aliases _ZN9couchbase15cluster_options5builtC1EOS1_
+
+2 added types unreachable from any public interface:
+
+  [A] 'struct std::_Nth_type<0,couchbase::cluster_impl::do_close()::<lambda()>>' at utility.h:235:1
+  [A] 'struct std::tuple_element<0,std::tuple<couchbase::cluster_impl::do_close()::<lambda()>>>' at tuple:2419:1
+
