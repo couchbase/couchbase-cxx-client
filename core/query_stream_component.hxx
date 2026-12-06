@@ -34,6 +34,7 @@ class io_context;
 namespace couchbase::core
 {
 class http_component;
+class http_request;
 
 /**
  * Dispatches a classic N1QL query as a streaming HTTP request and resolves to a query_stream
@@ -61,6 +62,15 @@ public:
                          row_streamer_options streaming_options = {});
 
   void execute(operations::query_request request, handler_type&& handler) const;
+
+  /**
+   * Dispatches a request whose body, timeout, client context id and read-only flag are already
+   * set. The context reports `parameters` as the request parameters, never the body, so a body
+   * that carries credentials does not reach it. The stream keeps its raw preamble and trailer text.
+   * A failure after the request was handed to a connection sets `last_dispatched_to`, which is
+   * otherwise empty on failure.
+   */
+  void execute(http_request request, std::string parameters, handler_type&& handler) const;
 
 private:
   std::shared_ptr<class query_stream_component_impl> impl_;

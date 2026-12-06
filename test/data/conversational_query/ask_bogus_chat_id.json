@@ -1,0 +1,19 @@
+{
+  "requestID": "69a90b43-6255-49fa-975a-646cbfed5b5b",
+  "errors": [
+    {
+      "code": 19236,
+      "msg": "no chat found with chatid: 00000000-0000-0000-0000-000000000000"
+    }
+  ],
+  "status": "fatal",
+  "metrics": {
+    "elapsedTime": "104.581µs",
+    "executionTime": "18.101µs",
+    "resultCount": 0,
+    "resultSize": 0,
+    "serviceLoad": 0,
+    "errorCount": 1,
+    "naturalLanguageProcessingTime": "2.493µs"
+  }
+}

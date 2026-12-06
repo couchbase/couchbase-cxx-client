@@ -136,6 +136,9 @@ struct fmt::formatter<couchbase::core::cluster_capability> {
       case couchbase::core::cluster_capability::n1ql_read_from_replica:
         name = "n1ql_read_from_replica";
         break;
+      case couchbase::core::cluster_capability::n1ql_conversational_query:
+        name = "n1ql_conversational_query";
+        break;
       case couchbase::core::cluster_capability::search_vector_search:
         name = "search_vector_search";
         break;

@@ -1,0 +1,18 @@
+{
+  "requestID": "6a3455f0-2bb4-47d3-8ce8-558b8afb4af3",
+  "errors": [
+    {
+      "code": 19255,
+      "msg": "chat with id: 13dc8dbe-f593-49fb-b787-af66e708e27e is already active and cannot be resumed again"
+    }
+  ],
+  "status": "fatal",
+  "metrics": {
+    "elapsedTime": "147.215µs",
+    "executionTime": "35.627µs",
+    "resultCount": 0,
+    "resultSize": 0,
+    "serviceLoad": 0,
+    "errorCount": 1
+  }
+}

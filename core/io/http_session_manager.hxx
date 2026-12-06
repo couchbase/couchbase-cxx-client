@@ -25,6 +25,7 @@
 #include "core/operations/http_noop.hxx"
 #include "core/service_type.hxx"
 #include "core/tls_context_provider.hxx"
+#include "core/topology/configuration.hxx"
 #include "core/tracing/noop_tracer.hxx"
 #include "core/tracing/tracer_wrapper.hxx"
 #include "core/utils/movable_function.hxx"
@@ -35,6 +36,7 @@
 
 #include <gsl/narrow>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <exception>
@@ -128,10 +130,8 @@ public:
   {
     std::size_t next_index = 0;
     if (config.nodes.size() > 1) {
-      std::random_device rd;
-      std::mt19937 gen(rd());
       std::uniform_int_distribution<std::size_t> dis(0, config.nodes.size() - 1);
-      next_index = dis(gen);
+      next_index = dis(random_generator());
     }
     {
       std::scoped_lock lock(config_mutex_, next_index_mutex_);
@@ -294,7 +294,50 @@ public:
         return { errc::common::service_not_available, nullptr };
       }
     }
+    return check_out_node(type, preferred_node_address, preferred_node);
+  }
 
+  // Fails with the error of lookup_node_by_uuid() when the UUID does not resolve.
+  auto check_out_by_node_uuid(service_type type, const std::string& node_uuid)
+    -> std::pair<std::error_code, std::shared_ptr<http_session>>
+  {
+    auto [ec, node] = lookup_node_by_uuid(type, node_uuid);
+    if (ec) {
+      return { ec, nullptr };
+    }
+    const auto address = fmt::format("{}:{}", node.hostname, node.port);
+    return check_out_node(type, address, node);
+  }
+
+  struct configuration_snapshot {
+    topology::configuration config{};
+    std::string network{};
+    bool enable_tls{};
+  };
+
+  // The current configuration, with the network and TLS setting endpoints are read with.
+  [[nodiscard]] auto configuration() const -> configuration_snapshot
+  {
+    const std::scoped_lock lock(config_mutex_);
+    return { config_, options_.network, options_.enable_tls };
+  }
+
+  // One generator per thread, seeded once, so no call constructs a std::random_device. Being
+  // thread-local, it needs no lock.
+  static auto random_generator() -> std::mt19937&
+  {
+    static thread_local std::mt19937 generator{ std::random_device{}() };
+    return generator;
+  }
+
+private:
+  // An idle session to `preferred_node`, or a new one. With an empty address, any idle session, or
+  // a new one to next_node().
+  auto check_out_node(service_type type,
+                      const std::string& preferred_node_address,
+                      const node_details& preferred_node)
+    -> std::pair<std::error_code, std::shared_ptr<http_session>>
+  {
     const std::scoped_lock lock(sessions_mutex_);
     idle_sessions_[type].remove_if([](const auto& s) {
       return !s;
@@ -311,15 +354,14 @@ public:
     // then still stops it and waits for it.
     auto& idle = idle_sessions_[type];
     const auto taken = std::find_if(
-      idle.begin(),
-      idle.end(),
-      [&preferred_node_address, &h = preferred_node.hostname, &p = preferred_node.port](
-        const auto& s) {
+      idle.begin(), idle.end(), [&preferred_node_address, &n = preferred_node](const auto& s) {
         // Check for a match using both the unresolved hostname & IP address
         const bool matches = preferred_node_address.empty() ||
                              s->remote_address() == preferred_node_address ||
-                             (s->hostname() == h && s->port() == std::to_string(p));
-        return matches && is_reusable(*s);
+                             (s->hostname() == n.hostname && s->port() == std::to_string(n.port));
+        // An address can pass to another node UUID without leaving the configuration.
+        const bool same_node = n.node_uuid.empty() || s->node_uuid() == n.node_uuid;
+        return matches && same_node && is_reusable(*s);
       });
     if (taken != idle.end()) {
       session = *taken;
@@ -343,6 +385,7 @@ public:
     return { {}, session };
   }
 
+public:
   void check_in(service_type type, std::shared_ptr<http_session> session)
   {
     if (!session) {
@@ -549,15 +592,19 @@ public:
     }
   }
 
+  // After a refused connect, a replacement session goes to the node with `pinned_node_uuid`,
+  // re-resolved from the current configuration, and the operation fails with the error of
+  // lookup_node_by_uuid() once that node no longer resolves. An empty `pinned_node_uuid` leaves
+  // the replacement to next_node().
   void connect_then_send_pending_op(
     std::shared_ptr<http_session> session,
-    const std::string& preferred_node,
+    const std::string& pinned_node_uuid,
     std::chrono::time_point<std::chrono::steady_clock> deadline,
     utils::movable_function<void(std::error_code, std::shared_ptr<http_session>)> callback)
   {
     session->connect([self = shared_from_this(),
                       session,
-                      preferred_node,
+                      pinned_node_uuid,
                       deadline,
                       cb = std::move(callback)]() mutable {
       // stop() runs this callback, from close() among others. A stopped session is terminal: a
@@ -565,8 +612,8 @@ public:
       if (session->is_stopped()) {
         return cb(errc::common::request_canceled, {});
       }
-      // A session from before a close() gets no replacement and no reconnect: close() may not reach
-      // it, so it is stopped here.
+      // A session from before a close() gets no replacement and no reconnect: close() may not
+      // reach it, so it is stopped here.
       if (self->is_retired(*session)) {
         session->stop();
         return cb(errc::common::request_canceled, {});
@@ -575,17 +622,21 @@ public:
         if (deadline < std::chrono::steady_clock::now()) {
           session->stop();
           return cb(errc::common::unambiguous_timeout, {});
-          return;
         }
 
-        // stop this session and create a new one w/ new hostname + port
         session->stop();
-        const auto node = preferred_node.empty()
-                            ? self->next_node(session->type())
-                            : self->lookup_node(session->type(), preferred_node);
-        if (node.port == 0) {
-          cb(errc::common::service_not_available, {});
-          return;
+        node_details node{};
+        if (!pinned_node_uuid.empty()) {
+          auto [lookup_ec, pinned] = self->lookup_node_by_uuid(session->type(), pinned_node_uuid);
+          if (lookup_ec) {
+            return cb(lookup_ec, {});
+          }
+          node = std::move(pinned);
+        } else {
+          node = self->next_node(session->type());
+          if (node.port == 0) {
+            return cb(errc::common::service_not_available, {});
+          }
         }
         auto new_session = self->create_replacement(session->type(), node, *session);
         if (!new_session) {
@@ -598,7 +649,8 @@ public:
           }
           cb({}, new_session);
         } else {
-          self->connect_then_send_pending_op(new_session, preferred_node, deadline, std::move(cb));
+          self->connect_then_send_pending_op(
+            new_session, pinned_node_uuid, deadline, std::move(cb));
         }
       } else {
         if (deadline < std::chrono::steady_clock::now()) {
@@ -867,6 +919,48 @@ private:
     return {};
   }
 
+  // The node with this UUID. common::service_not_available when it is absent or has no endpoint
+  // for `type`. common::feature_not_available when a node with another UUID has the same
+  // endpoint: a request sent there may reach the other node, and the configuration can change
+  // between choosing the UUID and checking out.
+  auto lookup_node_by_uuid(service_type type, const std::string& node_uuid)
+    -> std::pair<std::error_code, node_details>
+  {
+    const std::scoped_lock lock(config_mutex_);
+    const auto owner =
+      std::find_if(config_.nodes.begin(), config_.nodes.end(), [&node_uuid](const auto& node) {
+        return !node_uuid.empty() && node.node_uuid == node_uuid;
+      });
+    if (owner == config_.nodes.end()) {
+      return { errc::common::service_not_available, {} };
+    }
+    const auto endpoint = owner->endpoint(options_.network, type, options_.enable_tls);
+    if (!endpoint) {
+      return { errc::common::service_not_available, {} };
+    }
+    for (const auto& other : config_.nodes) {
+      if (other.node_uuid != node_uuid &&
+          other.endpoint(options_.network, type, options_.enable_tls) == endpoint) {
+        CB_LOG_WARNING("Node \"{}\" shares its endpoint {} with node \"{}\", so a request pinned "
+                       "to it cannot be routed",
+                       node_uuid,
+                       logger::system_data(endpoint.value()),
+                       other.node_uuid);
+        return { errc::common::feature_not_available, {} };
+      }
+    }
+    return {
+      {},
+      {
+        owner->hostname_for(options_.network),
+        owner->port_or(options_.network, type, options_.enable_tls, 0),
+        owner->node_uuid,
+        owner->hostname,
+        owner->port_or(type, options_.enable_tls, 0),
+      },
+    };
+  }
+
   auto pick_random_node(service_type type, const std::string& undesired_node) -> node_details
   {
     std::vector<topology::configuration::node> candidate_nodes{};
@@ -891,7 +985,7 @@ private:
                 candidate_nodes.end(),
                 std::back_inserter(selected),
                 1,
-                std::mt19937{ std::random_device{}() });
+                random_generator());
     const auto& first_selected = selected.at(0);
     return {
       first_selected.hostname_for(options_.network),

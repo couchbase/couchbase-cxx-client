@@ -731,6 +731,24 @@ enum class query {
    */
   // Raised when code 12009 AND message does not contain CAS mismatch
   dml_failure = 204,
+
+  /**
+   * Indicates that a conversational query chat cannot be served right now.
+   *
+   * Raised by chat operations only:
+   * - ask, pause and end, when no owner node is retained for the chat, or the retained owner
+   *   cannot be resolved in the current cluster configuration. Nothing is sent.
+   * - ask, pause and end, when the node the request is pinned to leaves the configuration before
+   *   the request is written to it.
+   * - ask, pause and end, when the owner node reports that it has no live chat with that id.
+   *
+   * resume without a resolvable owner is sent to any Query node instead. The error does not mean
+   * that the chat has ended.
+   *
+   * @since 1.6.0
+   * @committed
+   */
+  conversational_chat_currently_unavailable = 205,
 };
 
 /**

@@ -1,0 +1,23 @@
+{
+  "requestID": "7854df38-e563-4e0b-bd8f-95a30655b8f6",
+  "status": "success",
+  "requestTokens": {
+    "completionTokens": 7,
+    "promptTokens": 11,
+    "totalTokens": 18
+  },
+  "chatTokens": {
+    "completionTokens": 28,
+    "promptTokens": 44,
+    "totalTokens": 72
+  },
+  "chatId": "f3b1929d-9511-4b6b-a159-41b24cbb76d7",
+  "metrics": {
+    "elapsedTime": "41.740597ms",
+    "executionTime": "0s",
+    "resultCount": 0,
+    "resultSize": 0,
+    "serviceLoad": 0,
+    "naturalLanguageProcessingTime": "40.897279ms"
+  }
+}

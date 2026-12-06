@@ -422,6 +422,9 @@ struct traits<couchbase::core::topology::configuration> {
           } else if (name == "readFromReplica") {
             result.capabilities.cluster.insert(
               couchbase::core::cluster_capability::n1ql_read_from_replica);
+          } else if (name == "conversationalQuery") {
+            result.capabilities.cluster.insert(
+              couchbase::core::cluster_capability::n1ql_conversational_query);
           }
         }
       }
