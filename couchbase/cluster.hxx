@@ -130,8 +130,17 @@ public:
    * from the cluster -- using a stale one fails with @ref
    * errc::network::cluster_closed. Handles held in the parent stay valid.
    *
-   * This function must not be called while operations are in flight on this
-   * cluster from another thread.
+   * This function must not be called while operations other than close() are in
+   * flight on this cluster from another thread. A close() called on another thread
+   * before @ref fork_event::prepare may still be running, provided it completes
+   * before @c fork(). This function may block until such a close() finishes.
+   *
+   * Every close() or destruction of the cluster issued before @c fork() must have
+   * completed by then. close() has completed once it has invoked its handler,
+   * and destruction once the destructor has returned. Between
+   * @ref fork_event::prepare and @c fork(), only the thread that called prepare
+   * may call close() or destroy the cluster. A close still running at @c fork()
+   * is not supported: @ref fork_event::child may then block forever.
    *
    * On platforms without @c fork(), Windows in particular, this function does
    * nothing. It remains callable everywhere so that portable code does not have to

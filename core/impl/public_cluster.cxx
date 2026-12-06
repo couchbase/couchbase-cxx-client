@@ -68,6 +68,7 @@
 #include <asio/bind_executor.hpp>
 #include <asio/detail/concurrency_hint.hpp>
 #include <asio/execution_context.hpp>
+#include <asio/executor_work_guard.hpp>
 #include <asio/post.hpp>
 
 #include <gsl/assert>
@@ -75,6 +76,7 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -526,6 +528,10 @@ public:
     //
     // So the fixup goes in the window where the IO thread is not running: after
     // the join in fork_prepare, and before the restart that starts the new one.
+    //
+    // Waits for a do_close() in progress, which needs the IO thread that prepare stops. The
+    // contract in cluster.hxx leaves no close running at fork(), so the child can take it too.
+    const std::scoped_lock lock(fork_mutex_);
     if (event == fork_event::prepare) {
       // Quiesce the transactions cleanup threads BEFORE stopping the io_context.
       // transactions_cleanup::stop() joins workers that may be blocking on a KV
@@ -555,14 +561,13 @@ public:
     // by here the only threads this cluster owned are gone.
     Expects(!io_thread_.joinable());
 
+    fork_prepared_ = false;
     if (event == fork_event::prepare) {
       try {
         io_.notify_fork(fork_event_to_asio(event));
       } catch (...) {
-        // Undo everything this prepare did, then report. Returning stopped and threadless
-        // would hang ~cluster_impl, which waits on a completion only the IO thread can
-        // deliver -- the same hazard as the fork_parent path below. The fork
-        // must not go ahead, but the cluster stays usable and destructible.
+        // Undo everything this prepare did, then report. The fork must not go ahead, but the
+        // cluster stays usable and destructible.
         //
         // The io_context comes back first: restarting cleanup spawns workers that issue KV
         // operations, and only the IO thread completes those. Restoring cleanup matters as
@@ -582,6 +587,7 @@ public:
         }
         throw;
       }
+      fork_prepared_ = true;
     } else if (event == fork_event::parent) {
       io_.restart();
       try {
@@ -668,6 +674,19 @@ public:
 private:
   void do_close()
   {
+    const std::scoped_lock lock(fork_mutex_);
+    const bool prepared = fork_prepared_;
+    if (prepared) {
+      // prepare stopped the IO thread, and the waits below need one. The guard keeps run() going
+      // until io_.stop().
+      Expects(!io_thread_.joinable());
+      // The resolver's work thread must run during the close and must not survive into fork().
+      notify_io_fork_during_close(asio::execution_context::fork_parent);
+      io_.restart();
+      io_thread_ = std::thread{ [&io = io_, work = asio::make_work_guard(io_)] {
+        io.run();
+      } };
+    }
     if (opened_future_.valid() &&
         opened_future_.wait_for(std::chrono::seconds::zero()) != std::future_status::ready) {
       // Closing the core fails the pending bootstrap and releases the requests the transactions
@@ -695,6 +714,24 @@ private:
     if (io_thread_.joinable()) {
       io_thread_.join();
     }
+    if (prepared) {
+      notify_io_fork_during_close(asio::execution_context::fork_prepare);
+    }
+  }
+
+  // do_close() runs on a detached thread, where an exception terminates.
+  void notify_io_fork_during_close(asio::execution_context::fork_event event) noexcept
+  {
+    // Only these two events are passed here.
+    const auto* event_name =
+      event == asio::execution_context::fork_parent ? "fork_parent" : "fork_prepare";
+    try {
+      io_.notify_fork(event);
+    } catch (const std::exception& e) {
+      CB_LOG_WARNING("Unable to notify io_context of {} during close: {}", event_name, e.what());
+    } catch (...) {
+      CB_LOG_WARNING("Unable to notify io_context of {} during close", event_name);
+    }
   }
 
   [[nodiscard]] auto create_observability_recorder(
@@ -719,6 +756,10 @@ private:
   // Set by reopen(); fulfilled once its open has finished, either way. do_close() reads it.
   std::promise<void> opened_{};
   std::shared_future<void> opened_future_{};
+  // Serialises notify_fork() and do_close().
+  std::mutex fork_mutex_{};
+  // Set between a successful notify_fork(prepare) and the next notify_fork().
+  bool fork_prepared_{ false };
   std::thread io_thread_{ [&io = io_] {
     io.run();
   } };
