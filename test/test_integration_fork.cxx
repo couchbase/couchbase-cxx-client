@@ -81,6 +81,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <future>
@@ -1631,6 +1632,344 @@ TEST_CASE("integration: a forked child releases an inherited DNS lookup", "[inte
   // The parent stops its io_context as soon as the query arrives, so a connection is the child's
   // retry.
   CHECK(accept_ec == asio::error::would_block);
+}
+
+namespace
+{
+// Bounds each close below, so a regression fails the case instead of hanging the run.
+constexpr std::chrono::seconds close_deadline{ 30 };
+
+void
+skip_if_mock()
+{
+  test::utils::integration_test_guard integration;
+  if (integration.cluster_version().is_mock()) {
+    SKIP("these cases run against a real cluster only");
+  }
+}
+
+auto
+connect_cluster(const std::function<void(const test::utils::test_context&,
+                                         couchbase::cluster_options&)>& configure = {})
+  -> couchbase::cluster
+{
+  const auto ctx = test::utils::test_context::load_from_environment();
+  test::utils::init_logger();
+  auto options = couchbase::cluster_options(ctx.username, ctx.password);
+  options.apply_profile("wan_development");
+  if (configure) {
+    configure(ctx, options);
+  }
+  auto [connect_err, cluster] = couchbase::cluster::connect(ctx.connection_string, options).get();
+  REQUIRE_SUCCESS(connect_err.ec());
+  return cluster;
+}
+
+// Threads in this process, or nothing where /proc is unavailable.
+auto
+thread_count() -> std::optional<std::size_t>
+{
+  std::error_code ec;
+  const std::filesystem::directory_iterator tasks{ "/proc/self/task", ec };
+  if (ec) {
+    return {};
+  }
+  return static_cast<std::size_t>(std::distance(tasks, std::filesystem::directory_iterator{}));
+}
+
+// thread_count() once two samples 100 ms apart agree, for up to about 1 s. Threads of a cluster
+// closed just before, such as skip_if_mock()'s, may still be exiting.
+auto
+settled_thread_count() -> std::optional<std::size_t>
+{
+  auto threads = thread_count();
+  for (int i = 0; i < 10; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds{ 100 });
+    const auto next = thread_count();
+    if (next == threads) {
+      break;
+    }
+    threads = next;
+  }
+  return threads;
+}
+
+// A cluster listed in the client record, so that its close has a record to remove. Returns its
+// client uuid.
+auto
+connect_registered(
+  const test::utils::test_context& ctx,
+  const std::shared_ptr<couchbase::core::transactions::cleanup_testing_hooks>& hooks = {})
+  -> std::pair<couchbase::cluster, std::string>
+{
+  auto cluster = connect_cluster([&hooks](const auto& c, auto& options) {
+    options.transactions().cleanup_config().add_collection({ c.bucket, "_default", "_default" });
+    if (hooks) {
+      options.transactions().test_factories(
+        std::make_shared<couchbase::core::transactions::attempt_context_testing_hooks>(), hooks);
+    }
+  });
+  auto uuid = couchbase::extract_core_transactions(cluster)->cleanup().client_uuid();
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{ 30 };
+  while (!lookup_client_record(cluster, ctx.bucket, uuid).listed) {
+    REQUIRE(std::chrono::steady_clock::now() < deadline);
+    std::this_thread::sleep_for(std::chrono::milliseconds{ 100 });
+  }
+  return { std::move(cluster), std::move(uuid) };
+}
+
+// The closed cluster's threads have exited and the client record no longer lists it. The detached
+// thread that ran the close exits just after signalling, hence the short poll.
+auto
+threads_return_to(std::optional<std::size_t> threads_before) -> bool
+{
+  auto threads = thread_count();
+  for (int i = 0; i < 10 && threads > threads_before; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds{ 100 });
+    threads = thread_count();
+  }
+  return threads <= threads_before;
+}
+
+void
+check_closed_cleanly(const test::utils::test_context& ctx,
+                     const std::string& uuid,
+                     std::optional<std::size_t> threads_before)
+{
+  if (threads_before) {
+    CHECK(threads_return_to(threads_before));
+  }
+  auto observer = connect_cluster();
+  const auto lookup = lookup_client_record(observer, ctx.bucket, uuid);
+  observer.close().get();
+  CHECK(lookup.error == std::string{});
+  CHECK_FALSE(lookup.listed);
+}
+
+// Runs notify_fork(event) on a helper thread and waits up to close_deadline. A close that hangs
+// holds fork_mutex_ and so blocks notify_fork(). On timeout the helper keeps its copy of the
+// cluster, so destroying the caller's copy does not wait on the hung close either.
+auto
+notify_fork_within_deadline(const couchbase::cluster& cluster, couchbase::fork_event event) -> bool
+{
+  std::packaged_task<void()> task{ [copy = cluster, event]() mutable {
+    copy.notify_fork(event);
+  } };
+  auto returned_future = task.get_future();
+  std::thread notifier{ std::move(task) };
+  if (returned_future.wait_for(close_deadline) != std::future_status::ready) {
+    notifier.detach();
+    return false;
+  }
+  notifier.join();
+  returned_future.get(); // rethrows a notify_fork() failure in the calling case
+  return true;
+}
+
+// Whether resolving localhost on `io` completes within `timeout`.
+auto
+resolves_localhost(asio::io_context& io, std::chrono::seconds timeout) -> bool
+{
+  asio::ip::tcp::resolver resolver{ io };
+  auto resolved = std::make_shared<std::promise<void>>();
+  auto resolved_future = resolved->get_future();
+  resolver.async_resolve("localhost", "0", [resolved](auto, auto) {
+    resolved->set_value();
+  });
+  return resolved_future.wait_for(timeout) == std::future_status::ready;
+}
+
+// Shared with the hook, which may still run after a failed REQUIRE unwinds the case.
+struct removal_hold {
+  std::promise<void> removal_started{};
+  std::promise<void> event_returned{};
+  std::shared_future<void> event_returned_future{ event_returned.get_future().share() };
+  std::atomic<bool> removal_overlapped_event{ false };
+};
+
+// Hooks whose first client-record removal signals removal_started, then waits up to 2 s for
+// event_returned. A fork event that returns within that wait did not wait for the close.
+auto
+holding_removal_hooks(const std::shared_ptr<removal_hold>& state)
+  -> std::shared_ptr<couchbase::core::transactions::cleanup_testing_hooks>
+{
+  auto hooks = std::make_shared<couchbase::core::transactions::cleanup_testing_hooks>();
+  hooks->client_record_before_remove_client =
+    [state, started = false](
+      const std::string&,
+      couchbase::core::utils::movable_function<void(
+        std::optional<couchbase::core::transactions::error_class>)>&& handler) mutable {
+      if (!started) {
+        started = true;
+        state->removal_started.set_value();
+        state->removal_overlapped_event = state->event_returned_future.wait_for(
+                                            std::chrono::seconds{ 2 }) == std::future_status::ready;
+      }
+      handler({});
+    };
+  return hooks;
+}
+} // namespace
+
+// Catches waiting on close() before parent hanging, and notify_fork(parent) failing on the closed
+// cluster.
+TEST_CASE("integration: a cluster closed between fork prepare and parent", "[integration]")
+{
+  skip_if_mock();
+  const auto ctx = test::utils::test_context::load_from_environment();
+  const auto threads_before = settled_thread_count();
+  auto [cluster, uuid] = connect_registered(ctx);
+
+  cluster.notify_fork(couchbase::fork_event::prepare);
+  auto closed = cluster.close();
+  // A close that hangs holds a reference, so the unwinding REQUIRE does not wait on it.
+  REQUIRE(closed.wait_for(close_deadline) == std::future_status::ready);
+  cluster.notify_fork(couchbase::fork_event::parent);
+  cluster = couchbase::cluster{};
+  check_closed_cleanly(ctx, uuid, threads_before);
+}
+
+// Catches ~cluster hanging between prepare and parent.
+TEST_CASE("integration: a cluster destroyed between fork prepare and parent", "[integration]")
+{
+  skip_if_mock();
+  const auto ctx = test::utils::test_context::load_from_environment();
+  const auto threads_before = settled_thread_count();
+  auto [cluster, uuid] = connect_registered(ctx);
+
+  cluster.notify_fork(couchbase::fork_event::prepare);
+  std::promise<void> destroyed;
+  auto destroyed_future = destroyed.get_future();
+  // Another thread may destroy it here only because no fork() follows.
+  std::thread destroyer{ [cluster = std::move(cluster),
+                          destroyed = std::move(destroyed)]() mutable {
+    cluster = couchbase::cluster{};
+    destroyed.set_value();
+  } };
+  if (destroyed_future.wait_for(close_deadline) == std::future_status::ready) {
+    destroyer.join();
+  } else {
+    // Nothing else holds the cluster, so nothing can release the destructor's wait.
+    destroyer.detach();
+    FAIL("~cluster did not complete within " << close_deadline.count() << "s");
+  }
+  check_closed_cleanly(ctx, uuid, threads_before);
+}
+
+// Catches prepare returning while a close() is still in progress.
+TEST_CASE("integration: fork prepare during a cluster close", "[integration]")
+{
+  skip_if_mock();
+  const auto ctx = test::utils::test_context::load_from_environment();
+  auto state = std::make_shared<removal_hold>();
+  auto removal_started_future = state->removal_started.get_future();
+  auto [cluster, uuid] = connect_registered(ctx, holding_removal_hooks(state));
+
+  auto closed = cluster.close();
+  REQUIRE(removal_started_future.wait_for(close_deadline) == std::future_status::ready);
+  REQUIRE(notify_fork_within_deadline(cluster, couchbase::fork_event::prepare));
+  state->event_returned.set_value();
+  cluster.notify_fork(couchbase::fork_event::parent);
+  REQUIRE(closed.wait_for(close_deadline) == std::future_status::ready);
+  CHECK_FALSE(state->removal_overlapped_event);
+}
+
+// Catches notify_fork(parent) returning while a close() started after prepare is still in progress.
+TEST_CASE("integration: fork parent during a cluster close started after prepare", "[integration]")
+{
+  skip_if_mock();
+  const auto ctx = test::utils::test_context::load_from_environment();
+  auto state = std::make_shared<removal_hold>();
+  auto removal_started_future = state->removal_started.get_future();
+  auto [cluster, uuid] = connect_registered(ctx, holding_removal_hooks(state));
+
+  cluster.notify_fork(couchbase::fork_event::prepare);
+  auto closed = cluster.close();
+  REQUIRE(removal_started_future.wait_for(close_deadline) == std::future_status::ready);
+  REQUIRE(notify_fork_within_deadline(cluster, couchbase::fork_event::parent));
+  state->event_returned.set_value();
+  REQUIRE(closed.wait_for(close_deadline) == std::future_status::ready);
+  CHECK_FALSE(state->removal_overlapped_event);
+}
+
+// Catches a close after prepare that cannot resolve, and a resolver thread it starts surviving it.
+// Prepare stops asio's resolver thread, which a KV reconnect inside the client-record removal
+// needs.
+TEST_CASE("integration: a cluster closed between fork prepare and parent can resolve",
+          "[integration]")
+{
+  // Shared with the hook, which may still run after a failed REQUIRE unwinds this frame.
+  struct hook_state {
+    std::atomic<asio::io_context*> io{ nullptr };
+    std::atomic<bool> resolved_during_close{ false };
+  };
+  auto state = std::make_shared<hook_state>();
+  auto hooks = std::make_shared<couchbase::core::transactions::cleanup_testing_hooks>();
+  hooks->client_record_before_remove_client =
+    [state](const std::string&,
+            couchbase::core::utils::movable_function<void(
+              std::optional<couchbase::core::transactions::error_class>)>&& handler) {
+      if (auto* io = state->io.load(); io != nullptr) {
+        state->resolved_during_close = resolves_localhost(*io, std::chrono::seconds{ 5 });
+      }
+      handler({});
+    };
+  skip_if_mock();
+  const auto ctx = test::utils::test_context::load_from_environment();
+  const auto threads_before = settled_thread_count();
+  auto [cluster, uuid] = connect_registered(ctx, hooks);
+  auto& io = couchbase::extract_core_cluster(cluster).io_context();
+  // Starts the resolver's work thread, which prepare then stops.
+  REQUIRE(resolves_localhost(io, std::chrono::seconds{ 5 }));
+
+  cluster.notify_fork(couchbase::fork_event::prepare);
+  state->io = &io;
+  auto closed = cluster.close();
+  REQUIRE(closed.wait_for(close_deadline) == std::future_status::ready);
+  CHECK(state->resolved_during_close);
+  check_closed_cleanly(ctx, uuid, threads_before);
+  cluster.notify_fork(couchbase::fork_event::parent);
+}
+
+// Catches notify_fork(child) failing or hanging after a close completed between prepare and
+// fork().
+TEST_CASE("integration: fork after a cluster closed between fork prepare and fork", "[integration]")
+{
+  skip_if_mock();
+  const auto ctx = test::utils::test_context::load_from_environment();
+  const auto threads_before = settled_thread_count();
+  auto [cluster, uuid] = connect_registered(ctx);
+
+  cluster.notify_fork(couchbase::fork_event::prepare);
+  auto closed = cluster.close();
+  REQUIRE(closed.wait_for(close_deadline) == std::future_status::ready);
+  // The thread that ran the close exits just after its handler. ThreadSanitizer kills a child
+  // that starts threads after a fork of a multi-threaded process.
+  if (threads_before) {
+    REQUIRE(threads_return_to(threads_before));
+  }
+
+  const pid_t child_pid = fork();
+  if (child_pid < 0) {
+    const auto fork_errno = errno;
+    cluster.notify_fork(couchbase::fork_event::parent);
+    FAIL("fork() failed: " << std::strerror(fork_errno));
+  }
+  if (child_pid == 0) {
+    try {
+      cluster.notify_fork(couchbase::fork_event::child);
+    } catch (...) {
+      leave_child(1);
+    }
+    leave_child(0);
+  }
+
+  const bool parent_returned = notify_fork_within_deadline(cluster, couchbase::fork_event::parent);
+  const auto child = wait_for_child(child_pid);
+  REQUIRE(parent_returned);
+  REQUIRE(child.error == std::string{});
+  REQUIRE(WIFEXITED(child.status));
+  CHECK(WEXITSTATUS(child.status) == 0);
 }
 
 #endif // _WIN32
