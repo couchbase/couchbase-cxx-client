@@ -1112,6 +1112,16 @@ a_recognised_rejection_keeps_its_own_error([[maybe_unused]] context& ctx)
     search_error(400, "rest_index: Query, indexName: i, err: no planPIndexes for indexName: i"),
     couchbase::errc::search::index_not_ready,
     "an index that is not ready yet");
+  assert_eq(search_error(400,
+                         "rest_index: Query, indexName: i, err: bleve: pindex_consistency "
+                         "mismatched partition, uuid: 1a2b, partition: 300"),
+            couchbase::errc::search::consistency_mismatch,
+            "a consistency mismatch as Server 8.0 words it");
+  assert_eq(search_error(400,
+                         "rest_index: Query, indexName: i, err: bleve: pindex consistency "
+                         "mismatched partition uuid for \"300\" (current: 1a2b, requested: 3c4d)"),
+            couchbase::errc::search::consistency_mismatch,
+            "a consistency mismatch as Server 8.5 words it");
 }
 
 void
