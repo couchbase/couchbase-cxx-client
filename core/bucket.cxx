@@ -27,6 +27,8 @@
 #include "core/error_context/key_value_error_map_info.hxx"
 #include "core/error_context/key_value_status_code.hxx"
 #include "core/io/mcbp_message.hxx"
+#include "core/io/reconnect_backoff.hxx"
+#include "core/io/reconnect_schedule.hxx"
 #include "core/logger/logger.hxx"
 #include "core/logger/redaction.hxx"
 #include "core/mcbp/codec.hxx"
@@ -117,6 +119,7 @@ public:
                                origin_.options().config_poll_interval
                              ? origin_.options().config_poll_floor
                              : origin_.options().config_poll_interval }
+    , restart_timer_(ctx_)
   {
   }
 
@@ -578,6 +581,9 @@ public:
       return false;
     }
 
+    if (!may_connect(fmt::format("{}:{}", hostname, port))) {
+      return false;
+    }
     const couchbase::core::origin origin(origin_.credentials(), hostname, port, origin_.options());
     io::mcbp_session session =
       origin_.options().enable_tls
@@ -597,6 +603,7 @@ public:
         if (err) {
           return self->remove_session(session.id());
         }
+        self->record_session_bootstrapped(session.bootstrap_address());
         self->update_config(std::move(cfg));
         session.on_configuration_update(self);
         session.on_stop([id = session.id(), self]() -> void {
@@ -607,6 +614,33 @@ public:
       true);
     sessions_.insert_or_assign(index, std::move(session));
     return true;
+  }
+
+  // Whether a session to `address` may start now. When it may not, arms restart_timer_ for that
+  // moment unless it already expires earlier. Requires sessions_mutex_.
+  auto may_connect(const std::string& address) -> bool
+  {
+    const auto now = std::chrono::steady_clock::now();
+    const auto not_before = reconnect_schedule_.not_before(address);
+    if (not_before <= now) {
+      return true;
+    }
+    if (restart_timer_.expiry() <= now || restart_timer_.expiry() > not_before) {
+      restart_timer_.expires_at(not_before);
+      restart_timer_.async_wait([self = shared_from_this()](std::error_code ec) {
+        if (ec == asio::error::operation_aborted) {
+          return;
+        }
+        self->restart_sessions();
+      });
+    }
+    return false;
+  }
+
+  void record_session_bootstrapped(const std::string& address)
+  {
+    const std::scoped_lock lock(sessions_mutex_);
+    reconnect_schedule_.session_bootstrapped(address, std::chrono::steady_clock::now());
   }
 
   void restart_sessions()
@@ -674,6 +708,10 @@ public:
         ++kv_node_index;
         continue;
       }
+      if (!may_connect(fmt::format("{}:{}", hostname, port))) {
+        ++kv_node_index;
+        continue;
+      }
       const couchbase::core::origin origin(
         origin_.credentials(), hostname, port, origin_.options());
       io::mcbp_session session =
@@ -700,6 +738,7 @@ public:
           if (err) {
             return self->remove_session(session.id());
           }
+          self->record_session_bootstrapped(session.bootstrap_address());
           self->update_config(std::move(cfg));
           session.on_configuration_update(self);
           session.on_stop([id = session.id(), self]() {
@@ -724,6 +763,8 @@ public:
                      ptr->second.id(),
                      logger::system_data(ptr->second.remote_address()),
                      logger::system_data(ptr->second.bootstrap_address()));
+        reconnect_schedule_.session_lost(ptr->second.bootstrap_address(),
+                                         std::chrono::steady_clock::now());
         ptr = sessions_.erase(ptr);
         found = true;
       } else {
@@ -915,9 +956,10 @@ public:
       const std::size_t start = heartbeat_next_index_.fetch_add(1);
       std::size_t i = start;
       do {
-        auto ptr = sessions_.find(i % sessions_.size());
-        if (ptr != sessions_.end() && ptr->second.is_bootstrapped() &&
-            ptr->second.supports_gcccp()) {
+        // By position, not key: a node in reconnect backoff leaves its index out of sessions_.
+        const auto ptr =
+          std::next(sessions_.begin(), static_cast<std::ptrdiff_t>(i % sessions_.size()));
+        if (ptr->second.is_bootstrapped() && ptr->second.supports_gcccp()) {
           session = ptr->second;
         }
         i = heartbeat_next_index_.fetch_add(1);
@@ -986,6 +1028,7 @@ public:
     {
       const std::scoped_lock lock(sessions_mutex_);
       std::swap(old_sessions, sessions_);
+      restart_timer_.cancel();
       std::swap(bootstrapping_session, bootstrapping_session_);
     }
     for (auto& [index, session] : old_sessions) {
@@ -1152,7 +1195,8 @@ public:
           continue;
         }
 
-        if (origin_.options().enable_lazy_connections) {
+        if (origin_.options().enable_lazy_connections ||
+            !may_connect(fmt::format("{}:{}", hostname, port))) {
           ++next_index;
           continue;
         }
@@ -1189,6 +1233,7 @@ public:
                 err.message());
               return self->remove_session(session.id());
             }
+            self->record_session_bootstrapped(session.bootstrap_address());
             self->update_config(std::move(cfg));
             session.on_configuration_update(self);
             session.on_stop([id = session.id(), self]() {
@@ -1387,6 +1432,11 @@ private:
   asio::steady_timer heartbeat_timer_;
   std::chrono::milliseconds heartbeat_interval_;
   std::atomic_size_t heartbeat_next_index_{ 0 };
+  // When each KV node, keyed by bootstrap address, may be connected to again. Guarded by
+  // sessions_mutex_.
+  io::reconnect_schedule reconnect_schedule_{ io::kv_reconnect_backoff, io::kv_stable_session_age };
+  // Calls restart_sessions() when the earliest not_before passes. Used under sessions_mutex_.
+  asio::steady_timer restart_timer_;
 
   std::atomic_bool closed_{ false };
   std::atomic_bool configured_{ false };
