@@ -27,6 +27,7 @@ integration_test(handler_drop_lifetime)
 integration_test(wait_until_ready)
 integration_test(fork)
 
+unit_test(reconnect_backoff)
 unit_test(connection_string)
 unit_test(capella)
 unit_test(tls_hostname_verification)

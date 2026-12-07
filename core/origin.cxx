@@ -26,6 +26,7 @@
 
 #include <tao/json.hpp>
 
+#include <iterator>
 #include <mutex>
 #include <random>
 #include <utility>
@@ -354,8 +355,9 @@ couchbase::core::origin::operator=(origin&& other) noexcept -> origin&
 // normally exhausted immediately after bootstrap. open_bucket() copies that origin into every
 // bucket and on into every session, and mcbp_session::initiate_bootstrap() tests exhausted()
 // before it ever calls next_address() -- so carrying the flag would send a session that has tried
-// nothing down the "reached the end of the list of bootstrap nodes" path: an unconditional 500 ms
-// backoff, plus a spurious no_endpoints_left notification under COUCHBASE_CXX_CLIENT_COLUMNAR.
+// nothing down the "reached the end of the list of bootstrap nodes" path: a reconnect backoff
+// before its first attempt, plus a spurious no_endpoints_left notification under
+// COUCHBASE_CXX_CLIENT_COLUMNAR.
 //
 // Moving, by contrast, does carry it: a move transfers identity rather than producing an
 // independent origin.
@@ -564,6 +566,15 @@ auto
 couchbase::core::origin::exhausted() const -> bool
 {
   return exhausted_;
+}
+auto
+couchbase::core::origin::remaining_addresses() const -> std::size_t
+{
+  if (exhausted_) {
+    return 0;
+  }
+  return static_cast<std::size_t>(
+    std::distance(node_list::const_iterator{ next_node_ }, nodes_.cend()));
 }
 void
 couchbase::core::origin::restart()
