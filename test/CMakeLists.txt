@@ -24,6 +24,7 @@ integration_test(http_session_manager)
 integration_test(node_id)
 integration_test(fork)
 
+unit_test(reconnect_backoff)
 unit_test(connection_string)
 unit_test(contains_string)
 unit_test(configuration_belongs_to_session)

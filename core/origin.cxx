@@ -26,6 +26,7 @@
 
 #include <tao/json.hpp>
 
+#include <iterator>
 #include <mutex>
 #include <random>
 #include <utility>
@@ -526,6 +527,15 @@ auto
 couchbase::core::origin::exhausted() const -> bool
 {
   return exhausted_;
+}
+auto
+couchbase::core::origin::remaining_addresses() const -> std::size_t
+{
+  if (exhausted_) {
+    return 0;
+  }
+  return static_cast<std::size_t>(
+    std::distance(node_list::const_iterator{ next_node_ }, nodes_.cend()));
 }
 void
 couchbase::core::origin::restart()
