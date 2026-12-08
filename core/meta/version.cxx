@@ -38,8 +38,6 @@
 #include <opentelemetry/version.h>
 #endif
 
-#include <regex>
-
 namespace couchbase::core::meta
 {
 auto
@@ -56,7 +54,7 @@ sdk_build_info() -> std::map<std::string, std::string>
   info["version"] = std::to_string(COUCHBASE_CXX_CLIENT_VERSION_MAJOR) + "." +
                     std::to_string(COUCHBASE_CXX_CLIENT_VERSION_MINOR) + "." +
                     std::to_string(COUCHBASE_CXX_CLIENT_VERSION_PATCH);
-#if COUCHBASE_CXX_CLIENT_VERSION_BUILD > 0
+#if defined(COUCHBASE_CXX_CLIENT_IS_SNAPSHOT)
   info["version"] += "." + std::to_string(COUCHBASE_CXX_CLIENT_VERSION_BUILD);
   info["snapshot"] = "true";
 #else
@@ -225,47 +223,6 @@ sdk_id() -> const std::string&
 }
 
 auto
-parse_git_describe_output(const std::string& git_describe_output) -> std::string
-{
-  if (git_describe_output.empty() || git_describe_output == "unknown") {
-    return "";
-  }
-
-  static const std::regex version_regex(
-    R"(^(\d+(?:\.\d+){2})(?:-(\w+(?:\.\w+)*))?(-(\d+)-g(\w+))?$)");
-  std::smatch match;
-  if (std::regex_match(git_describe_output, match, version_regex)) {
-    auto version_core = match[1].str();
-    auto pre_release = match[2].str();
-    auto number_of_commits{ 0 };
-    if (match[4].matched) {
-      number_of_commits = std::stoi(match[4].str());
-    }
-    if (auto build = match[5].str(); !build.empty() && number_of_commits > 0) {
-      if (pre_release.empty()) {
-        return fmt::format("{}+{}.{}.{}",
-                           version_core,
-                           number_of_commits,
-                           COUCHBASE_CXX_CLIENT_VERSION_BUILD,
-                           build);
-      }
-      return fmt::format("{}-{}+{}.{}.{}",
-                         version_core,
-                         pre_release,
-                         number_of_commits,
-                         COUCHBASE_CXX_CLIENT_VERSION_BUILD,
-                         build);
-    }
-    if (pre_release.empty()) {
-      return fmt::format("{}", version_core);
-    }
-    return fmt::format("{}-{}", version_core, pre_release);
-  }
-
-  return "";
-}
-
-auto
 build_revision_short() -> const std::string&
 {
   static const std::string revision{ COUCHBASE_CXX_CLIENT_GIT_REVISION_SHORT };
@@ -295,16 +252,7 @@ build_date() -> const std::string&
 auto
 sdk_semver() -> const std::string&
 {
-  static const std::string simple_version{
-    std::to_string(COUCHBASE_CXX_CLIENT_VERSION_MAJOR) + "." +
-    std::to_string(COUCHBASE_CXX_CLIENT_VERSION_MINOR) + "." +
-    std::to_string(COUCHBASE_CXX_CLIENT_VERSION_PATCH) + revision_with_prefix("+")
-  };
-  static const std::string git_describe_output{ COUCHBASE_CXX_CLIENT_GIT_DESCRIBE };
-  static const std::string semantic_version = parse_git_describe_output(git_describe_output);
-  if (semantic_version.empty()) {
-    return simple_version;
-  }
+  static const std::string semantic_version{ COUCHBASE_CXX_CLIENT_SEMVER };
   return semantic_version;
 }
 

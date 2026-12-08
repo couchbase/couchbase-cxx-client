@@ -29,10 +29,10 @@ jobs:
           older-than: 7 days
           use-regex: true
           # Temporary tags: refs-*, sha-*, and a snapshot's SDK version tag
-          # (<x.y.z>[-<pre>]_<commits>.1.<hash>, as fit-performer-image.yml writes it).
-          delete-tags: ^((refs|sha)-.*|[0-9]+\.[0-9]+\.[0-9]+[-\w.]*_[0-9]+\.1\.[0-9a-f]+)$
+          # (<x.y.z>[-<pre>]_[<commits>.]1.<hash>, as fit-performer-image.yml writes it).
+          delete-tags: ^((refs|sha)-.*|[0-9]+\.[0-9]+\.[0-9]+[-\w.]*_(?:[0-9]+\.)?1\.[0-9a-f]+)$
           # Any other tag protects its whole image, so a snapshot's version tag expires only once
           # the branch tag has moved to a newer build and the older-than window has passed.
-          exclude-tags: ^(?!sha256:|((refs|sha)-.*|[0-9]+\.[0-9]+\.[0-9]+[-\w.]*_[0-9]+\.1\.[0-9a-f]+)$).*$
+          exclude-tags: ^(?!sha256:|((refs|sha)-.*|[0-9]+\.[0-9]+\.[0-9]+[-\w.]*_(?:[0-9]+\.)?1\.[0-9a-f]+)$).*$
           delete-untagged: true
           validate: true
