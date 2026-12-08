@@ -295,7 +295,7 @@ struct fake_server::impl {
   std::uint64_t last_seqno{ 0 };
   std::thread io_thread{};
 
-  impl();
+  explicit impl(nodes n);
   void accept();
 };
 
@@ -539,22 +539,33 @@ private:
   std::string scram_server_first_{};
 };
 
-fake_server::impl::impl()
+fake_server::impl::impl(nodes n)
 {
-  const auto node = "127.0.0.1:" + std::to_string(port);
-  const auto nodes_ext =
+  std::string nodes_ext =
     R"("nodesExt":[{"thisNode":true,"hostname":"127.0.0.1","services":{"kv":)" +
-    std::to_string(port) + "}}]";
+    std::to_string(port) + "}}";
+  std::string server_list = R"(")" + std::string{ "127.0.0.1:" } + std::to_string(port) + R"(")";
+  const bool refusing_node = n == nodes::with_refusing_node;
+  if (refusing_node) {
+    // A port the kernel just handed out and that nothing listens on once the acceptor closes.
+    asio::ip::tcp::acceptor probe{ ctx, { asio::ip::make_address("127.0.0.1"), 0 } };
+    const auto refusing_port = std::to_string(probe.local_endpoint().port());
+    probe.close();
+    nodes_ext += R"(,{"hostname":"127.0.0.1","services":{"kv":)" + refusing_port + "}}";
+    server_list += R"(,"127.0.0.1:)" + refusing_port + R"(")";
+  }
+  nodes_ext += "]";
   cluster_config = R"({"rev":1,)" + nodes_ext + "}";
   std::string vbucket_map;
   for (std::uint16_t i = 0; i < vbuckets; ++i) {
-    vbucket_map += i == 0 ? "[0]" : ",[0]";
+    vbucket_map += i == 0 ? "" : ",";
+    vbucket_map += refusing_node && i % 2 == 1 ? "[1]" : "[0]";
   }
   bucket_config =
     R"({"rev":1,"name":")" + bucket +
     R"(","nodeLocator":"vbucket","bucketCapabilities":["collections","xattr","cccp"],)" +
     nodes_ext + R"(,"vBucketServerMap":{"hashAlgorithm":"CRC","numReplicas":0,)" +
-    R"("serverList":[")" + node + R"("],"vBucketMap":[)" + vbucket_map + "]}}";
+    R"("serverList":[)" + server_list + R"(],"vBucketMap":[)" + vbucket_map + "]}}";
 }
 
 void
@@ -575,8 +586,8 @@ fake_server::impl::accept()
   });
 }
 
-fake_server::fake_server()
-  : impl_{ std::make_unique<impl>() }
+fake_server::fake_server(nodes n)
+  : impl_{ std::make_unique<impl>(n) }
 {
   impl_->accept();
   impl_->io_thread = std::thread([this] {
