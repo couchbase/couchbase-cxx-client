@@ -6,6 +6,9 @@ on:
     branches:
       - main
       - release-*
+    tags:
+      - '[0-9]+.[0-9]+.[0-9]+'
+      - '[0-9]+.[0-9]+.[0-9]+-*'
   pull_request:
     branches:
       - main
@@ -20,6 +23,7 @@ concurrency:
 
 jobs:
   log_annotations:
+    if: ${{ github.ref_type != 'tag' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -35,6 +39,7 @@ jobs:
         run: ./bin/check-log-annotations
 
   install_packages:
+    if: ${{ github.ref_type != 'tag' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -45,6 +50,7 @@ jobs:
         run: bin/install-packages --self-test
 
   check_cluster:
+    if: ${{ github.ref_type != 'tag' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -56,6 +62,7 @@ jobs:
         run: bin/check-cluster --self-test
 
   clang_format:
+    if: ${{ github.ref_type != 'tag' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -72,6 +79,7 @@ jobs:
           CB_CLANG_FORMAT: /usr/bin/clang-format-${{ env.LLVM_VERSION }}
 
   clang_static_analyzer:
+    if: ${{ github.ref_type != 'tag' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -95,6 +103,7 @@ jobs:
           path: cmake-build-report.tar.gz
 
   cppcheck:
+    if: ${{ github.ref_type != 'tag' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -111,6 +120,7 @@ jobs:
           CB_CXX: /usr/bin/clang++-${{ env.LLVM_VERSION }}
 
   clang_tidy:
+    if: ${{ github.ref_type != 'tag' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -154,6 +164,7 @@ jobs:
   # public headers, independently of cmake/GenerateExportMap.cmake, and that each public header
   # compiles on its own.
   export_map:
+    if: ${{ github.ref_type != 'tag' }}
     runs-on: ubuntu-24.04
     # The digest fixes the image; moving to a newer Fedora 44 build means updating it.
     container: registry.fedoraproject.org/fedora:44@sha256:4688bc8003a1a6a7815e5f9d1f1b5c6bc9cafa582654af7cec61435d91655e3b
@@ -186,6 +197,7 @@ jobs:
           key: ccache-export-map-${{ github.run_id }}
 
   action_pins:
+    if: ${{ github.ref_type != 'tag' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -199,3 +211,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         # The runner image's Ruby; the script needs only the standard library and gh.
         run: ruby bin/check-action-pins.rb
+
+  version:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify the version checker against its fixtures
+        run: ruby bin/check-version-bump.rb --self-test
+      - name: Check the version against the release tags
+        # The runner image's Ruby; the script needs only the standard library and git.
+        run: ruby bin/check-version-bump.rb
