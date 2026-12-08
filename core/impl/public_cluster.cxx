@@ -37,6 +37,7 @@
 #include "error.hxx"
 #include "internal_search_result.hxx"
 #include "observability_recorder.hxx"
+#include "public_cluster.hxx"
 #include "query.hxx"
 #include "search.hxx"
 #include "wait_until_ready.hxx"
@@ -89,10 +90,11 @@ cluster::cluster(std::shared_ptr<cluster_impl> impl)
 {
 }
 
-namespace
+namespace core::impl
 {
 auto
-options_to_origin(const std::string& connection_string, cluster_options::built opts) -> core::origin
+options_to_origin(const std::string& connection_string, couchbase::cluster_options::built opts)
+  -> core::origin
 {
   core::cluster_credentials auth;
   auth.username = std::move(opts.username);
@@ -194,8 +196,6 @@ options_to_origin(const std::string& connection_string, cluster_options::built o
   user_options.enable_tracing = opts.tracing.enabled;
   if (opts.tracing.enabled) {
     user_options.tracer = opts.tracing.tracer;
-    user_options.orphan_options.emit_interval = opts.tracing.orphaned_emit_interval;
-    user_options.orphan_options.sample_size = opts.tracing.orphaned_sample_size;
 
     user_options.tracing_options.threshold_emit_interval = opts.tracing.threshold_emit_interval;
     user_options.tracing_options.threshold_sample_size = opts.tracing.threshold_sample_size;
@@ -207,6 +207,13 @@ options_to_origin(const std::string& connection_string, cluster_options::built o
     user_options.tracing_options.management_threshold = opts.tracing.management_threshold;
     user_options.tracing_options.eventing_threshold = opts.tracing.eventing_threshold;
   }
+
+  user_options.enable_orphan_reporting = opts.orphan_reporting.enabled;
+  user_options.orphan_options.emit_interval =
+    opts.orphan_reporting.emit_interval.value_or(opts.tracing.orphaned_emit_interval);
+  user_options.orphan_options.sample_size =
+    opts.orphan_reporting.sample_size.value_or(opts.tracing.orphaned_sample_size);
+
   user_options.transactions = opts.transactions;
 
   user_options.enable_app_telemetry = opts.application_telemetry.enabled;
@@ -220,7 +227,10 @@ options_to_origin(const std::string& connection_string, cluster_options::built o
   // connection string might override some user options
   return { auth, core::utils::parse_connection_string(connection_string, user_options) };
 }
+} // namespace core::impl
 
+namespace
+{
 constexpr auto
 fork_event_to_asio(fork_event event) -> asio::execution_context::fork_event
 {
@@ -309,7 +319,7 @@ public:
   void open(cluster_connect_handler&& handler)
   {
     core_.open(
-      options_to_origin(connection_string_, options_),
+      core::impl::options_to_origin(connection_string_, options_),
       [impl = shared_from_this(), handler = std::move(handler)](std::error_code ec) mutable {
         if (ec) {
           return do_close_on_open(std::move(impl), std::move(handler), ec);
@@ -343,12 +353,13 @@ public:
   void reopen()
   {
     opened_future_ = opened_.get_future().share();
-    core_.open(options_to_origin(connection_string_, options_), [this](std::error_code ec) {
-      if (ec) {
-        CB_LOG_ERROR("Unable to reconnect instance after fork: {}", ec.message());
-      }
-      opened_.set_value();
-    });
+    core_.open(core::impl::options_to_origin(connection_string_, options_),
+               [this](std::error_code ec) {
+                 if (ec) {
+                   CB_LOG_ERROR("Unable to reconnect instance after fork: {}", ec.message());
+                 }
+                 opened_.set_value();
+               });
     // Created now, not after the bootstrap, so transactions() never sees it unset and nothing
     // writes it from the IO thread. The requests its cleanup issues wait in the core for the
     // bootstrap.

@@ -27,6 +27,7 @@
 #include <couchbase/jwt_authenticator.hxx>
 #include <couchbase/metrics_options.hxx>
 #include <couchbase/network_options.hxx>
+#include <couchbase/orphan_reporting_options.hxx>
 #include <couchbase/password_authenticator.hxx>
 #include <couchbase/retry_strategy.hxx>
 #include <couchbase/security_options.hxx>
@@ -216,6 +217,19 @@ public:
   }
 
   /**
+   * Returns orphaned response reporting options.
+   *
+   * @return orphan reporting options
+   *
+   * @since 1.6.0
+   * @committed
+   */
+  [[nodiscard]] auto orphan_reporting() -> orphan_reporting_options&
+  {
+    return orphan_reporting_;
+  }
+
+  /**
    * Returns misc options that affects cluster behavior.
    *
    * @return misc options.
@@ -294,6 +308,7 @@ public:
     network_options::built network;
     metrics_options::built metrics;
     tracing_options::built tracing;
+    orphan_reporting_options::built orphan_reporting;
     behavior_options::built behavior;
     transactions::transactions_config::built transactions;
     std::shared_ptr<retry_strategy> default_retry_strategy;
@@ -317,6 +332,7 @@ public:
       network_.build(),
       metrics_.build(),
       tracing_.build(),
+      orphan_reporting_.build(),
       behavior_.build(),
       transactions_.build(),
       default_retry_strategy_,
@@ -340,6 +356,7 @@ private:
   network_options network_{};
   metrics_options metrics_{};
   tracing_options tracing_{};
+  orphan_reporting_options orphan_reporting_{};
   behavior_options behavior_{};
   transactions::transactions_config transactions_{};
   std::shared_ptr<retry_strategy> default_retry_strategy_{ nullptr };

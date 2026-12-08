@@ -96,10 +96,13 @@ Connection::configure_observability(const protocol::observability::Config& confi
   if (config.has_orphan_response()) {
     const auto& o = config.orphan_response();
     if (o.has_emit_interval_millis()) {
-      opts.tracing().orphaned_emit_interval(std::chrono::milliseconds(o.emit_interval_millis()));
+      opts.orphan_reporting().emit_interval(std::chrono::milliseconds(o.emit_interval_millis()));
     }
     if (o.has_sample_size()) {
-      opts.tracing().orphaned_sample_size(static_cast<std::size_t>(o.sample_size()));
+      opts.orphan_reporting().sample_size(static_cast<std::size_t>(o.sample_size()));
+    }
+    if (o.has_enabled()) {
+      opts.orphan_reporting().enable(o.enabled());
     }
   }
 
