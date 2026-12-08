@@ -99,6 +99,22 @@ module CheckAbi
       Gem::Version.new(name) < Gem::Version.new(baseline)
   end
 
+  # A release tag's major.minor must match the soname of the commit it tags, so a mistagged commit
+  # cannot record under another minor release's baseline. Non-release names (e.g. workflow_dispatch
+  # commits) are not constrained.
+  def self.tag_matches_soname?(name, soname)
+    return true unless name.to_s.match?(RELEASE_TAG)
+
+    name.to_s.start_with?("#{soname}.")
+  end
+
+  # A pull request gates on ABI breaks only when the target soname already has a baseline and the
+  # pull request keeps that soname. An unreleased minor soname (no baseline yet) stays advisory,
+  # matching push events.
+  def self.pr_gate?(base_soname:, head_soname:, baseline:)
+    !baseline.nil? && base_soname == head_soname
+  end
+
   def self.soname(cmakelists)
     version = cmakelists[/^project\(.*?VERSION\s+"?(\d+\.\d+)\./m, 1]
     raise Error, "no project VERSION in CMakeLists.txt" unless version
@@ -120,7 +136,9 @@ module CheckAbi
   # a dump is compared with itself. A changed type with no detail lines is not a break, and neither
   # is a typedef with either name; the public headers declare none.
   class Report
-    HEADING = /\A\d+ .*:\z/
+    # libabigail 2.9 emits a trailing space on "1 function with incompatible sub-type changes: "
+    # and omits the space after the count when plural ("2functions with incompatible sub-type changes:").
+    HEADING = /\A\d+ ?[A-Za-z].*:\s*\z/
     TYPE_HEADING = /unreachable from any public interface:\z/
     LEAF_TYPE = /\A'(.*)' changed:\z/
     SECTION_TYPE = /\A  \[([DC])\] '(.*)'(?: at \S+:\d+:\d+)?(?: changed:)?\z/
@@ -431,8 +449,8 @@ module CheckAbi
   # What .github/workflows/abi.yml runs for the event in GITHUB_EVENT_NAME.
   #
   # - A pull request is compared with its base commit, the first parent of its merge commit, so
-  #   the report shows what the pull request itself changes. A break fails unless the pull request
-  #   changes the soname.
+  #   the report shows what the pull request itself changes. A break fails when the soname already
+  #   has a baseline and the pull request keeps that soname.
   # - A push to a branch is compared with the previous commit and with the baseline of its soname.
   #   A break against the baseline fails. The push is recorded in abi-MAJOR.MINOR-commits, in
   #   failure state when either comparison found a break or could not run.
@@ -490,7 +508,8 @@ module CheckAbi
       case @event
       when "pull_request"
         base = CheckAbi.run("git", "rev-parse", "HEAD^1", quiet: true).strip
-        [[base, "#{@payload.dig('pull_request', 'base', 'ref')} at #{base[0, 7]}", soname_at(base) == @soname]]
+        gate = CheckAbi.pr_gate?(base_soname: soname_at(base), head_soname: @soname, baseline: baseline)
+        [[base, "#{@payload.dig('pull_request', 'base', 'ref')} at #{base[0, 7]}", gate]]
       when "push"
         entries = []
         before = @payload["before"].to_s
@@ -744,6 +763,29 @@ module CheckAbi
 
          [D] 'class couchbase::scan_result'
      REPORT
+    ["incompatible function sub-type change",
+     <<~REPORT, ["[C] 'method void couchbase::cluster::connect(const couchbase::cluster_options&)' at cluster.hxx:42:1 has some sub-type changes:"]],
+       Removed/Changed/Added functions summary: 0 Removed, 1 Changed, 0 Added function
+
+       1 function with incompatible sub-type changes: 
+
+         [C] 'method void couchbase::cluster::connect(const couchbase::cluster_options&)' at cluster.hxx:42:1 has some sub-type changes:
+           parameter 1 of type 'const couchbase::cluster_options&' has sub-type changes:
+             in referenced type 'const couchbase::cluster_options':
+               type size changed from 2048 to 2112 (in bits)
+     REPORT
+    ["plural incompatible function sub-type changes",
+     <<~REPORT, ["[C] 'function void couchbase::a()' has some sub-type changes:", "[C] 'function void couchbase::b()' has some sub-type changes:"]],
+       Removed/Changed/Added functions summary: 0 Removed, 2 Changed, 0 Added functions
+
+       2functions with incompatible sub-type changes:
+
+         [C] 'function void couchbase::a()' has some sub-type changes:
+           return type changed:
+
+         [C] 'function void couchbase::b()' has some sub-type changes:
+           return type changed:
+     REPORT
   ].freeze
 
   def self.self_test
@@ -759,6 +801,20 @@ module CheckAbi
 
       warn "older_release?(#{name.inspect}, #{baseline.inspect}): expected #{expected}"
       failures << :older_release
+    end
+    [["1.5.1", "1.5", true], ["1.6.0", "1.5", false], ["1.6.0-rc.1", "1.6", true],
+     ["946421c", "1.5", true], ["main", "1.5", true]].each do |name, soname, expected|
+      next if tag_matches_soname?(name, soname) == expected
+
+      warn "tag_matches_soname?(#{name.inspect}, #{soname.inspect}): expected #{expected}"
+      failures << :tag_matches_soname
+    end
+    [["1.5", "1.5", %w[abc 1.5.1], true], ["1.6", "1.6", nil, false],
+     ["1.5", "1.6", %w[abc 1.6.0], false], ["1.5", "1.6", nil, false]].each do |base, head, baseline, expected|
+      next if pr_gate?(base_soname: base, head_soname: head, baseline: baseline) == expected
+
+      warn "pr_gate?(#{base.inspect}, #{head.inspect}, #{baseline.inspect}): expected #{expected}"
+      failures << :pr_gate
     end
     html = page([{"environment" => "abi-1.5-commits", "commitOid" => "a" * 40, "description" => "x <y>; z",
                   "createdAt" => "2026-01-01T00:00:00Z",
@@ -831,6 +887,9 @@ module CheckAbi
       name = args[1] || args[0]
       sha = run("git", "rev-parse", "--verify", "#{args[0]}^{commit}", quiet: true).strip
       soname = soname(run("git", "show", "#{sha}:CMakeLists.txt", quiet: true))
+      unless tag_matches_soname?(name, soname)
+        raise Error, "release tag #{name} does not match CMakeLists.txt soname #{soname}"
+      end
       github = GitHub.new
       current = github.baseline(soname)&.last
       if older_release?(name, current)
