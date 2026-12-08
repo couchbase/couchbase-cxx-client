@@ -435,6 +435,8 @@ add_custom_command(
     # Pass the frozen instant explicitly: this inner configure runs at build time against a
     # .git-less extracted copy, so without these it would fall back to wall-clock for an
     # out-of-source build (build dir outside the worktree, where git cannot walk up to .git).
+    "-DCOUCHBASE_CXX_CLIENT_GIT_REVISION=${COUCHBASE_CXX_CLIENT_GIT_REVISION}"
+    "-DCOUCHBASE_CXX_CLIENT_GIT_DESCRIBE=${COUCHBASE_CXX_CLIENT_GIT_DESCRIBE}"
     "-DCOUCHBASE_CXX_CLIENT_SOURCE_DATE_EPOCH=${COUCHBASE_CXX_CLIENT_SOURCE_DATE_EPOCH}"
     "-DCOUCHBASE_CXX_CLIENT_BUILD_TIMESTAMP=${COUCHBASE_CXX_CLIENT_BUILD_TIMESTAMP}"
   COMMAND
@@ -800,28 +802,9 @@ option(COUCHBASE_CXX_CLIENT_APK_TARGETS "Enable targets for building APKs (for A
 if(COUCHBASE_CXX_CLIENT_APK_TARGETS)
   find_program(ABUILD abuild REQUIRED) # apk add alpine-sdk
 
-  set(COUCHBASE_CXX_CLIENT_TARBALL_NAME_ALPINE "${COUCHBASE_CXX_CLIENT_TARBALL_NAME}")
+  set(COUCHBASE_CXX_CLIENT_TARBALL_NAME_ALPINE "couchbase-cxx-client-${COUCHBASE_CXX_CLIENT_APK_VERSION}")
   set(COUCHBASE_CXX_CLIENT_TARBALL_ALPINE
       "${PROJECT_BINARY_DIR}/packaging/${COUCHBASE_CXX_CLIENT_TARBALL_NAME_ALPINE}.tar.gz")
-  if(${COUCHBASE_CXX_CLIENT_NUMBER_OF_COMMITS} GREATER 0)
-    # Encode commit count and git hash into _p version for uniqueness
-    # Extract first 3 bytes from git hash (7-char short hash), convert to decimal
-    # Map each byte mod 100 to create 6-digit suffix
-    # Formula: p = commits × 10_000_000 + (byte1%100)*10000 + (byte2%100)*100 + (byte3%100)
-    # Example: 1.2.0-75-gfeb729b2 → 1.2.0_p750548341
-    string(SUBSTRING "${COUCHBASE_CXX_CLIENT_GIT_REVISION_SHORT}" 0 2 _b1_hex)
-    string(SUBSTRING "${COUCHBASE_CXX_CLIENT_GIT_REVISION_SHORT}" 2 2 _b2_hex)
-    string(SUBSTRING "${COUCHBASE_CXX_CLIENT_GIT_REVISION_SHORT}" 4 2 _b3_hex)
-    math(EXPR _b1 "0x${_b1_hex}")
-    math(EXPR _b2 "0x${_b2_hex}")
-    math(EXPR _b3 "0x${_b3_hex}")
-    math(EXPR _sha_pack "(${_b1} % 100) * 10000 + (${_b2} % 100) * 100 + (${_b3} % 100)")
-    math(EXPR _p_version "${COUCHBASE_CXX_CLIENT_NUMBER_OF_COMMITS} * 10000000 + ${_sha_pack}")
-    set(COUCHBASE_CXX_CLIENT_TARBALL_NAME_ALPINE
-        "couchbase-cxx-client-${COUCHBASE_CXX_CLIENT_PACKAGE_VERSION}_p${_p_version}")
-    set(COUCHBASE_CXX_CLIENT_TARBALL_ALPINE
-        "${PROJECT_BINARY_DIR}/packaging/${COUCHBASE_CXX_CLIENT_TARBALL_NAME_ALPINE}.tar.gz")
-  endif()
 
   set(cxxcbc_apkbuild_file "${PROJECT_BINARY_DIR}/packaging/APKBUILD")
   configure_file(${PROJECT_SOURCE_DIR}/cmake/APKBUILD.in "${cxxcbc_apkbuild_file}" @ONLY)

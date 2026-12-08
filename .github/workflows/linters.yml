@@ -223,6 +223,10 @@ jobs:
           persist-credentials: false
       - name: Verify the version checker against its fixtures
         run: ruby bin/check-version-bump.rb --self-test
+      - name: Verify the FIT performer version script against its fixtures
+        run: ruby bin/fit-performer-version.rb --self-test
+      - name: Verify CMake version derivation
+        run: cmake -P cmake/TestDeriveVersion.cmake
       - name: Check the version against the release tags
         # The runner image's Ruby; the script needs only the standard library and git.
         run: ruby bin/check-version-bump.rb

@@ -47,12 +47,6 @@
 #include <utility>
 #include <vector>
 
-namespace couchbase::core::meta
-{
-std::string
-parse_git_describe_output(const std::string& git_describe_output);
-}
-
 namespace couchbase::test
 {
 namespace
@@ -64,14 +58,6 @@ constexpr const char* ssl_lib_id =
   "ssl"
 #endif
   ;
-
-auto
-with_build(std::string_view input)
-{
-  // fmt::runtime, because the pattern arrives as a value: fmt::format's checked overload is
-  // consteval from C++20 on and would reject it there, while accepting it under C++17.
-  return fmt::format(fmt::runtime(input), fmt::arg("build", COUCHBASE_CXX_CLIENT_VERSION_BUILD));
-}
 
 void
 a_duplicate_json_key_is_resolved_rather_than_rejected([[maybe_unused]] context& ctx)
@@ -461,32 +447,31 @@ base64_encodes_with_and_without_line_breaks([[maybe_unused]] context& ctx)
 }
 
 void
-git_describe_output_becomes_a_semantic_version([[maybe_unused]] context& ctx)
+build_info_version_fields_match_generated_version_header([[maybe_unused]] context& ctx)
 {
-  assert_eq(couchbase::core::meta::parse_git_describe_output("1.0.0-beta.4-16-gfbc9922"),
-            with_build("1.0.0-beta.4+16.{build}.fbc9922"),
-            "a pre-release with commits since the tag");
-  assert_eq(couchbase::core::meta::parse_git_describe_output("1.0.0-16-gfbc9922"),
-            with_build("1.0.0+16.{build}.fbc9922"),
-            "a release with commits since the tag");
-  assert_eq(couchbase::core::meta::parse_git_describe_output(""),
-            std::string{},
-            "no description yields no version");
-  assert_eq(couchbase::core::meta::parse_git_describe_output("unknown"),
-            std::string{},
-            "a description git could not produce yields no version");
-  assert_eq(couchbase::core::meta::parse_git_describe_output("invalid"),
-            std::string{},
-            "a description that is not a version yields no version");
-  assert_eq(couchbase::core::meta::parse_git_describe_output("1.0.0.0.0"),
-            std::string{},
-            "a four-component version is not semantic");
-  assert_eq(couchbase::core::meta::parse_git_describe_output("1.0.0-beta.4-0-gfbc9922"),
-            with_build("1.0.0-beta.4"),
-            "no commits since the tag leaves the tag alone");
-  assert_eq(couchbase::core::meta::parse_git_describe_output("1.0.0-beta.4"),
-            std::string{ "1.0.0-beta.4" },
-            "a bare tag is already a semantic version");
+  const auto info = couchbase::core::meta::sdk_build_info();
+  assert_eq(couchbase::core::meta::sdk_semver(),
+            std::string{ COUCHBASE_CXX_CLIENT_SEMVER },
+            "sdk_semver matches the CMake-derived semver");
+  assert_eq(
+    info.at("semver"), couchbase::core::meta::sdk_semver(), "build info semver matches sdk_semver");
+
+  const std::string base_version = fmt::format("{}.{}.{}",
+                                               COUCHBASE_CXX_CLIENT_VERSION_MAJOR,
+                                               COUCHBASE_CXX_CLIENT_VERSION_MINOR,
+                                               COUCHBASE_CXX_CLIENT_VERSION_PATCH);
+  assert_eq(couchbase::core::meta::sdk_version_short(),
+            "cxx/" + base_version,
+            "sdk_version_short carries the project MAJOR.MINOR.PATCH");
+#if defined(COUCHBASE_CXX_CLIENT_IS_SNAPSHOT)
+  assert_eq(info.at("snapshot"), std::string{ "true" }, "snapshot build sets snapshot=true");
+  assert_eq(info.at("version"),
+            fmt::format("{}.{}", base_version, COUCHBASE_CXX_CLIENT_VERSION_BUILD),
+            "snapshot build appends the build number to version");
+#else
+  assert_eq(info.at("snapshot"), std::string{ "false" }, "release build sets snapshot=false");
+  assert_eq(info.at("version"), base_version, "release build uses bare MAJOR.MINOR.PATCH");
+#endif
 }
 
 void
@@ -663,7 +648,7 @@ tests() -> test_suite
       { CASE(build_info_reports_whether_couchbase2_is_supported), {}, timeout::instant },
       { CASE(a_moved_from_movable_function_is_empty), {}, timeout::instant },
       { CASE(base64_encodes_with_and_without_line_breaks), {}, timeout::instant },
-      { CASE(git_describe_output_becomes_a_semantic_version), {}, timeout::instant },
+      { CASE(build_info_version_fields_match_generated_version_header), {}, timeout::instant },
       { CASE(a_priority_queue_below_capacity_drops_nothing), {}, timeout::instant },
       { CASE(a_priority_queue_at_capacity_drops_nothing), {}, timeout::instant },
       { CASE(a_priority_queue_over_capacity_drops_the_lowest_priorities), {}, timeout::instant },
