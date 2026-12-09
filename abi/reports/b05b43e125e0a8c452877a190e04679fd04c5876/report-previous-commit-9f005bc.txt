@@ -1,0 +1,18 @@
+libcouchbase_cxx_client.so.1.6 against previous commit 9f005bc: no ABI change
+
+Leaf changes summary: 0 artifact changed
+Changed leaf types summary: 0 leaf type changed
+Removed/Changed/Added functions summary: 0 Removed, 0 Changed, 0 Added function
+Removed/Changed/Added variables summary: 0 Removed, 0 Changed, 0 Added variable
+Unreachable types summary: 0 removed, 0 changed, 7 added types
+
+7 added types unreachable from any public interface:
+
+  [A] 'class std::reverse_iterator<std::_Rb_tree_const_iterator<std::pair<conststd::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>,couchbase::core::io::reconnect_schedule::node_state>>>'
+  [A] 'class std::reverse_iterator<std::_Rb_tree_iterator<std::pair<conststd::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>,couchbase::core::io::reconnect_schedule::node_state>>>'
+  [A] 'struct couchbase::core::utils::jitter_window' at jittered_exponential_backoff.hxx:31:1
+  [A] 'struct std::_Node_insert_return<std::_Rb_tree_iterator<std::pair<conststd::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>,couchbase::core::io::reconnect_schedule::node_state>>,std::_Node_handle<std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>,std::pair<conststd::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>,couchbase::core::io::reconnect_schedule::node_state>,std::allocator<std::_Rb_tree_node<std::pair<conststd::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>,couchbase::core::io::reconnect_schedule::node_state>>>>>'
+  [A] 'struct std::conditional<true,asio::detail::binder1<couchbase::core::bucket_impl::may_connect(conststd::string&)::<lambda(std::error_code)>,std::error_code>&,asio::detail::binder1<couchbase::core::bucket_impl::may_connect(conststd::string&)::<lambda(std::error_code)>,std::error_code>>' at type_traits:2461:1
+  [A] 'struct std::conditional<true,couchbase::core::bucket_impl::may_connect(conststd::string&)::<lambda(std::error_code)>&,couchbase::core::bucket_impl::may_connect(conststd::string&)::<lambda(std::error_code)>>' at type_traits:2461:1
+  [A] 'struct std::unary_function<std::pair<conststd::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>,couchbase::core::io::reconnect_schedule::node_state>,conststd::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>>' at stl_function.h:120:1
+
