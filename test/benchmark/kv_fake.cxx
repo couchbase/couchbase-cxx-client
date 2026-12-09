@@ -22,6 +22,7 @@
 #include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -32,7 +33,7 @@ namespace
 constexpr const char* node_down_description =
   "Gets one of 1,000 small JSON documents on a live node, blocking on 1 or 8 threads, while a "
   "second node refuses connections: idle, or with 1,024 gets to that node retrying in the "
-  "background.";
+  "background; short_bootstrap keeps 16,384 such gets with a 500 ms bootstrap_timeout.";
 
 // Gets kept in flight on keys owned by the refusing node. Each one retries until its timeout and is
 // then replaced by the next.
@@ -97,43 +98,76 @@ private:
   std::shared_ptr<shared> shared_;
 };
 
-// Variants t1/idle, t8/idle, t1/retrying and t8/retrying. A key is owned by the live node when an
-// upsert with a short timeout succeeds; the rest are owned by the refusing node.
-void
-kv_get_node_down(state& st)
+struct node_down_connection {
+  cluster c;
+  std::vector<std::string> live;
+  std::vector<std::string> refused;
+};
+
+// Connects and sorts keys by owner: a key is owned by the live node when an upsert with a short
+// timeout succeeds; the rest are owned by the refusing node. Empty, with the cluster closed and
+// failure set, when the connect fails or too few keys are live.
+auto
+connect_and_classify(const fake_server& server,
+                     const cluster_options& options,
+                     std::string& failure) -> std::optional<node_down_connection>
 {
-  constexpr std::size_t background_in_flight = 1024;
-  fake_server server{ fake_server::nodes::with_refusing_node };
-  auto [err, c] =
-    cluster::connect(
-      server.connection_string(),
-      kv::connect_options(server.username(), server.password(), kv::profile::sdk_default))
-      .get();
+  auto [err, c] = cluster::connect(server.connection_string(), options).get();
   if (err) {
-    throw std::runtime_error("connect failed: " + kv::describe(err));
+    failure = "connect failed: " + kv::describe(err);
+    return {};
   }
   const auto coll = c.bucket("default").default_collection();
   std::vector<std::string> live;
   std::vector<std::string> refused;
-  {
-    const auto body = kv::document_body();
-    std::vector<std::pair<std::string, std::future<std::pair<error, mutation_result>>>> probes;
-    for (std::size_t i = 0; i < 4 * kv::document_count; ++i) {
-      auto key = kv::document_key(i);
-      auto probe =
-        coll.upsert(key, body, upsert_options{}.timeout(std::chrono::milliseconds{ 500 }));
-      probes.emplace_back(std::move(key), std::move(probe));
-    }
-    for (auto& [key, probe] : probes) {
-      (probe.get().first ? refused : live).push_back(key);
-    }
+  const auto body = kv::document_body();
+  std::vector<std::pair<std::string, std::future<std::pair<error, mutation_result>>>> probes;
+  for (std::size_t i = 0; i < 4 * kv::document_count; ++i) {
+    auto key = kv::document_key(i);
+    auto probe = coll.upsert(key, body, upsert_options{}.timeout(std::chrono::milliseconds{ 500 }));
+    probes.emplace_back(std::move(key), std::move(probe));
+  }
+  for (auto& [key, probe] : probes) {
+    (probe.get().first ? refused : live).push_back(key);
   }
   if (live.size() < kv::document_count || refused.empty()) {
     c.close().get();
-    throw std::runtime_error("key classification found " + std::to_string(live.size()) +
-                             " live and " + std::to_string(refused.size()) + " refused keys");
+    failure = "key classification found " + std::to_string(live.size()) + " live and " +
+              std::to_string(refused.size()) + " refused keys";
+    return {};
   }
   live.resize(kv::document_count);
+  return node_down_connection{ std::move(c), std::move(live), std::move(refused) };
+}
+
+// Connects with the given bootstrap_timeout and measures t1/<suffix> and t8/<suffix>, first idle
+// when idle_suffix is not empty, then with retry_load keeping in_flight gets running.
+void
+measure_node_down(state& st,
+                  const fake_server& server,
+                  std::chrono::milliseconds bootstrap_timeout,
+                  std::size_t in_flight,
+                  const std::string& idle_suffix,
+                  const std::string& retrying_suffix)
+{
+  auto options =
+    kv::connect_options(server.username(), server.password(), kv::profile::sdk_default);
+  options.timeouts().bootstrap_timeout(bootstrap_timeout);
+  // Known limit: the live node must bootstrap within bootstrap_timeout, for the cluster and for the
+  // bucket, which 500 ms may not allow on a loaded host. Connecting and classifying is retried.
+  // When every attempt fails, the case fails and this call reports no numbers.
+  constexpr int connect_attempts = 3;
+  std::string failure;
+  std::optional<node_down_connection> conn;
+  for (int attempt = 0; attempt < connect_attempts && !conn; ++attempt) {
+    conn = connect_and_classify(server, options, failure);
+  }
+  if (!conn) {
+    throw std::runtime_error(failure);
+  }
+  auto& c = conn->c;
+  const auto& live = conn->live;
+  const auto coll = c.bucket("default").default_collection();
   const auto measure_gets = [&](const std::string& suffix) {
     for (const std::size_t threads : { std::size_t{ 1 }, std::size_t{ 8 } }) {
       std::vector<std::array<std::size_t, 64 / sizeof(std::size_t)>> counters(threads);
@@ -147,14 +181,33 @@ kv_get_node_down(state& st)
     }
   };
   try {
-    measure_gets("idle");
-    const retry_load load{ coll, refused, background_in_flight };
-    measure_gets("retrying");
+    if (!idle_suffix.empty()) {
+      measure_gets(idle_suffix);
+    }
+    const retry_load load{ coll, conn->refused, in_flight };
+    measure_gets(retrying_suffix);
   } catch (...) {
     c.close().get();
     throw;
   }
   c.close().get();
+}
+
+// Variants t1/idle, t8/idle, t1/retrying and t8/retrying with the default bootstrap_timeout, then
+// t1/retrying/short_bootstrap and t8/retrying/short_bootstrap with a short one and more gets in
+// flight. A session to the refusing node stops at bootstrap_timeout without bootstrapping. A
+// request routed to the node while that session exists is deferred, and waits for its own timeout
+// unless another bootstrap drains the deferred queue. Between remove_session() and the next
+// connect, requests routed to the node go through connect_session(), which takes config_mutex_
+// and sessions_mutex_ exclusively, as restart_sessions() does.
+void
+kv_get_node_down(state& st)
+{
+  fake_server server{ fake_server::nodes::with_refusing_node };
+  measure_node_down(
+    st, server, timeout_options::default_bootstrap_timeout, 1024, "idle", "retrying");
+  measure_node_down(
+    st, server, std::chrono::milliseconds{ 500 }, 16384, "", "retrying/short_bootstrap");
 }
 
 void
