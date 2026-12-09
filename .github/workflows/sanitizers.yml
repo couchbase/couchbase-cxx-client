@@ -230,3 +230,25 @@ jobs:
           name: report-integration-${{ matrix.sanitizer }}-${{ matrix.tls }}-${{ matrix.server }}${{ matrix.shard_index && format('-shard{0}', matrix.shard_index) || '' }}
           path: |
             cmake-build-tests-${{ matrix.sanitizer }}/Testing/Temporary/*.log
+  shard_durations:
+    # Annotates each valgrind shard whose test step ran past 60 minutes on its include entry
+    # above, as the cue to raise shard_total before a shard reaches its step budget. A failed
+    # build leaves no test jobs to time, so the check runs only after a successful one.
+    needs: [build, unit, integration]
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read # job timings of this run
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify the shard duration check against its fixtures
+        run: ruby bin/check-shard-durations.rb --self-test
+      - name: Check valgrind shard durations
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # The runner image's Ruby; the script needs only the standard library and gh.
+        run: ruby bin/check-shard-durations.rb --threshold-minutes 60
