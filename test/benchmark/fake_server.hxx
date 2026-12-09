@@ -39,12 +39,20 @@ namespace couchbase::test::bench
 // cleanup relies on. Every other opcode is answered with unknown_command. The cluster config names
 // one node at this server's own port, maps every vbucket to it and never changes its rev.
 //
+// With nodes::with_refusing_node, the config names a second node at a loopback port with no
+// listener and maps every odd vbucket to it, so connections to it are refused.
+//
 // Frames are encoded by hand and nothing is shared with core/io or core/protocol, so the server's
 // own cost does not move with the SDK under measurement.
 class fake_server
 {
 public:
-  fake_server();
+  enum class nodes {
+    one,
+    with_refusing_node
+  };
+
+  explicit fake_server(nodes n = nodes::one);
   ~fake_server();
   fake_server(const fake_server&) = delete;
   fake_server(fake_server&&) = delete;

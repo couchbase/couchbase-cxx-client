@@ -19,10 +19,144 @@
 #include "fake_server.hxx"
 #include "kv_cases.hxx"
 
+#include <condition_variable>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
 namespace couchbase::test::bench
 {
 namespace
 {
+constexpr const char* node_down_description =
+  "Gets one of 1,000 small JSON documents on a live node, blocking on 1 or 8 threads, while a "
+  "second node refuses connections: idle, or with 1,024 gets to that node retrying in the "
+  "background.";
+
+// Gets kept in flight on keys owned by the refusing node. Each one retries until its timeout and is
+// then replaced by the next.
+class retry_load
+{
+public:
+  retry_load(collection c, std::vector<std::string> keys, std::size_t in_flight)
+    : shared_{ std::make_shared<shared>(std::move(c), std::move(keys)) }
+  {
+    for (std::size_t i = 0; i < in_flight; ++i) {
+      issue(shared_, i);
+    }
+  }
+  retry_load(const retry_load&) = delete;
+  retry_load(retry_load&&) = delete;
+  auto operator=(const retry_load&) -> retry_load& = delete;
+  auto operator=(retry_load&&) -> retry_load& = delete;
+
+  // Waits for the gets in flight, which ends within one key_value_timeout.
+  ~retry_load()
+  {
+    std::unique_lock lock(shared_->mutex);
+    shared_->stopping = true;
+    shared_->drained.wait(lock, [this] {
+      return shared_->active == 0;
+    });
+  }
+
+private:
+  struct shared {
+    shared(collection c, std::vector<std::string> k)
+      : coll{ std::move(c) }
+      , keys{ std::move(k) }
+    {
+    }
+    collection coll;
+    std::vector<std::string> keys;
+    std::mutex mutex{};
+    std::condition_variable drained{};
+    std::size_t active{ 0 };
+    bool stopping{ false };
+  };
+
+  static void issue(const std::shared_ptr<shared>& s, std::size_t n)
+  {
+    {
+      const std::scoped_lock lock(s->mutex);
+      if (s->stopping) {
+        return;
+      }
+      ++s->active;
+    }
+    s->coll.get(s->keys[n % s->keys.size()], {}, [s, n](const error&, const get_result&) {
+      issue(s, n + 1);
+      const std::scoped_lock lock(s->mutex);
+      if (--s->active == 0) {
+        s->drained.notify_all();
+      }
+    });
+  }
+
+  std::shared_ptr<shared> shared_;
+};
+
+// Variants t1/idle, t8/idle, t1/retrying and t8/retrying. A key is owned by the live node when an
+// upsert with a short timeout succeeds; the rest are owned by the refusing node.
+void
+kv_get_node_down(state& st)
+{
+  constexpr std::size_t background_in_flight = 1024;
+  fake_server server{ fake_server::nodes::with_refusing_node };
+  auto [err, c] =
+    cluster::connect(
+      server.connection_string(),
+      kv::connect_options(server.username(), server.password(), kv::profile::sdk_default))
+      .get();
+  if (err) {
+    throw std::runtime_error("connect failed: " + kv::describe(err));
+  }
+  const auto coll = c.bucket("default").default_collection();
+  std::vector<std::string> live;
+  std::vector<std::string> refused;
+  {
+    const auto body = kv::document_body();
+    std::vector<std::pair<std::string, std::future<std::pair<error, mutation_result>>>> probes;
+    for (std::size_t i = 0; i < 4 * kv::document_count; ++i) {
+      auto key = kv::document_key(i);
+      auto probe =
+        coll.upsert(key, body, upsert_options{}.timeout(std::chrono::milliseconds{ 500 }));
+      probes.emplace_back(std::move(key), std::move(probe));
+    }
+    for (auto& [key, probe] : probes) {
+      (probe.get().first ? refused : live).push_back(key);
+    }
+  }
+  if (live.size() < kv::document_count || refused.empty()) {
+    c.close().get();
+    throw std::runtime_error("key classification found " + std::to_string(live.size()) +
+                             " live and " + std::to_string(refused.size()) + " refused keys");
+  }
+  live.resize(kv::document_count);
+  const auto measure_gets = [&](const std::string& suffix) {
+    for (const std::size_t threads : { std::size_t{ 1 }, std::size_t{ 8 } }) {
+      std::vector<std::array<std::size_t, 64 / sizeof(std::size_t)>> counters(threads);
+      st.per_op("t" + std::to_string(threads) + "/" + suffix, threads, [&](std::size_t t) {
+        const auto& key = live[((t * kv::thread_stride) + counters[t][0]++) % live.size()];
+        if (const auto e = coll.get(key).get().first; e) {
+          throw std::runtime_error("operation failed: " + kv::describe(e));
+        }
+        return true;
+      });
+    }
+  };
+  try {
+    measure_gets("idle");
+    const retry_load load{ coll, refused, background_in_flight };
+    measure_gets("retrying");
+  } catch (...) {
+    c.close().get();
+    throw;
+  }
+  c.close().get();
+}
+
 void
 measure(state& st, bool write)
 {
@@ -66,6 +200,7 @@ benchmarks() -> bench_suite
   return { suite_name,
            { { CASE(kv_get), {}, kv::get_description },
              { CASE(kv_upsert), {}, kv::upsert_description },
-             { CASE(kv_upsert_get), {}, kv::upsert_get_description } } };
+             { CASE(kv_upsert_get), {}, kv::upsert_get_description },
+             { CASE(kv_get_node_down), {}, node_down_description } } };
 }
 } // namespace couchbase::test::bench
