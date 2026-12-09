@@ -1,0 +1,36 @@
+libcouchbase_cxx_client.so.1.6 against previous commit b080405: 1 breaking changes
+
+ELF SONAME changed
+Leaf changes summary: 0 artifact changed
+Changed leaf types summary: 0 leaf type changed
+Removed/Changed/Added functions summary: 0 Removed, 0 Changed, 0 Added function
+Removed/Changed/Added variables summary: 0 Removed, 0 Changed, 0 Added variable
+Unreachable types summary: 0 removed, 0 changed, 22 added types
+
+SONAME changed from 'libcouchbase_cxx_client.so.1.5' to 'libcouchbase_cxx_client.so.1.6'
+
+22 added types unreachable from any public interface:
+
+  [A] 'class __gnu_cxx::__normal_iterator<conststd::pair<__gnu_cxx::__normal_iterator<charconst*,std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>>,int>*,std::vector<std::pair<__gnu_cxx::__normal_iterator<charconst*,std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>>,int>,std::allocator<std::pair<__gnu_cxx::__normal_iterator<charconst*,std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>>,int>>>>'
+  [A] 'class __gnu_cxx::__normal_iterator<std::pair<__gnu_cxx::__normal_iterator<charconst*,std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>>,int>*,std::vector<std::pair<__gnu_cxx::__normal_iterator<charconst*,std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>>,int>,std::allocator<std::pair<__gnu_cxx::__normal_iterator<charconst*,std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>>,int>>>>'
+  [A] 'class std::reverse_iterator<__gnu_cxx::__normal_iterator<conststd::__detail::_State<char>*,std::vector<std::__detail::_State<char>,std::allocator<std::__detail::_State<char>>>>>'
+  [A] 'class std::reverse_iterator<__gnu_cxx::__normal_iterator<conststd::pair<__gnu_cxx::__normal_iterator<charconst*,std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>>,int>*,std::vector<std::pair<__gnu_cxx::__normal_iterator<charconst*,std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>>,int>,std::allocator<std::pair<__gnu_cxx::__normal_iterator<charconst*,std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>>,int>>>>>'
+  [A] 'class std::reverse_iterator<__gnu_cxx::__normal_iterator<conststd::pair<longint,std::vector<std::__cxx11::sub_match<__gnu_cxx::__normal_iterator<charconst*,std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>>>,std::allocator<std::__cxx11::sub_match<__gnu_cxx::__normal_iterator<charconst*,std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>>>>>>*,std::vector<std::pair<longint,std::vector<std::__cxx11::sub_match<__gnu_cxx::__normal_iterator<charconst*,std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>>>,std::allocator<std::__cxx11::sub_match<__gnu_cxx::__normal_iterator<charconst*,std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>>>>>>,std::allocator<std::pair<longint,std::vector<std::__cxx11::sub_match<__gnu_cxx::__normal_iterator<charconst*,std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>>>,std::allocator<std::__cxx11::sub_match<__gnu_cxx::__normal_iterator<charconst*,std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>>>>>>>>>>'
+  [A] 'class std::reverse_iterator<__gnu_cxx::__normal_iterator<std::__detail::_State<char>*,std::vector<std::__detail::_State<char>,std::allocator<std::__detail::_State<char>>>>>'
+  [A] 'class std::reverse_iterator<__gnu_cxx::__normal_iterator<std::pair<__gnu_cxx::__normal_iterator<charconst*,std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>>,int>*,std::vector<std::pair<__gnu_cxx::__normal_iterator<charconst*,std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>>,int>,std::allocator<std::pair<__gnu_cxx::__normal_iterator<charconst*,std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>>,int>>>>>'
+  [A] 'class std::reverse_iterator<__gnu_cxx::__normal_iterator<std::pair<longint,std::vector<std::__cxx11::sub_match<__gnu_cxx::__normal_iterator<charconst*,std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>>>,std::allocator<std::__cxx11::sub_match<__gnu_cxx::__normal_iterator<charconst*,std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>>>>>>*,std::vector<std::pair<longint,std::vector<std::__cxx11::sub_match<__gnu_cxx::__normal_iterator<charconst*,std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>>>,std::allocator<std::__cxx11::sub_match<__gnu_cxx::__normal_iterator<charconst*,std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>>>>>>,std::allocator<std::pair<longint,std::vector<std::__cxx11::sub_match<__gnu_cxx::__normal_iterator<charconst*,std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>>>,std::allocator<std::__cxx11::sub_match<__gnu_cxx::__normal_iterator<charconst*,std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>>>>>>>>>>'
+  [A] 'class std::reverse_iterator<std::_Deque_iterator<longint,longint&,longint*>>'
+  [A] 'class std::reverse_iterator<std::_Deque_iterator<longint,longintconst&,longintconst*>>'
+  [A] 'class std::reverse_iterator<std::_Deque_iterator<std::__detail::_StateSeq<std::__cxx11::regex_traits<char>>,conststd::__detail::_StateSeq<std::__cxx11::regex_traits<char>>&,conststd::__detail::_StateSeq<std::__cxx11::regex_traits<char>>*>>'
+  [A] 'class std::reverse_iterator<std::_Deque_iterator<std::__detail::_StateSeq<std::__cxx11::regex_traits<char>>,std::__detail::_StateSeq<std::__cxx11::regex_traits<char>>&,std::__detail::_StateSeq<std::__cxx11::regex_traits<char>>*>>'
+  [A] 'class std::reverse_iterator<std::_Rb_tree_const_iterator<std::pair<longintconst,longint>>>'
+  [A] 'class std::reverse_iterator<std::_Rb_tree_iterator<std::pair<longintconst,longint>>>'
+  [A] 'struct __gnu_cxx::__alloc_traits<std::allocator<longint>,longint>::rebind<longint*>' at alloc_traits.h:127:1
+  [A] 'struct std::_Deque_iterator<longint,longintconst&,longintconst*>'
+  [A] 'struct std::_Deque_iterator<std::__detail::_StateSeq<std::__cxx11::regex_traits<char>>,conststd::__detail::_StateSeq<std::__cxx11::regex_traits<char>>&,conststd::__detail::_StateSeq<std::__cxx11::regex_traits<char>>*>'
+  [A] 'struct std::_Node_insert_return<std::_Rb_tree_iterator<std::pair<longintconst,longint>>,std::_Node_handle<longint,std::pair<longintconst,longint>,std::allocator<std::_Rb_tree_node<std::pair<longintconst,longint>>>>>'
+  [A] 'struct std::pointer_traits<longint*>' at ptr_traits.h:187:1
+  [A] 'struct std::pointer_traits<std::__detail::_StateSeq<std::__cxx11::regex_traits<char>>*>' at ptr_traits.h:187:1
+  [A] 'struct std::remove_extent<conststd::__detail::_NFA<std::__cxx11::regex_traits<char>>>' at type_traits:2152:1
+  [A] 'struct std::remove_extent<std::__detail::_NFA<std::__cxx11::regex_traits<char>>>' at type_traits:2152:1
+
