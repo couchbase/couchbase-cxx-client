@@ -640,6 +640,15 @@ public:
         io.run();
       } };
       closed_future.get();
+      // Stop the inherited io_context before joining so unrelated inherited timers cannot delay
+      // child notification, join the teardown IO thread, and stop any resolver thread started
+      // during teardown so a surviving pre-fork handle leaves no threads behind across another
+      // fork().
+      io_.stop();
+      if (io_thread_.joinable()) {
+        io_thread_.join();
+      }
+      notify_io_fork_during_close(asio::execution_context::fork_prepare);
     }
 
     // prepare was handled above, before the io_context was stopped. The child does
@@ -725,9 +734,9 @@ private:
     if (io_thread_.joinable()) {
       io_thread_.join();
     }
-    if (prepared) {
-      notify_io_fork_during_close(asio::execution_context::fork_prepare);
-    }
+    // Stop asio's resolver work thread so a closed cluster whose cluster_impl is still held by
+    // another handle leaves no live thread behind across a subsequent fork().
+    notify_io_fork_during_close(asio::execution_context::fork_prepare);
   }
 
   // do_close() runs on a detached thread, where an exception terminates.

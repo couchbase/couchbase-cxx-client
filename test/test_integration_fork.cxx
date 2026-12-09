@@ -52,6 +52,7 @@
 #include <asio/io_context.hpp>
 #include <asio/ip/tcp.hpp>
 #include <asio/ip/udp.hpp>
+#include <asio/steady_timer.hpp>
 #include <asio/write.hpp>
 
 #include <spdlog/fmt/bundled/format.h>
@@ -63,6 +64,9 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -1665,16 +1669,32 @@ connect_cluster(const std::function<void(const test::utils::test_context&,
   return cluster;
 }
 
-// Threads in this process, or nothing where /proc is unavailable.
+// Threads in this process, or nothing where the count is unavailable.
 auto
 thread_count() -> std::optional<std::size_t>
 {
+#if defined(__APPLE__)
+  thread_act_array_t threads{};
+  mach_msg_type_number_t count{};
+  if (task_threads(mach_task_self(), &threads, &count) != KERN_SUCCESS) {
+    return {};
+  }
+  for (mach_msg_type_number_t i = 0; i < count; ++i) {
+    mach_port_deallocate(mach_task_self(), threads[i]);
+  }
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+  vm_deallocate(mach_task_self(),
+                reinterpret_cast<vm_address_t>(threads),
+                static_cast<vm_size_t>(count) * sizeof(thread_act_t));
+  return static_cast<std::size_t>(count);
+#else
   std::error_code ec;
   const std::filesystem::directory_iterator tasks{ "/proc/self/task", ec };
   if (ec) {
     return {};
   }
   return static_cast<std::size_t>(std::distance(tasks, std::filesystem::directory_iterator{}));
+#endif
 }
 
 // thread_count() once two samples 100 ms apart agree, for up to about 1 s. Threads of a cluster
@@ -1969,6 +1989,159 @@ TEST_CASE("integration: fork after a cluster closed between fork prepare and for
   REQUIRE(parent_returned);
   REQUIRE(child.error == std::string{});
   REQUIRE(WIFEXITED(child.status));
+  CHECK(WEXITSTATUS(child.status) == 0);
+}
+
+// Catches a closed cluster whose cluster_impl is still held by another handle leaving asio's
+// resolver work thread running across fork(), which hangs ~cluster() in the child.
+TEST_CASE("integration: closed cluster copy destroyed in a forked child", "[integration]")
+{
+  skip_if_mock();
+  const auto threads_before = settled_thread_count();
+  auto cluster = connect_cluster();
+  auto kept = cluster;
+  auto& io = couchbase::extract_core_cluster(cluster).io_context();
+  // Starts asio's resolver work thread on this io_context.
+  REQUIRE(resolves_localhost(io, std::chrono::seconds{ 5 }));
+
+  auto closed = cluster.close();
+  REQUIRE(closed.wait_for(close_deadline) == std::future_status::ready);
+  cluster = couchbase::cluster{};
+  if (threads_before) {
+    REQUIRE(threads_return_to(threads_before));
+  }
+
+  const pid_t child_pid = fork();
+  if (child_pid < 0) {
+    FAIL("fork() failed: " << std::strerror(errno));
+  }
+  if (child_pid == 0) {
+    // Bound ~cluster() without spawning a thread; cleared before _Exit() so memcheck's exit-time
+    // report is unaffected.
+    alarm(static_cast<unsigned>(close_deadline.count()));
+    kept = couchbase::cluster{};
+    alarm(0);
+    leave_child(0);
+  }
+
+  const auto child = wait_for_child(child_pid);
+  kept = couchbase::cluster{};
+  REQUIRE(child.error == std::string{});
+  REQUIRE(WIFEXITED(child.status));
+  CHECK(WEXITSTATUS(child.status) == 0);
+}
+
+// Catches a secondary cluster handle keeping the pre-fork cluster_impl alive with a joinable
+// teardown IO thread across a second fork(), where ~cluster() in the grandchild joins a parent
+// thread that no longer exists.
+TEST_CASE("integration: pre-fork cluster copy destroyed in a grandchild", "[integration]")
+{
+  skip_if_mock();
+  const auto threads_before = settled_thread_count();
+  auto cluster = connect_cluster();
+  auto kept = cluster;
+
+  cluster.notify_fork(couchbase::fork_event::prepare);
+  const pid_t child_pid = fork();
+  if (child_pid < 0) {
+    const auto fork_errno = errno;
+    cluster.notify_fork(couchbase::fork_event::parent);
+    FAIL("fork() failed: " << std::strerror(fork_errno));
+  }
+  if (child_pid == 0) {
+    try {
+      cluster.notify_fork(couchbase::fork_event::child);
+      auto closed = cluster.close();
+      if (closed.wait_for(close_deadline) != std::future_status::ready) {
+        leave_child(1);
+      }
+      cluster = couchbase::cluster{};
+    } catch (...) {
+      leave_child(2);
+    }
+    if (threads_before && !threads_return_to(threads_before)) {
+      leave_child(5);
+    }
+    const pid_t grandchild_pid = fork();
+    if (grandchild_pid < 0) {
+      leave_child(3);
+    }
+    if (grandchild_pid == 0) {
+      alarm(static_cast<unsigned>(close_deadline.count()));
+      kept = couchbase::cluster{};
+      alarm(0);
+      leave_child(0);
+    }
+    const auto grandchild = wait_for_child(grandchild_pid);
+    kept = couchbase::cluster{};
+    if (!grandchild.error.empty() || !WIFEXITED(grandchild.status) ||
+        WEXITSTATUS(grandchild.status) != 0) {
+      leave_child(4);
+    }
+    leave_child(0);
+  }
+
+  const bool parent_returned = notify_fork_within_deadline(cluster, couchbase::fork_event::parent);
+  const auto child = wait_for_child(child_pid);
+  kept = couchbase::cluster{};
+  if (parent_returned) {
+    cluster.close().get();
+  }
+  REQUIRE(parent_returned);
+  REQUIRE(child.error == std::string{});
+  REQUIRE(WIFEXITED(child.status));
+  // 1 = child close timed out, 2 = child threw, 3 = second fork failed, 4 = grandchild failed,
+  // 5 = child threads did not exit before second fork.
+  CHECK(WEXITSTATUS(child.status) == 0);
+}
+
+// Catches notify_fork(child) blocking until unrelated inherited timers on the pre-fork io_context
+// expire after core teardown completes.
+TEST_CASE("integration: fork child notification does not wait on inherited timers", "[integration]")
+{
+  skip_if_mock();
+  auto cluster = connect_cluster();
+  auto& io = couchbase::extract_core_cluster(cluster).io_context();
+  asio::steady_timer inherited_timer{ io };
+  auto timer_fired = std::make_shared<std::atomic<bool>>(false);
+  inherited_timer.expires_after(std::chrono::minutes{ 5 });
+  inherited_timer.async_wait([timer_fired](std::error_code ec) {
+    if (!ec) {
+      timer_fired->store(true);
+    }
+  });
+
+  cluster.notify_fork(couchbase::fork_event::prepare);
+  const pid_t child_pid = fork();
+  if (child_pid < 0) {
+    const auto fork_errno = errno;
+    cluster.notify_fork(couchbase::fork_event::parent);
+    FAIL("fork() failed: " << std::strerror(fork_errno));
+  }
+  if (child_pid == 0) {
+    // Shorter than the 5-minute timer; cleared before _Exit() so memcheck's exit-time report is
+    // unaffected.
+    alarm(static_cast<unsigned>(close_deadline.count()));
+    try {
+      cluster.notify_fork(couchbase::fork_event::child);
+    } catch (...) {
+      alarm(0);
+      leave_child(1);
+    }
+    alarm(0);
+    leave_child(timer_fired->load() ? 2 : 0);
+  }
+
+  const bool parent_returned = notify_fork_within_deadline(cluster, couchbase::fork_event::parent);
+  const auto child = wait_for_child(child_pid);
+  if (parent_returned) {
+    inherited_timer.cancel();
+    cluster.close().get();
+  }
+  REQUIRE(parent_returned);
+  REQUIRE(child.error == std::string{});
+  REQUIRE(WIFEXITED(child.status));
+  // 1 = notify_fork(child) threw, 2 = inherited timer fired in the child.
   CHECK(WEXITSTATUS(child.status) == 0);
 }
 
