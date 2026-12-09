@@ -18,7 +18,9 @@
 #include "framework/test_registry.hxx"
 
 #include <couchbase/build_info.hxx>
+#include <couchbase/cluster_options.hxx>
 
+#include "core/impl/public_cluster.hxx"
 #include "core/orphan_reporter.hxx"
 
 #include <asio/io_context.hpp>
@@ -309,6 +311,102 @@ flushing_the_output_clears_the_recorded_orphans([[maybe_unused]] context& ctx)
   assert_false(fixture.reporter.flush_and_create_output().has_value(),
                "a second flush finds nothing left to emit");
 }
+
+void
+orphan_reporting_options_default_to_enabled_with_standard_limits([[maybe_unused]] context& ctx)
+{
+  couchbase::cluster_options opts{ "Administrator", "password" };
+
+  const auto origin =
+    couchbase::core::impl::options_to_origin("couchbase://127.0.0.1", opts.build());
+  assert_true(origin.options().enable_orphan_reporting, "orphan reporting is enabled by default");
+  assert_eq(origin.options().orphan_options.emit_interval,
+            couchbase::orphan_reporting_options::default_emit_interval,
+            "default emit interval");
+  assert_eq(origin.options().orphan_options.sample_size,
+            couchbase::orphan_reporting_options::default_sample_size,
+            "default sample size");
+}
+
+void
+orphan_reporting_can_be_disabled_independently_of_tracing([[maybe_unused]] context& ctx)
+{
+  couchbase::cluster_options opts{ "Administrator", "password" };
+  opts.orphan_reporting().enable(false);
+
+  const auto origin =
+    couchbase::core::impl::options_to_origin("couchbase://127.0.0.1", opts.build());
+  assert_false(origin.options().enable_orphan_reporting, "orphan reporting is disabled");
+  assert_true(origin.options().enable_tracing, "tracing remains enabled");
+}
+
+void
+disabling_tracing_keeps_orphan_reporting_active([[maybe_unused]] context& ctx)
+{
+  couchbase::cluster_options opts{ "Administrator", "password" };
+  opts.tracing().enable(false);
+  opts.orphan_reporting().emit_interval(2500ms).sample_size(12);
+
+  const auto origin =
+    couchbase::core::impl::options_to_origin("couchbase://127.0.0.1", opts.build());
+  assert_false(origin.options().enable_tracing, "tracing is disabled");
+  assert_true(origin.options().enable_orphan_reporting, "orphan reporting remains enabled");
+  assert_eq(origin.options().orphan_options.emit_interval, 2500ms, "emit interval propagates");
+  assert_eq(
+    origin.options().orphan_options.sample_size, std::size_t{ 12 }, "sample size propagates");
+}
+
+void
+tracing_orphan_setters_still_propagate_when_orphan_reporting_is_unset([[maybe_unused]] context& ctx)
+{
+  couchbase::cluster_options opts{ "Administrator", "password" };
+  opts.tracing().orphaned_emit_interval(3000ms).orphaned_sample_size(20);
+
+  const auto origin =
+    couchbase::core::impl::options_to_origin("couchbase://127.0.0.1", opts.build());
+  assert_true(origin.options().enable_orphan_reporting, "orphan reporting stays enabled");
+  assert_eq(origin.options().orphan_options.emit_interval, 3000ms, "legacy emit interval applies");
+  assert_eq(
+    origin.options().orphan_options.sample_size, std::size_t{ 20 }, "legacy sample size applies");
+}
+
+void
+orphan_reporting_options_take_precedence_over_tracing_orphan_setters([[maybe_unused]] context& ctx)
+{
+  couchbase::cluster_options opts{ "Administrator", "password" };
+  opts.tracing().orphaned_emit_interval(3000ms).orphaned_sample_size(20);
+  opts.orphan_reporting()
+    .emit_interval(couchbase::orphan_reporting_options::default_emit_interval)
+    .sample_size(couchbase::orphan_reporting_options::default_sample_size);
+
+  const auto origin =
+    couchbase::core::impl::options_to_origin("couchbase://127.0.0.1", opts.build());
+  assert_eq(origin.options().orphan_options.emit_interval,
+            couchbase::orphan_reporting_options::default_emit_interval,
+            "explicit orphan_reporting emit interval overrides tracing setter even at default");
+  assert_eq(origin.options().orphan_options.sample_size,
+            couchbase::orphan_reporting_options::default_sample_size,
+            "explicit orphan_reporting sample size overrides tracing setter even at default");
+}
+
+void
+connection_string_overrides_orphan_reporting_enable_flag([[maybe_unused]] context& ctx)
+{
+  couchbase::cluster_options opts{ "Administrator", "password" };
+  opts.orphan_reporting().enable(false).emit_interval(4000ms).sample_size(16);
+
+  const auto reenabled = couchbase::core::impl::options_to_origin(
+    "couchbase://127.0.0.1?enable_orphan_reporting=true", opts.build());
+  assert_true(reenabled.options().enable_orphan_reporting, "connection string enables reporting");
+  assert_eq(reenabled.options().orphan_options.emit_interval, 4000ms, "emit interval preserved");
+  assert_eq(
+    reenabled.options().orphan_options.sample_size, std::size_t{ 16 }, "sample size preserved");
+
+  couchbase::cluster_options defaults{ "Administrator", "password" };
+  const auto disabled = couchbase::core::impl::options_to_origin(
+    "couchbase://127.0.0.1?enable_orphan_reporting=false", defaults.build());
+  assert_false(disabled.options().enable_orphan_reporting, "connection string disables reporting");
+}
 } // namespace
 
 auto
@@ -322,6 +420,12 @@ tests() -> test_suite
       { CASE(as_many_orphans_as_the_sample_size_reports_all_of_them) },
       { CASE(fewer_orphans_than_the_sample_size_reports_all_of_them) },
       { CASE(flushing_the_output_clears_the_recorded_orphans) },
+      { CASE(orphan_reporting_options_default_to_enabled_with_standard_limits) },
+      { CASE(orphan_reporting_can_be_disabled_independently_of_tracing) },
+      { CASE(disabling_tracing_keeps_orphan_reporting_active) },
+      { CASE(tracing_orphan_setters_still_propagate_when_orphan_reporting_is_unset) },
+      { CASE(orphan_reporting_options_take_precedence_over_tracing_orphan_setters) },
+      { CASE(connection_string_overrides_orphan_reporting_enable_flag) },
     },
   };
 }

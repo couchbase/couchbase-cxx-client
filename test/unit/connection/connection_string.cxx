@@ -516,6 +516,33 @@ a_connection_string_silent_on_log_redaction_keeps_the_configured_value(
     parse_connection_string("couchbase://127.0.0.1?log_redaction=off", configured);
   assert_false(overridden.options.log_redaction, "an explicit value in the string still wins");
 }
+
+void
+enable_orphan_reporting_is_parsed_from_the_connection_string([[maybe_unused]] context& ctx)
+{
+  const auto defaults = parse_connection_string("couchbase://127.0.0.1");
+  assert_true(defaults.options.enable_orphan_reporting, "enabled by default");
+  assert_true(defaults.warnings.empty(), "no warnings on default");
+
+  const auto disabled =
+    parse_connection_string("couchbase://127.0.0.1?enable_orphan_reporting=false");
+  assert_false(disabled.options.enable_orphan_reporting, "false disables orphan reporting");
+  assert_true(disabled.warnings.empty(), "no warnings for false");
+
+  couchbase::core::cluster_options configured{};
+  configured.enable_orphan_reporting = false;
+  const auto preserved = parse_connection_string("couchbase://127.0.0.1", configured);
+  assert_false(preserved.options.enable_orphan_reporting, "configured false survives");
+
+  const auto reenabled =
+    parse_connection_string("couchbase://127.0.0.1?enable_orphan_reporting=true", configured);
+  assert_true(reenabled.options.enable_orphan_reporting, "true overrides configured false");
+  assert_true(reenabled.warnings.empty(), "no warnings for true");
+
+  const auto invalid = parse_connection_string("couchbase://127.0.0.1?enable_orphan_reporting=1");
+  assert_true(invalid.options.enable_orphan_reporting, "invalid value keeps default");
+  assert_eq(invalid.warnings.size(), std::size_t{ 1 }, "invalid value warns");
+}
 } // namespace
 
 auto
@@ -545,6 +572,7 @@ tests() -> test_suite
       { CASE(log_redaction_accepts_the_falsy_spellings) },
       { CASE(an_unparsable_log_redaction_value_warns_and_keeps_the_default) },
       { CASE(a_connection_string_silent_on_log_redaction_keeps_the_configured_value) },
+      { CASE(enable_orphan_reporting_is_parsed_from_the_connection_string) },
     },
   };
 }

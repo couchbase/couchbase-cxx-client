@@ -104,7 +104,7 @@ public:
 class command_fixture
 {
 public:
-  command_fixture()
+  explicit command_fixture(bool enable_orphan_reporting = true)
     : bucket_{ std::make_shared<bucket>(
         "client-id",
         io_,
@@ -115,9 +115,10 @@ public:
         couchbase::core::metrics::meter_wrapper::create(
           std::make_shared<couchbase::core::metrics::noop_meter>(),
           std::make_shared<couchbase::core::cluster_label_listener>()),
-        std::make_shared<couchbase::core::orphan_reporter>(
-          io_,
-          couchbase::core::orphan_reporter_options{}),
+        enable_orphan_reporting ? std::make_shared<couchbase::core::orphan_reporter>(
+                                    io_,
+                                    couchbase::core::orphan_reporter_options{})
+                                : nullptr,
         std::make_shared<couchbase::core::app_telemetry_meter>(),
         "default",
         couchbase::core::origin{},
@@ -556,6 +557,27 @@ a_command_pending_when_its_bucket_closes_is_canceled([[maybe_unused]] context& c
             std::error_code{ couchbase::errc::common::request_canceled },
             "the command was abandoned, not timed out");
 }
+
+void
+a_timed_out_command_with_orphan_reporting_disabled_completes_cleanly([[maybe_unused]] context& ctx)
+{
+  std::vector<std::error_code> completions{};
+  command_fixture fixture{ /* enable_orphan_reporting = */ false };
+  couchbase::core::operations::get_request request{};
+  request.id = { "default", "_default", "_default", "key" };
+  auto cmd = fixture.make_command(std::move(request));
+  cmd->start([&completions](std::error_code ec, std::optional<mcbp_message>&& /* msg */) {
+    completions.push_back(ec);
+  });
+
+  cmd->send_to(fixture.session());
+  cmd->cancel(couchbase::retry_reason::do_not_retry);
+
+  assert_eq(completions.size(), std::size_t{ 1 }, "the timeout completes the command");
+  assert_eq(completions.front(),
+            std::error_code{ couchbase::errc::common::unambiguous_timeout },
+            "the command times out cleanly without an orphan reporter");
+}
 } // namespace
 
 auto
@@ -590,6 +612,9 @@ tests() -> test_suite
       { CASE(each_dispatch_of_a_command_is_encoded_afresh), {}, timeout::fast },
       { CASE(a_command_whose_handler_throws_is_released_before_its_deadline), {}, timeout::fast },
       { CASE(a_command_pending_when_its_bucket_closes_is_canceled), {}, timeout::fast },
+      { CASE(a_timed_out_command_with_orphan_reporting_disabled_completes_cleanly),
+        {},
+        timeout::fast },
     },
   };
 }

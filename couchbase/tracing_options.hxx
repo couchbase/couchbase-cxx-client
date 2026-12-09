@@ -52,12 +52,28 @@ public:
     return *this;
   }
 
+  /**
+   * Sets how often orphaned responses are logged.
+   *
+   * Prefer @ref orphan_reporting_options::emit_interval when configuring orphan reporting directly.
+   *
+   * @param interval emit interval in milliseconds.
+   * @return this options object for chaining.
+   */
   auto orphaned_emit_interval(std::chrono::milliseconds interval) -> tracing_options&
   {
     orphaned_emit_interval_ = interval;
     return *this;
   }
 
+  /**
+   * Sets the maximum number of orphaned responses included per report.
+   *
+   * Prefer @ref orphan_reporting_options::sample_size when configuring orphan reporting directly.
+   *
+   * @param number_or_samples maximum number of sampled orphaned responses.
+   * @return this options object for chaining.
+   */
   auto orphaned_sample_size(std::size_t number_or_samples) -> tracing_options&
   {
     orphaned_sample_size_ = number_or_samples;

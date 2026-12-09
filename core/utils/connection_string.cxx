@@ -508,6 +508,8 @@ extract_options(connection_string& connstr)
        * false - use noop_meter
        */
       parse_option(connstr.options.enable_metrics, name, value, connstr.warnings);
+    } else if (name == "enable_orphan_reporting") {
+      parse_option(connstr.options.enable_orphan_reporting, name, value, connstr.warnings);
     } else if (name == "tls_verify") {
       parse_option(connstr.options.tls_verify, name, value, connstr.warnings);
     } else if (name == "tls_disable_deprecated_protocols") {

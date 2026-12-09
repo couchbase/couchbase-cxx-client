@@ -543,14 +543,16 @@ struct mcbp_command
           // the code cannot tell them apart, since statuses such as not_my_vbucket also map to
           // request_canceled.
           if (msg.header.magic != 0) {
-            // This frame's server duration goes into the record only: the completed command is
-            // not changed.
-            auto inputs = self->capture_orphan_inputs();
-            const std::chrono::microseconds duration{ static_cast<std::int64_t>(
-              protocol::parse_server_duration_us(msg)) };
-            inputs.last_server_duration = duration;
-            inputs.total_server_duration += duration;
-            self->manager_->orphan_reporter()->add_orphan(self->make_orphan_attributes(inputs));
+            if (auto reporter = self->manager_->orphan_reporter(); reporter) {
+              // This frame's server duration goes into the record only: the completed command is
+              // not changed.
+              auto inputs = self->capture_orphan_inputs();
+              const std::chrono::microseconds duration{ static_cast<std::int64_t>(
+                protocol::parse_server_duration_us(msg)) };
+              inputs.last_server_duration = duration;
+              inputs.total_server_duration += duration;
+              reporter->add_orphan(self->make_orphan_attributes(inputs));
+            }
           }
           return;
         }
@@ -752,7 +754,9 @@ struct mcbp_command
     if ((observed & state_completed) == 0 || (observed & ~state_flags) != attempt) {
       return;
     }
-    manager_->orphan_reporter()->add_orphan(make_orphan_attributes(orphan));
+    if (auto reporter = manager_->orphan_reporter(); reporter) {
+      reporter->add_orphan(make_orphan_attributes(orphan));
+    }
     if (wire_response_.command == this) {
       wire_response_.orphan_reported = true;
     }
@@ -782,7 +786,9 @@ struct mcbp_command
       return;
     }
     if (session_ && opaque_ && session_->discard(*opaque_) && *opaque_ == request.opaque) {
-      manager_->orphan_reporter()->add_orphan(create_orphan_attributes());
+      if (auto reporter = manager_->orphan_reporter(); reporter) {
+        reporter->add_orphan(create_orphan_attributes());
+      }
     }
   }
 
@@ -869,7 +875,9 @@ private:
 
   void report_orphan()
   {
-    manager_->orphan_reporter()->add_orphan(create_orphan_attributes());
+    if (auto reporter = manager_->orphan_reporter(); reporter) {
+      reporter->add_orphan(create_orphan_attributes());
+    }
     if (wire_response_.command == this) {
       wire_response_.orphan_reported = true;
     }
