@@ -1,0 +1,56 @@
+libcouchbase_cxx_client.so.1.6 against previous commit 6f71f36: 3 breaking changes
+
+Leaf changes summary: 3 artifacts changed
+Changed leaf types summary: 2 leaf types changed
+Removed/Changed/Added functions summary: 0 Removed, 1 Changed, 0 Added function
+Removed/Changed/Added variables summary: 0 Removed, 0 Changed, 0 Added variable
+Unreachable types summary: 0 removed, 5 changed, 0 added types
+
+1 function with incompatible sub-type changes: 
+
+  [C] 'method couchbase::cluster_options::built couchbase::cluster_options::build() const' at cluster_options.hxx:304:1 has some sub-type changes:
+    return type changed:
+      type size changed from 8832 to 9152 (in bits)
+      1 data member insertion:
+        'couchbase::orphan_reporting_options::built orphan_reporting', at offset 5824 (in bits) at cluster_options.hxx:311:1
+      there are data member changes:
+        'couchbase::behavior_options::built behavior' offset changed from 5824 to 6144 (in bits) (by +320 bits)
+        'couchbase::transactions::transactions_config::built transactions' offset changed from 6464 to 6784 (in bits) (by +320 bits)
+        'std::shared_ptr<couchbase::retry_strategy> default_retry_strategy' offset changed from 8064 to 8384 (in bits) (by +320 bits)
+        'couchbase::application_telemetry_options::built application_telemetry' offset changed from 8192 to 8512 (in bits) (by +320 bits)
+        'std::shared_ptr<couchbase::crypto::manager> crypto_manager' offset changed from 8704 to 9024 (in bits) (by +320 bits)
+
+'class couchbase::cluster_options at cluster_options.hxx:51:1' changed:
+  type size changed from 8896 to 9216 (in bits)
+  1 data member insertion:
+    'couchbase::orphan_reporting_options orphan_reporting_', at offset 5888 (in bits) at cluster_options.hxx:359:1
+  there are data member changes:
+    'couchbase::behavior_options behavior_' offset changed from 5888 to 6208 (in bits) (by +320 bits)
+    'couchbase::transactions::transactions_config transactions_' offset changed from 6528 to 6848 (in bits) (by +320 bits)
+    'std::shared_ptr<couchbase::retry_strategy> default_retry_strategy_' offset changed from 8128 to 8448 (in bits) (by +320 bits)
+    'couchbase::application_telemetry_options application_telemetry_' offset changed from 8256 to 8576 (in bits) (by +320 bits)
+    'std::shared_ptr<couchbase::crypto::manager> crypto_manager_' offset changed from 8768 to 9088 (in bits) (by +320 bits)
+
+'struct couchbase::cluster_options::built at cluster_options.hxx:283:1' changed:
+  details were reported earlier
+5 changed types unreachable from any public interface:
+
+  [C] 'class std::tuple<couchbase::cluster::connect(conststd::string&,constcouchbase::cluster_options&,couchbase::cluster_connect_handler&&)::<lambda()>>' changed:
+    type size changed from 9408 to 9728 (in bits)
+
+  [C] 'struct std::_Head_base<0,couchbase::cluster::connect(conststd::string&,constcouchbase::cluster_options&,couchbase::cluster_connect_handler&&)::<lambda()>,false>' changed:
+    type size changed from 9408 to 9728 (in bits)
+
+  [C] 'struct std::_Tuple_impl<0,couchbase::cluster::connect(conststd::string&,constcouchbase::cluster_options&,couchbase::cluster_connect_handler&&)::<lambda()>>' changed:
+    type size changed from 9408 to 9728 (in bits)
+
+  [C] 'struct std::thread::_Invoker<std::tuple<couchbase::cluster::connect(conststd::string&,constcouchbase::cluster_options&,couchbase::cluster_connect_handler&&)::<lambda()>>>' changed:
+    type size changed from 9408 to 9728 (in bits)
+    there are data member changes:
+      type 'class std::tuple<couchbase::cluster::connect(conststd::string&,constcouchbase::cluster_options&,couchbase::cluster_connect_handler&&)::<lambda()>>' of 'std::thread::_Invoker<std::tuple<couchbase::cluster::connect(conststd::string&,constcouchbase::cluster_options&,couchbase::cluster_connect_handler&&)::<lambda()>>>::_M_t' changed, as reported earlier
+
+  [C] 'struct std::thread::_State_impl<std::thread::_Invoker<std::tuple<couchbase::cluster::connect(conststd::string&,constcouchbase::cluster_options&,couchbase::cluster_connect_handler&&)::<lambda()>>>>' changed:
+    type size changed from 9472 to 9792 (in bits)
+    there are data member changes:
+      type 'struct std::thread::_Invoker<std::tuple<couchbase::cluster::connect(conststd::string&,constcouchbase::cluster_options&,couchbase::cluster_connect_handler&&)::<lambda()>>>' of 'std::thread::_State_impl<std::thread::_Invoker<std::tuple<couchbase::cluster::connect(conststd::string&,constcouchbase::cluster_options&,couchbase::cluster_connect_handler&&)::<lambda()>>>>::_M_func' changed, as reported earlier
+
