@@ -422,10 +422,10 @@ module CheckPerf
 
   # Runs one binary and returns the result JSON it writes to json. Exit 1 and 77 are results, not
   # errors. A binary that stops before writing its results also exits 1, so a missing result file is
-  # the error.
-  def self.measure(binary, json, bmf: nil)
+  # the error. filter is the binary's positional case filter; cpus, when set, pins the run with taskset.
+  def self.measure(binary, json, bmf: nil, filter: [], cpus: nil)
     FileUtils.rm_f(json)
-    args = [binary, "--json", json, *(bmf ? ["--bmf", bmf] : [])]
+    args = [*(cpus ? ["taskset", "-c", cpus] : []), binary, "--json", json, *(bmf ? ["--bmf", bmf] : []), *filter]
     _, err, status = Open3.capture3(*args)
     unless [0, 1, 77].include?(status.exitstatus) && File.file?(json)
       missing = File.file?(json) ? "" : " and wrote no results"
@@ -454,7 +454,13 @@ module CheckPerf
     raise Error, "git diff #{base} #{head} failed with #{status}"
   end
 
-  def self.compare(base_arg, head_arg, rounds:, suites:, out:, work: ".perf-work")
+  # Drops the failed result a binary reports for a --case it does not have (bench_runner.cxx), so a
+  # case filter applies to every selected suite without failing the suites that lack the case.
+  def self.matched(cases)
+    cases.reject { |c| c["status"] == "failed" && c["detail"] == "the filter matches no case or key" }
+  end
+
+  def self.compare(base_arg, head_arg, rounds:, suites:, out:, work: ".perf-work", filter: [], cpus: nil)
     head = side(head_arg, work, suites, required: true)
     base = side(base_arg, work, suites, required: false)
     raise Error, "#{head.label} has no benchmark to run" if head.binaries.empty?
@@ -465,6 +471,7 @@ module CheckPerf
     descriptions = {}
     FileUtils.mkdir_p(out)
     bmf = {}
+    unmatched = filter.dup # names every head binary reported as matching nothing in round 0
     Dir.mktmpdir("check-perf") do |tmp|
       rounds.times do |round|
         order(round).each do |name|
@@ -473,11 +480,13 @@ module CheckPerf
           s.binaries.each do |suite, binary|
             warn "round #{round + 1}/#{rounds}: #{name} #{suite}"
             bmf_file = name == :head && round == rounds - 1 ? File.join(tmp, "#{suite}.bmf.json") : nil
-            result = measure(binary, File.join(tmp, "#{name}-#{round}-#{suite}.json"), bmf: bmf_file)
+            result = measure(binary, File.join(tmp, "#{name}-#{round}-#{suite}.json"), bmf: bmf_file, filter: filter, cpus: cpus)
             bmf.merge!(JSON.parse(File.read(bmf_file))) if bmf_file
             server ||= result["server"] if name == :head
             descriptions.merge!(result["descriptions"]) if name == :head && result["descriptions"].is_a?(Hash)
-            cases = result["cases"].map { |c| c["key"].to_s.include?("/") ? c : c.merge("key" => "#{suite}/#{c['key']}") }
+            kept = matched(result["cases"])
+            unmatched &= result["cases"].map { |c| c["key"] } - kept.map { |c| c["key"] } if name == :head && round.zero?
+            cases = kept.map { |c| c["key"].to_s.include?("/") ? c : c.merge("key" => "#{suite}/#{c['key']}") }
             keys[binary] = cases.map { |c| c["key"] }
             cases.each do |c|
               results[name][c["key"]][round] = c
@@ -485,6 +494,7 @@ module CheckPerf
             end
           end
           check_unique(keys) if round.zero?
+          raise Error, "no suite has a case or key named #{unmatched.join(', ')}" if name == :head && unmatched.any?
         end
       end
     end
@@ -1393,6 +1403,17 @@ module CheckPerf
         check.call("stale_result", [e.status, e.message.include?("wrote no results"), File.exist?(json)], [3, true, false])
       end
 
+      # --case reaches the binary as its positional filter, after the options; --cpus sets its affinity.
+      echo = File.join(tmp, "benchmark_echo")
+      File.write(echo, "#!/bin/sh\nj=$2\nshift 4\nc=$(sed -n 's/^Cpus_allowed_list:\\t//p' /proc/self/status)\n" \
+                       "printf '{\"cases\":[],\"args\":\"%s\",\"cpus\":\"%s\"}' \"$*\" \"$c\" > \"$j\"\n")
+      File.chmod(0o755, echo)
+      echoed = measure(echo, json, bmf: File.join(tmp, "b.json"), filter: %w[kv_get t1/idle], cpus: "0")
+      check.call("cases_and_cpus", [echoed["args"], echoed["cpus"]], ["kv_get t1/idle", "0"])
+      no_match = {"key" => "kv_get", "status" => "failed", "detail" => "the filter matches no case or key"}
+      kept = [{"key" => "kv_get", "status" => "failed", "detail" => "setup"}]
+      check.call("unmatched_case_dropped", matched([no_match, *kept]), kept)
+
       missing = side("check-perf-no-such-revision", File.join(tmp, "work"), [], required: false)
       check.call("unresolvable base", [missing.status, missing.binaries, missing.reason.include?("cannot be resolved")],
                  ["missing", {}, true])
@@ -1775,11 +1796,15 @@ module CheckPerf
     rounds = ROUNDS
     suites = []
     out = "perf-report"
+    cases = []
+    cpus = nil
     parser = OptionParser.new do |o|
       o.banner = "usage: bin/check-perf {metadata [BUILD] | build REV DIR | compare BASE HEAD | ci | comment DIR... | publish COMMIT DIR... | site FROM TO | --self-test}"
       o.on("--rounds N", Integer, "rounds of compare (default #{ROUNDS})") { |n| rounds = n }
       o.on("--suite NAME", "a binary benchmark_NAME to compare; repeatable (default all)") { |s| suites << s }
       o.on("--out DIR", "where compare writes its reports (default #{out})") { |d| out = d }
+      o.on("--case NAME", "a case or full key compare runs; repeatable (default all)") { |c| cases << c }
+      o.on("--cpus LIST", "pin compare's benchmark runs to these CPUs (taskset -c LIST)") { |l| cpus = l }
     end
     return self_test if argv.delete("--self-test")
 
@@ -1798,7 +1823,7 @@ module CheckPerf
     when "compare"
       raise Error, parser.banner unless args.size == 2 && rounds.positive?
 
-      compare(args[0], args[1], rounds: rounds, suites: suites, out: out)
+      compare(args[0], args[1], rounds: rounds, suites: suites, out: out, filter: cases, cpus: cpus)
     when "comment"
       raise Error, parser.banner if args.empty?
 

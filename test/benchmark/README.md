@@ -177,6 +177,8 @@ bin/check-perf compare ../bench-base build --suite kv_fake --rounds 7 --out perf
 | `--suite NAME` | Compare only `benchmark_NAME`. Repeatable. The default is every executable. |
 | `--rounds N` | Rounds to run. The default is in `ROUNDS` in the script. |
 | `--out DIR` | Where to write the reports. The default is `perf-report`. |
+| `--case NAME` | Run only this case or full key, in each executable that has it. Repeatable. `compare` fails when no executable has one of the names. The default is every case. |
+| `--cpus LIST` | Pin every benchmark run to these CPUs with `taskset -c LIST`. |
 
 A round runs every selected executable of both sides, alternating which side goes first. `compare` writes four files to `--out`:
 
