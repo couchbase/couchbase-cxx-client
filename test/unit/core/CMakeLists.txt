@@ -1,4 +1,5 @@
 couchbase_add_test(unit/core/asio_io_behavior LABEL unit LINK_CLIENT)
+couchbase_add_test(unit/core/asio_strand_lifecycle LABEL unit LINK_CLIENT)
 
 # Verify that a consumer linking couchbase_cxx_client alongside an external, unversioned standalone
 # Asio build compiles, links, and runs both io_context instances concurrently without symbol

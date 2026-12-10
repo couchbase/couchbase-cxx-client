@@ -51,6 +51,7 @@
 
 #include <asio/io_context.hpp>
 #include <asio/ip/tcp.hpp>
+#include <asio/read.hpp>
 #include <asio/read_until.hpp>
 #include <asio/ssl.hpp>
 #include <asio/streambuf.hpp>
@@ -63,13 +64,17 @@
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
+#include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <filesystem>
 #include <functional>
+#include <istream>
 #include <list>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <tuple>
@@ -286,6 +291,7 @@ public:
 
   std::vector<std::string> presented{};
   std::string answered_from{};
+  std::string last_body{};
   int rejected{ 0 };
   std::function<void()> on_reject{};
   bool close_on_reject{ false };
@@ -322,33 +328,100 @@ private:
     });
   }
 
+  static auto parse_content_length(std::string_view headers) -> std::size_t
+  {
+    std::size_t pos = 0;
+    while (pos < headers.size()) {
+      const auto end = headers.find("\r\n", pos);
+      const auto line = headers.substr(pos, end == std::string_view::npos ? end : end - pos);
+      constexpr std::string_view prefix = "content-length:";
+      if (line.size() >= prefix.size()) {
+        bool match = true;
+        for (std::size_t i = 0; i < prefix.size(); ++i) {
+          const auto ch = static_cast<unsigned char>(line[i]);
+          if (std::tolower(ch) != static_cast<unsigned char>(prefix[i])) {
+            match = false;
+            break;
+          }
+        }
+        if (match) {
+          auto val = line.substr(prefix.size());
+          while (!val.empty() && (val.front() == ' ' || val.front() == '\t')) {
+            val.remove_prefix(1);
+          }
+          std::size_t length = 0;
+          for (const char c : val) {
+            if (c < '0' || c > '9') {
+              break;
+            }
+            length = (length * 10) + static_cast<std::size_t>(c - '0');
+          }
+          return length;
+        }
+      }
+      if (end == std::string_view::npos) {
+        break;
+      }
+      pos = end + 2;
+    }
+    return 0;
+  }
+
   void serve(const std::shared_ptr<stream>& s)
   {
     auto buf = std::make_shared<asio::streambuf>();
-    asio::async_read_until(*s, *buf, "\r\n\r\n", [this, s, buf](std::error_code ec, std::size_t) {
-      if (ec) {
-        return;
-      }
-      auto respond = [this, s]() {
-        static const std::string ok{ "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n" };
-        std::error_code ignored;
-        const auto client = s->lowest_layer().remote_endpoint(ignored);
-        answered_from = client.address().to_string() + ":" + std::to_string(client.port());
-        asio::async_write(*s, asio::buffer(ok), [this, s](std::error_code wec, std::size_t) {
-          if (!wec) {
-            serve(s);
+    asio::async_read_until(
+      *s, *buf, "\r\n\r\n", [this, s, buf](std::error_code ec, std::size_t header_bytes) {
+        if (ec) {
+          return;
+        }
+        std::string headers(header_bytes, '\0');
+        std::istream header_stream(buf.get());
+        header_stream.read(headers.data(), static_cast<std::streamsize>(header_bytes));
+        const std::size_t content_length = parse_content_length(headers);
+
+        auto finish = [this, s](std::string body) {
+          last_body = std::move(body);
+          auto respond = [this, s]() {
+            static const std::string ok{ "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n" };
+            std::error_code ignored;
+            const auto client = s->lowest_layer().remote_endpoint(ignored);
+            answered_from = client.address().to_string() + ":" + std::to_string(client.port());
+            asio::async_write(*s, asio::buffer(ok), [this, s](std::error_code wec, std::size_t) {
+              if (!wec) {
+                serve(s);
+              }
+            });
+          };
+          if (hold) {
+            held_ = respond;
+          } else {
+            respond();
           }
-        });
-      };
-      if (hold) {
-        held_ = respond;
-      } else {
-        respond();
-      }
-      if (on_request) {
-        on_request();
-      }
-    });
+          if (on_request) {
+            on_request();
+          }
+        };
+
+        auto body = std::make_shared<std::string>(content_length, '\0');
+        const std::size_t buffered = std::min(content_length, buf->size());
+        if (buffered > 0) {
+          header_stream.read(body->data(), static_cast<std::streamsize>(buffered));
+        }
+        if (buffered == content_length) {
+          finish(std::move(*body));
+          return;
+        }
+        asio::async_read(
+          *s,
+          asio::buffer(body->data() + buffered, content_length - buffered),
+          [body, finish = std::move(finish)](std::error_code rec, std::size_t) mutable {
+            if (rec) {
+              return;
+            }
+            finish(std::move(*body));
+          });
+      });
   }
 
   asio::io_context& io_;
@@ -939,6 +1012,49 @@ a_refused_free_form_request_succeeds_once_the_certificate_is_rotated([[maybe_unu
               label + "the request reports the connection that answered it, not the refused one");
   }
 }
+
+void
+a_refused_large_request_succeeds_once_the_certificate_is_rotated([[maybe_unused]] context& ctx)
+{
+  cluster_fixture f;
+  assert_success(f.cluster.update_credentials(f.client_expired).ec,
+                 "the credentials are updated to the expired certificate");
+  std::error_code rotated{};
+  f.endpoint.on_reject = [&f, &rotated]() {
+    f.endpoint.on_reject = {};
+    rotated = f.cluster.update_credentials(f.client_b).ec;
+  };
+  couchbase::core::http_component component{ f.io, couchbase::core::core_sdk_shim{ f.cluster } };
+  couchbase::core::http_request request{};
+  request.service = couchbase::core::service_type::query;
+  request.method = "POST";
+  request.path = "/";
+  // Multi-record payload (4 x 16 KiB TLS records) so the write spans multiple records while
+  // staying within loopback socket buffers on all platforms before the refusal alert is read.
+  request.body.assign(64 * 1024, 'x');
+  request.timeout = scaled_budget(2s);
+  std::optional<std::error_code> result{};
+  auto op = component.do_http_request_buffered(
+    request, [&result](couchbase::core::buffered_http_response, std::error_code ec) {
+      result = ec;
+    });
+  assert_true(op.has_value(), "the large request is dispatched");
+  run_until(
+    f.io,
+    [&result]() {
+      return result.has_value();
+    },
+    3s);
+  assert_true(result.has_value(), "the large request completes");
+  assert_success(rotated, "the credentials are rotated on the refusal");
+  assert_success(*result, "the large request succeeds after certificate rotation");
+  assert_true(f.endpoint.rejected > 0, "the server refused the expired certificate first");
+  assert_true(f.endpoint.presented == names({ "client-b" }),
+              "the large request is answered on a connection presenting client-b");
+  assert_eq(f.endpoint.last_body,
+            request.body,
+            "the resent large request body arrives intact at the server");
+}
 } // namespace
 
 auto
@@ -966,6 +1082,9 @@ tests() -> test_suite
         timeout::slow },
       { CASE(a_refused_request_succeeds_once_the_certificate_is_rotated), {}, timeout::network },
       { CASE(a_refused_free_form_request_succeeds_once_the_certificate_is_rotated),
+        {},
+        timeout::network },
+      { CASE(a_refused_large_request_succeeds_once_the_certificate_is_rotated),
         {},
         timeout::network },
 #if defined(TLS1_3_VERSION)

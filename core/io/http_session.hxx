@@ -282,11 +282,10 @@ private:
   std::uint64_t pool_generation_;
   std::atomic<std::uint64_t> tls_epoch_{ 0 };
   asio::io_context& ctx_;
-  asio::ip::tcp::resolver resolver_;
   std::unique_ptr<stream_impl> stream_;
-  // The timers are built on the strand executor, and the resolve completion is bound to it: their
-  // handlers close stream_ and run the connect callback, serialised with the connect and read
-  // handlers that touch the same state.
+  // Constructed on the stream strand so resolve, connect, read, write, and timer handlers all
+  // serialize on one executor.
+  asio::ip::tcp::resolver resolver_;
   asio::steady_timer connect_deadline_timer_;
   // The strand arms and cancels connect_deadline_timer_, and stop() cancels it on its calling
   // thread. Arming tests stopped_ under this lock, as for retry_backoff_.
@@ -349,7 +348,11 @@ private:
   std::vector<std::vector<std::uint8_t>> unanswered_request_{};
   // Set by a connect, cleared by the first byte of a response.
   std::atomic_bool fresh_connection_{ false };
-  std::vector<std::vector<std::uint8_t>> writing_buffer_{};
+  // True while an async_write batch is active for the current write_generation_. Each in-flight
+  // async_write owns its buffer batch via shared_ptr so resending after a rejected handshake never
+  // frees buffers still referenced by the stream.
+  bool writing_in_flight_{ false };
+  std::uint64_t write_generation_{ 0 };
   std::mutex output_buffer_mutex_{};
   std::mutex writing_buffer_mutex_{};
   asio::ip::tcp::resolver::results_type endpoints_{};

@@ -29,7 +29,9 @@
 #include <asio/ssl/stream.hpp>
 #include <asio/strand.hpp>
 
+#include <atomic>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -154,7 +156,15 @@ public:
 class plain_stream_impl : public stream_impl
 {
 private:
-  std::shared_ptr<asio::ip::tcp::socket> stream_;
+  struct slot {
+    std::shared_ptr<asio::ip::tcp::socket> stream;
+    std::atomic<bool> open{ false };
+    std::atomic<std::uint64_t> generation{ 1 };
+    std::atomic<std::uint64_t> closed_generation{ 0 };
+  };
+  // Immutable handle to the strand-owned socket slot; close() captures a copy so it can run safely
+  // on strand_ even if the owning session destroys plain_stream_impl before the close executes.
+  std::shared_ptr<slot> slot_;
 
 public:
   explicit plain_stream_impl(asio::io_context& ctx);
@@ -182,8 +192,14 @@ public:
 class tls_stream_impl : public stream_impl
 {
 private:
+  struct slot {
+    std::shared_ptr<asio::ssl::stream<asio::ip::tcp::socket>> stream;
+    std::atomic<bool> open{ false };
+    std::atomic<std::uint64_t> generation{ 1 };
+    std::atomic<std::uint64_t> closed_generation{ 0 };
+  };
   tls_context_provider& tls_;
-  std::shared_ptr<asio::ssl::stream<asio::ip::tcp::socket>> stream_;
+  std::shared_ptr<slot> slot_;
 
 public:
   tls_stream_impl(asio::io_context& ctx, tls_context_provider& tls);

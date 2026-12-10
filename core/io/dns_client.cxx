@@ -27,8 +27,10 @@
 
 #include <couchbase/error_codes.hxx>
 
+#include <asio/dispatch.hpp>
 #include <asio/ip/tcp.hpp>
 #include <asio/read.hpp>
+#include <asio/strand.hpp>
 #include <asio/write.hpp>
 #include <spdlog/fmt/bin_to_hex.h>
 #include <spdlog/fmt/bundled/chrono.h>
@@ -74,10 +76,11 @@ public:
     std::uint16_t port,
     utils::movable_function<void(couchbase::core::io::dns::dns_srv_response&& resp)> handler)
     : ctx_(ctx)
-    , deadline_(ctx)
-    , udp_deadline_(ctx)
-    , udp_(ctx)
-    , tcp_(ctx)
+    , strand_(asio::make_strand(ctx))
+    , deadline_(strand_)
+    , udp_deadline_(strand_)
+    , udp_(strand_)
+    , tcp_(strand_)
     , address_(std::move(address))
     , port_(port)
     , handler_(std::move(handler))
@@ -100,12 +103,22 @@ public:
 
   void execute(std::chrono::milliseconds total_timeout, std::chrono::milliseconds udp_timeout)
   {
+    asio::dispatch(strand_, [self = shared_from_this(), total_timeout, udp_timeout]() {
+      self->start_on_strand(total_timeout, udp_timeout);
+    });
+  }
+
+private:
+  void start_on_strand(std::chrono::milliseconds total_timeout,
+                       std::chrono::milliseconds udp_timeout)
+  {
+    if (inherited()) {
+      return;
+    }
     CB_LOG_TRACE("Query DNS-SRV (UDP) address=\"{}\", udp_timeout={}, total_timeout={}",
                  logger::system_data(nameserver_address()),
                  udp_timeout,
                  total_timeout);
-    const asio::ip::udp::endpoint endpoint(address_, port_);
-    udp_.open(endpoint.protocol());
     // A process forked while this lookup is pending inherits both sockets. Registering them lets
     // the forked process's fixup release them, so it cannot read the response this process is
     // waiting for.
@@ -113,6 +126,33 @@ public:
                               std::shared_ptr<asio::ip::udp::socket>(shared_from_this(), &udp_));
     register_inherited_socket(ctx_,
                               std::shared_ptr<asio::ip::tcp::socket>(shared_from_this(), &tcp_));
+
+    deadline_.expires_after(total_timeout);
+    deadline_.async_wait([self = shared_from_this()](std::error_code ec) {
+      if (ec == asio::error::operation_aborted) {
+        return;
+      }
+      CB_LOG_DEBUG("DNS deadline has been reached, cancelling in-flight operations "
+                   "(tcp.is_open={}, address=\"{}\")",
+                   self->tcp_.is_open(),
+                   logger::system_data(self->nameserver_address()));
+      std::error_code ignored{};
+      self->udp_.cancel(ignored);
+      if (self->tcp_.is_open()) {
+        self->tcp_.cancel(ignored);
+      }
+      return self->complete({ errc::common::unambiguous_timeout });
+    });
+
+    const asio::ip::udp::endpoint endpoint(address_, port_);
+    std::error_code open_ec{};
+    udp_.open(endpoint.protocol(), open_ec);
+    if (open_ec) {
+      CB_LOG_DEBUG("DNS UDP socket open failed, retrying with TCP, address=\"{}\", ec={}",
+                   logger::system_data(nameserver_address()),
+                   open_ec.message());
+      return retry_with_tcp();
+    }
     CB_LOG_PROTOCOL("[DNS, UDP, OUT] host=\"{}\", port={}, buffer_size={}{:a}",
                     address_.to_string(),
                     port_,
@@ -200,26 +240,8 @@ public:
                    logger::system_data(self->nameserver_address()));
       return self->retry_with_tcp();
     });
-
-    deadline_.expires_after(total_timeout);
-    deadline_.async_wait([self = shared_from_this()](std::error_code ec) {
-      if (ec == asio::error::operation_aborted) {
-        return;
-      }
-      CB_LOG_DEBUG("DNS deadline has been reached, cancelling in-flight operations "
-                   "(tcp.is_open={}, address=\"{}\")",
-                   self->tcp_.is_open(),
-                   logger::system_data(self->nameserver_address()));
-      std::error_code ignored{};
-      self->udp_.cancel(ignored);
-      if (self->tcp_.is_open()) {
-        self->tcp_.cancel(ignored);
-      }
-      return self->complete({ errc::common::unambiguous_timeout });
-    });
   }
 
-private:
   // A lookup that a forked process inherited belongs to the process that started it. The child
   // fixup releases its sockets, which fails their pending operations; neither those failures nor
   // its timers may retry or complete the lookup in that process.
@@ -233,7 +255,18 @@ private:
     if (inherited()) {
       return;
     }
-    handler_(std::move(resp));
+    if (auto handler = std::move(handler_); handler) {
+      deadline_.cancel();
+      udp_deadline_.cancel();
+      std::error_code ignored{};
+      if (udp_.is_open()) {
+        udp_.close(ignored);
+      }
+      if (tcp_.is_open()) {
+        tcp_.close(ignored);
+      }
+      handler(std::move(resp));
+    }
   }
 
   [[nodiscard]] auto nameserver_address() const -> std::string
@@ -243,22 +276,19 @@ private:
 
   void retry_with_tcp()
   {
-    if (inherited()) {
+    if (inherited() || !handler_) {
       return;
     }
-    if (bool expected_state{ false };
-        !retrying_with_tcp_.compare_exchange_strong(expected_state, true)) {
+    if (retrying_with_tcp_) {
       return;
     }
+    retrying_with_tcp_ = true;
 
     CB_LOG_TRACE("Query DNS-SRV (TCP) address=\"{}\", time_left={}",
                  logger::system_data(nameserver_address()),
                  std::chrono::duration_cast<std::chrono::milliseconds>(
                    deadline_.expiry() - std::chrono::steady_clock::now()));
 
-    const asio::ip::tcp::no_delay no_delay(true);
-    std::error_code ignore_ec;
-    tcp_.set_option(no_delay, ignore_ec);
     const asio::ip::tcp::endpoint endpoint(address_, port_);
     tcp_.async_connect(endpoint, [self = shared_from_this()](std::error_code ec1) mutable {
       if (ec1) {
@@ -271,6 +301,9 @@ private:
                      ec1.message());
         return self->complete({ ec1 });
       }
+      const asio::ip::tcp::no_delay no_delay(true);
+      std::error_code ignore_ec{};
+      self->tcp_.set_option(no_delay, ignore_ec);
       auto send_size = static_cast<std::uint16_t>(self->send_buf_.size());
       self->send_buf_.insert(self->send_buf_.begin(), static_cast<std::uint8_t>(send_size & 0xffU));
       self->send_buf_.insert(self->send_buf_.begin(), static_cast<std::uint8_t>(send_size >> 8U));
@@ -371,6 +404,7 @@ private:
   }
 
   asio::io_context& ctx_;
+  asio::strand<asio::io_context::executor_type> strand_;
   asio::steady_timer deadline_;
   asio::steady_timer udp_deadline_;
   asio::ip::udp::socket udp_;
@@ -385,7 +419,7 @@ private:
   std::uint16_t recv_buf_size_{ 0 };
   std::vector<std::uint8_t> recv_buf_{};
 
-  std::atomic_bool retrying_with_tcp_{ false };
+  bool retrying_with_tcp_{ false };
   std::int64_t owner_pid_{ utils::current_process_id() };
 };
 
