@@ -333,6 +333,10 @@ if(NOT TARGET taocpp::json)
   unset(CMAKE_DISABLE_FIND_PACKAGE_pegtl)
 endif()
 
+set(_couchbase_asio_version "1.38.2")
+string(REPLACE "." "_" _couchbase_asio_ns_suffix "${_couchbase_asio_version}")
+set(_couchbase_asio_version_namespace "couchbase_asio_v${_couchbase_asio_ns_suffix}")
+
 if(NOT TARGET asio::asio)
   # https://github.com/chriskohlhoff/asio/tags
   cpmaddpackage(
@@ -341,7 +345,7 @@ if(NOT TARGET asio::asio)
     GIT_TAG
     asio-1-38-2
     VERSION
-    1.38.2
+    ${_couchbase_asio_version}
     GITHUB_REPOSITORY
     "chriskohlhoff/asio"
     EXCLUDE_FROM_ALL ON
@@ -358,7 +362,14 @@ if(asio_ADDED)
   add_library(asio STATIC ${asio_SOURCE_DIR}/src/asio.cpp ${asio_SOURCE_DIR}/src/asio_ssl.cpp)
 
   target_include_directories(asio SYSTEM PUBLIC ${asio_SOURCE_DIR}/include)
-  target_compile_definitions(asio PUBLIC ASIO_STANDALONE=1 ASIO_NO_DEPRECATED=1 ASIO_SEPARATE_COMPILATION=1)
+  # Isolate embedded Asio symbols in an SDK-private inline namespace so consumers linking another
+  # Asio build do not hit duplicate symbols or ODR violations.
+  target_compile_definitions(
+    asio
+    PUBLIC ASIO_STANDALONE=1
+           ASIO_NO_DEPRECATED=1
+           ASIO_SEPARATE_COMPILATION=1
+           ASIO_VERSION_NAMESPACE=${_couchbase_asio_version_namespace})
   target_link_libraries(asio PRIVATE Threads::Threads)
   if(COUCHBASE_CXX_CLIENT_STATIC_BORINGSSL)
     # LINK_ONLY: as a usage requirement, BoringSSL's include directory would reach every target that
