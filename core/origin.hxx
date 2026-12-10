@@ -82,6 +82,9 @@ struct origin {
 
   [[nodiscard]] auto exhausted() const -> bool;
 
+  // Addresses next_address() will return before the list is exhausted.
+  [[nodiscard]] auto remaining_addresses() const -> std::size_t;
+
   void restart();
 
   [[nodiscard]] auto options() const -> const couchbase::core::cluster_options&;
