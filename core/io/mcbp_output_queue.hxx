@@ -112,11 +112,20 @@ public:
 
   /**
    * Release the batch handed out by begin_writing() once its async_write has completed.
+   *
+   * @return true if more buffers are queued and the caller must post a follow-up write (leaving the
+   * queue scheduled so subsequent enqueues coalesce into that batch); false if nothing is queued
+   * and the queue has returned to idle.
    */
-  void finish_writing()
+  [[nodiscard]] auto finish_writing() -> bool
   {
     const std::scoped_lock lock(mutex_);
     writing_.clear();
+    if (output_.empty()) {
+      scheduled_ = false;
+      return false;
+    }
+    return true;
   }
 
   /**

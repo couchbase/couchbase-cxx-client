@@ -2256,6 +2256,7 @@ private:
       }
       parser_.reset();
       output_queue_.reset();
+      reading_ = false;
       // cppcheck-suppress knownConditionTrueFalse
       if (stopped_) {
         return;
@@ -2306,7 +2307,9 @@ private:
       [self = shared_from_this(), stream_id = stream_->id()](std::error_code ec,
                                                              std::size_t bytes_transferred) {
         if (ec == asio::error::operation_aborted || self->stopped_) {
-          self->reading_ = false;
+          if (stream_id == self->stream_->id()) {
+            self->reading_ = false;
+          }
           CB_LOG_PROTOCOL("[MCBP, IN] host=\"{}\", sport={}, dport={}, rc={}, bytes_received={}",
                           self->connection_endpoints_.remote_address,
                           self->connection_endpoints_.local.port(),
@@ -2327,7 +2330,6 @@ private:
 
         self->last_active_ = std::chrono::steady_clock::now();
         if (ec) {
-          self->reading_ = false;
           if (stream_id != self->stream_->id()) {
             CB_LOG_ERROR(
               R"({} ignore IO error while reading from the socket: {} ({}), old_id="{}", new_id="{}")",
@@ -2338,6 +2340,7 @@ private:
               self->stream_->id());
             return;
           }
+          self->reading_ = false;
           CB_LOG_ERROR(R"({} IO error while reading from the socket("{}"): {} ({}))",
                        self->log_prefix_,
                        self->stream_->id(),
@@ -2402,25 +2405,34 @@ private:
     if (!output_queue_.begin_writing()) {
       return;
     }
-    std::vector<asio::const_buffer> buffers;
-    buffers.reserve(output_queue_.writing().size());
-    for (const auto& buf : output_queue_.writing()) {
+    if (!write_buffers_ || write_buffers_.use_count() > 1) {
+      write_buffers_ = std::make_shared<std::vector<asio::const_buffer>>();
+    }
+    auto buffers = write_buffers_;
+    buffers->clear();
+    const auto& batch = output_queue_.writing();
+    buffers->reserve(batch.size());
+    for (const auto& buf : batch) {
       CB_LOG_PROTOCOL("[MCBP, OUT] host=\"{}\", sport={}, dport={}, buffer_size={}{:a}",
                       connection_endpoints_.remote_address,
                       connection_endpoints_.local.port(),
                       connection_endpoints_.remote.port(),
                       buf.size(),
                       spdlog::to_hex(buf));
-      buffers.emplace_back(asio::buffer(buf));
+      buffers->emplace_back(asio::buffer(buf));
     }
+    const const_buffer_span span{ buffers->data(), buffers->size() };
     stream_->async_write(
-      buffers, [self = shared_from_this()](std::error_code ec, std::size_t bytes_transferred) {
+      span,
+      [self = shared_from_this(),
+       buffers = std::move(buffers)](std::error_code ec, std::size_t bytes_transferred) mutable {
         CB_LOG_PROTOCOL("[MCBP, OUT] host=\"{}\", sport={}, dport={}, rc={}, bytes_sent={}",
                         self->connection_endpoints_.remote_address,
                         self->connection_endpoints_.local.port(),
                         self->connection_endpoints_.remote.port(),
                         ec ? ec.message() : "ok",
                         bytes_transferred);
+        buffers.reset();
         if (ec == asio::error::operation_aborted || self->stopped_) {
           return;
         }
@@ -2434,11 +2446,14 @@ private:
                        ec.message());
           return self->stop(retry_reason::socket_closed_while_in_flight);
         }
-        self->output_queue_.finish_writing();
-        asio::post(self->stream_->get_executor(), [self]() {
-          self->do_write();
+        if (!self->reading_) {
           self->do_read();
-        });
+        }
+        if (self->output_queue_.finish_writing()) {
+          asio::post(self->stream_->get_executor(), [self]() {
+            self->do_write();
+          });
+        }
       });
   }
 
@@ -2490,6 +2505,11 @@ private:
 
   std::array<std::byte, 16384> input_buffer_{};
   mcbp_output_queue output_queue_{};
+  // Reused across write batches on the strand when unshared so steady-state writes avoid
+  // buffer-vector allocations while cancelled writes retain their descriptors across reconnect.
+  std::shared_ptr<std::vector<asio::const_buffer>> write_buffers_{
+    std::make_shared<std::vector<asio::const_buffer>>()
+  };
   std::vector<std::vector<std::byte>> pending_buffer_{};
   std::mutex pending_buffer_mutex_{};
   std::string bootstrap_hostname_{};

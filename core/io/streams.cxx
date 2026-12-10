@@ -395,7 +395,7 @@ plain_stream_impl::async_connect(
 
 void
 plain_stream_impl::async_write(
-  std::vector<asio::const_buffer>& buffers,
+  const_buffer_span buffers,
   utils::movable_function<void(std::error_code, std::size_t)>&& handler)
 {
   if (!is_open() || !slot_->stream || !slot_->stream->is_open()) {
@@ -551,7 +551,7 @@ tls_stream_impl::async_connect(const asio::ip::tcp::resolver::results_type::endp
 }
 
 void
-tls_stream_impl::async_write(std::vector<asio::const_buffer>& buffers,
+tls_stream_impl::async_write(const_buffer_span buffers,
                              utils::movable_function<void(std::error_code, std::size_t)>&& handler)
 {
   if (!is_open() || !slot_->stream || !slot_->stream->lowest_layer().is_open()) {

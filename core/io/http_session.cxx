@@ -1240,7 +1240,7 @@ http_session::do_write()
   if (stopped_) {
     return;
   }
-  std::shared_ptr<std::vector<std::vector<std::uint8_t>>> writing_batch{};
+  std::shared_ptr<write_batch> batch{};
   std::uint64_t write_gen{ 0 };
   {
     const std::scoped_lock lock(writing_buffer_mutex_, output_buffer_mutex_);
@@ -1249,42 +1249,51 @@ http_session::do_write()
     }
     writing_in_flight_ = true;
     write_gen = ++write_generation_;
-    writing_batch =
-      std::make_shared<std::vector<std::vector<std::uint8_t>>>(std::move(output_buffer_));
-    output_buffer_.clear();
+    if (cached_write_batch_ && cached_write_batch_.use_count() == 1) {
+      batch = std::move(cached_write_batch_);
+      batch->payloads.clear();
+      batch->buffers.clear();
+    } else {
+      batch = std::make_shared<write_batch>();
+    }
+    std::swap(batch->payloads, output_buffer_);
   }
   // Recorded where the request is handed to the socket. A request a stop() keeps from this point
   // is not reported as written on this connection.
   record_dispatch();
-  std::vector<asio::const_buffer> buffers;
-  buffers.reserve(writing_batch->size());
-  for (auto& buf : *writing_batch) {
+  batch->buffers.reserve(batch->payloads.size());
+  for (auto& buf : batch->payloads) {
     CB_LOG_PROTOCOL("[HTTP, OUT] type={}, host=\"{}\", buffer_size={}{:a}",
                     type_,
                     info_.remote_address(),
                     buf.size(),
                     spdlog::to_hex(buf));
-    buffers.emplace_back(asio::buffer(buf));
+    batch->buffers.emplace_back(asio::buffer(buf));
   }
+  const const_buffer_span span{ batch->buffers.data(), batch->buffers.size() };
   stream_->async_write(
-    buffers,
-    [self = shared_from_this(), writing_batch = std::move(writing_batch), write_gen](
+    span,
+    [self = shared_from_this(), batch = std::move(batch), write_gen](
       std::error_code ec, std::size_t bytes_transferred) mutable {
       CB_LOG_PROTOCOL("[HTTP, OUT] type={}, host=\"{}\", rc={}, bytes_sent={}",
                       self->type_,
                       self->info_.remote_address(),
                       ec ? ec.message() : "ok",
                       bytes_transferred);
-      writing_batch.reset();
       if (ec == asio::error::operation_aborted || self->stopped_) {
+        batch.reset();
         return;
       }
       {
         const std::scoped_lock inner_lock(self->writing_buffer_mutex_);
         if (write_gen != self->write_generation_) {
+          batch.reset();
           return;
         }
         self->writing_in_flight_ = false;
+        batch->payloads.clear();
+        batch->buffers.clear();
+        self->cached_write_batch_ = std::move(batch);
       }
       self->last_active_ = std::chrono::steady_clock::now();
       if (ec) {

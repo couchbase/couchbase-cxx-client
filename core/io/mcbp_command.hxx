@@ -89,13 +89,83 @@ encode_for_dispatch(Request& request, mcbp_context context, std::chrono::millise
   return { std::error_code{}, encoded.data(try_to_compress) };
 }
 
+// Lazily constructs an asio::steady_timer on first retry so the common non-retried KV path
+// avoids acquiring io_context's global service_registry mutex.
+class lazy_steady_timer
+{
+public:
+  explicit lazy_steady_timer(asio::io_context& ctx)
+    : ctx_(ctx)
+  {
+  }
+
+  [[nodiscard]] auto is_constructed() const noexcept -> bool
+  {
+    return constructed_.load(std::memory_order_acquire);
+  }
+
+  template<typename Handler>
+  auto schedule(std::chrono::milliseconds duration, Handler&& handler) -> bool
+  {
+    const std::scoped_lock lock(mutex_);
+    if (closed_) {
+      return false;
+    }
+    if (!timer_.has_value()) {
+      timer_.emplace(ctx_);
+      constructed_.store(true, std::memory_order_release);
+    }
+    timer_->expires_after(duration);
+    timer_->async_wait(std::forward<Handler>(handler));
+    return true;
+  }
+
+  auto cancel() -> std::size_t
+  {
+    if (!constructed_.load(std::memory_order_acquire)) {
+      return 0;
+    }
+    const std::scoped_lock lock(mutex_);
+    if (!timer_.has_value()) {
+      return 0;
+    }
+    return timer_->cancel();
+  }
+
+  auto close_and_cancel() -> std::size_t
+  {
+    const std::scoped_lock lock(mutex_);
+    closed_ = true;
+    if (!timer_.has_value()) {
+      return 0;
+    }
+    return timer_->cancel();
+  }
+
+  [[nodiscard]] auto expiry() const -> asio::steady_timer::time_point
+  {
+    const std::scoped_lock lock(mutex_);
+    if (!timer_.has_value()) {
+      return asio::steady_timer::time_point{};
+    }
+    return timer_->expiry();
+  }
+
+private:
+  asio::io_context& ctx_;
+  mutable std::mutex mutex_{};
+  std::optional<asio::steady_timer> timer_{};
+  std::atomic<bool> constructed_{ false };
+  bool closed_{ false };
+};
+
 template<typename Manager, typename Request>
 struct mcbp_command
   : public std::enable_shared_from_this<mcbp_command<Manager, Request>>
   , public io::deadline_target {
   using encoded_request_type = typename Request::encoded_request_type;
   using encoded_response_type = typename Request::encoded_response_type;
-  asio::steady_timer retry_backoff;
+  lazy_steady_timer retry_backoff;
   // Only cancellable operations (replica fan-out) need a strand: their dispatch
   // path can run on the caller thread while a sibling's completion cancels them
   // from an IO thread, so all access to session_/opaque_/handler_ is confined to
@@ -466,8 +536,7 @@ struct mcbp_command
                  std::chrono::duration_cast<std::chrono::milliseconds>(time_left).count(),
                  id());
     request.retries.add_reason(retry_reason::key_value_collection_outdated);
-    retry_backoff.expires_after(backoff);
-    retry_backoff.async_wait([self = this->shared_from_this()](std::error_code ec) mutable {
+    retry_backoff.schedule(backoff, [self = this->shared_from_this()](std::error_code ec) mutable {
       if (ec == asio::error::operation_aborted) {
         return;
       }
@@ -971,7 +1040,7 @@ private:
     if (abandoned_span) {
       abandoned_span->end();
     }
-    retry_backoff.cancel();
+    retry_backoff.close_and_cancel();
     mcbp_command_handler handler{};
     std::swap(handler, handler_);
 #ifdef COUCHBASE_CXX_CLIENT_CREATE_OPERATION_SPAN_IN_CORE

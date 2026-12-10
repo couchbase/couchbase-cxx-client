@@ -94,7 +94,7 @@ a_buffer_enqueued_during_an_in_flight_write_is_not_lost([[maybe_unused]] context
   assert_false(queue.enqueue(byte_buffer(std::byte{ 0x02 })),
                "an enqueue during a write does not request another post");
 
-  queue.finish_writing(); // batch #1 completed; caller re-posts do_write
+  assert_true(queue.finish_writing(), "batch #1 completed with queued data; caller re-posts");
 
   assert_true(queue.begin_writing(), "the re-dispatch hands out a second batch");
   assert_eq(queue.writing().size(), std::size_t{ 1 }, "the batch holds the buffer that arrived");
@@ -109,7 +109,7 @@ draining_to_empty_returns_the_queue_to_idle([[maybe_unused]] context& ctx)
   mcbp_output_queue queue;
   static_cast<void>(queue.enqueue(byte_buffer(std::byte{ 0x01 })));
   assert_true(queue.begin_writing(), "the batch is handed out");
-  queue.finish_writing();
+  assert_false(queue.finish_writing(), "completing the last batch returns the queue to idle");
 
   assert_false(queue.begin_writing(), "nothing is left to write");
   assert_true(queue.enqueue(byte_buffer(std::byte{ 0x04 })),
@@ -152,6 +152,34 @@ reset_clears_both_buffers_and_returns_the_queue_to_idle([[maybe_unused]] context
   assert_true(queue.enqueue(byte_buffer(std::byte{ 0x03 })),
               "the queue is idle again, so the next enqueue re-arms the dispatch");
 }
+
+void
+finish_writing_coalesces_queued_batches_and_returns_idle_when_empty([[maybe_unused]] context& ctx)
+{
+  mcbp_output_queue queue;
+  assert_true(queue.enqueue(byte_buffer(std::byte{ 0x01 })), "the first enqueue arms the dispatch");
+  assert_true(queue.begin_writing(), "the first batch is handed out");
+
+  assert_false(queue.enqueue(byte_buffer(std::byte{ 0x02 })),
+               "an enqueue during a write does not request another post");
+
+  assert_true(queue.finish_writing(),
+              "finish_writing reports queued data so the caller posts do_write");
+  assert_true(queue.writing().empty(), "writing() is cleared until the posted do_write runs");
+
+  assert_false(queue.enqueue(byte_buffer(std::byte{ 0x03 })),
+               "enqueues before the posted do_write coalesce without extra posts");
+  assert_true(queue.begin_writing(), "the posted do_write claims all coalesced buffers");
+  assert_eq(queue.writing().size(), std::size_t{ 2 }, "both queued buffers coalesce in one batch");
+  assert_eq(queue.writing()[0][0], std::byte{ 0x02 }, "first queued buffer leads the next batch");
+  assert_eq(queue.writing()[1][0], std::byte{ 0x03 }, "second queued buffer follows");
+
+  assert_false(queue.finish_writing(),
+               "finish_writing returns false and idles the queue when empty");
+  assert_true(queue.writing().empty(), "writing() is cleared when returning to idle");
+  assert_true(queue.enqueue(byte_buffer(std::byte{ 0x04 })),
+              "returning to idle lets the next enqueue re-arm dispatch without a redundant post");
+}
 } // namespace
 
 auto
@@ -168,6 +196,7 @@ tests() -> test_suite
       { CASE(draining_to_empty_returns_the_queue_to_idle) },
       { CASE(mark_for_dispatch_schedules_staged_data_exactly_once) },
       { CASE(reset_clears_both_buffers_and_returns_the_queue_to_idle) },
+      { CASE(finish_writing_coalesces_queued_batches_and_returns_idle_when_empty) },
     },
   };
 }
