@@ -54,6 +54,7 @@
 #include "mcbp_context.hxx"
 #include "mcbp_message.hxx"
 #include "mcbp_parser.hxx"
+#include "reconnect_backoff.hxx"
 #include "retry_orchestrator.hxx"
 #include "streams.hxx"
 
@@ -65,6 +66,7 @@
 #include <spdlog/fmt/bin_to_hex.h>
 #include <spdlog/fmt/chrono.h>
 
+#include <algorithm>
 #include <cstring>
 #include <utility>
 
@@ -1288,7 +1290,7 @@ public:
         }
       }
 #endif
-      auto backoff = std::chrono::milliseconds(500);
+      const auto backoff = reconnect_backoff(++reconnect_attempts_);
       CB_LOG_DEBUG("{} reached the end of list of bootstrap nodes, waiting for {}ms before restart",
                    log_prefix_,
                    backoff.count());
@@ -2077,7 +2079,23 @@ private:
       }
       bootstrap_handler_ = std::make_shared<bootstrap_handler>(shared_from_this());
 
-      connection_deadline_.expires_after(origin_.options().key_value_timeout);
+      // Bound on HELLO to GET_CLUSTER_CONFIG. On the first pass it is key_value_timeout, so an
+      // address that accepts TCP but never answers leaves time for the rest within
+      // bootstrap_timeout. On later passes, this address and the ones after it share what is left
+      // of bootstrap_timeout equally, clamped to [key_value_timeout, max(connect_timeout,
+      // key_value_timeout)]. A login slower than key_value_timeout can then complete at any
+      // position in the list.
+      auto login_bound = origin_.options().key_value_timeout;
+      if (reconnect_attempts_ > 0) {
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+          bootstrap_deadline_.expiry() - std::chrono::steady_clock::now());
+        const auto share = left / static_cast<std::int64_t>(origin_.remaining_addresses() + 1);
+        login_bound = std::clamp(
+          share,
+          origin_.options().key_value_timeout,
+          std::max(origin_.options().connect_timeout, origin_.options().key_value_timeout));
+      }
+      connection_deadline_.expires_after(login_bound);
       connection_deadline_.async_wait([self = shared_from_this()](const auto timer_ec) {
         if (timer_ec == asio::error::operation_aborted || self->stopped_) {
           return;
@@ -2265,6 +2283,8 @@ private:
   bool bucket_selected_{ false };
   bool supports_gcccp_{ true };
   bool retry_bootstrap_on_bucket_not_found_{ false };
+  // Completed passes over the bootstrap addresses, each followed by a reconnect_backoff wait.
+  std::size_t reconnect_attempts_{ 0 };
 
   std::atomic<std::uint32_t> opaque_{ 0 };
 
