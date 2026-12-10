@@ -184,7 +184,6 @@
 #include <couchbase/error_codes.hxx>
 #include <couchbase/retry_reason.hxx>
 
-#include <asio/bind_executor.hpp>
 #include <asio/executor_work_guard.hpp>
 #include <asio/post.hpp>
 #include <asio/ssl/verify_mode.hpp>
@@ -726,7 +725,7 @@ public:
         const std::scoped_lock lock(dns_srv_open_handler_mutex_);
         dns_srv_open_handler_ = std::move(handler);
       }
-      return asio::post(asio::bind_executor(
+      return asio::post(
         ctx_, [self = shared_from_this(), hostname = std::move(hostname)]() mutable {
           return self->dns_srv_tracker_->get_srv_nodes(
             [self, hostname = std::move(hostname)](origin::node_list nodes,
@@ -755,7 +754,7 @@ public:
               }
               return self->do_open(std::move(handler));
             });
-        }));
+        });
     }
     do_open(std::move(handler));
   }
@@ -1828,66 +1827,67 @@ public:
         service_type::eventing,
       };
     }
-    asio::post(asio::bind_executor(
-      ctx_,
-      [cluster = shared_from_this(),
-       report_id,
-       bucket_name,
-       services,
-       timeout,
-       handler = std::move(handler)]() mutable {
-        auto collector =
-          std::make_shared<ping_collector_impl>(report_id.value(), std::move(handler));
-        // Held until every endpoint this ping covers has taken a reporter. This prevents returning
-        // early when the number of in-flight pings momentarily drops to 0.
-        auto dispatch = collector->begin_dispatch();
-        if (bucket_name) {
-          if (services.find(service_type::key_value) != services.end()) {
-            if (auto bucket = cluster->find_bucket_by_name(bucket_name.value()); bucket) {
-              bucket->ping(collector, timeout);
-            } else {
-              // Capture a weak_ptr, not a strong cluster: open_bucket parks this callback in the
-              // bucket-bootstrap queue, which close() does not drain. A strong self-capture would
-              // form a cluster<->parked-callback cycle that pins the ping collector past cluster
-              // close, so its destructor -- the backstop that reports the ping result -- would
-              // never run and the caller would hang. With a weak capture the callback is released
-              // when the cluster is torn down, the collector is destroyed, and its destructor
-              // delivers the report.
-              //
-              // The dispatch scope rides along so that the KV sessions this callback adds are
-              // still covered by it.
-              cluster->open_bucket(
-                bucket_name.value(),
-                [collector, dispatch, weak = std::weak_ptr(cluster), bucket_name, timeout](
-                  std::error_code ec) {
-                  if (!ec) {
-                    if (auto cluster = weak.lock()) {
-                      if (auto bucket = cluster->find_bucket_by_name(bucket_name.value()); bucket) {
-                        return bucket->ping(collector, timeout);
-                      }
-                    }
-                  }
-                });
-            }
-          }
-          // Query, search, analytics, management, eventing and views are cluster-level services,
-          // not bucket-scoped. Ping them through the session manager just like the no-bucket path
-          // so a bucket-scoped ping -- and therefore bucket::wait_until_ready() -- reports the
-          // non-KV services too, rather than only key/value. The session manager pings only the
-          // HTTP services it owns and ignores key_value in the requested set.
-          cluster->session_manager_->ping(services, timeout, collector);
-        } else {
-          if (services.find(service_type::key_value) != services.end()) {
-            if (cluster->session_) {
-              cluster->session_->ping(collector->build_reporter(), timeout);
-            }
-            cluster->for_each_bucket([&collector, &timeout](const auto& bucket) {
-              bucket->ping(collector, timeout);
-            });
-          }
-          cluster->session_manager_->ping(services, timeout, collector);
-        }
-      }));
+    asio::post(ctx_,
+               [cluster = shared_from_this(),
+                report_id,
+                bucket_name,
+                services,
+                timeout,
+                handler = std::move(handler)]() mutable {
+                 auto collector =
+                   std::make_shared<ping_collector_impl>(report_id.value(), std::move(handler));
+                 // Held until every endpoint this ping covers has taken a reporter. This prevents
+                 // returning early when the number of in-flight pings momentarily drops to 0.
+                 auto dispatch = collector->begin_dispatch();
+                 if (bucket_name) {
+                   if (services.find(service_type::key_value) != services.end()) {
+                     if (auto bucket = cluster->find_bucket_by_name(bucket_name.value()); bucket) {
+                       bucket->ping(collector, timeout);
+                     } else {
+                       // Capture a weak_ptr, not a strong cluster: open_bucket parks this callback
+                       // in the bucket-bootstrap queue, which close() does not drain. A strong
+                       // self-capture would form a cluster<->parked-callback cycle that pins the
+                       // ping collector past cluster close, so its destructor -- the backstop that
+                       // reports the ping result -- would never run and the caller would hang. With
+                       // a weak capture the callback is released when the cluster is torn down, the
+                       // collector is destroyed, and its destructor delivers the report.
+                       //
+                       // The dispatch scope rides along so that the KV sessions this callback adds
+                       // are still covered by it.
+                       cluster->open_bucket(
+                         bucket_name.value(),
+                         [collector, dispatch, weak = std::weak_ptr(cluster), bucket_name, timeout](
+                           std::error_code ec) {
+                           if (!ec) {
+                             if (auto cluster = weak.lock()) {
+                               if (auto bucket = cluster->find_bucket_by_name(bucket_name.value());
+                                   bucket) {
+                                 return bucket->ping(collector, timeout);
+                               }
+                             }
+                           }
+                         });
+                     }
+                   }
+                   // Query, search, analytics, management, eventing and views are cluster-level
+                   // services, not bucket-scoped. Ping them through the session manager just like
+                   // the no-bucket path so a bucket-scoped ping -- and therefore
+                   // bucket::wait_until_ready() -- reports the non-KV services too, rather than
+                   // only key/value. The session manager pings only the HTTP services it owns and
+                   // ignores key_value in the requested set.
+                   cluster->session_manager_->ping(services, timeout, collector);
+                 } else {
+                   if (services.find(service_type::key_value) != services.end()) {
+                     if (cluster->session_) {
+                       cluster->session_->ping(collector->build_reporter(), timeout);
+                     }
+                     cluster->for_each_bucket([&collector, &timeout](const auto& bucket) {
+                       bucket->ping(collector, timeout);
+                     });
+                   }
+                   cluster->session_manager_->ping(services, timeout, collector);
+                 }
+               });
   }
 
   void diagnostics(std::optional<std::string> report_id,
@@ -1899,7 +1899,7 @@ public:
     if (stopped_ || is_protostellar()) {
       return handler({ report_id.value(), couchbase::core::meta::sdk_id() });
     }
-    asio::post(asio::bind_executor(
+    asio::post(
       ctx_, [self = shared_from_this(), report_id, handler = std::move(handler)]() mutable {
         diag::diagnostics_result res{ report_id.value(), couchbase::core::meta::sdk_id() };
         if (self->session_) {
@@ -1910,7 +1910,7 @@ public:
         });
         self->session_manager_->export_diag_info(res);
         handler(std::move(res));
-      }));
+      });
   }
 
   // IMPORTANT — do not std::move observability members out of *self* below.
@@ -1943,7 +1943,7 @@ public:
       return handler();
     }
     stopped_ = true;
-    asio::post(asio::bind_executor(
+    asio::post(
       ctx_, [self = shared_from_this(), handler = std::move(handler)]() mutable {
         // Re-issued after stopped_ is set, so each deferred request completes with cluster_closed.
         self->run_deferred_until_open();
@@ -1979,7 +1979,7 @@ public:
           });
         }
         self->finish_close(std::move(handler));
-      }));
+      });
   }
 
   // The part of close() that runs once every HTTP session is stopped and holds no read_some() call.

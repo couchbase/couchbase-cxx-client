@@ -26,15 +26,12 @@
 #include "search_query_options.hxx"
 #include "wait_until_ready_options.hxx"
 
+#include <asio/fwd.hpp>
+
 #include <tl/expected.hpp>
 
 #include <memory>
 #include <system_error>
-
-namespace asio
-{
-class io_context;
-} // namespace asio
 
 namespace couchbase
 {

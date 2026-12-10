@@ -23,17 +23,14 @@
 #include "stream_error_details.hxx"
 #include "utils/movable_function.hxx"
 
+#include <asio/fwd.hpp>
+
 #include <chrono>
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
 #include <system_error>
-
-namespace asio
-{
-class io_context;
-} // namespace asio
 
 namespace couchbase::core
 {

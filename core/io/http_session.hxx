@@ -32,7 +32,10 @@
 
 #include "core/tls_context_provider.hxx"
 
-#include <asio.hpp>
+#include <asio/io_context.hpp>
+#include <asio/ip/tcp.hpp>
+#include <asio/steady_timer.hpp>
+#include <asio/strand.hpp>
 #include <spdlog/fmt/bundled/chrono.h>
 
 #include <atomic>

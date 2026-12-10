@@ -21,15 +21,12 @@
 #include "free_form_http_request.hxx"
 #include "pending_operation.hxx"
 
+#include <asio/fwd.hpp>
+
 #include <tl/expected.hpp>
 
 #include <memory>
 #include <system_error>
-
-namespace asio
-{
-class io_context;
-} // namespace asio
 
 namespace couchbase
 {

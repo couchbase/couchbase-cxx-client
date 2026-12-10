@@ -19,7 +19,16 @@
 
 #include "core/utils/json.hxx"
 
-#include <asio.hpp>
+#include <asio/buffer.hpp>
+#include <asio/buffers_iterator.hpp>
+#include <asio/completion_condition.hpp>
+#include <asio/io_context.hpp>
+#include <asio/ip/address_v4.hpp>
+#include <asio/ip/tcp.hpp>
+#include <asio/read.hpp>
+#include <asio/read_until.hpp>
+#include <asio/streambuf.hpp>
+#include <asio/write.hpp>
 #include <tao/json/value.hpp>
 
 #include <algorithm>

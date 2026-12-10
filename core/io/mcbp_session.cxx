@@ -66,8 +66,14 @@
 #include <couchbase/error_codes.hxx>
 #include <couchbase/fmt/retry_reason.hxx>
 
-#include <asio.hpp>
+#include <asio/buffer.hpp>
+#include <asio/dispatch.hpp>
+#include <asio/error.hpp>
+#include <asio/io_context.hpp>
+#include <asio/ip/tcp.hpp>
+#include <asio/post.hpp>
 #include <asio/ssl/error.hpp>
+#include <asio/steady_timer.hpp>
 #include <spdlog/fmt/bin_to_hex.h>
 #include <spdlog/fmt/chrono.h>
 
@@ -1506,9 +1512,9 @@ public:
     // Only post when the queue was idle; while a write is scheduled or in flight the completion
     // handler re-drives do_write, so an extra post would be wasted work on the hot path.
     if (output_queue_.mark_for_dispatch()) {
-      asio::post(asio::bind_executor(ctx_, [self = shared_from_this()]() {
+      asio::post(ctx_, [self = shared_from_this()]() {
         self->do_write();
-      }));
+      });
     }
   }
 
@@ -1520,9 +1526,9 @@ public:
     CB_LOG_TRACE("{} MCBP send {}", log_prefix_, mcbp_header_view(buf));
     // Stage the buffer and post do_write only on the idle -> scheduled transition (single lock).
     if (output_queue_.enqueue(std::move(buf))) {
-      asio::post(asio::bind_executor(ctx_, [self = shared_from_this()]() {
+      asio::post(ctx_, [self = shared_from_this()]() {
         self->do_write();
-      }));
+      });
     }
   }
 
@@ -1880,9 +1886,9 @@ public:
     {
       const std::scoped_lock listeners_lock(session_info_mutex_);
       for (const auto& listener : config_listeners_) {
-        asio::post(asio::bind_executor(ctx_, [listener, c = config_.value()]() mutable {
+        asio::post(ctx_, [listener, c = config_.value()]() mutable {
           return listener->update_config(std::move(c));
-        }));
+        });
       }
     }
   }
@@ -2360,10 +2366,10 @@ private:
           return self->stop(retry_reason::socket_closed_while_in_flight);
         }
         self->output_queue_.finish_writing();
-        asio::post(asio::bind_executor(self->ctx_, [self]() {
+        asio::post(self->ctx_, [self]() {
           self->do_write();
           self->do_read();
-        }));
+        });
       });
   }
 

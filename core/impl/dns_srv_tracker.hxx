@@ -22,15 +22,12 @@
 #include "core/origin.hxx"
 #include "core/utils/movable_function.hxx"
 
+#include <asio/fwd.hpp>
+
 #include <mutex>
 #include <set>
 #include <string>
 #include <vector>
-
-namespace asio
-{
-class io_context;
-} // namespace asio
 
 namespace couchbase::core::impl
 {

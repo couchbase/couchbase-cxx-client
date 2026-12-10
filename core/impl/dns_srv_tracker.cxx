@@ -28,7 +28,6 @@
 
 #include <couchbase/error_codes.hxx>
 
-#include <asio/bind_executor.hpp>
 #include <asio/io_context.hpp>
 #include <asio/post.hpp>
 #include <spdlog/fmt/bundled/core.h>
@@ -180,9 +179,9 @@ dns_srv_tracker::report_bootstrap_error(const std::string& endpoint, std::error_
       "all nodes failed to bootstrap, triggering DNS-SRV refresh, ec={}, last endpoint=\"{}\"",
       ec.message(),
       logger::system_data(endpoint));
-    return asio::post(asio::bind_executor(ctx_, [self = shared_from_this()]() mutable {
+    return asio::post(ctx_, [self = shared_from_this()]() mutable {
       self->do_dns_refresh();
-    }));
+    });
   }
 }
 

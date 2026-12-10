@@ -67,10 +67,9 @@
 #include <couchbase/tls_verify_mode.hxx>
 #include <couchbase/transactions.hxx>
 
-#include <asio/bind_executor.hpp>
-#include <asio/detail/concurrency_hint.hpp>
 #include <asio/execution_context.hpp>
 #include <asio/executor_work_guard.hpp>
+#include <asio/io_context.hpp>
 #include <asio/post.hpp>
 
 #include <gsl/assert>
@@ -300,21 +299,20 @@ public:
                                std::error_code ec)
   {
     auto& io_context = impl->core_.io_context();
-    asio::post(asio::bind_executor(
-      io_context, [ec, impl = std::move(impl), handler = std::move(handler)]() mutable {
-        std::thread([ec, impl = std::move(impl), handler = std::move(handler)]() mutable {
-          {
-            auto tmp = std::move(impl);
-            auto barrier = std::make_shared<std::promise<void>>();
-            auto future = barrier->get_future();
-            tmp->close([barrier] {
-              barrier->set_value();
-            });
-            future.get();
-          }
-          handler(ec, {});
-        }).detach();
-      }));
+    asio::post(io_context, [ec, impl = std::move(impl), handler = std::move(handler)]() mutable {
+      std::thread([ec, impl = std::move(impl), handler = std::move(handler)]() mutable {
+        {
+          auto tmp = std::move(impl);
+          auto barrier = std::make_shared<std::promise<void>>();
+          auto future = barrier->get_future();
+          tmp->close([barrier] {
+            barrier->set_value();
+          });
+          future.get();
+        }
+        handler(ec, {});
+      }).detach();
+    });
   }
 
   void open(cluster_connect_handler&& handler)
@@ -776,7 +774,8 @@ private:
 
   std::string connection_string_;
   cluster_options::built options_;
-  asio::io_context io_{ ASIO_CONCURRENCY_HINT_SAFE };
+  // One I/O thread drives io_, while external caller threads post work onto it.
+  asio::io_context io_{ 1 };
   core::cluster core_{ io_ };
   std::shared_ptr<couchbase::core::transactions::transactions> transactions_{ nullptr };
   // Set by reopen(); fulfilled once its open has finished, either way. do_close() reads it.

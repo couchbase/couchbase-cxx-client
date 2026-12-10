@@ -20,10 +20,14 @@
 #include "core/platform/uuid.h"
 #include "core/utils/process_id.hxx"
 
-#include <asio.hpp>
+#include <asio/buffer.hpp>
 #include <asio/error.hpp>
+#include <asio/execution_context.hpp>
+#include <asio/post.hpp>
+#include <asio/socket_base.hpp>
 #include <asio/ssl.hpp>
 #include <asio/ssl/host_name_verification.hpp>
+#include <asio/write.hpp>
 // ERR_get_error()/SSL_* come from the OpenSSL or BoringSSL headers pulled in by
 // <asio/ssl.hpp>; do not include <openssl/*.h> directly so the static BoringSSL
 // build (which ships its own headers) keeps working, matching core/io/mcbp_session.cxx.
