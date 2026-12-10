@@ -199,7 +199,8 @@ def install(packages, llvm)
   folded("add the apt.llvm.org source for LLVM #{llvm}") { add_llvm_repository(llvm) } if llvm
   apt_update
 
-  Dir.mktmpdir("apt-archives") do |dir|
+  dir = Dir.mktmpdir("apt-archives")
+  begin
     FileUtils.mkdir_p(File.join(dir, "partial"))
     debs = folded("fetch the debs") do
       list_cmd = ["sudo", "apt-get", "install", "-y", "-qq", "--print-uris", "-o", "Acquire::ForceHash=SHA256",
@@ -216,6 +217,9 @@ def install(packages, llvm)
     puts "fetched #{debs.size} debs"
     run_folded("sudo", "apt-get", "install", "-y", "--no-download", *APT_OPTIONS, "-o", "Dir::Cache::Archives=#{dir}", *packages) or
       abort("apt-get install failed (#{$?.exitstatus})")
+  ensure
+    # apt-get runs under sudo and may chown partial/ to _apt (0700), which an unprivileged user cannot remove.
+    system("sudo", "rm", "-rf", dir)
   end
 end
 
