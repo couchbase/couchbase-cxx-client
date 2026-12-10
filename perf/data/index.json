@@ -1,5 +1,12 @@
 [
   {
+    "id": "5d3212180e22dc89effc7a0fa74d33c0afc883bc-20261210T012241Z",
+    "sha": "5d3212180e22dc89effc7a0fa74d33c0afc883bc",
+    "date": "2026-12-09T16:30:31-08:00",
+    "run": "2026-12-10T01:22:41Z",
+    "cpu_model": "AMD EPYC 7763 64-Core Processor"
+  },
+  {
     "id": "94e4e6a62982299b2c897ae5d60c9e47dd60143c-20261209T213123Z",
     "sha": "94e4e6a62982299b2c897ae5d60c9e47dd60143c",
     "date": "2026-12-09T20:43:35Z",
