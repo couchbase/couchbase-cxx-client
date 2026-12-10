@@ -66,9 +66,9 @@ function(enable_sanitizers project_name)
     if("thread" IN_LIST SANITIZERS
        AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
        AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL "14.0.0")
-      # GCC 14+ emits -Wtsan compile-time warnings for std::atomic_thread_fence (e.g. in Asio headers).
-      # Under -Werror, this breaks compilation. -Wno-error=tsan prevents compile errors while keeping
-      # runtime TSan instrumentation (-fsanitize=thread) fully active to catch actual data races.
+      # GCC 14+ emits -Wtsan compile-time warnings for std::atomic_thread_fence (for example, in
+      # gRPC/Abseil headers). Demoting -Wtsan from an error keeps runtime TSan instrumentation
+      # (-fsanitize=thread) active while allowing compilation under -Werror.
       target_compile_options(${project_name} PUBLIC -Wno-error=tsan)
     endif()
     if("undefined" IN_LIST SANITIZERS)

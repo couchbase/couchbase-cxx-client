@@ -76,10 +76,12 @@ include(cmake/Profiler.cmake)
 include(cmake/StaticAnalyzers.cmake)
 
 if(COUCHBASE_CXX_CLIENT_MASTER_PROJECT)
+  # 0x0A00 targets Windows 10 / Server 2016+
+  # (https://learn.microsoft.com/en-us/cpp/porting/modifying-winver-and-win32-winnt).
   # MinGW takes the _WIN32_WINNT that cmake/ThirdPartyDependencies.cmake gives asio: GCC rejects a
   # second, different definition under -Werror.
   if(WIN32 AND NOT MINGW)
-    add_definitions(-D_WIN32_WINNT=0x0601)
+    add_definitions(-D_WIN32_WINNT=0x0A00)
   endif()
 endif()
 

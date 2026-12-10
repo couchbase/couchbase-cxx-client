@@ -1,9 +1,10 @@
-asio/*/LICENSE*
+asio/*/asio/LICENSE_1_0.txt
 asio/*/asio/COPYING
-asio/*/asio/asio/include/*.hpp
-asio/*/asio/asio/include/asio/**/*.[hi]pp
-asio/*/asio/asio/include/asio/*.[hi]pp
-asio/*/asio/src/*.cpp
+asio/*/asio/include/*.hpp
+asio/*/asio/include/asio/**/*.[hi]pp
+asio/*/asio/include/asio/*.[hi]pp
+asio/*/asio/src/asio.cpp
+asio/*/asio/src/asio_ssl.cpp
 boringssl/*/boringssl/**/*.S
 boringssl/*/boringssl/**/*.asm
 boringssl/*/boringssl/**/*.c

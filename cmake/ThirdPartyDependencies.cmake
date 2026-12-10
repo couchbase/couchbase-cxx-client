@@ -339,9 +339,9 @@ if(NOT TARGET asio::asio)
     NAME
     asio
     GIT_TAG
-    asio-1-34-2
+    asio-1-38-2
     VERSION
-    1.34.2
+    1.38.2
     GITHUB_REPOSITORY
     "chriskohlhoff/asio"
     EXCLUDE_FROM_ALL ON
@@ -355,9 +355,9 @@ endif()
 #
 # 2) WIN32_LEAN_AND_MEAN is defined to make Winsock2 work.
 if(asio_ADDED)
-  add_library(asio STATIC ${asio_SOURCE_DIR}/asio/src/asio.cpp ${asio_SOURCE_DIR}/asio/src/asio_ssl.cpp)
+  add_library(asio STATIC ${asio_SOURCE_DIR}/src/asio.cpp ${asio_SOURCE_DIR}/src/asio_ssl.cpp)
 
-  target_include_directories(asio SYSTEM PUBLIC ${asio_SOURCE_DIR}/asio/include)
+  target_include_directories(asio SYSTEM PUBLIC ${asio_SOURCE_DIR}/include)
   target_compile_definitions(asio PUBLIC ASIO_STANDALONE=1 ASIO_NO_DEPRECATED=1 ASIO_SEPARATE_COMPILATION=1)
   target_link_libraries(asio PRIVATE Threads::Threads)
   if(COUCHBASE_CXX_CLIENT_STATIC_BORINGSSL)
@@ -423,6 +423,17 @@ if(asio_ADDED)
     if(NOT DEFINED _WIN32_WINNT)
       get_win32_winnt(ver)
       set(_WIN32_WINNT ${ver})
+    endif()
+    # 0x0A00 targets Windows 10 / Server 2016+
+    # (https://learn.microsoft.com/en-us/cpp/porting/modifying-winver-and-win32-winnt).
+    if(NOT _WIN32_WINNT)
+      set(_WIN32_WINNT "0x0A00")
+    else()
+      math(EXPR _win32_winnt_dec "${_WIN32_WINNT}")
+      math(EXPR _win32_winnt_min "0x0A00")
+      if(_win32_winnt_dec LESS _win32_winnt_min)
+        set(_WIN32_WINNT "0x0A00")
+      endif()
     endif()
 
     message(STATUS "Set _WIN32_WINNT=${_WIN32_WINNT}")
