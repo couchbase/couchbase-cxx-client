@@ -324,6 +324,8 @@ plain_stream_impl::close(utils::movable_function<void(std::error_code)>&& handle
   const auto target_gen = slot_->generation.load(std::memory_order_acquire);
   slot_->closed_generation.store(target_gen, std::memory_order_release);
   slot_->open.store(false, std::memory_order_release);
+  // A read pending on the closed socket captured the old id, so mcbp_session ignores its error.
+  id_ = uuid::to_string(uuid::random());
   return asio::post(
     strand_,
     [slot = slot_, target_gen, owner_pid = owner_pid_, handler = std::move(handler)]() mutable {
@@ -367,7 +369,6 @@ plain_stream_impl::async_connect(
   utils::movable_function<void(std::error_code)>&& handler)
 {
   if (!slot_->stream) {
-    id_ = uuid::to_string(uuid::random());
     slot_->generation.fetch_add(1, std::memory_order_acq_rel);
     slot_->stream = std::make_shared<asio::ip::tcp::socket>(strand_);
     inherited_.add(slot_->stream, std::shared_ptr<std::atomic<bool>>(slot_, &slot_->open));
@@ -461,6 +462,8 @@ tls_stream_impl::close(utils::movable_function<void(std::error_code)>&& handler)
   const auto target_gen = slot_->generation.load(std::memory_order_acquire);
   slot_->closed_generation.store(target_gen, std::memory_order_release);
   slot_->open.store(false, std::memory_order_release);
+  // A read pending on the closed socket captured the old id, so mcbp_session ignores its error.
+  id_ = uuid::to_string(uuid::random());
   return asio::post(
     strand_,
     [slot = slot_, target_gen, owner_pid = owner_pid_, handler = std::move(handler)]() mutable {
@@ -502,7 +505,6 @@ tls_stream_impl::async_connect(const asio::ip::tcp::resolver::results_type::endp
                                utils::movable_function<void(std::error_code)>&& handler)
 {
   if (!slot_->stream) {
-    id_ = uuid::to_string(uuid::random());
     slot_->generation.fetch_add(1, std::memory_order_acq_rel);
     slot_->stream = std::make_shared<asio::ssl::stream<asio::ip::tcp::socket>>(
       asio::ip::tcp::socket(strand_), *tls_.get_ctx());
