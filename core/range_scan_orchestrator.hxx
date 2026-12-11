@@ -20,15 +20,12 @@
 #include "scan_result.hxx"
 #include "topology/configuration.hxx"
 
+#include <asio/fwd.hpp>
+
 #include <tl/expected.hpp>
 
 #include <cstdint>
 #include <system_error>
-
-namespace asio
-{
-class io_context;
-} // namespace asio
 
 namespace couchbase::core
 {

@@ -57,7 +57,6 @@
 #include <couchbase/retry_reason.hxx>
 #include <couchbase/retry_strategy.hxx>
 
-#include <asio/bind_executor.hpp>
 #include <asio/error.hpp>
 #include <asio/io_context.hpp>
 #include <asio/post.hpp>
@@ -773,9 +772,9 @@ public:
     }
 
     if (found) {
-      asio::post(asio::bind_executor(ctx_, [self = shared_from_this()]() {
+      asio::post(ctx_, [self = shared_from_this()]() {
         return self->restart_sessions();
-      }));
+      });
     }
   }
 
@@ -873,10 +872,9 @@ public:
           self->poll_config({});
         }
       }
-      asio::post(
-        asio::bind_executor(self->ctx_, [h = std::move(h), ec, cfg = std::move(cfg)]() mutable {
-          h(ec, cfg);
-        }));
+      asio::post(self->ctx_, [h = std::move(h), ec, cfg = std::move(cfg)]() mutable {
+        h(ec, cfg);
+      });
     });
   }
 

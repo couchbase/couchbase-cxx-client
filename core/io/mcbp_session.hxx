@@ -25,6 +25,8 @@
 #include "mcbp_context.hxx"
 #include "mcbp_message.hxx"
 
+#include <asio/fwd.hpp>
+
 #include <chrono>
 #include <cinttypes>
 #include <memory>
@@ -33,15 +35,6 @@
 #include <string_view>
 #include <system_error>
 #include <vector>
-
-namespace asio
-{
-class io_context;
-namespace ssl
-{
-class context;
-} // namespace ssl
-} // namespace asio
 
 namespace couchbase::core::mcbp
 {

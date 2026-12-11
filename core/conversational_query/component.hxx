@@ -23,13 +23,10 @@
 #include "core/row_streamer_options.hxx"
 #include "core/utils/movable_function.hxx"
 
+#include <asio/fwd.hpp>
+
 #include <chrono>
 #include <system_error>
-
-namespace asio
-{
-class io_context;
-} // namespace asio
 
 namespace couchbase::core::conversational_query
 {

@@ -36,7 +36,6 @@
 #include <couchbase/tracing/request_tracer.hxx>
 #include <couchbase/transactions/transactions_config.hxx>
 
-#include <asio/bind_executor.hpp>
 #include <asio/post.hpp>
 #include <asio/steady_timer.hpp>
 #ifdef COUCHBASE_CXX_CLIENT_BUILD_OPENTELEMETRY
@@ -442,7 +441,7 @@ public:
                   const std::string& content,
                   couchbase::core::utils::movable_function<void()>&& cb)
   {
-    return asio::post(asio::bind_executor(ctx_, [this, id, content, cb = std::move(cb)]() mutable {
+    return asio::post(ctx_, [this, id, content, cb = std::move(cb)]() mutable {
       couchbase::core::operations::upsert_request req{
         id,
         couchbase::core::utils::to_binary(content),
@@ -456,25 +455,24 @@ public:
           }
           return cb();
         });
-    }));
+    });
   }
 
   void remove_doc(couchbase::core::document_id id,
                   couchbase::core::utils::movable_function<void()>&& cb)
   {
-    return asio::post(
-      asio::bind_executor(ctx_, [this, id = std::move(id), cb = std::move(cb)]() mutable {
-        couchbase::core::operations::remove_request req{ id };
-        return core().execute(
-          req, [id, cb = std::move(cb)](couchbase::core::operations::remove_response resp) mutable {
-            if (resp.ctx.ec()) {
-              spdlog::info("removing doc id {} got error {}", id.key(), resp.ctx.ec().message());
-            } else {
-              spdlog::info("removed doc id {} and cas {}", id.key(), resp.cas);
-            }
-            return cb();
-          });
-      }));
+    return asio::post(ctx_, [this, id = std::move(id), cb = std::move(cb)]() mutable {
+      couchbase::core::operations::remove_request req{ id };
+      return core().execute(
+        req, [id, cb = std::move(cb)](couchbase::core::operations::remove_response resp) mutable {
+          if (resp.ctx.ec()) {
+            spdlog::info("removing doc id {} got error {}", id.key(), resp.ctx.ec().message());
+          } else {
+            spdlog::info("removed doc id {} and cas {}", id.key(), resp.cas);
+          }
+          return cb();
+        });
+    });
   }
 
   [[nodiscard]] auto default_transcoder() const -> const commands::common::transcoder&

@@ -19,16 +19,9 @@
 #include "config_listener.hxx"
 #include "tls_context_provider.hxx"
 
-#include <memory>
+#include <asio/fwd.hpp>
 
-namespace asio
-{
-class io_context;
-namespace ssl
-{
-class context;
-} // namespace ssl
-} // namespace asio
+#include <memory>
 
 namespace couchbase::core
 {

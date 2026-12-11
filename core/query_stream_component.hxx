@@ -22,14 +22,11 @@
 #include "query_stream.hxx"
 #include "utils/movable_function.hxx"
 
+#include <asio/fwd.hpp>
+
 #include <chrono>
 #include <memory>
 #include <system_error>
-
-namespace asio
-{
-class io_context;
-} // namespace asio
 
 namespace couchbase::core
 {

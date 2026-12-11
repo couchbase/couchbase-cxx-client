@@ -24,7 +24,6 @@
 #include "operations.hxx"
 #include "tls_context_provider.hxx"
 
-#include <asio/bind_executor.hpp>
 #include <asio/dispatch.hpp>
 #include <asio/io_context.hpp>
 #include <asio/post.hpp>

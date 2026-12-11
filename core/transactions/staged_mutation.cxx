@@ -30,7 +30,6 @@
 #include "result.hxx"
 #include "result_fmt.hxx"
 
-#include <asio/bind_executor.hpp>
 #include <asio/post.hpp>
 
 namespace couchbase::core::transactions
@@ -490,7 +489,7 @@ staged_mutation_queue::rollback_insert(const std::shared_ptr<attempt_context_imp
   CB_ATTEMPT_CTX_LOG_TRACE(
     ctx, "rolling back staged insert for {} with cas {}", item.id(), item.cas().value());
 
-  asio::post(asio::bind_executor(
+  asio::post(
     ctx->cluster_ref().io_context(),
     [this, callback = std::move(callback), ctx, &item, delay]() mutable {
       auto handler = [this, callback = std::move(callback), ctx, &item, delay](
@@ -533,7 +532,7 @@ staged_mutation_queue::rollback_insert(const std::shared_ptr<attempt_context_imp
               return validate_rollback_insert_result(ctx, res, item, std::move(handler));
             });
         });
-    }));
+    });
 }
 
 void
@@ -546,7 +545,7 @@ staged_mutation_queue::rollback_remove_or_replace(
   CB_ATTEMPT_CTX_LOG_TRACE(
     ctx, "rolling back staged remove/replace for {} with cas {}", item.id(), item.cas().value());
 
-  asio::post(asio::bind_executor(
+  asio::post(
     ctx->cluster_ref().io_context(),
     [this, callback = std::move(callback), ctx, &item, delay]() mutable {
       auto handler = [this, callback = std::move(callback), ctx, &item, delay](
@@ -586,7 +585,7 @@ staged_mutation_queue::rollback_remove_or_replace(
               return validate_rollback_remove_or_replace_result(ctx, res, item, std::move(handler));
             });
         });
-    }));
+    });
 }
 
 void
@@ -603,7 +602,7 @@ staged_mutation_queue::commit_doc(const std::shared_ptr<attempt_context_impl>& c
                            cas_zero_mode,
                            ambiguity_resolution_mode);
 
-  asio::post(asio::bind_executor(
+  asio::post(
     ctx->cluster_ref().io_context(),
     [this,
      callback = std::move(callback),
@@ -815,7 +814,7 @@ staged_mutation_queue::commit_doc(const std::shared_ptr<attempt_context_impl>& c
                 });
             });
         });
-    }));
+    });
 }
 
 void
@@ -826,7 +825,7 @@ staged_mutation_queue::remove_doc(const std::shared_ptr<attempt_context_impl>& c
 {
   CB_ATTEMPT_CTX_LOG_TRACE(ctx, "remove doc {}", item.id());
 
-  asio::post(asio::bind_executor(
+  asio::post(
     ctx->cluster_ref().io_context(),
     [this, callback = std::move(callback), ctx, &item, delay]() mutable {
       auto handler = [this, ctx, &item, delay, callback = std::move(callback)](
@@ -854,7 +853,7 @@ staged_mutation_queue::remove_doc(const std::shared_ptr<attempt_context_impl>& c
               return validate_remove_doc_result(ctx, res, item, std::move(handler));
             });
         });
-    }));
+    });
 }
 
 void

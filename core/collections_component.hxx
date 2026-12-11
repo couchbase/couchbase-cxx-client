@@ -22,17 +22,14 @@
 #include "collections_options.hxx"
 #include "pending_operation.hxx"
 
+#include <asio/fwd.hpp>
+
 #include <tl/expected.hpp>
 
 #include <map>
 #include <memory>
 #include <mutex>
 #include <string_view>
-
-namespace asio
-{
-class io_context;
-} // namespace asio
 
 namespace couchbase
 {

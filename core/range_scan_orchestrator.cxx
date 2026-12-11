@@ -30,7 +30,6 @@
 #include "couchbase/scope.hxx"
 #include "utils/movable_function.hxx"
 
-#include <asio/bind_executor.hpp>
 #include <asio/experimental/concurrent_channel.hpp>
 #include <asio/io_context.hpp>
 #include <asio/post.hpp>
@@ -335,7 +334,7 @@ private:
       return;
     }
 
-    asio::post(asio::bind_executor(io_, [self = shared_from_this(), scan_uuid]() mutable {
+    asio::post(io_, [self = shared_from_this(), scan_uuid]() mutable {
       // A CANCEL with no deadline would hold the partition span, and so the scan span, until a
       // reply.
       range_scan_cancel_options options{};
@@ -350,7 +349,7 @@ private:
           end_span(span);
           self->end_partition_span();
         });
-    }));
+    });
   }
 
   [[nodiscard]] auto is_running() const -> bool
@@ -378,7 +377,7 @@ private:
       return;
     }
 
-    asio::post(asio::bind_executor(io_, [self = shared_from_this()]() mutable {
+    asio::post(io_, [self = shared_from_this()]() mutable {
       auto scan_uuid = self->uuid();
       auto continue_options = self->continue_options_;
       continue_options.parent_span =
@@ -418,7 +417,7 @@ private:
             return self->resume();
           }
         });
-    }));
+    });
   }
 
   static void end_span(const std::shared_ptr<couchbase::tracing::request_span>& span)
@@ -710,33 +709,32 @@ public:
       items_.close();
       return handler({}, errc::key_value::range_scan_completed);
     }
-    items_.async_receive(
-      [self = shared_from_this(), handler = std::forward<Handler>(handler)](
-        std::error_code ec, std::variant<range_scan_item, scan_stream_end_signal> it) mutable {
-        if (ec) {
-          return handler({}, ec);
-        }
+    items_.async_receive([self = shared_from_this(), handler = std::forward<Handler>(handler)](
+                           std::error_code ec,
+                           std::variant<range_scan_item, scan_stream_end_signal> it) mutable {
+      if (ec) {
+        return handler({}, ec);
+      }
 
-        if (std::holds_alternative<range_scan_item>(it)) {
-          handler(std::get<range_scan_item>(it), {});
+      if (std::holds_alternative<range_scan_item>(it)) {
+        handler(std::get<range_scan_item>(it), {});
+      } else {
+        auto signal = std::get<scan_stream_end_signal>(it);
+        if (signal.error.has_value()) {
+          // Fatal error
+          handler({}, signal.error.value());
         } else {
-          auto signal = std::get<scan_stream_end_signal>(it);
-          if (signal.error.has_value()) {
-            // Fatal error
-            handler({}, signal.error.value());
-          } else {
-            // Empty signal means that stream has completed
-            {
-              const std::scoped_lock<std::mutex> lock{ self->stream_map_mutex_ };
-              self->streams_.erase(signal.vbucket_id);
-            }
-            return asio::post(asio::bind_executor(
-              self->io_, [self, handler = std::forward<Handler>(handler)]() mutable {
-                self->next_item(std::forward<Handler>(handler));
-              }));
+          // Empty signal means that stream has completed
+          {
+            const std::scoped_lock<std::mutex> lock{ self->stream_map_mutex_ };
+            self->streams_.erase(signal.vbucket_id);
           }
+          return asio::post(self->io_, [self, handler = std::forward<Handler>(handler)]() mutable {
+            self->next_item(std::forward<Handler>(handler));
+          });
         }
-      });
+      }
+    });
   }
 
   void start_streams(std::uint16_t stream_count)
@@ -763,9 +761,9 @@ public:
       CB_LOG_TRACE("scanning vbucket {} at node {}", vbucket_id.value(), stream->node_id());
       active_stream_count_++;
       counter++;
-      asio::post(asio::bind_executor(io_, [stream]() mutable {
+      asio::post(io_, [stream]() mutable {
         stream->start();
-      }));
+      });
     }
   }
 

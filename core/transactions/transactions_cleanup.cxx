@@ -187,8 +187,7 @@ transactions_cleanup::clean_collection(
         const std::string atr_id = *it;
         // Offload the blocking check to the shared bounded pool (never the IO thread); keep its
         // future so the loop can bound how many run concurrently and drain them at the end.
-        // packaged_task is wrapped in a shared_ptr because asio::post needs a copyable handler.
-        auto task = std::make_shared<std::packaged_task<void()>>([this, keyspace, atr_id]() {
+        std::packaged_task<void()> task([this, keyspace, atr_id]() {
           try {
             handle_atr_cleanup({ keyspace.bucket, keyspace.scope, keyspace.collection, atr_id });
           } catch (const std::exception& e) {
@@ -196,14 +195,12 @@ transactions_cleanup::clean_collection(
               "cleanup of atr {} failed with {}, moving on", atr_id, e.what());
           }
         });
-        auto future = task->get_future();
+        auto future = task.get_future();
         // Post before recording the future. If asio::post() throws (e.g. allocation failure) the
         // task never runs; recording its future first would leave a future in `in_flight` that
         // never becomes ready, deadlocking reclaim_one()/the drain. On throw, `future` is discarded
         // and the exception unwinds to the per-collection retry below.
-        asio::post(atr_cleanup_pool, [task]() {
-          (*task)();
-        });
+        asio::post(atr_cleanup_pool, std::move(task));
         in_flight.emplace_back(std::move(future));
 
         // Pace the launch cadence so the scan spreads across the window rather than bursting.

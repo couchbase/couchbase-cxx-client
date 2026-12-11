@@ -20,6 +20,8 @@
 #include "service_type.hxx"
 #include "utils/movable_function.hxx"
 
+#include <asio/fwd.hpp>
+
 #include <chrono>
 #include <cinttypes>
 #include <cstddef>
@@ -29,11 +31,6 @@
 #include <string>
 #include <system_error>
 #include <vector>
-
-namespace asio
-{
-class io_context;
-} // namespace asio
 
 namespace couchbase
 {

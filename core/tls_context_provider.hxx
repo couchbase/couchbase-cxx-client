@@ -15,15 +15,9 @@
 
 #pragma once
 
-#include <memory>
+#include <asio/fwd.hpp>
 
-namespace asio
-{
-namespace ssl
-{
-class context;
-} // namespace ssl
-} // namespace asio
+#include <memory>
 
 namespace couchbase::core
 {

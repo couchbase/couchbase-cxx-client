@@ -26,6 +26,11 @@
 
 #include <couchbase/error_codes.hxx>
 
+#include <asio/bind_executor.hpp>
+#include <asio/buffer.hpp>
+#include <asio/dispatch.hpp>
+#include <asio/error.hpp>
+#include <asio/post.hpp>
 #include <asio/ssl/error.hpp>
 #include <gsl/util>
 #include <spdlog/fmt/bin_to_hex.h>
@@ -693,18 +698,17 @@ http_session::set_idle(std::chrono::milliseconds timeout)
     return;
   }
   idle_timer_.expires_after(timeout);
-  // Bound to the session strand, so the idle-timeout stop() is serialised with the completion of
-  // the liveness read armed below.
-  idle_timer_.async_wait(
-    asio::bind_executor(get_executor(), [self = shared_from_this()](std::error_code ec) {
-      if (ec == asio::error::operation_aborted) {
-        return;
-      }
-      CB_LOG_DEBUG("{} idle timeout expired, stopping session: \"{}\"",
-                   self->info_.log_prefix(),
-                   logger::system_data(fmt::format("{}:{}", self->hostname_, self->service_)));
-      self->stop();
-    }));
+  // idle_timer_ is constructed on the session strand, so its wait handler serialises with the
+  // liveness read armed below.
+  idle_timer_.async_wait([self = shared_from_this()](std::error_code ec) {
+    if (ec == asio::error::operation_aborted) {
+      return;
+    }
+    CB_LOG_DEBUG("{} idle timeout expired, stopping session: \"{}\"",
+                 self->info_.log_prefix(),
+                 logger::system_data(fmt::format("{}:{}", self->hostname_, self->service_)));
+    self->stop();
+  });
   // Keep a read armed while the connection is idle so that a peer-initiated
   // close (FIN/RST) is noticed promptly and the session removed from the pool,
   // instead of being handed to the next request as a dead socket that then
