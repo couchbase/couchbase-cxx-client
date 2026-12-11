@@ -217,6 +217,19 @@ a_seed_that_never_answers_the_login_hands_over_to_the_next_seed([[maybe_unused]]
   cluster.close().get();
 }
 
+// Offsets from `start` of every HELLO `node` received, so a failure shows which attempt ran late.
+auto
+hello_offsets(const fake_kv_node& node, fake_kv_node::clock::time_point start) -> std::string
+{
+  std::string offsets;
+  for (const auto& [client, times] : node.hellos_by_client()) {
+    for (const auto& time : times) {
+      offsets += (offsets.empty() ? "" : " ") + std::to_string(millis(time - start));
+    }
+  }
+  return "[" + offsets + "]";
+}
+
 // Connects through a seed that never answers the login and one that answers after 600ms, in the
 // given order. key_value_timeout is 200ms, so only a later pass can log in to the slow seed.
 void
@@ -234,9 +247,14 @@ connect_through_a_silent_and_a_slow_seed(bool silent_first)
   const auto connection_string = "couchbase://" + first.address() + "," + second.address() +
                                  "?preserve_bootstrap_nodes_order=true";
 
+  const auto start = fake_kv_node::clock::now();
   auto [err, cluster] = couchbase::cluster::connect(connection_string, options).get();
 
-  assert_success(err.ec(), "connect through a silent seed and a slow one");
+  assert_success(err.ec(),
+                 "connect through a silent seed and a slow one after " +
+                   std::to_string(millis(fake_kv_node::clock::now() - start)) +
+                   "ms; HELLO at ms, silent seed: " + hello_offsets(silent_seed, start) +
+                   ", slow seed: " + hello_offsets(slow_seed, start));
   assert_eq(slow_seed.accepted(), std::size_t{ 2 }, "connections to the slow seed");
   assert_eq(slow_seed.bootstrapped(), std::size_t{ 1 }, "bootstraps on the slow seed");
   cluster.close().get();
