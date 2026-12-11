@@ -73,7 +73,7 @@ couchbase_install_third_party_licence(gsl "${gsl_SOURCE_DIR}/LICENSE")
 if(COUCHBASE_CXX_CLIENT_BUILD_TOOLS)
   couchbase_install_third_party_licence(cli11 "${cli11_SOURCE_DIR}/LICENSE")
 endif()
-couchbase_install_third_party_licence(asio "${asio_SOURCE_DIR}/asio/LICENSE_1_0.txt")
+couchbase_install_third_party_licence(asio "${asio_SOURCE_DIR}/LICENSE_1_0.txt")
 # Checked into this repository rather than fetched, so their paths are fixed.
 couchbase_install_third_party_licence(expected "${PROJECT_SOURCE_DIR}/third_party/expected/COPYING")
 couchbase_install_third_party_licence(jsonsl "${PROJECT_SOURCE_DIR}/third_party/jsonsl/LICENSE")
