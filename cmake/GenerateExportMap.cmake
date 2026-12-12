@@ -49,18 +49,21 @@ foreach(_var OBJECTS HEADERS_DIR NM OUTPUT)
   endif()
 endforeach()
 
-# Global symbols defined by the objects, as a list; mangled names, or demangled with -C. --no-sort
-# keeps both listings in file order, so entries correspond by position.
+# Global symbols defined by the objects, as a list; mangled names, or demangled with -C.
+# --format=bsd is supported across all GNU binutils releases (including 2.30 and 2.35 on EL8/EL9),
+# and --no-sort keeps both listings in file order so entries correspond by position.
 function(read_symbols out)
   execute_process(
-    COMMAND "${NM}" --defined-only --extern-only --no-sort --format=just-symbols ${ARGN} "@${OBJECTS}"
+    COMMAND "${NM}" --defined-only --extern-only --no-sort --format=bsd ${ARGN} "@${OBJECTS}"
     OUTPUT_VARIABLE _text
     RESULT_VARIABLE _rc)
   if(NOT _rc EQUAL 0)
     message(FATAL_ERROR "GenerateExportMap.cmake: ${NM} failed: ${_rc}")
   endif()
-  # Drop the per-file headers and blank lines nm prints between objects.
+  # Drop the per-file headers and blank lines nm prints between objects, then strip each
+  # BSD-format "<address> <type> " prefix so only the symbol name remains.
   string(REGEX REPLACE "(^|\n)[^\n]*:(\n|$)" "\\1" _text "${_text}")
+  string(REGEX REPLACE "(^|\n)[0-9a-fA-F ]+ [A-Za-z?-] " "\\1" _text "${_text}")
   string(REPLACE ";" "\\;" _text "${_text}")
   string(REPLACE "\n" ";" _text "${_text}")
   list(REMOVE_ITEM _text "")
