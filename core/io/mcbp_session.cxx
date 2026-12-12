@@ -79,7 +79,11 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
+#include <map>
+#include <mutex>
+#include <shared_mutex>
 #include <utility>
 
 namespace
@@ -198,19 +202,31 @@ struct connection_endpoints {
   std::string local_address_with_port{};
 };
 
+// The collection IDs this session has resolved. Two kinds of thread use it at once:
+// mcbp_command::send() reads it on whichever thread dispatches the request, which is the
+// application's own thread for a request that bucket::execute() maps straight away, and the I/O
+// thread writes it when a GET_COLLECTION_ID reply arrives. Every access to cid_map_ therefore holds
+// mutex_.
+//
+// Without the lock, a read that overlapped the insert of a new path could find the entry before its
+// ID was stored, read 0, and send the request to _default._default, where an insert succeeds.
+// update() also stores the ID together with the entry, so no reader can see an entry without it.
 class collection_cache
 {
 private:
+  mutable std::shared_mutex mutex_{};
   std::map<std::string, std::uint32_t> cid_map_{};
-  std::uint32_t default_cid_{ 0 };
+  // Read on every request to the default collection, so it stays out of the map and the lock.
+  std::atomic<std::uint32_t> default_cid_{ 0 };
 
 public:
-  [[nodiscard]] auto get(const std::string& path) -> std::optional<std::uint32_t>
+  [[nodiscard]] auto get(const std::string& path) const -> std::optional<std::uint32_t>
   {
     Expects(!path.empty());
     if (path == "_default._default") {
-      return default_cid_;
+      return default_cid_.load(std::memory_order_relaxed);
     }
+    const std::shared_lock lock(mutex_);
     if (auto ptr = cid_map_.find(path); ptr != cid_map_.end()) {
       return ptr->second;
     }
@@ -221,16 +237,18 @@ public:
   {
     Expects(!path.empty());
     if (path == "_default._default") {
-      default_cid_ = id;
+      default_cid_.store(id, std::memory_order_relaxed);
       return;
     }
-    cid_map_[path] = id;
+    const std::scoped_lock lock(mutex_);
+    cid_map_.insert_or_assign(path, id);
   }
 
   void reset()
   {
+    const std::scoped_lock lock(mutex_);
     cid_map_.clear();
-    default_cid_ = 0;
+    default_cid_.store(0, std::memory_order_relaxed);
   }
 };
 
