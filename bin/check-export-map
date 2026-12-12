@@ -94,6 +94,20 @@ module CheckExportMap
     names.zip(capture("c++filt", stdin: names.join("\n")).lines(chomp: true)).to_h
   end
 
+  # Symbol names from nm in BSD format ("<address> <type> <name>"), supported across all GNU
+  # binutils releases (including 2.30 and 2.35 on EL8/EL9).
+  def self.nm_symbols(*args)
+    parse_nm_bsd(capture("nm", "--format=bsd", *args))
+  end
+
+  def self.parse_nm_bsd(output)
+    output.each_line(chomp: true).filter_map do |line|
+      next if line.empty? || line.end_with?(":")
+
+      line.sub(/\A[0-9a-fA-F ]+ [A-Za-z?-] /, "")
+    end
+  end
+
   # The entries of set(COUCHBASE_PUBLIC_CORE_FUNCTIONS ...). Comments go first: they name calls
   # such as make_error_code(), whose parenthesis would end the list.
   def self.listed_core_functions(cmake)
@@ -235,7 +249,7 @@ module CheckExportMap
       @jobs = jobs
       @core_functions = CheckExportMap.listed_core_functions(read(File.join(@source, GENERATOR)))
       @library = File.join(@build, LIBRARY)
-      @exported = CheckExportMap.capture("nm", "-D", "--defined-only", "--format=just-symbols", @library).lines(chomp: true).to_set
+      @exported = CheckExportMap.nm_symbols("-D", "--defined-only", @library).to_set
     end
 
     # The checks that read the compilers' output need the public headers to compile together; when
@@ -324,7 +338,7 @@ module CheckExportMap
                                       stdin_data: translation_unit)
       raise HeadersError, "the public headers do not compile together with #{@gcc}: #{err.lines.grep(/error:/).first&.strip}" unless status.success?
 
-      CheckExportMap.capture("nm", "--undefined-only", "--format=just-symbols", object).lines(chomp: true).to_set
+      CheckExportMap.nm_symbols("--undefined-only", object).to_set
     end
 
     def headers
@@ -464,6 +478,9 @@ module CheckExportMap
     check.call("listed", listed_core_functions("set(COUCHBASE_PUBLIC_CORE_FUNCTIONS\n  # x.hxx: make_error_code()\n  a::b\n  c::d)\n"),
                %w[a::b c::d])
     check.call("globals", map_globals("{\n  global:\n    _Z1a;\n    _Z1b;\n  local:\n    *;\n};\n"), %w[_Z1a _Z1b])
+    check.call("parse_nm_bsd",
+               parse_nm_bsd("\nfoo.o:\n0000000000000000 T _Z1a\n00000000 u _Z1b\n                 U _Z1c\n                 w _Z1d\n"),
+               %w[_Z1a _Z1b _Z1c _Z1d])
     {
       "_ZN9couchbase7cluster5closeEv" => %w[couchbase cluster close],
       "_ZNK9couchbase5error7messageB5cxx11Ev" => %w[couchbase error message],
