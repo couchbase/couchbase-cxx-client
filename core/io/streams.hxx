@@ -21,6 +21,7 @@
 #include "core/utils/movable_function.hxx"
 #include "ip_protocol.hxx"
 
+#include <asio/buffer.hpp>
 #include <asio/error.hpp>
 #include <asio/io_context.hpp>
 #include <asio/ip/tcp.hpp>
@@ -102,6 +103,32 @@ void
 register_inherited_socket(asio::io_context& ctx,
                           const std::shared_ptr<asio::ip::udp::socket>& socket);
 
+// Non-owning ConstBufferSequence view over a contiguous array of asio::const_buffer descriptors.
+// Callers keep both the descriptor array and the underlying byte storage alive until the
+// async_write completion handler finishes, avoiding heap copies inside Asio's consuming_buffers.
+struct const_buffer_span {
+  using value_type = asio::const_buffer;
+  using const_iterator = const asio::const_buffer*;
+
+  const asio::const_buffer* data_{ nullptr };
+  std::size_t size_{ 0 };
+
+  [[nodiscard]] auto begin() const noexcept -> const_iterator
+  {
+    return data_;
+  }
+
+  [[nodiscard]] auto end() const noexcept -> const_iterator
+  {
+    return data_ + size_;
+  }
+
+  [[nodiscard]] auto empty() const noexcept -> bool
+  {
+    return size_ == 0;
+  }
+};
+
 class stream_impl
 {
 protected:
@@ -145,7 +172,7 @@ public:
                              utils::movable_function<void(std::error_code)>&& handler) = 0;
 
   virtual void async_write(
-    std::vector<asio::const_buffer>& buffers,
+    const_buffer_span buffers,
     utils::movable_function<void(std::error_code, std::size_t)>&& handler) = 0;
 
   virtual void async_read_some(
@@ -181,7 +208,7 @@ public:
                      const std::string& hostname,
                      utils::movable_function<void(std::error_code)>&& handler) override;
 
-  void async_write(std::vector<asio::const_buffer>& buffers,
+  void async_write(const_buffer_span buffers,
                    utils::movable_function<void(std::error_code, std::size_t)>&& handler) override;
 
   void async_read_some(
@@ -216,7 +243,7 @@ public:
                      const std::string& hostname,
                      utils::movable_function<void(std::error_code)>&& handler) override;
 
-  void async_write(std::vector<asio::const_buffer>& buffers,
+  void async_write(const_buffer_span buffers,
                    utils::movable_function<void(std::error_code, std::size_t)>&& handler) override;
 
   void async_read_some(

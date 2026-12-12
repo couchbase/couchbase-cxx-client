@@ -578,6 +578,57 @@ a_timed_out_command_with_orphan_reporting_disabled_completes_cleanly([[maybe_unu
             std::error_code{ couchbase::errc::common::unambiguous_timeout },
             "the command times out cleanly without an orphan reporter");
 }
+
+void
+non_retried_command_never_constructs_retry_backoff_timer([[maybe_unused]] context& ctx)
+{
+  std::vector<std::error_code> completions{};
+  command_fixture fixture{};
+  couchbase::core::operations::upsert_request request{};
+  request.id = named_collection_key();
+  auto cmd = fixture.make_command(std::move(request));
+
+  assert_false(cmd->retry_backoff.is_constructed(),
+               "constructing mcbp_command does not construct a steady_timer");
+  cmd->start([&completions](std::error_code ec, std::optional<mcbp_message>&& /* msg */) {
+    completions.push_back(ec);
+  });
+  cmd->session_ = fixture.session();
+  cmd->cancel(couchbase::retry_reason::do_not_retry);
+
+  assert_eq(completions.size(), std::size_t{ 1 }, "command completed once");
+  assert_false(cmd->retry_backoff.is_constructed(),
+               "completing a non-retried command never constructs a steady_timer");
+  assert_false(cmd->retry_backoff.schedule(std::chrono::milliseconds{ 10 },
+                                           [](std::error_code) {
+                                           }),
+               "scheduling retry backoff after completion is rejected");
+  assert_false(cmd->retry_backoff.is_constructed(),
+               "rejected post-completion schedule does not construct a steady_timer");
+}
+
+void
+retried_command_constructs_and_cancels_retry_backoff_lazily([[maybe_unused]] context& ctx)
+{
+  command_fixture fixture{};
+  couchbase::core::operations::upsert_request request{};
+  request.id = named_collection_key();
+  auto cmd = fixture.make_command(std::move(request));
+
+  assert_false(cmd->retry_backoff.is_constructed(), "timer starts unconstructed");
+  bool wait_aborted{ false };
+  assert_true(cmd->retry_backoff.schedule(std::chrono::milliseconds{ 500 },
+                                          [&wait_aborted](std::error_code ec) {
+                                            wait_aborted = (ec == asio::error::operation_aborted);
+                                          }),
+              "scheduling retry backoff before completion succeeds");
+  assert_true(cmd->retry_backoff.is_constructed(), "first retry constructs the steady_timer");
+  assert_eq(cmd->retry_backoff.close_and_cancel(),
+            std::size_t{ 1 },
+            "close_and_cancel cancels the armed retry timer");
+  fixture.io().poll();
+  assert_true(wait_aborted, "cancelled retry wait completes with operation_aborted");
+}
 } // namespace
 
 auto
@@ -615,6 +666,8 @@ tests() -> test_suite
       { CASE(a_timed_out_command_with_orphan_reporting_disabled_completes_cleanly),
         {},
         timeout::fast },
+      { CASE(non_retried_command_never_constructs_retry_backoff_timer), {}, timeout::fast },
+      { CASE(retried_command_constructs_and_cancels_retry_backoff_lazily), {}, timeout::fast },
     },
   };
 }

@@ -505,51 +505,65 @@ private:
       return;
     }
 
-    if (!is_writing_) {
+    bool should_post = false;
+    {
+      const std::scoped_lock lock(mutex_);
+      if (!is_writing_) {
+        is_writing_ = true;
+        should_post = true;
+      }
+    }
+    if (should_post) {
       asio::post(stream_->get_executor(), [self = shared_from_this()]() {
         self->do_write();
       });
-      is_writing_ = true;
     }
   }
 
   void do_write()
   {
-    std::vector<asio::const_buffer> buffers;
+    write_buffers_.clear();
     std::vector<std::vector<std::byte>> active_buffers;
 
     {
       const std::scoped_lock lock(mutex_);
+      if (buffers_.empty()) {
+        is_writing_ = false;
+        return;
+      }
+      active_buffers.reserve(buffers_.size());
+      write_buffers_.reserve(buffers_.size());
 
       while (!buffers_.empty()) {
         active_buffers.emplace_back(std::move(buffers_.front()));
         buffers_.pop();
-        buffers.emplace_back(asio::buffer(active_buffers.back()));
+        write_buffers_.emplace_back(asio::buffer(active_buffers.back()));
       }
     }
 
-    if (!buffers.empty()) {
-      stream_->async_write(buffers,
-                           [self = shared_from_this(), active_buffers = std::move(active_buffers)](
-                             auto ec, auto bytes_transferred) mutable {
-                             if (ec == asio::error::operation_aborted) {
-                               return;
-                             }
-                             self->handle_write(ec, bytes_transferred);
-                           });
-      start_read();
-    } else {
-      is_writing_ = false;
-    }
+    stream_->async_write(io::const_buffer_span{ write_buffers_.data(), write_buffers_.size() },
+                         [self = shared_from_this(), active_buffers = std::move(active_buffers)](
+                           auto ec, auto bytes_transferred) mutable {
+                           if (ec == asio::error::operation_aborted) {
+                             return;
+                           }
+                           self->handle_write(ec, bytes_transferred);
+                         });
+    start_read();
   }
 
   void handle_write(std::error_code ec, std::size_t /* bytes_transferred */)
   {
     if (!is_running_) {
+      const std::scoped_lock lock(mutex_);
+      is_writing_ = false;
       return;
     }
     if (ec) {
-      is_writing_ = false;
+      {
+        const std::scoped_lock lock(mutex_);
+        is_writing_ = false;
+      }
       CB_LOG_DEBUG("unable to write to app telemetry socket.  {}",
                    tao::json::to_string(tao::json::value{
                      { "message", ec.message() },
@@ -558,10 +572,19 @@ private:
       return stop_and_error(ec, "failed to write to app telemetry socket");
     }
 
-    if (const std::scoped_lock lock(mutex_); !buffers_.empty()) {
-      start_write();
-    } else {
-      is_writing_ = false;
+    bool has_more = false;
+    {
+      const std::scoped_lock lock(mutex_);
+      if (buffers_.empty()) {
+        is_writing_ = false;
+      } else {
+        has_more = true;
+      }
+    }
+    if (has_more) {
+      asio::post(stream_->get_executor(), [self = shared_from_this()]() {
+        self->do_write();
+      });
     }
   }
 
@@ -621,8 +644,9 @@ private:
 
   std::atomic<bool> is_running_{ false };
   std::queue<std::vector<std::byte>> buffers_;
+  std::vector<asio::const_buffer> write_buffers_{};
   std::mutex mutex_;
-  std::atomic<bool> is_writing_{ false };
+  bool is_writing_{ false };
   std::array<std::byte, 1024> read_buffer_{};
   std::atomic<bool> is_reading_{ false };
 };

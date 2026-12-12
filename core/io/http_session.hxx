@@ -348,9 +348,14 @@ private:
   std::vector<std::vector<std::uint8_t>> unanswered_request_{};
   // Set by a connect, cleared by the first byte of a response.
   std::atomic_bool fresh_connection_{ false };
-  // True while an async_write batch is active for the current write_generation_. Each in-flight
-  // async_write owns its buffer batch via shared_ptr so resending after a rejected handshake never
-  // frees buffers still referenced by the stream.
+  struct write_batch {
+    std::vector<std::vector<std::uint8_t>> payloads{};
+    std::vector<asio::const_buffer> buffers{};
+  };
+  // Reusable batch kept on the strand so steady-state HTTP writes avoid heap allocations for the
+  // buffer descriptor vector while still letting each in-flight async_write retain ownership across
+  // handshake-refusal resends.
+  std::shared_ptr<write_batch> cached_write_batch_{};
   bool writing_in_flight_{ false };
   std::uint64_t write_generation_{ 0 };
   std::mutex output_buffer_mutex_{};
