@@ -26,7 +26,6 @@
 
 #include <couchbase/error_codes.hxx>
 
-#include <asio/bind_executor.hpp>
 #include <asio/buffer.hpp>
 #include <asio/dispatch.hpp>
 #include <asio/error.hpp>
@@ -128,8 +127,8 @@ http_session::http_session(couchbase::core::service_type type,
   , id_(uuid::to_string(uuid::random()))
   , pool_generation_(pool_generation)
   , ctx_(ctx)
-  , resolver_(ctx_)
   , stream_(std::make_unique<plain_stream_impl>(ctx_))
+  , resolver_(stream_->get_executor())
   , connect_deadline_timer_(stream_->get_executor())
   , idle_timer_(stream_->get_executor())
   , retry_backoff_(stream_->get_executor())
@@ -158,8 +157,8 @@ http_session::http_session(couchbase::core::service_type type,
   , id_(uuid::to_string(uuid::random()))
   , pool_generation_(pool_generation)
   , ctx_(ctx)
-  , resolver_(ctx_)
   , stream_(std::make_unique<tls_stream_impl>(ctx_, tls))
+  , resolver_(stream_->get_executor())
   , connect_deadline_timer_(stream_->get_executor())
   , idle_timer_(stream_->get_executor())
   , retry_backoff_(stream_->get_executor())
@@ -326,14 +325,14 @@ http_session::initiate_connect()
                  info_.log_prefix(),
                  logger::system_data(fmt::format("{}:{}", hostname_, service_)));
     state_ = diag::endpoint_state::connecting;
-    async_resolve(
-      http_ctx_.options.use_ip_protocol,
-      resolver_,
-      hostname_,
-      service_,
-      asio::bind_executor(get_executor(), [capture0 = shared_from_this()](auto&& PH1, auto&& PH2) {
-        capture0->on_resolve(std::forward<decltype(PH1)>(PH1), std::forward<decltype(PH2)>(PH2));
-      }));
+    async_resolve(http_ctx_.options.use_ip_protocol,
+                  resolver_,
+                  hostname_,
+                  service_,
+                  [capture0 = shared_from_this()](auto&& PH1, auto&& PH2) {
+                    capture0->on_resolve(std::forward<decltype(PH1)>(PH1),
+                                         std::forward<decltype(PH2)>(PH2));
+                  });
   } else {
     // reset state in case the session is being reused
     state_ = diag::endpoint_state::disconnected;
@@ -464,8 +463,11 @@ http_session::resend_after_rejected_handshake(std::error_code ec) -> bool
   connected_ = false;
   reading_ = false;
   {
+    // Advance write_generation_ so any in-flight async_write retains ownership of its own buffer
+    // batch until stream_->close() cancels it and ignores its stale completion callback.
     const std::scoped_lock lock(writing_buffer_mutex_);
-    writing_buffer_.clear();
+    ++write_generation_;
+    writing_in_flight_ = false;
   }
   state_ = diag::endpoint_state::disconnected;
   stream_->close([self = shared_from_this()](std::error_code) {
@@ -1238,17 +1240,25 @@ http_session::do_write()
   if (stopped_) {
     return;
   }
-  const std::scoped_lock lock(writing_buffer_mutex_, output_buffer_mutex_);
-  if (!writing_buffer_.empty() || output_buffer_.empty()) {
-    return;
+  std::shared_ptr<std::vector<std::vector<std::uint8_t>>> writing_batch{};
+  std::uint64_t write_gen{ 0 };
+  {
+    const std::scoped_lock lock(writing_buffer_mutex_, output_buffer_mutex_);
+    if (writing_in_flight_ || output_buffer_.empty()) {
+      return;
+    }
+    writing_in_flight_ = true;
+    write_gen = ++write_generation_;
+    writing_batch =
+      std::make_shared<std::vector<std::vector<std::uint8_t>>>(std::move(output_buffer_));
+    output_buffer_.clear();
   }
-  std::swap(writing_buffer_, output_buffer_);
   // Recorded where the request is handed to the socket. A request a stop() keeps from this point
   // is not reported as written on this connection.
   record_dispatch();
   std::vector<asio::const_buffer> buffers;
-  buffers.reserve(writing_buffer_.size());
-  for (auto& buf : writing_buffer_) {
+  buffers.reserve(writing_batch->size());
+  for (auto& buf : *writing_batch) {
     CB_LOG_PROTOCOL("[HTTP, OUT] type={}, host=\"{}\", buffer_size={}{:a}",
                     type_,
                     info_.remote_address(),
@@ -1257,14 +1267,24 @@ http_session::do_write()
     buffers.emplace_back(asio::buffer(buf));
   }
   stream_->async_write(
-    buffers, [self = shared_from_this()](std::error_code ec, std::size_t bytes_transferred) {
+    buffers,
+    [self = shared_from_this(), writing_batch = std::move(writing_batch), write_gen](
+      std::error_code ec, std::size_t bytes_transferred) mutable {
       CB_LOG_PROTOCOL("[HTTP, OUT] type={}, host=\"{}\", rc={}, bytes_sent={}",
                       self->type_,
                       self->info_.remote_address(),
                       ec ? ec.message() : "ok",
                       bytes_transferred);
+      writing_batch.reset();
       if (ec == asio::error::operation_aborted || self->stopped_) {
         return;
+      }
+      {
+        const std::scoped_lock inner_lock(self->writing_buffer_mutex_);
+        if (write_gen != self->write_generation_) {
+          return;
+        }
+        self->writing_in_flight_ = false;
       }
       self->last_active_ = std::chrono::steady_clock::now();
       if (ec) {
@@ -1274,10 +1294,6 @@ http_session::do_write()
         CB_LOG_ERROR(
           "{} IO error while writing to the socket: {}", self->info_.log_prefix(), ec.message());
         return self->stop();
-      }
-      {
-        const std::scoped_lock inner_lock(self->writing_buffer_mutex_);
-        self->writing_buffer_.clear();
       }
       bool want_write = false;
       {

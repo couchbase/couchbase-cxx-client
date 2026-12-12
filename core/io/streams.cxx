@@ -154,25 +154,27 @@ public:
   {
   }
 
-  void add(const std::shared_ptr<asio::ip::tcp::socket>& socket)
+  void add(const std::shared_ptr<asio::ip::tcp::socket>& socket,
+           const std::shared_ptr<std::atomic<bool>>& open_flag = {})
   {
     const std::scoped_lock lock(mutex_);
     prune();
-    plain_.push_back({ socket, utils::current_process_id() });
+    plain_.push_back({ socket, open_flag, utils::current_process_id() });
   }
 
-  void add(const std::shared_ptr<asio::ssl::stream<asio::ip::tcp::socket>>& stream)
+  void add(const std::shared_ptr<asio::ssl::stream<asio::ip::tcp::socket>>& stream,
+           const std::shared_ptr<std::atomic<bool>>& open_flag = {})
   {
     const std::scoped_lock lock(mutex_);
     prune();
-    tls_.push_back({ stream, utils::current_process_id() });
+    tls_.push_back({ stream, open_flag, utils::current_process_id() });
   }
 
   void add(const std::shared_ptr<asio::ip::udp::socket>& socket)
   {
     const std::scoped_lock lock(mutex_);
     prune();
-    udp_.push_back({ socket, utils::current_process_id() });
+    udp_.push_back({ socket, {}, utils::current_process_id() });
   }
 
   // The detach result needs no handling. asio's reactive release() fails only on a socket that is
@@ -182,23 +184,32 @@ public:
   {
     const auto pid = utils::current_process_id();
     const std::scoped_lock lock(mutex_);
-    for (const auto& [weak, owner_pid] : plain_) {
+    for (const auto& [weak, weak_open, owner_pid] : plain_) {
       if (auto socket = weak.lock(); socket && owner_pid != pid && socket->is_open()) {
         asio::error_code ec{};
         detach_inherited_socket(*socket, ec);
+        if (auto open = weak_open.lock(); open) {
+          open->store(false, std::memory_order_release);
+        }
       }
     }
-    for (const auto& [weak, owner_pid] : tls_) {
+    for (const auto& [weak, weak_open, owner_pid] : tls_) {
       if (auto stream = weak.lock();
           stream && owner_pid != pid && stream->lowest_layer().is_open()) {
         asio::error_code ec{};
         detach_inherited_socket(stream->lowest_layer(), ec);
+        if (auto open = weak_open.lock(); open) {
+          open->store(false, std::memory_order_release);
+        }
       }
     }
-    for (const auto& [weak, owner_pid] : udp_) {
+    for (const auto& [weak, weak_open, owner_pid] : udp_) {
       if (auto socket = weak.lock(); socket && owner_pid != pid && socket->is_open()) {
         asio::error_code ec{};
         detach_inherited_socket(*socket, ec);
+        if (auto open = weak_open.lock(); open) {
+          open->store(false, std::memory_order_release);
+        }
       }
     }
     prune();
@@ -208,7 +219,8 @@ private:
   template<typename Stream>
   struct entry {
     std::weak_ptr<Stream> stream;
-    std::int64_t owner_pid;
+    std::weak_ptr<std::atomic<bool>> open_flag;
+    std::int64_t owner_pid{};
   };
 
   void shutdown() override
@@ -280,19 +292,20 @@ stream_impl::id() const -> const std::string&
 
 plain_stream_impl::plain_stream_impl(asio::io_context& ctx)
   : stream_impl(ctx, false)
-  , stream_(std::make_shared<asio::ip::tcp::socket>(strand_))
+  , slot_(std::make_shared<slot>())
 {
-  inherited_.add(stream_);
+  slot_->stream = std::make_shared<asio::ip::tcp::socket>(strand_);
+  inherited_.add(slot_->stream, std::shared_ptr<std::atomic<bool>>(slot_, &slot_->open));
 }
 
 auto
 plain_stream_impl::local_endpoint() const -> asio::ip::tcp::endpoint
 {
-  if (!stream_) {
+  if (!slot_->stream) {
     return {};
   }
   std::error_code ec;
-  auto res = stream_->local_endpoint(ec);
+  auto res = slot_->stream->local_endpoint(ec);
   if (ec) {
     return {};
   }
@@ -302,20 +315,26 @@ plain_stream_impl::local_endpoint() const -> asio::ip::tcp::endpoint
 auto
 plain_stream_impl::is_open() const -> bool
 {
-  if (stream_) {
-    return stream_->is_open();
-  }
-  return false;
+  return slot_->open.load(std::memory_order_acquire);
 }
 
 void
 plain_stream_impl::close(utils::movable_function<void(std::error_code)>&& handler)
 {
-  if (!stream_) {
-    return handler(asio::error::bad_descriptor);
-  }
+  const auto target_gen = slot_->generation.load(std::memory_order_acquire);
+  slot_->closed_generation.store(target_gen, std::memory_order_release);
+  slot_->open.store(false, std::memory_order_release);
   return asio::post(
-    strand_, [stream = std::move(stream_), owner_pid = owner_pid_, handler = std::move(handler)]() {
+    strand_,
+    [slot = slot_, target_gen, owner_pid = owner_pid_, handler = std::move(handler)]() mutable {
+      if (slot->generation.load(std::memory_order_acquire) != target_gen) {
+        return handler(asio::error::bad_descriptor);
+      }
+      slot->open.store(false, std::memory_order_release);
+      auto stream = std::move(slot->stream);
+      if (!stream) {
+        return handler(asio::error::bad_descriptor);
+      }
       asio::error_code ec{};
       // Decide here rather than when this was posted: io_.stop() at fork_prepare
       // does not drain the queue, so a close queued before the fork runs in the
@@ -333,12 +352,12 @@ plain_stream_impl::close(utils::movable_function<void(std::error_code)>&& handle
 void
 plain_stream_impl::set_options()
 {
-  if (!is_open()) {
+  if (!slot_->stream || !slot_->stream->is_open()) {
     return;
   }
   std::error_code ec{};
-  stream_->set_option(asio::ip::tcp::no_delay{ true }, ec);
-  stream_->set_option(asio::socket_base::keep_alive{ true }, ec);
+  slot_->stream->set_option(asio::ip::tcp::no_delay{ true }, ec);
+  slot_->stream->set_option(asio::socket_base::keep_alive{ true }, ec);
 }
 
 void
@@ -347,15 +366,31 @@ plain_stream_impl::async_connect(
   const std::string& /* hostname */,
   utils::movable_function<void(std::error_code)>&& handler)
 {
-  if (!stream_) {
+  if (!slot_->stream) {
     id_ = uuid::to_string(uuid::random());
-    stream_ = std::make_shared<asio::ip::tcp::socket>(strand_);
-    inherited_.add(stream_);
+    slot_->generation.fetch_add(1, std::memory_order_acq_rel);
+    slot_->stream = std::make_shared<asio::ip::tcp::socket>(strand_);
+    inherited_.add(slot_->stream, std::shared_ptr<std::atomic<bool>>(slot_, &slot_->open));
   }
-  return stream_->async_connect(endpoint,
-                                [stream = stream_, handler = std::move(handler)](auto ec) {
-                                  return handler(ec);
-                                });
+  auto slot = slot_;
+  auto stream = slot->stream;
+  const auto gen = slot->generation.load(std::memory_order_acquire);
+  if (!stream->is_open()) {
+    std::error_code open_ec{};
+    stream->open(endpoint.protocol(), open_ec);
+  }
+  if (slot->closed_generation.load(std::memory_order_acquire) != gen) {
+    slot->open.store(stream->is_open(), std::memory_order_release);
+  }
+  stream->async_connect(
+    endpoint, [slot = std::move(slot), stream, gen, handler = std::move(handler)](auto ec) mutable {
+      if (slot->closed_generation.load(std::memory_order_acquire) == gen ||
+          slot->stream != stream) {
+        return handler(asio::error::operation_aborted);
+      }
+      slot->open.store(stream->is_open(), std::memory_order_release);
+      return handler(ec);
+    });
 }
 
 void
@@ -363,13 +398,14 @@ plain_stream_impl::async_write(
   std::vector<asio::const_buffer>& buffers,
   utils::movable_function<void(std::error_code, std::size_t)>&& handler)
 {
-  if (!is_open()) {
+  if (!is_open() || !slot_->stream || !slot_->stream->is_open()) {
     return handler(asio::error::bad_descriptor, {});
   }
+  auto stream = slot_->stream;
   return asio::async_write(
-    *stream_,
+    *stream,
     buffers,
-    [stream = stream_, handler = std::move(handler)](auto ec, auto bytes_transferred) {
+    [stream, handler = std::move(handler)](auto ec, auto bytes_transferred) mutable {
       return handler(ec, bytes_transferred);
     });
 }
@@ -379,30 +415,34 @@ plain_stream_impl::async_read_some(
   asio::mutable_buffer buffer,
   utils::movable_function<void(std::error_code, std::size_t)>&& handler)
 {
-  if (!is_open()) {
+  if (!is_open() || !slot_->stream || !slot_->stream->is_open()) {
     return handler(asio::error::bad_descriptor, {});
   }
-  return stream_->async_read_some(buffer, std::move(handler));
+  auto stream = slot_->stream;
+  return stream->async_read_some(
+    buffer, [stream, handler = std::move(handler)](auto ec, auto bytes_transferred) mutable {
+      return handler(ec, bytes_transferred);
+    });
 }
 
 tls_stream_impl::tls_stream_impl(asio::io_context& ctx, tls_context_provider& tls)
   : stream_impl(ctx, true)
   , tls_(tls)
-  , stream_(
-      std::make_shared<asio::ssl::stream<asio::ip::tcp::socket>>(asio::ip::tcp::socket(strand_),
-                                                                 *tls_.get_ctx()))
+  , slot_(std::make_shared<slot>())
 {
-  inherited_.add(stream_);
+  slot_->stream = std::make_shared<asio::ssl::stream<asio::ip::tcp::socket>>(
+    asio::ip::tcp::socket(strand_), *tls_.get_ctx());
+  inherited_.add(slot_->stream, std::shared_ptr<std::atomic<bool>>(slot_, &slot_->open));
 }
 
 auto
 tls_stream_impl::local_endpoint() const -> asio::ip::tcp::endpoint
 {
-  if (!stream_) {
+  if (!slot_->stream) {
     return {};
   }
   std::error_code ec;
-  auto res = stream_->lowest_layer().local_endpoint(ec);
+  auto res = slot_->stream->lowest_layer().local_endpoint(ec);
   if (ec) {
     return {};
   }
@@ -412,20 +452,26 @@ tls_stream_impl::local_endpoint() const -> asio::ip::tcp::endpoint
 auto
 tls_stream_impl::is_open() const -> bool
 {
-  if (stream_) {
-    return stream_->lowest_layer().is_open();
-  }
-  return false;
+  return slot_->open.load(std::memory_order_acquire);
 }
 
 void
 tls_stream_impl::close(utils::movable_function<void(std::error_code)>&& handler)
 {
-  if (!stream_) {
-    return handler(asio::error::bad_descriptor);
-  }
+  const auto target_gen = slot_->generation.load(std::memory_order_acquire);
+  slot_->closed_generation.store(target_gen, std::memory_order_release);
+  slot_->open.store(false, std::memory_order_release);
   return asio::post(
-    strand_, [stream = std::move(stream_), owner_pid = owner_pid_, handler = std::move(handler)]() {
+    strand_,
+    [slot = slot_, target_gen, owner_pid = owner_pid_, handler = std::move(handler)]() mutable {
+      if (slot->generation.load(std::memory_order_acquire) != target_gen) {
+        return handler(asio::error::bad_descriptor);
+      }
+      slot->open.store(false, std::memory_order_release);
+      auto stream = std::move(slot->stream);
+      if (!stream) {
+        return handler(asio::error::bad_descriptor);
+      }
       asio::error_code ec{};
       // See plain_stream_impl::close(): the inheritance test belongs here, not at
       // post time.
@@ -442,12 +488,12 @@ tls_stream_impl::close(utils::movable_function<void(std::error_code)>&& handler)
 void
 tls_stream_impl::set_options()
 {
-  if (!is_open()) {
+  if (!slot_->stream || !slot_->stream->lowest_layer().is_open()) {
     return;
   }
   std::error_code ec{};
-  stream_->lowest_layer().set_option(asio::ip::tcp::no_delay{ true }, ec);
-  stream_->lowest_layer().set_option(asio::socket_base::keep_alive{ true }, ec);
+  slot_->stream->lowest_layer().set_option(asio::ip::tcp::no_delay{ true }, ec);
+  slot_->stream->lowest_layer().set_option(asio::socket_base::keep_alive{ true }, ec);
 }
 
 void
@@ -455,38 +501,52 @@ tls_stream_impl::async_connect(const asio::ip::tcp::resolver::results_type::endp
                                const std::string& hostname,
                                utils::movable_function<void(std::error_code)>&& handler)
 {
-  if (!stream_) {
+  if (!slot_->stream) {
     id_ = uuid::to_string(uuid::random());
-    stream_ = std::make_shared<asio::ssl::stream<asio::ip::tcp::socket>>(
+    slot_->generation.fetch_add(1, std::memory_order_acq_rel);
+    slot_->stream = std::make_shared<asio::ssl::stream<asio::ip::tcp::socket>>(
       asio::ip::tcp::socket(strand_), *tls_.get_ctx());
-    inherited_.add(stream_);
+    inherited_.add(slot_->stream, std::shared_ptr<std::atomic<bool>>(slot_, &slot_->open));
   }
-  return stream_->lowest_layer().async_connect(
+  auto slot = slot_;
+  auto stream = slot->stream;
+  const auto gen = slot->generation.load(std::memory_order_acquire);
+  if (!stream->lowest_layer().is_open()) {
+    std::error_code open_ec{};
+    stream->lowest_layer().open(endpoint.protocol(), open_ec);
+  }
+  if (slot->closed_generation.load(std::memory_order_acquire) != gen) {
+    slot->open.store(stream->lowest_layer().is_open(), std::memory_order_release);
+  }
+  stream->lowest_layer().async_connect(
     endpoint,
     // hostname is copied into the closure (owning std::string) so the async
     // handler does not depend on the caller's argument lifetime.
-    [stream = stream_, hostname = hostname, handler = std::move(handler)](
+    [slot = std::move(slot), stream, gen, hostname = hostname, handler = std::move(handler)](
       std::error_code ec_connect) mutable {
-      if (ec_connect == asio::error::operation_aborted) {
-        return;
+      if (slot->closed_generation.load(std::memory_order_acquire) == gen ||
+          slot->stream != stream) {
+        return handler(asio::error::operation_aborted);
       }
+      slot->open.store(stream->lowest_layer().is_open(), std::memory_order_release);
       if (ec_connect) {
         return handler(ec_connect);
       }
       // Verify the server's identity against `hostname` (SAN/CN) and set SNI
-      // before the handshake. Without this, verify_peer only checks that the
-      // certificate chains to a trusted CA, not that it identifies this host.
+      // before the handshake.
       if (auto ec_identity = configure_tls_handshake(*stream, hostname); ec_identity) {
         return handler(ec_identity);
       }
-      stream->async_handshake(
-        asio::ssl::stream_base::client,
-        [stream, handler = std::move(handler)](std::error_code ec_handshake) mutable {
-          if (ec_handshake == asio::error::operation_aborted) {
-            return;
-          }
-          return handler(ec_handshake);
-        });
+      stream->async_handshake(asio::ssl::stream_base::client,
+                              [slot = std::move(slot), stream, gen, handler = std::move(handler)](
+                                std::error_code ec_handshake) mutable {
+                                if (slot->closed_generation.load(std::memory_order_acquire) ==
+                                      gen ||
+                                    slot->stream != stream) {
+                                  return handler(asio::error::operation_aborted);
+                                }
+                                return handler(ec_handshake);
+                              });
     });
 }
 
@@ -494,13 +554,14 @@ void
 tls_stream_impl::async_write(std::vector<asio::const_buffer>& buffers,
                              utils::movable_function<void(std::error_code, std::size_t)>&& handler)
 {
-  if (!is_open()) {
+  if (!is_open() || !slot_->stream || !slot_->stream->lowest_layer().is_open()) {
     return handler(asio::error::bad_descriptor, {});
   }
+  auto stream = slot_->stream;
   return asio::async_write(
-    *stream_,
+    *stream,
     buffers,
-    [stream = stream_, handler = std::move(handler)](auto ec, auto bytes_transferred) {
+    [stream, handler = std::move(handler)](auto ec, auto bytes_transferred) mutable {
       return handler(ec, bytes_transferred);
     });
 }
@@ -510,11 +571,12 @@ tls_stream_impl::async_read_some(
   asio::mutable_buffer buffer,
   utils::movable_function<void(std::error_code, std::size_t)>&& handler)
 {
-  if (!is_open()) {
+  if (!is_open() || !slot_->stream || !slot_->stream->lowest_layer().is_open()) {
     return handler(asio::error::bad_descriptor, {});
   }
-  return stream_->async_read_some(
-    buffer, [stream = stream_, handler = std::move(handler)](auto ec, auto bytes_transferred) {
+  auto stream = slot_->stream;
+  return stream->async_read_some(
+    buffer, [stream, handler = std::move(handler)](auto ec, auto bytes_transferred) mutable {
       return handler(ec, bytes_transferred);
     });
 }

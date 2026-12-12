@@ -238,10 +238,10 @@ class mcbp_session_impl
   : public std::enable_shared_from_this<mcbp_session_impl>
   , public operation_map
 {
-  class bootstrap_handler : public std::enable_shared_from_this<bootstrap_handler>
+  class bootstrap_handler
   {
   private:
-    std::shared_ptr<mcbp_session_impl> session_;
+    mcbp_session_impl* session_;
     sasl::ClientContext sasl_;
     std::atomic_bool stopped_{ false };
     impl::bootstrap_error last_bootstrap_error_;
@@ -273,8 +273,8 @@ class mcbp_session_impl
       return last_bootstrap_error_;
     }
 
-    explicit bootstrap_handler(std::shared_ptr<mcbp_session_impl> session)
-      : session_(std::move(session))
+    explicit bootstrap_handler(mcbp_session_impl* session)
+      : session_(session)
       , sasl_(session_->new_sasl_context())
     {
       protocol::client_request<protocol::hello_request_body> hello_req;
@@ -354,7 +354,7 @@ class mcbp_session_impl
 
     void handle(mcbp_message&& msg)
     {
-      if (stopped_ || !session_) {
+      if (stopped_ || session_ == nullptr) {
         return;
       }
       Expects(protocol::is_valid_magic(msg.header.magic));
@@ -705,7 +705,7 @@ class mcbp_session_impl
                 }
               }
               std::optional<topology::configuration> config = req.body().config();
-              if (session_ && config.has_value() &&
+              if (session_ != nullptr && config.has_value() &&
                   configuration_belongs_to_session(config->bucket, session_->bucket_name_)) {
                 session_->update_configuration(std::move(config.value()));
               }
@@ -735,15 +735,15 @@ class mcbp_session_impl
     }
   };
 
-  class message_handler : public std::enable_shared_from_this<message_handler>
+  class message_handler
   {
   private:
-    std::shared_ptr<mcbp_session_impl> session_;
+    mcbp_session_impl* session_;
     std::atomic_bool stopped_{ false };
 
   public:
-    explicit message_handler(std::shared_ptr<mcbp_session_impl> session)
-      : session_(std::move(session))
+    explicit message_handler(mcbp_session_impl* session)
+      : session_(session)
     {
     }
 
@@ -767,7 +767,7 @@ class mcbp_session_impl
 
     void handle(mcbp_message&& msg)
     {
-      if (stopped_ || !session_) {
+      if (stopped_ || session_ == nullptr) {
         return;
       }
       Expects(protocol::is_valid_magic(msg.header.magic));
@@ -795,7 +795,7 @@ class mcbp_session_impl
                 }
               }
               if (resp.status() == key_value_status_code::success) {
-                if (session_ && resp.body().config_text().has_value()) {
+                if (session_ != nullptr && resp.body().config_text().has_value()) {
                   session_->update_configuration(resp.body().config());
                 }
               } else if (resp.status() == key_value_status_code::auth_stale) {
@@ -895,7 +895,7 @@ class mcbp_session_impl
                 }
               }
               std::optional<topology::configuration> config = req.body().config();
-              if (session_ && config.has_value() &&
+              if (session_ != nullptr && config.has_value() &&
                   configuration_belongs_to_session(config->bucket, session_->bucket_name_)) {
                 session_->update_configuration(std::move(config.value()));
               }
@@ -937,14 +937,14 @@ public:
     : client_id_(client_id)
     , node_uuid_(node_uuid)
     , ctx_(ctx)
-    , resolver_(ctx_)
     , stream_(std::make_unique<plain_stream_impl>(ctx_))
-    , bootstrap_deadline_(ctx_)
-    , resolve_deadline_(ctx_)
-    , connection_deadline_(ctx_)
-    , reauth_deadline_(ctx_)
-    , retry_backoff_(ctx_)
-    , ping_timeout_(ctx_)
+    , resolver_(stream_->get_executor())
+    , bootstrap_deadline_(stream_->get_executor())
+    , resolve_deadline_(stream_->get_executor())
+    , connection_deadline_(stream_->get_executor())
+    , reauth_deadline_(stream_->get_executor())
+    , retry_backoff_(stream_->get_executor())
+    , ping_timeout_(stream_->get_executor())
     , origin_{ std::move(origin) }
     , bucket_name_{ std::move(bucket_name) }
     , supported_features_{ std::move(known_features) }
@@ -953,6 +953,7 @@ public:
     , state_listener_{ std::move(state_listener) }
     , codec_{ { supported_features_.begin(), supported_features_.end() } }
   {
+    init_bootstrap_address();
     log_prefix_ = fmt::format(
       "[{}/{}/{}/{}]", client_id_, id_, stream_->log_prefix(), log_prefix_bucket_name());
   }
@@ -968,14 +969,14 @@ public:
     : client_id_(client_id)
     , node_uuid_(node_uuid)
     , ctx_(ctx)
-    , resolver_(ctx_)
     , stream_(std::make_unique<tls_stream_impl>(ctx_, tls))
-    , bootstrap_deadline_(ctx_)
-    , resolve_deadline_(ctx_)
-    , connection_deadline_(ctx_)
-    , reauth_deadline_(ctx_)
-    , retry_backoff_(ctx_)
-    , ping_timeout_(ctx_)
+    , resolver_(stream_->get_executor())
+    , bootstrap_deadline_(stream_->get_executor())
+    , resolve_deadline_(stream_->get_executor())
+    , connection_deadline_(stream_->get_executor())
+    , reauth_deadline_(stream_->get_executor())
+    , retry_backoff_(stream_->get_executor())
+    , ping_timeout_(stream_->get_executor())
     , origin_(std::move(origin))
     , bucket_name_(std::move(bucket_name))
     , supported_features_(std::move(known_features))
@@ -984,8 +985,20 @@ public:
     , state_listener_{ std::move(state_listener) }
     , codec_{ { supported_features_.begin(), supported_features_.end() } }
   {
+    init_bootstrap_address();
     log_prefix_ = fmt::format(
       "[{}/{}/{}/{}]", client_id_, id_, stream_->log_prefix(), log_prefix_bucket_name());
+  }
+
+  void init_bootstrap_address()
+  {
+    if (!origin_.exhausted()) {
+      auto preview = origin_;
+      std::tie(bootstrap_hostname_, bootstrap_port_) = preview.next_address();
+      bootstrap_port_number_ =
+        gsl::narrow_cast<std::uint16_t>(std::stoul(bootstrap_port_, nullptr, 10));
+      bootstrap_address_ = fmt::format("{}:{}", bootstrap_hostname_, bootstrap_port_);
+    }
   }
 
   mcbp_session_impl(const mcbp_session_impl&) = delete;
@@ -1073,61 +1086,85 @@ public:
   void ping(const std::shared_ptr<diag::ping_reporter>& handler,
             std::optional<std::chrono::milliseconds> timeout)
   {
-    if (!bootstrapped_) {
-      handler->report({
-        service_type::key_value,
-        id_,
-        std::chrono::microseconds(0),
-        remote_address(),
-        local_address(),
-        diag::ping_state::error,
-        bucket_name_,
-        last_bootstrap_error_.has_value() ? last_bootstrap_error_.value().error_message
-                                          : "Bootstrap incomplete, cannot perform ping.",
-      });
-      return;
-    }
-    protocol::client_request<protocol::mcbp_noop_request_body> req;
-    req.opaque(next_opaque());
-    write_and_subscribe(
-      req.opaque(),
-      req.data(false),
-      [start = std::chrono::steady_clock::now(), self = shared_from_this(), handler](
-        std::error_code ec,
-        retry_reason reason,
-        io::mcbp_message&& /* msg */,
-        const std::optional<key_value_error_map_info>& /* error_info */) {
-        diag::ping_state state = diag::ping_state::ok;
-        std::optional<std::string> error{};
-        if (ec) {
-          if (ec == errc::common::unambiguous_timeout || ec == errc::common::ambiguous_timeout) {
-            state = diag::ping_state::timeout;
-          } else {
-            state = diag::ping_state::error;
-          }
-          error.emplace(
-            fmt::format("code={}, message={}, reason={}", ec.value(), ec.message(), reason));
-        }
-        handler->report({
-          service_type::key_value,
-          self->id_,
-          std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
-                                                                start),
-          self->remote_address(),
-          self->local_address(),
-          state,
-          self->bucket_name_,
-          error,
-        });
-      });
-    ping_timeout_.expires_after(timeout.value_or(origin_.options().key_value_timeout));
-    ping_timeout_.async_wait(
-      [self = this->shared_from_this(), opaque = req.opaque()](std::error_code ec) {
-        if (ec == asio::error::operation_aborted) {
+    const auto start = std::chrono::steady_clock::now();
+    const auto deadline = start + timeout.value_or(origin_.options().key_value_timeout);
+    asio::dispatch(
+      stream_->get_executor(), [self = this->shared_from_this(), handler, start, deadline]() {
+        if (!self->bootstrapped_ || self->stopped_) {
+          handler->report({
+            service_type::key_value,
+            self->id_,
+            std::chrono::microseconds(0),
+            self->remote_address(),
+            self->local_address(),
+            diag::ping_state::error,
+            self->bucket_name_,
+            self->last_bootstrap_error_.has_value()
+              ? self->last_bootstrap_error_.value().error_message
+              : "Bootstrap incomplete, cannot perform ping.",
+          });
           return;
         }
-        static_cast<void>(
-          self->cancel(opaque, errc::common::unambiguous_timeout, retry_reason::do_not_retry));
+        const auto now = std::chrono::steady_clock::now();
+        if (deadline <= now) {
+          const std::error_code ec = errc::common::unambiguous_timeout;
+          handler->report({
+            service_type::key_value,
+            self->id_,
+            std::chrono::duration_cast<std::chrono::microseconds>(now - start),
+            self->remote_address(),
+            self->local_address(),
+            diag::ping_state::timeout,
+            self->bucket_name_,
+            fmt::format("code={}, message={}, reason={}",
+                        ec.value(),
+                        ec.message(),
+                        retry_reason::do_not_retry),
+          });
+          return;
+        }
+        protocol::client_request<protocol::mcbp_noop_request_body> req;
+        const auto opaque = self->next_opaque();
+        req.opaque(opaque);
+        self->ping_timeout_.expires_at(deadline);
+        self->ping_timeout_.async_wait([self, opaque](std::error_code ec) {
+          if (ec == asio::error::operation_aborted || self->stopped_) {
+            return;
+          }
+          static_cast<void>(
+            self->cancel(opaque, errc::common::unambiguous_timeout, retry_reason::do_not_retry));
+        });
+        self->write_and_subscribe(
+          opaque,
+          req.data(false),
+          [start, self, handler](std::error_code ec,
+                                 retry_reason reason,
+                                 io::mcbp_message&& /* msg */,
+                                 const std::optional<key_value_error_map_info>& /* error_info */) {
+            diag::ping_state state = diag::ping_state::ok;
+            std::optional<std::string> error{};
+            if (ec) {
+              if (ec == errc::common::unambiguous_timeout ||
+                  ec == errc::common::ambiguous_timeout) {
+                state = diag::ping_state::timeout;
+              } else {
+                state = diag::ping_state::error;
+              }
+              error.emplace(
+                fmt::format("code={}, message={}, reason={}", ec.value(), ec.message(), reason));
+            }
+            handler->report({
+              service_type::key_value,
+              self->id_,
+              std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - start),
+              self->remote_address(),
+              self->local_address(),
+              state,
+              self->bucket_name_,
+              error,
+            });
+          });
       });
   }
 
@@ -1138,33 +1175,33 @@ public:
 
   void reauthenticate()
   {
-    if (!bootstrapped_ || stopped_) {
-      CB_LOG_DEBUG("{} Cannot reauthenticate as trying to reauthenticate on non-bootstrapped or "
-                   "stopped session",
-                   log_prefix_);
-      return;
-    }
+    asio::dispatch(stream_->get_executor(), [self = shared_from_this()]() {
+      if (!self->bootstrapped_ || self->stopped_) {
+        CB_LOG_DEBUG("{} Cannot reauthenticate as trying to reauthenticate on non-bootstrapped or "
+                     "stopped session",
+                     self->log_prefix_);
+        return;
+      }
 
-    if (reauth_in_progress_) {
-      CB_LOG_DEBUG("{} Attempted to reauthenticate but reauthentication already in progress",
-                   log_prefix_);
-      return;
-    }
+      if (self->reauth_in_progress_) {
+        CB_LOG_DEBUG("{} Attempted to reauthenticate but reauthentication already in progress",
+                     self->log_prefix_);
+        return;
+      }
 
-    reauth_in_progress_ = true;
+      self->reauth_in_progress_ = true;
 
-    auto sasl = new_sasl_context();
-    protocol::client_request<protocol::sasl_auth_request_body> req;
-    auto [sasl_code, sasl_payload] = sasl.start();
-    req.opaque(next_opaque());
-    req.body().mechanism(sasl.get_name());
-    req.body().sasl_data(sasl_payload);
+      auto sasl = self->new_sasl_context();
+      protocol::client_request<protocol::sasl_auth_request_body> req;
+      auto [sasl_code, sasl_payload] = sasl.start();
+      req.opaque(self->next_opaque());
+      req.body().mechanism(sasl.get_name());
+      req.body().sasl_data(sasl_payload);
 
-    CB_LOG_TRACE("{} starting reauthentication (opaque={}).", log_prefix_, req.opaque());
+      CB_LOG_TRACE("{} starting reauthentication (opaque={}).", self->log_prefix_, req.opaque());
 
-    reauth_deadline_.expires_after(origin_.options().key_value_timeout);
-    reauth_deadline_.async_wait(
-      [self = shared_from_this(), opaque = req.opaque()](std::error_code ec) {
+      self->reauth_deadline_.expires_after(self->origin_.options().key_value_timeout);
+      self->reauth_deadline_.async_wait([self, opaque = req.opaque()](std::error_code ec) {
         if (ec == asio::error::operation_aborted || self->stopped_) {
           return;
         }
@@ -1172,7 +1209,8 @@ public:
         static_cast<void>(
           self->cancel(opaque, errc::common::ambiguous_timeout, retry_reason::do_not_retry));
       });
-    initiate_reauthenticate(std::move(req));
+      self->initiate_reauthenticate(std::move(req));
+    });
   }
 
   void initiate_reauthenticate(protocol::client_request<protocol::sasl_auth_request_body> req)
@@ -1267,31 +1305,48 @@ public:
   void bootstrap(utils::movable_function<void(std::error_code, topology::configuration)>&& callback,
                  bool retry_on_bucket_not_found = false)
   {
-    retry_bootstrap_on_bucket_not_found_ = retry_on_bucket_not_found;
-    bootstrap_callback_ = std::move(callback);
-    bootstrap_deadline_.expires_after(origin_.options().bootstrap_timeout);
-    bootstrap_deadline_.async_wait(
-      [self = shared_from_this(),
-       bootstrap_timeout = origin_.options().bootstrap_timeout](std::error_code ec) {
-        if (ec == asio::error::operation_aborted || self->stopped_) {
+    {
+      std::unique_lock lock(bootstrap_callback_mutex_);
+      if (stopped_) {
+        lock.unlock();
+        if (callback) {
+          callback(errc::common::request_canceled, {});
+        }
+        return;
+      }
+      bootstrap_callback_ = std::move(callback);
+    }
+    const auto bootstrap_timeout = origin_.options().bootstrap_timeout;
+    const auto deadline = std::chrono::steady_clock::now() + bootstrap_timeout;
+    asio::dispatch(
+      stream_->get_executor(),
+      [self = shared_from_this(), retry_on_bucket_not_found, bootstrap_timeout, deadline]() {
+        if (self->stopped_) {
           return;
         }
-        if (self->state_listener_) {
-          self->state_listener_->report_bootstrap_error(
-            fmt::format("{}:{}", self->bootstrap_hostname_, self->bootstrap_port_), ec);
-        }
-        if (!ec) {
-          ec = errc::common::unambiguous_timeout;
-        }
-        CB_LOG_WARNING("{} unable to bootstrap in time, bootstrap_timeout: {}",
-                       self->log_prefix_,
-                       bootstrap_timeout);
-        if (auto h = std::move(self->bootstrap_callback_); h) {
-          h(ec, {});
-        }
-        self->stop(retry_reason::do_not_retry);
+        self->retry_bootstrap_on_bucket_not_found_ = retry_on_bucket_not_found;
+        self->bootstrap_deadline_.expires_at(deadline);
+        self->bootstrap_deadline_.async_wait([self, bootstrap_timeout](std::error_code ec) {
+          if (ec == asio::error::operation_aborted || self->stopped_) {
+            return;
+          }
+          if (self->state_listener_) {
+            self->state_listener_->report_bootstrap_error(
+              fmt::format("{}:{}", self->bootstrap_hostname_, self->bootstrap_port_), ec);
+          }
+          if (!ec) {
+            ec = errc::common::unambiguous_timeout;
+          }
+          CB_LOG_WARNING("{} unable to bootstrap in time, bootstrap_timeout: {}",
+                         self->log_prefix_,
+                         bootstrap_timeout);
+          if (auto h = self->take_bootstrap_callback(); h) {
+            h(ec, {});
+          }
+          self->stop(retry_reason::do_not_retry);
+        });
+        self->initiate_bootstrap();
       });
-    initiate_bootstrap();
   }
 
   void initiate_bootstrap()
@@ -1330,10 +1385,14 @@ public:
       });
       return;
     }
-    std::tie(bootstrap_hostname_, bootstrap_port_) = origin_.next_address();
-    bootstrap_port_number_ =
-      gsl::narrow_cast<std::uint16_t>(std::stoul(bootstrap_port_, nullptr, 10));
-    bootstrap_address_ = fmt::format("{}:{}", bootstrap_hostname_, bootstrap_port_);
+    auto [next_hostname, next_port] = origin_.next_address();
+    if (next_hostname != bootstrap_hostname_ || next_port != bootstrap_port_) {
+      bootstrap_hostname_ = std::move(next_hostname);
+      bootstrap_port_ = std::move(next_port);
+      bootstrap_port_number_ =
+        gsl::narrow_cast<std::uint16_t>(std::stoul(bootstrap_port_, nullptr, 10));
+      bootstrap_address_ = fmt::format("{}:{}", bootstrap_hostname_, bootstrap_port_);
+    }
     {
       const std::scoped_lock lock(session_info_mutex_);
       log_prefix_ = fmt::format("[{}/{}/{}/{}] <{}>",
@@ -1417,6 +1476,9 @@ public:
         });
     }
 
+    if (stopped_.exchange(true)) {
+      return;
+    }
     state_ = diag::endpoint_state::disconnecting;
     std::string stop_log_prefix;
     {
@@ -1424,29 +1486,30 @@ public:
       stop_log_prefix = log_prefix_;
     }
     CB_LOG_DEBUG("{} stop MCBP connection, reason={}", stop_log_prefix, reason);
-    stopped_ = true;
-    // Dispatch timer cancellation and stream close through the strand to avoid
-    // racing with on_connect() and bootstrap_handler which run on the IO thread.
-    asio::dispatch(stream_->get_executor(), [self = shared_from_this()]() -> void {
-      self->bootstrap_deadline_.cancel();
-      self->resolve_deadline_.cancel();
-      self->connection_deadline_.cancel();
-      self->reauth_deadline_.cancel();
-      self->retry_backoff_.cancel();
-      self->ping_timeout_.cancel();
-      self->resolver_.cancel();
-      if (auto h = std::move(self->bootstrap_handler_); h) {
-        h->stop();
-      }
-      self->stream_->close([](std::error_code) -> void {
+    // Serialize timer cancellation, resolver cancellation, handler teardown, and stream close on
+    // the stream strand.
+    if (auto self = weak_from_this().lock(); self) {
+      asio::dispatch(stream_->get_executor(), [self = std::move(self)]() -> void {
+        self->bootstrap_deadline_.cancel();
+        self->resolve_deadline_.cancel();
+        self->connection_deadline_.cancel();
+        self->reauth_deadline_.cancel();
+        self->retry_backoff_.cancel();
+        self->ping_timeout_.cancel();
+        self->resolver_.cancel();
+        if (auto h = std::move(self->bootstrap_handler_); h) {
+          h->stop();
+        }
+        if (auto h = std::move(self->handler_); h) {
+          h->stop();
+        }
+        self->stream_->close([](std::error_code) -> void {
+        });
       });
-    });
-    if (auto h = std::move(handler_); h) {
-      h->stop();
     }
     const std::error_code ec = errc::common::request_canceled;
     if (!bootstrapped_) {
-      if (auto h = std::move(bootstrap_callback_); h) {
+      if (auto h = take_bootstrap_callback(); h) {
         h(ec, {});
       }
     }
@@ -1472,6 +1535,7 @@ public:
     {
       const std::scoped_lock lock(operations_mutex_);
       auto operations = std::move(operations_);
+      auto self_snapshot = weak_from_this().lock();
       for (auto& [opaque, operation] : operations) {
         auto& [request, handler] = operation;
         if (handler) {
@@ -1479,8 +1543,10 @@ public:
                        stop_log_prefix,
                        opaque,
                        ec.message());
-          handler->handle_response(
-            std::move(request), io::mcbp_session(shared_from_this()), ec, reason, {}, {});
+          auto session_opt = self_snapshot
+                               ? std::optional<io::mcbp_session>{ std::in_place, self_snapshot }
+                               : std::nullopt;
+          handler->handle_response(std::move(request), std::move(session_opt), ec, reason, {}, {});
         }
       }
       operations_.clear();
@@ -1512,7 +1578,7 @@ public:
     // Only post when the queue was idle; while a write is scheduled or in flight the completion
     // handler re-drives do_write, so an extra post would be wasted work on the hot path.
     if (output_queue_.mark_for_dispatch()) {
-      asio::post(ctx_, [self = shared_from_this()]() {
+      asio::post(stream_->get_executor(), [self = shared_from_this()]() {
         self->do_write();
       });
     }
@@ -1526,7 +1592,7 @@ public:
     CB_LOG_TRACE("{} MCBP send {}", log_prefix_, mcbp_header_view(buf));
     // Stage the buffer and post do_write only on the idle -> scheduled transition (single lock).
     if (output_queue_.enqueue(std::move(buf))) {
-      asio::post(ctx_, [self = shared_from_this()]() {
+      asio::post(stream_->get_executor(), [self = shared_from_this()]() {
         self->do_write();
       });
     }
@@ -1998,22 +2064,23 @@ private:
       return initiate_bootstrap();
     }
 
-    if (!bootstrapped_ && bootstrap_callback_) {
-      bootstrap_deadline_.cancel();
-      if (config_ && state_listener_) {
-        std::vector<std::string> endpoints;
-        endpoints.reserve(config_.value().nodes.size());
-        for (const auto& node : config_.value().nodes) {
-          if (auto endpoint =
-                node.endpoint(origin_.options().network, service_type::key_value, is_tls_);
-              endpoint) {
-            endpoints.push_back(endpoint.value());
+    if (!bootstrapped_) {
+      if (auto h = take_bootstrap_callback(); h) {
+        bootstrap_deadline_.cancel();
+        if (config_ && state_listener_) {
+          std::vector<std::string> endpoints;
+          endpoints.reserve(config_.value().nodes.size());
+          for (const auto& node : config_.value().nodes) {
+            if (auto endpoint =
+                  node.endpoint(origin_.options().network, service_type::key_value, is_tls_);
+                endpoint) {
+              endpoints.push_back(endpoint.value());
+            }
           }
+          state_listener_->report_bootstrap_success(endpoints);
         }
-        state_listener_->report_bootstrap_success(endpoints);
+        h(ec, config_.value_or(topology::configuration{}));
       }
-      auto h = std::move(bootstrap_callback_);
-      h(ec, config_.value_or(topology::configuration{}));
     }
     if (ec) {
       return stop(retry_reason::node_not_available);
@@ -2039,8 +2106,10 @@ private:
     state_ = diag::endpoint_state::connected;
     const std::scoped_lock lock(pending_buffer_mutex_);
     bootstrapped_ = true;
-    bootstrap_handler_->stop();
-    handler_ = std::make_shared<message_handler>(shared_from_this());
+    if (auto h = std::move(bootstrap_handler_); h) {
+      h->stop();
+    }
+    handler_ = std::make_shared<message_handler>(this);
     handler_->start();
     if (!pending_buffer_.empty()) {
       for (auto& buf : pending_buffer_) {
@@ -2191,7 +2260,7 @@ private:
       if (stopped_) {
         return;
       }
-      bootstrap_handler_ = std::make_shared<bootstrap_handler>(shared_from_this());
+      bootstrap_handler_ = std::make_shared<bootstrap_handler>(this);
 
       // Bound on HELLO to GET_CLUSTER_CONFIG. On the first pass it is key_value_timeout, so an
       // address that accepts TCP but never answers leaves time for the rest within
@@ -2366,11 +2435,18 @@ private:
           return self->stop(retry_reason::socket_closed_while_in_flight);
         }
         self->output_queue_.finish_writing();
-        asio::post(self->ctx_, [self]() {
+        asio::post(self->stream_->get_executor(), [self]() {
           self->do_write();
           self->do_read();
         });
       });
+  }
+
+  auto take_bootstrap_callback()
+    -> utils::movable_function<void(std::error_code, const topology::configuration&)>
+  {
+    const std::scoped_lock lock(bootstrap_callback_mutex_);
+    return std::move(bootstrap_callback_);
   }
 
   const std::string client_id_;
@@ -2378,8 +2454,8 @@ private:
   app_telemetry_recorder_cache app_telemetry_recorder_cache_{};
   const std::string id_{ uuid::to_string(uuid::random()) };
   asio::io_context& ctx_;
-  asio::ip::tcp::resolver resolver_;
   std::unique_ptr<stream_impl> stream_;
+  asio::ip::tcp::resolver resolver_;
   asio::steady_timer bootstrap_deadline_;
   asio::steady_timer resolve_deadline_;
   asio::steady_timer connection_deadline_;
@@ -2392,6 +2468,7 @@ private:
   std::shared_ptr<bootstrap_handler> bootstrap_handler_{ nullptr };
   std::optional<impl::bootstrap_error> last_bootstrap_error_;
   std::shared_ptr<message_handler> handler_{ nullptr };
+  std::mutex bootstrap_callback_mutex_{};
   utils::movable_function<void(std::error_code, const topology::configuration&)>
     bootstrap_callback_{};
   std::mutex command_handlers_mutex_{};
