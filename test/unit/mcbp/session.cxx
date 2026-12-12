@@ -56,6 +56,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -334,6 +335,89 @@ a_custom_collection_resolves_once_its_uid_is_cached([[maybe_unused]] context& ct
   assert_eq(default_after.value_or(999U),
             std::uint32_t{ 0 },
             "caching a custom collection leaves _default._default at UID 0");
+}
+
+// send() reads the collection cache on the thread that dispatches the request, often the
+// application's, while the I/O thread stores the ID from a GET_COLLECTION_ID reply. Here one thread
+// caches new collections and the readers look up the collection being cached. A reader finds no ID
+// or the stored one. A UID of 0 for a custom collection would send the request to
+// _default._default.
+void
+a_collection_uid_read_while_it_is_cached_is_absent_or_the_stored_one([[maybe_unused]] context& ctx)
+{
+  asio::io_context io{};
+  auto session = make_session(io, { hello_feature::collections });
+  const drain_on_exit drain{ session, io };
+
+  constexpr std::uint32_t num_collections = 10'000;
+  constexpr std::uint32_t first_custom_uid = 8;
+  constexpr int num_readers = 4;
+
+  // Paths short enough for every standard library's small-string buffer (15 characters in
+  // libstdc++), so building and caching them allocates no string storage.
+  std::vector<std::string> paths;
+  paths.reserve(num_collections);
+  for (std::uint32_t i = 0; i < num_collections; ++i) {
+    paths.push_back("s.c" + std::to_string(i));
+  }
+
+  std::atomic<std::uint32_t> being_cached{ 0 };
+  std::atomic_int readers_ready{ 0 };
+  std::atomic_bool done{ false };
+  std::atomic<std::uint64_t> lookups{ 0 };
+  std::atomic<std::uint64_t> wrong_uids{ 0 };
+
+  std::vector<std::thread> readers;
+  readers.reserve(num_readers);
+  for (int t = 0; t < num_readers; ++t) {
+    readers.emplace_back([&]() -> void {
+      readers_ready.fetch_add(1, std::memory_order_release);
+      std::uint64_t local_lookups = 0;
+      std::optional<std::uint32_t> last_looked_up{};
+      // One lookup per collection, as soon as the writer starts caching it: the race is during the
+      // insert. Taking the lock at most once per update keeps the writer from depending on how fair
+      // the platform's mutex is, and yielding while waiting for the next update keeps the readers
+      // from starving it on runners with few cores or under valgrind, which runs one thread at a
+      // time. The do-while makes at least one lookup per reader.
+      do {
+        const auto i = being_cached.load(std::memory_order_acquire);
+        if (last_looked_up == i) {
+          std::this_thread::yield();
+          continue;
+        }
+        last_looked_up = i;
+        if (const auto uid = session.get_collection_uid(paths[i]);
+            uid.has_value() && uid.value() != first_custom_uid + i) {
+          wrong_uids.fetch_add(1, std::memory_order_relaxed);
+        }
+        ++local_lookups;
+      } while (!done.load(std::memory_order_acquire));
+      lookups.fetch_add(local_lookups, std::memory_order_relaxed);
+    });
+  }
+
+  // Start caching only once every reader is running, so the lookups overlap the updates.
+  while (readers_ready.load(std::memory_order_acquire) < num_readers) {
+    std::this_thread::yield();
+  }
+  for (std::uint32_t i = 0; i < num_collections; ++i) {
+    being_cached.store(i, std::memory_order_release);
+    session.update_collection_uid(paths[i], first_custom_uid + i);
+  }
+  done.store(true, std::memory_order_release);
+  for (auto& reader : readers) {
+    reader.join();
+  }
+
+  assert_true(lookups.load() > 0, "the readers looked up collections while they were cached");
+  assert_eq(wrong_uids.load(),
+            std::uint64_t{ 0 },
+            "a collection being cached reads as absent or as its stored UID, never another");
+  for (std::uint32_t i = 0; i < num_collections; ++i) {
+    assert_eq(session.get_collection_uid(paths[i]).value_or(0U),
+              first_custom_uid + i,
+              "every collection resolves to its UID once cached");
+  }
 }
 
 void
@@ -964,6 +1048,7 @@ tests() -> test_suite
       { CASE(a_feature_ordinal_beyond_the_mask_width_is_never_supported) },
       { CASE(the_default_collection_always_resolves_to_uid_zero) },
       { CASE(a_custom_collection_resolves_once_its_uid_is_cached) },
+      { CASE(a_collection_uid_read_while_it_is_cached_is_absent_or_the_stored_one) },
       { CASE(bootstrap_hello_updates_supported_features_bitmask) },
     },
   };

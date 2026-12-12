@@ -79,7 +79,10 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
+#include <map>
+#include <mutex>
 #include <utility>
 
 namespace
@@ -198,19 +201,27 @@ struct connection_endpoints {
   std::string local_address_with_port{};
 };
 
+// Resolved collection IDs for this session. mcbp_command::send() reads cid_map_ on caller
+// threads while GET_COLLECTION_ID replies write it on the I/O thread. Every cid_map_ access
+// holds mutex_, and update() publishes each entry with its ID via insert_or_assign().
+// A plain std::mutex keeps lookup/insert short and avoids reader-preferring writer starvation
+// on libstdc++'s std::shared_mutex.
 class collection_cache
 {
 private:
+  mutable std::mutex mutex_{};
   std::map<std::string, std::uint32_t> cid_map_{};
-  std::uint32_t default_cid_{ 0 };
+  // Read on every request to the default collection, so it stays out of the map and the lock.
+  std::atomic<std::uint32_t> default_cid_{ 0 };
 
 public:
-  [[nodiscard]] auto get(const std::string& path) -> std::optional<std::uint32_t>
+  [[nodiscard]] auto get(const std::string& path) const -> std::optional<std::uint32_t>
   {
     Expects(!path.empty());
     if (path == "_default._default") {
-      return default_cid_;
+      return default_cid_.load(std::memory_order_relaxed);
     }
+    const std::scoped_lock lock(mutex_);
     if (auto ptr = cid_map_.find(path); ptr != cid_map_.end()) {
       return ptr->second;
     }
@@ -221,16 +232,18 @@ public:
   {
     Expects(!path.empty());
     if (path == "_default._default") {
-      default_cid_ = id;
+      default_cid_.store(id, std::memory_order_relaxed);
       return;
     }
-    cid_map_[path] = id;
+    const std::scoped_lock lock(mutex_);
+    cid_map_.insert_or_assign(path, id);
   }
 
   void reset()
   {
+    const std::scoped_lock lock(mutex_);
     cid_map_.clear();
-    default_cid_ = 0;
+    default_cid_.store(0, std::memory_order_relaxed);
   }
 };
 
