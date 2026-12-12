@@ -63,6 +63,7 @@ unit_test(transaction_logging)
 unit_test(transaction_utils)
 unit_test(waitable_op_list)
 unit_test(mcbp_command_completion)
+unit_test(mcbp_session_collection_cache)
 
 integration_test(examples)
 transaction_test(examples)
