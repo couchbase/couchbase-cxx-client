@@ -18,27 +18,53 @@
 #pragma once
 
 #include "core/protocol/client_opcode.hxx"
+#include "core/protocol/hello_feature.hxx"
+
+#include <asio/fwd.hpp>
 
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
-namespace couchbase::core::topology
+namespace couchbase::core
+{
+struct origin;
+
+namespace impl
+{
+class bootstrap_state_listener;
+} // namespace impl
+
+namespace topology
 {
 struct configuration;
-} // namespace couchbase::core::topology
+} // namespace topology
+} // namespace couchbase::core
 
 namespace couchbase::core::io
 {
 class mcbp_session;
 class mcbp_session_impl;
+class stream_impl;
 
 class mcbp_session_unit_test_api
 {
 public:
+  // Constructs a session backed by a caller-supplied stream_impl so tests can drive transport
+  // errors deterministically on the session's own strand.
+  [[nodiscard]] static auto make_session_with_stream(
+    const std::string& client_id,
+    const std::string& node_uuid,
+    asio::io_context& ctx,
+    std::unique_ptr<stream_impl> stream,
+    couchbase::core::origin origin,
+    std::shared_ptr<impl::bootstrap_state_listener> state_listener,
+    std::optional<std::string> bucket_name = {},
+    std::vector<protocol::hello_feature> known_features = {}) -> mcbp_session;
   // The opcodes of the requests written before the session bootstrapped, in the order written. A
   // request stays here whatever happens to its subscription, so a test can count writes that a
   // cancellation has already withdrawn.

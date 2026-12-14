@@ -116,6 +116,7 @@ http_session::http_session(couchbase::core::service_type type,
                            std::string client_id,
                            std::string node_uuid,
                            asio::io_context& ctx,
+                           std::unique_ptr<stream_impl> stream,
                            origin& origin,
                            std::string hostname,
                            std::string service,
@@ -127,7 +128,7 @@ http_session::http_session(couchbase::core::service_type type,
   , id_(uuid::to_string(uuid::random()))
   , pool_generation_(pool_generation)
   , ctx_(ctx)
-  , stream_(std::make_unique<plain_stream_impl>(ctx_))
+  , stream_(std::move(stream))
   , resolver_(stream_->get_executor())
   , connect_deadline_timer_(stream_->get_executor())
   , idle_timer_(stream_->get_executor())
@@ -145,29 +146,44 @@ http_session::http_session(couchbase::core::service_type type,
                            std::string client_id,
                            std::string node_uuid,
                            asio::io_context& ctx,
+                           origin& origin,
+                           std::string hostname,
+                           std::string service,
+                           couchbase::core::http_context http_ctx,
+                           std::uint64_t pool_generation)
+  : http_session(type,
+                 std::move(client_id),
+                 std::move(node_uuid),
+                 ctx,
+                 std::make_unique<plain_stream_impl>(ctx),
+                 origin,
+                 std::move(hostname),
+                 std::move(service),
+                 std::move(http_ctx),
+                 pool_generation)
+{
+}
+
+http_session::http_session(couchbase::core::service_type type,
+                           std::string client_id,
+                           std::string node_uuid,
+                           asio::io_context& ctx,
                            tls_context_provider& tls,
                            origin& origin,
                            std::string hostname,
                            std::string service,
                            couchbase::core::http_context http_ctx,
                            std::uint64_t pool_generation)
-  : type_(type)
-  , client_id_(std::move(client_id))
-  , node_uuid_(std::move(node_uuid))
-  , id_(uuid::to_string(uuid::random()))
-  , pool_generation_(pool_generation)
-  , ctx_(ctx)
-  , stream_(std::make_unique<tls_stream_impl>(ctx_, tls))
-  , resolver_(stream_->get_executor())
-  , connect_deadline_timer_(stream_->get_executor())
-  , idle_timer_(stream_->get_executor())
-  , retry_backoff_(stream_->get_executor())
-  , origin_(origin)
-  , hostname_(std::move(hostname))
-  , service_(std::move(service))
-  , user_agent_(meta::user_agent_for_http(client_id_, id_, http_ctx.options.user_agent_extra))
-  , info_(client_id_, id_)
-  , http_ctx_(std::move(http_ctx))
+  : http_session(type,
+                 std::move(client_id),
+                 std::move(node_uuid),
+                 ctx,
+                 std::make_unique<tls_stream_impl>(ctx, tls),
+                 origin,
+                 std::move(hostname),
+                 std::move(service),
+                 std::move(http_ctx),
+                 pool_generation)
 {
 }
 
@@ -996,25 +1012,14 @@ http_session::do_connect(asio::ip::tcp::resolver::results_type::iterator it)
       }
       connect_deadline_timer_.expires_after(http_ctx_.options.connect_timeout);
       connect_deadline_timer_.async_wait(
-        [self = shared_from_this(), it](const auto timer_ec) mutable {
+        [self = shared_from_this(), it](const auto timer_ec) {
           if (timer_ec == asio::error::operation_aborted || self->stopped_) {
             return;
           }
           CB_LOG_DEBUG("{} unable to connect to {} in time, reconnecting",
                        self->info_.log_prefix(),
                        logger::system_data(fmt::format("{}:{}", self->hostname_, self->service_)));
-          return self->stream_->close([self, next_address = ++it](std::error_code ec) {
-            if (ec) {
-              CB_LOG_WARNING(
-                "{} unable to close socket, but continue connecting attempt to {}: {}",
-                self->info_.log_prefix(),
-                logger::system_data(fmt::format("{}:{}",
-                                                next_address->endpoint().address().to_string(),
-                                                next_address->endpoint().port())),
-                ec.value());
-            }
-            self->do_connect(next_address);
-          });
+          self->close_and_connect_next(it);
         });
     }
     stream_->async_connect(it->endpoint(), hostname_, [self = shared_from_this(), it](auto&& ec) {
@@ -1029,11 +1034,39 @@ http_session::do_connect(asio::ip::tcp::resolver::results_type::iterator it)
 }
 
 void
+http_session::close_and_connect_next(asio::ip::tcp::resolver::results_type::iterator it)
+{
+  stream_->close([self = shared_from_this(), next_address = ++it](std::error_code ec) {
+    if (ec) {
+      if (next_address != self->endpoints_.end()) {
+        CB_LOG_WARNING(
+          "{} unable to close socket, but continue connecting attempt to {}: {}",
+          self->info_.log_prefix(),
+          logger::system_data(fmt::format("{}:{}",
+                                          next_address->endpoint().address().to_string(),
+                                          next_address->endpoint().port())),
+          ec.value());
+      } else {
+        CB_LOG_WARNING("{} unable to close socket after exhausting endpoints for \"{}\": {}",
+                       self->info_.log_prefix(),
+                       logger::system_data(fmt::format("{}:{}", self->hostname_, self->service_)),
+                       ec.value());
+      }
+    }
+    self->do_connect(next_address);
+  });
+}
+
+void
 http_session::on_connect(const std::error_code& ec,
                          asio::ip::tcp::resolver::results_type::iterator it)
 {
   if (ec == asio::error::operation_aborted || stopped_) {
     return;
+  }
+  {
+    const std::scoped_lock lock(connect_deadline_timer_mutex_);
+    connect_deadline_timer_.cancel();
   }
   last_active_ = std::chrono::steady_clock::now();
   if (!stream_->is_open() || ec) {
@@ -1046,18 +1079,7 @@ http_session::on_connect(const std::error_code& ec,
                      ? ", check server ports and cluster encryption setting"
                      : "");
     if (stream_->is_open()) {
-      stream_->close([self = shared_from_this(), next_address = ++it](std::error_code ec) {
-        if (ec) {
-          CB_LOG_WARNING(
-            "{} unable to close socket, but continue connecting attempt to {}: {}",
-            self->info_.log_prefix(),
-            logger::system_data(fmt::format("{}:{}",
-                                            next_address->endpoint().address().to_string(),
-                                            next_address->endpoint().port())),
-            ec.value());
-        }
-        self->do_connect(next_address);
-      });
+      close_and_connect_next(it);
     } else {
       do_connect(++it);
     }
@@ -1071,10 +1093,6 @@ http_session::on_connect(const std::error_code& ec,
     {
       const std::scoped_lock lock(info_mutex_);
       info_ = http_session_info(client_id_, id_, stream_->local_endpoint(), it->endpoint());
-    }
-    {
-      const std::scoped_lock lock(connect_deadline_timer_mutex_);
-      connect_deadline_timer_.cancel();
     }
     fresh_connection_ = true;
     invoke_connect_callback();

@@ -20,9 +20,9 @@
 // features from an atomic mask, without the lock.
 //
 // bootstrap_hello_updates_supported_features_bitmask and
-// mcbp_session_bootstrap_validates_scram_step_and_server_verifier bootstrap against a listener on
-// loopback. The other session cases construct an mcbp_session and never bootstrap it, so its
-// socket is never opened.
+// mcbp_session_bootstrap_validates_scram_step_and_server_verifier bootstrap against a loopback
+// listener. a_close_error_after_refused_connect_to_last_endpoint_advances_bootstrap bootstraps
+// over a fake stream_impl. The remaining session cases never call bootstrap(), so no socket opens.
 
 #include "framework/test_registry.hxx"
 
@@ -30,6 +30,9 @@
 #include "core/impl/bootstrap_state_listener.hxx"
 #include "core/io/mcbp_context.hxx"
 #include "core/io/mcbp_session.hxx"
+#include "core/io/mcbp_session_unit_test_api.hxx"
+#include "core/io/streams.hxx"
+#include "core/logger/logger.hxx"
 #include "core/origin.hxx"
 #include "core/platform/base64.h"
 #include "core/protocol/client_opcode.hxx"
@@ -58,14 +61,18 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <future>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace couchbase::test
@@ -75,7 +82,7 @@ namespace
 using couchbase::core::io::mcbp_session;
 using couchbase::core::protocol::hello_feature;
 
-// No case reads the bootstrap state reports, so these do nothing.
+// Default no-op listener for cases that do not inspect bootstrap state reports.
 class stub_bootstrap_listener : public couchbase::core::impl::bootstrap_state_listener
 {
 public:
@@ -1023,6 +1030,171 @@ mcbp_session_bootstrap_validates_scram_step_and_server_verifier([[maybe_unused]]
     assert_true(bootstrapped, "session is bootstrapped after valid SCRAM exchange");
   }
 }
+
+class scoped_log_callback
+{
+public:
+  explicit scoped_log_callback(couchbase::core::logger::log_callback cb)
+  {
+    couchbase::core::logger::register_log_callback(std::move(cb));
+  }
+  ~scoped_log_callback()
+  {
+    couchbase::core::logger::unregister_log_callback();
+  }
+  scoped_log_callback(const scoped_log_callback&) = delete;
+  auto operator=(const scoped_log_callback&) -> scoped_log_callback& = delete;
+  scoped_log_callback(scoped_log_callback&&) = delete;
+  auto operator=(scoped_log_callback&&) -> scoped_log_callback& = delete;
+};
+
+class failing_close_stream : public couchbase::core::io::stream_impl
+{
+public:
+  struct state {
+    std::atomic<int> connect_attempts{ 0 };
+    std::atomic<int> close_attempts{ 0 };
+    std::function<void()> on_second_connect{};
+  };
+
+  failing_close_stream(asio::io_context& ctx, std::shared_ptr<state> st)
+    : stream_impl(ctx, false)
+    , state_(std::move(st))
+  {
+  }
+
+  [[nodiscard]] auto local_endpoint() const -> asio::ip::tcp::endpoint override
+  {
+    return {};
+  }
+
+  [[nodiscard]] auto is_open() const -> bool override
+  {
+    return open_.load(std::memory_order_acquire);
+  }
+
+  void close(couchbase::core::utils::movable_function<void(std::error_code)>&& handler) override
+  {
+    open_.store(false, std::memory_order_release);
+    state_->close_attempts.fetch_add(1, std::memory_order_relaxed);
+    asio::post(strand_, [handler = std::move(handler)]() mutable {
+      handler(asio::error::bad_descriptor);
+    });
+  }
+
+  void set_options() override
+  {
+  }
+
+  void async_connect(
+    const asio::ip::tcp::resolver::results_type::endpoint_type& /* endpoint */,
+    const std::string& /* hostname */,
+    couchbase::core::utils::movable_function<void(std::error_code)>&& handler) override
+  {
+    open_.store(true, std::memory_order_release);
+    const int attempt = state_->connect_attempts.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (attempt >= 2 && state_->on_second_connect) {
+      auto cb = std::move(state_->on_second_connect);
+      asio::post(strand_, [cb = std::move(cb), handler = std::move(handler)]() mutable {
+        cb();
+        handler(asio::error::operation_aborted);
+      });
+      return;
+    }
+    asio::post(strand_, [handler = std::move(handler)]() mutable {
+      handler(asio::error::connection_refused);
+    });
+  }
+
+  void async_write(
+    couchbase::core::io::const_buffer_span /* buffers */,
+    couchbase::core::utils::movable_function<void(std::error_code, std::size_t)>&& handler) override
+  {
+    asio::post(strand_, [handler = std::move(handler)]() mutable {
+      handler(asio::error::bad_descriptor, 0);
+    });
+  }
+
+  void async_read_some(
+    asio::mutable_buffer /* buffer */,
+    couchbase::core::utils::movable_function<void(std::error_code, std::size_t)>&& handler) override
+  {
+    asio::post(strand_, [handler = std::move(handler)]() mutable {
+      handler(asio::error::bad_descriptor, 0);
+    });
+  }
+
+private:
+  std::shared_ptr<state> state_;
+  std::atomic<bool> open_{ false };
+};
+
+class recording_bootstrap_listener : public stub_bootstrap_listener
+{
+public:
+  void report_bootstrap_error(const std::string& /* endpoint */, std::error_code ec) override
+  {
+    if (ec == couchbase::errc::network::no_endpoints_left) {
+      no_endpoints_left_reports.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+
+  std::atomic<int> no_endpoints_left_reports{ 0 };
+};
+
+// Regression for CXXCBC-1192. A close error on the final endpoint logs without dereferencing
+// endpoints_.end() and advances bootstrap to the next seed address.
+void
+a_close_error_after_refused_connect_to_last_endpoint_advances_bootstrap(
+  [[maybe_unused]] context& ctx)
+{
+  std::atomic<int> close_warnings{ 0 };
+  const scoped_log_callback log_guard{ [&close_warnings](
+                                         std::string_view msg,
+                                         couchbase::core::logger::level lvl,
+                                         couchbase::core::logger::log_location /* loc */) {
+    if (lvl == couchbase::core::logger::level::warn &&
+        msg.find("unable to close socket after exhausting endpoints") != std::string_view::npos) {
+      close_warnings.fetch_add(1, std::memory_order_relaxed);
+    }
+  } };
+
+  asio::io_context io{};
+  auto stream_state = std::make_shared<failing_close_stream::state>();
+  auto listener = std::make_shared<recording_bootstrap_listener>();
+
+  auto origin = couchbase::core::origin(
+    couchbase::core::cluster_credentials{ "user", "pass" },
+    couchbase::core::utils::parse_connection_string("couchbase://127.0.0.1:11210,127.0.0.1:11211"));
+  origin.options().bootstrap_timeout = scaled_budget(std::chrono::seconds(2));
+
+  auto session = couchbase::core::io::mcbp_session_unit_test_api::make_session_with_stream(
+    "test-client-id",
+    "test-node-uuid",
+    io,
+    std::make_unique<failing_close_stream>(io, stream_state),
+    std::move(origin),
+    listener);
+  const drain_on_exit drain{ session, io };
+
+  stream_state->on_second_connect = [&session]() {
+    session.stop(couchbase::retry_reason::do_not_retry);
+  };
+
+  session.bootstrap([](std::error_code, const couchbase::core::topology::configuration&) {
+  });
+
+  io.run();
+
+  assert_eq(stream_state->connect_attempts.load(),
+            2,
+            "bootstrap advances to the second seed address after exhausting the first");
+  assert_true(stream_state->close_attempts.load() >= 1, "failed connect closes the open stream");
+  assert_eq(listener->no_endpoints_left_reports.load(),
+            1,
+            "exhausting the single resolved endpoint reports no_endpoints_left");
+  assert_eq(close_warnings.load(), 1, "exhausted-endpoint close error logs one warning");
+}
 } // namespace
 
 auto
@@ -1050,6 +1222,7 @@ tests() -> test_suite
       { CASE(a_custom_collection_resolves_once_its_uid_is_cached) },
       { CASE(a_collection_uid_read_while_it_is_cached_is_absent_or_the_stored_one) },
       { CASE(bootstrap_hello_updates_supported_features_bitmask) },
+      { CASE(a_close_error_after_refused_connect_to_last_endpoint_advances_bootstrap) },
     },
   };
 }

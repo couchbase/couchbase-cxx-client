@@ -97,6 +97,17 @@ public:
                http_context http_ctx,
                std::uint64_t pool_generation);
 
+  http_session(service_type type,
+               std::string client_id,
+               std::string node_uuid,
+               asio::io_context& ctx,
+               std::unique_ptr<stream_impl> stream,
+               origin& origin,
+               std::string hostname,
+               std::string service,
+               http_context http_ctx,
+               std::uint64_t pool_generation);
+
   ~http_session();
 
   auto get_executor() const -> asio::strand<asio::io_context::executor_type>;
@@ -256,6 +267,7 @@ private:
 
   void on_resolve(std::error_code ec, const asio::ip::tcp::resolver::results_type& endpoints);
   void do_connect(asio::ip::tcp::resolver::results_type::iterator it);
+  void close_and_connect_next(asio::ip::tcp::resolver::results_type::iterator it);
   void on_connect(const std::error_code& ec, asio::ip::tcp::resolver::results_type::iterator it);
   void initiate_connect();
   void do_read();
