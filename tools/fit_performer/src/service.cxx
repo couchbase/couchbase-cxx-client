@@ -1631,6 +1631,8 @@ TxnService::performerCapsFetch(grpc::ServerContext* /*context*/,
   // cannot run over couchbase2 yet.
   response->add_sdk_implementation_caps(protocol::sdk::Caps::PROTOSTELLAR);
   response->add_sdk_implementation_caps(protocol::sdk::Caps::SDK_COUCHBASE2_OBSERVABILITY);
+  response->add_sdk_implementation_caps(
+    protocol::sdk::Caps::SDK_COUCHBASE2_WAIT_UNTIL_READY_HEALTH_CHECK);
 #endif
 #ifdef COUCHBASE_CXX_CLIENT_SUPPORTS_APP_TELEMETRY
   response->add_sdk_implementation_caps(protocol::sdk::Caps::SDK_APP_TELEMETRY);
@@ -2221,9 +2223,9 @@ TxnService::execute_sdk_command(ConnectionPtr conn,
     } else if (cluster_cmd.has_wait_until_ready()) {
       auto res = fit_cxx::commands::common::create_new_result();
       const auto [timeout, opts] = to_wait_until_ready_options(cluster_cmd.wait_until_ready());
-      const auto ec = cluster->wait_until_ready(timeout, opts).get().ec();
-      if (ec) {
-        fit_cxx::commands::common::convert_error_code(ec, res.mutable_sdk()->mutable_exception());
+      const auto err = cluster->wait_until_ready(timeout, opts).get();
+      if (err.ec()) {
+        fit_cxx::commands::common::convert_error(err, res.mutable_sdk()->mutable_exception());
       } else {
         res.mutable_sdk()->set_success(true);
       }
@@ -2249,9 +2251,9 @@ TxnService::execute_sdk_command(ConnectionPtr conn,
       auto res = fit_cxx::commands::common::create_new_result();
       const auto [timeout, opts] = to_wait_until_ready_options(bucket_cmd.wait_until_ready());
       auto bucket = conn->cluster()->bucket(bucket_cmd.bucket_name());
-      const auto ec = bucket.wait_until_ready(timeout, opts).get().ec();
-      if (ec) {
-        fit_cxx::commands::common::convert_error_code(ec, res.mutable_sdk()->mutable_exception());
+      const auto err = bucket.wait_until_ready(timeout, opts).get();
+      if (err.ec()) {
+        fit_cxx::commands::common::convert_error(err, res.mutable_sdk()->mutable_exception());
       } else {
         res.mutable_sdk()->set_success(true);
       }

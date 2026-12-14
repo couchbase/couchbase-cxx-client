@@ -88,6 +88,20 @@ namespace om = operations::management;
 template<typename T>
 using mf = utils::movable_function<T>;
 
+enum class protostellar_health_status {
+  unknown,
+  serving,
+  not_serving,
+  service_unknown,
+};
+
+struct protostellar_health_check_result {
+  std::error_code ec{};
+  protostellar_health_status status{ protostellar_health_status::unknown };
+  bool retryable{ false };
+  std::string error_message{};
+};
+
 class cluster
 {
 public:
@@ -403,9 +417,12 @@ public:
     -> const std::shared_ptr<cluster_label_listener>&;
   [[nodiscard]] auto find_bucket_by_name(const std::string& name) const -> std::shared_ptr<bucket>;
   [[nodiscard]] auto is_protostellar() const -> bool;
-  // couchbase2 only: whether the gRPC channel is READY, asking an idle channel to connect.
-  // cluster_closed once the cluster is closed, feature_not_available for any other cluster.
-  [[nodiscard]] auto protostellar_channel_ready() const -> std::pair<std::error_code, bool>;
+  // couchbase2 only: sends an unauthenticated grpc.health.v1.Health/Check unary RPC bounded by
+  // `timeout`. Completes on the io_context with cluster_closed once closed, or
+  // feature_not_available for any non-couchbase2 cluster.
+  void protostellar_health_check(
+    std::chrono::milliseconds timeout,
+    utils::movable_function<void(protostellar_health_check_result)>&& handler) const;
   // couchbase2 only: whether the gRPC channel is in TRANSIENT_FAILURE, read without asking it to
   // connect. After a successful resolution, the channel reaches that state only once its
   // subchannels are built. False for any other cluster and once the cluster is closed.

@@ -18,21 +18,30 @@
 #include "wait_until_ready.hxx"
 
 #include "core/diagnostics.hxx"
+#include "core/impl/internal_error_context.hxx"
 #include "core/logger/logger.hxx"
 #include "core/logger/redaction.hxx"
 #include "core/topology/configuration.hxx"
 #include "with_bucket_config_or_timeout.hxx"
 
+#include <couchbase/best_effort_retry_strategy.hxx>
 #include <couchbase/error.hxx>
 #include <couchbase/error_codes.hxx>
+#include <couchbase/fmt/retry_reason.hxx>
+#include <couchbase/retry_reason.hxx>
 
 #include <asio/post.hpp>
 #include <asio/steady_timer.hpp>
+#include <spdlog/fmt/bundled/format.h>
+#include <tao/json/value.hpp>
 
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <set>
+#include <string>
 #include <string_view>
 #include <utility>
 
@@ -44,6 +53,22 @@ namespace
 // bucket's vbucket map will not change faster than that regardless; a short poll just keeps latency
 // low once it does.
 constexpr std::chrono::milliseconds poll_interval{ 100 };
+
+auto
+health_status_name(protostellar_health_status status) -> std::string_view
+{
+  switch (status) {
+    case protostellar_health_status::serving:
+      return "SERVING";
+    case protostellar_health_status::not_serving:
+      return "NOT_SERVING";
+    case protostellar_health_status::service_unknown:
+      return "SERVICE_UNKNOWN";
+    case protostellar_health_status::unknown:
+    default:
+      return "UNKNOWN";
+  }
+}
 
 auto
 data_node_count(const topology::configuration& config) -> std::uint32_t
@@ -173,7 +198,7 @@ public:
                              std::chrono::milliseconds timeout,
                              couchbase::cluster_state desired_state,
                              std::set<service_type> services,
-                             utils::movable_function<void(std::error_code)> handler)
+                             utils::movable_function<void(couchbase::error)> handler)
     : core_{ std::move(core) }
     , bucket_name_{ std::move(bucket_name) }
     , deadline_{ std::chrono::steady_clock::now() + timeout }
@@ -200,7 +225,7 @@ public:
     // exception escape.
     if (!completed_) {
       try {
-        handler_(errc::network::cluster_closed);
+        handler_(couchbase::error{ errc::network::cluster_closed });
       } catch (...) { // NOLINT(bugprone-empty-catch)
       }
     }
@@ -214,26 +239,26 @@ public:
     const std::weak_ptr<wait_until_ready_operation> weak_for_close = shared_from_this();
     if (!core_.add_close_hook(weak_for_close, [weak_for_close]() {
           if (auto self = weak_for_close.lock(); self) {
-            self->complete(errc::network::cluster_closed);
+            self->complete(couchbase::error{ errc::network::cluster_closed });
           }
         })) {
-      return complete(errc::network::cluster_closed);
+      return complete(couchbase::error{ errc::network::cluster_closed });
+    }
+    if (core_.is_protostellar()) {
+      // SDK-RFC 77: couchbase2 wait_until_ready polls grpc.health.v1.Health/Check and ignores
+      // desired_state and service_types for both cluster and bucket calls. Posted onto the
+      // io_context so completions always run on the io thread.
+      auto self = shared_from_this();
+      return asio::post(core_.io_context(), [self]() {
+        self->poll();
+      });
     }
     if (desired_state_ == couchbase::cluster_state::offline) {
       // Reject on the io_context, not inline, so the handler runs on the io thread as on the poll
       // path. A closed cluster is answered inline above, because its io_context may be stopped.
       auto self = shared_from_this();
       return asio::post(core_.io_context(), [self]() {
-        self->complete(errc::common::invalid_argument);
-      });
-    }
-    if (core_.is_protostellar()) {
-      // couchbase2 reaches every service through the gateway's gRPC channel, so a READY channel is
-      // both the online and the degraded state, whatever the bucket and services. There is no
-      // bucket to open and no session to ping. Posted for the same reason as the rejection above.
-      auto self = shared_from_this();
-      return asio::post(core_.io_context(), [self]() {
-        self->poll();
+        self->complete(couchbase::error{ errc::common::invalid_argument });
       });
     }
     if (bucket_name_) {
@@ -259,7 +284,7 @@ public:
         // would otherwise surface unambiguous_timeout). Other open errors (e.g. a missing bucket)
         // are transient from the caller's point of view and still resolve through the poll loop.
         if (ec == errc::network::cluster_closed) {
-          return self->complete(ec);
+          return self->complete(couchbase::error{ ec });
         }
         self->poll();
       });
@@ -276,8 +301,28 @@ private:
     return std::max(left, std::chrono::milliseconds::zero());
   }
 
+  [[nodiscard]] auto make_protostellar_error(std::error_code ec) const -> couchbase::error
+  {
+    if (!ec) {
+      return {};
+    }
+    tao::json::value ctx = tao::json::empty_object;
+    ctx["retry_attempts"] = retry_attempts_;
+    if (!retry_reasons_.empty()) {
+      tao::json::value reasons = tao::json::empty_array;
+      for (const auto reason : retry_reasons_) {
+        reasons.emplace_back(fmt::format("{}", reason));
+      }
+      ctx["retry_reasons"] = std::move(reasons);
+    }
+    if (!last_error_.empty()) {
+      ctx["last_error"] = last_error_;
+    }
+    return { ec, last_error_, internal_error_context::build_error_context(ctx) };
+  }
+
   // The close hook can run on another io thread than a continuation of this wait.
-  void complete(std::error_code ec)
+  void complete(couchbase::error err)
   {
     if (completed_.exchange(true)) {
       return;
@@ -285,17 +330,23 @@ private:
     // Moved out, so that the handler's captures are released when it returns: a completed wait can
     // stay referenced by a continuation queued on a stopped io_context.
     auto handler = std::move(handler_);
-    handler(ec);
+    handler(std::move(err));
   }
 
-  void schedule_retry()
+  void schedule_retry(std::chrono::milliseconds delay = poll_interval)
   {
-    if (std::chrono::steady_clock::now() >= deadline_) {
-      return complete(errc::common::unambiguous_timeout);
+    if (completed_) {
+      return;
     }
-    // Never sleep past the deadline: when less than a full interval remains, a fixed poll_interval
-    // wait would overshoot the caller's timeout by up to one interval before poll() notices.
-    timer_.expires_after(std::min(poll_interval, remaining()));
+    const auto left = remaining();
+    if (left <= std::chrono::milliseconds::zero()) {
+      return complete(core_.is_protostellar()
+                        ? make_protostellar_error(errc::common::unambiguous_timeout)
+                        : couchbase::error{ errc::common::unambiguous_timeout });
+    }
+    // Never sleep past the deadline: when less than a full interval remains, sleeping the full
+    // delay would overshoot the caller's timeout.
+    timer_.expires_after(std::min(delay, left));
     auto self = shared_from_this();
     timer_.async_wait([self](std::error_code timer_ec) {
       if (timer_ec) {
@@ -318,8 +369,49 @@ private:
       if (timer_ec) {
         return; // cancelled by the core call's continuation, or io_context shutting down
       }
-      self->complete(errc::common::unambiguous_timeout);
+      self->complete(couchbase::error{ errc::common::unambiguous_timeout });
     });
+  }
+
+  void handle_protostellar_health_check(protostellar_health_check_result result)
+  {
+    if (completed_) {
+      return;
+    }
+    if (result.ec == errc::network::cluster_closed) {
+      return complete(couchbase::error{ errc::network::cluster_closed });
+    }
+    if (!result.ec) {
+      if (result.status == protostellar_health_status::serving) {
+        return complete({});
+      }
+      last_error_ = fmt::format("couchbase2 server reported serving status {}",
+                                health_status_name(result.status));
+      retry_reasons_.insert(couchbase::retry_reason::service_not_available);
+      const auto delay = couchbase::controlled_backoff(retry_attempts_);
+      ++retry_attempts_;
+      return schedule_retry(delay);
+    }
+    if (result.retryable) {
+      if (!result.error_message.empty()) {
+        last_error_ = std::move(result.error_message);
+      }
+      retry_reasons_.insert(couchbase::retry_reason::service_not_available);
+      const auto delay = couchbase::controlled_backoff(retry_attempts_);
+      ++retry_attempts_;
+      return schedule_retry(delay);
+    }
+    if (result.ec == errc::common::unambiguous_timeout) {
+      // Preserve an earlier UNAVAILABLE or non-SERVING detail across a final DEADLINE_EXCEEDED.
+      if (last_error_.empty() && !result.error_message.empty()) {
+        last_error_ = std::move(result.error_message);
+      }
+      return complete(make_protostellar_error(errc::common::unambiguous_timeout));
+    }
+    if (!result.error_message.empty()) {
+      last_error_ = std::move(result.error_message);
+    }
+    return complete(make_protostellar_error(result.ec));
   }
 
   void poll()
@@ -327,18 +419,18 @@ private:
     if (completed_) {
       return;
     }
-    if (remaining() == std::chrono::milliseconds::zero()) {
-      return complete(errc::common::unambiguous_timeout);
+    const auto left = remaining();
+    if (left <= std::chrono::milliseconds::zero()) {
+      return complete(core_.is_protostellar()
+                        ? make_protostellar_error(errc::common::unambiguous_timeout)
+                        : couchbase::error{ errc::common::unambiguous_timeout });
     }
     if (core_.is_protostellar()) {
-      const auto [ec, ready] = core_.protostellar_channel_ready();
-      if (ec) {
-        return complete(ec);
-      }
-      if (ready) {
-        return complete({});
-      }
-      return schedule_retry();
+      auto self = shared_from_this();
+      core_.protostellar_health_check(left, [self](protostellar_health_check_result result) {
+        self->handle_protostellar_health_check(std::move(result));
+      });
+      return;
     }
     if (bucket_name_ && desired_state_ == couchbase::cluster_state::online) {
       // KV readiness (replica placement) first -- it is the condition durable writes need and the
@@ -364,7 +456,7 @@ private:
           // helper's own inner unambiguous_timeout when no config has arrived yet) just means "not
           // ready yet" and is retried.
           if (err.ec() == errc::network::cluster_closed) {
-            return self->complete(err.ec());
+            return self->complete(couchbase::error{ err.ec() });
           }
           if (err.ec() || !ready) {
             return self->schedule_retry();
@@ -413,11 +505,14 @@ private:
   std::chrono::steady_clock::time_point deadline_;
   couchbase::cluster_state desired_state_;
   std::set<service_type> services_;
-  utils::movable_function<void(std::error_code)> handler_;
+  utils::movable_function<void(couchbase::error)> handler_;
   asio::steady_timer timer_;
   std::atomic_bool completed_{ false };
   // Every poll sees the same configuration until a node is added, so the warning is logged once.
   std::atomic_bool unplaceable_replicas_logged_{ false };
+  std::size_t retry_attempts_{ 0 };
+  std::set<couchbase::retry_reason> retry_reasons_{};
+  std::string last_error_{};
 };
 } // namespace
 
@@ -427,7 +522,7 @@ wait_until_ready(core::cluster core,
                  std::chrono::milliseconds timeout,
                  couchbase::cluster_state desired_state,
                  std::set<service_type> services,
-                 utils::movable_function<void(std::error_code)> handler)
+                 utils::movable_function<void(couchbase::error)> handler)
 {
   auto op = std::make_shared<wait_until_ready_operation>(std::move(core),
                                                          std::move(bucket_name),

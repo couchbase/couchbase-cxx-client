@@ -117,6 +117,20 @@ struct component_config {
   kv::compression_settings compression{};
 };
 
+enum class health_status {
+  unknown,
+  serving,
+  not_serving,
+  service_unknown,
+};
+
+struct health_check_result {
+  std::error_code ec{};
+  health_status status{ health_status::unknown };
+  bool retryable{ false };
+  std::string error_message{};
+};
+
 // The core KV request types the component can execute over couchbase2. cluster_impl routes only
 // these to the component; any other KV request is answered with feature_not_available.
 template<typename Request>
@@ -202,6 +216,11 @@ public:
 
   // The channel every call of this component is issued on.
   [[nodiscard]] auto channel() const -> const std::shared_ptr<grpc::Channel>&;
+
+  // Unauthenticated grpc.health.v1.Health/Check unary RPC for couchbase2 wait_until_ready
+  // (SDK-RFC 77). Sends an empty HealthCheckRequest with no authorization metadata.
+  auto health_check(std::chrono::milliseconds timeout,
+                    utils::movable_function<void(health_check_result)>&& handler) -> pending_call;
 
   auto execute(const operations::get_request& request,
                utils::movable_function<void(operations::get_response)>&& handler) -> pending_call;

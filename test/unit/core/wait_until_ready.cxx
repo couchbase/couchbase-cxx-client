@@ -497,8 +497,8 @@ start_wait(const couchbase::core::cluster& core,
   auto done = std::make_shared<std::promise<std::error_code>>();
   auto future = done->get_future();
   couchbase::core::impl::wait_until_ready(
-    core, std::move(bucket_name), timeout, desired_state, {}, [done](std::error_code ec) {
-      done->set_value(ec);
+    core, std::move(bucket_name), timeout, desired_state, {}, [done](couchbase::error err) {
+      done->set_value(err.ec());
     });
   return future;
 }
@@ -575,8 +575,8 @@ a_wait_completed_on_close_releases_its_handler([[maybe_unused]] context& ctx)
     std::chrono::seconds(30),
     cluster_state::online,
     {},
-    [done, sentinel = std::move(sentinel)](std::error_code ec) {
-      done->set_value(ec);
+    [done, sentinel = std::move(sentinel)](couchbase::error err) {
+      done->set_value(err.ec());
     });
   run_posted_handlers(cluster.io());
   cluster.close();

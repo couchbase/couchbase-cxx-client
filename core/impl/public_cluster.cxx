@@ -488,9 +488,7 @@ public:
                                         timeout,
                                         options.desired_state,
                                         core::impl::to_core_service_types(options.service_types),
-                                        [handler = std::move(handler)](std::error_code ec) mutable {
-                                          return handler(couchbase::error{ ec });
-                                        });
+                                        std::move(handler));
   }
 
   void search(std::string index_name,

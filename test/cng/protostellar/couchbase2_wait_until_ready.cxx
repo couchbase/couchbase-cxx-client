@@ -15,24 +15,38 @@
  *   limitations under the License.
  */
 
-// wait_until_ready() over couchbase2 (CXXCBC-1089). Readiness is the gRPC channel reaching READY;
-// the classic path, which pings and opens the bucket over MCBP, never succeeds against a gateway.
+// wait_until_ready() over couchbase2 (CXXCBC-1089, CXXCBC-1244). Readiness is assessed with
+// unauthenticated grpc.health.v1.Health/Check unary RPCs per SDK-RFC 77.
 
+#include "callback_queue_keepalive.hxx"
 #include "cng/fixtures/live_fixture.hxx"
 #include "core/cluster.hxx"
+#include "core/impl/wait_until_ready.hxx"
+#include "core/protostellar/component.hxx"
 #include "framework/test_registry.hxx"
 
 #include <couchbase/cluster.hxx>
 
+#include <grpc/health/v1/health.grpc.pb.h>
+
 #include <asio/io_context.hpp>
 #include <asio/post.hpp>
+#include <grpcpp/create_channel.h>
+#include <grpcpp/security/credentials.h>
+#include <grpcpp/security/server_credentials.h>
+#include <grpcpp/server_builder.h>
+#include <tao/json/from_string.hpp>
 
+#include <atomic>
 #include <chrono>
+#include <functional>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <system_error>
 #include <thread>
+#include <vector>
 
 namespace couchbase
 {
@@ -45,6 +59,128 @@ namespace couchbase::test
 namespace
 {
 using namespace std::chrono_literals;
+
+class fake_health_service final : public ::grpc::health::v1::Health::Service
+{
+public:
+  using check_handler = std::function<grpc::Status(grpc::ServerContext*,
+                                                   const ::grpc::health::v1::HealthCheckRequest*,
+                                                   ::grpc::health::v1::HealthCheckResponse*)>;
+
+  explicit fake_health_service(check_handler handler)
+    : handler_{ std::move(handler) }
+  {
+  }
+
+  auto Check(grpc::ServerContext* context,
+             const ::grpc::health::v1::HealthCheckRequest* request,
+             ::grpc::health::v1::HealthCheckResponse* response) -> grpc::Status override
+  {
+    ++calls;
+    {
+      const std::scoped_lock lock(mutex_);
+      received_services.push_back(request->service());
+      const auto& md = context->client_metadata();
+      saw_authorization = saw_authorization || (md.find("authorization") != md.end());
+    }
+    return handler_(context, request, response);
+  }
+
+  std::atomic<int> calls{ 0 };
+  std::mutex mutex_{};
+  std::vector<std::string> received_services{};
+  bool saw_authorization{ false };
+
+private:
+  check_handler handler_;
+};
+
+struct local_health_env {
+  fake_health_service service;
+  int port{ 0 };
+  std::unique_ptr<grpc::Server> server{};
+  asio::io_context io{};
+  io_thread_guard runner{ io };
+  ::couchbase::core::cluster core{ io };
+
+  explicit local_health_env(fake_health_service::check_handler handler)
+    : service{ std::move(handler) }
+  {
+    pin_callback_queue();
+    grpc::ServerBuilder builder;
+    builder.RegisterService(&service);
+    builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+    server = builder.BuildAndStart();
+
+    auto parsed = ::couchbase::core::utils::parse_connection_string("couchbase2://127.0.0.1:" +
+                                                                    std::to_string(port));
+    ::couchbase::core::origin cluster_origin{ ::couchbase::core::cluster_credentials{}, parsed };
+    cluster_origin.options().enable_tls = false;
+
+    std::promise<std::error_code> opened;
+    core.open(cluster_origin, [&opened](std::error_code ec) {
+      opened.set_value(ec);
+    });
+    assert_false(static_cast<bool>(opened.get_future().get()), "open(couchbase2://) succeeds");
+  }
+
+  auto wait(std::optional<std::string> bucket_name,
+            std::chrono::milliseconds timeout,
+            couchbase::cluster_state desired_state = couchbase::cluster_state::online,
+            std::set<::couchbase::core::service_type> services = {}) -> couchbase::error
+  {
+    auto done = std::make_shared<std::promise<couchbase::error>>();
+    auto future = done->get_future();
+    ::couchbase::core::impl::wait_until_ready(core,
+                                              std::move(bucket_name),
+                                              timeout,
+                                              desired_state,
+                                              std::move(services),
+                                              [done](couchbase::error err) {
+                                                done->set_value(std::move(err));
+                                              });
+    return future.get();
+  }
+
+  void close()
+  {
+    if (closed_) {
+      return;
+    }
+    closed_ = true;
+    std::promise<void> closed;
+    core.close([&closed]() {
+      closed.set_value();
+    });
+    closed.get_future().get();
+    if (server) {
+      server->Shutdown(std::chrono::system_clock::now());
+    }
+  }
+
+  ~local_health_env()
+  {
+    close();
+  }
+
+private:
+  bool closed_{ false };
+};
+
+auto
+json_contains_reason(const tao::json::value& ctx_json, std::string_view expected) -> bool
+{
+  const auto* reasons = ctx_json.find("retry_reasons");
+  if (reasons == nullptr || !reasons->is_array()) {
+    return false;
+  }
+  for (const auto& entry : reasons->get_array()) {
+    if (entry.is_string() && entry.get_string() == expected) {
+      return true;
+    }
+  }
+  return false;
+}
 
 auto
 env_or(const char* name, const char* fallback) -> std::string
@@ -130,10 +266,18 @@ wait_until_ready_times_out_on_unreachable_gateway([[maybe_unused]] context& ctx)
               "cluster.wait_until_ready() on an unreachable gateway is unambiguous_timeout: " +
                 cluster_err.ec().message());
   assert_true(cluster_elapsed < 5s, "the cluster wait honours the caller's deadline");
+  const auto cluster_ctx = tao::json::from_string(cluster_err.ctx().to_json());
+  assert_true(json_contains_reason(cluster_ctx, "service_not_available"),
+              "cluster timeout records service_not_available retry reason: " +
+                cluster_err.ctx().to_json());
   assert_true(bucket_err.ec() == couchbase::errc::common::unambiguous_timeout,
               "bucket.wait_until_ready() on an unreachable gateway is unambiguous_timeout: " +
                 bucket_err.ec().message());
   assert_true(bucket_elapsed < 5s, "the bucket wait honours the caller's deadline");
+  const auto bucket_ctx = tao::json::from_string(bucket_err.ctx().to_json());
+  assert_true(json_contains_reason(bucket_ctx, "service_not_available"),
+              "bucket timeout records service_not_available retry reason: " +
+                bucket_err.ctx().to_json());
 }
 
 // A wait on a closed cluster completes with cluster_closed instead of pending on the stopped
@@ -243,6 +387,227 @@ wait_until_ready_succeeds_against_gateway([[maybe_unused]] context& ctx)
                "bucket.wait_until_ready() succeeds: " + bucket_err.ec().message());
 }
 
+void
+wait_until_ready_succeeds_immediately_when_serving([[maybe_unused]] context& ctx)
+{
+  local_health_env env([](grpc::ServerContext*,
+                          const ::grpc::health::v1::HealthCheckRequest*,
+                          ::grpc::health::v1::HealthCheckResponse* resp) {
+    resp->set_status(::grpc::health::v1::HealthCheckResponse::SERVING);
+    return grpc::Status::OK;
+  });
+
+  // desired_state (including offline) and service_types are ignored on couchbase2 (SDK-RFC 77).
+  const auto cluster_err = env.wait(
+    std::nullopt,
+    5s,
+    couchbase::cluster_state::offline,
+    { ::couchbase::core::service_type::key_value, ::couchbase::core::service_type::query });
+  const auto bucket_err = env.wait("default", 5s);
+  env.close();
+
+  assert_false(cluster_err.ec().operator bool(),
+               "cluster wait succeeds on SERVING: " + cluster_err.ec().message());
+  assert_false(bucket_err.ec().operator bool(),
+               "bucket wait succeeds on SERVING: " + bucket_err.ec().message());
+  assert_true(env.service.calls.load() == 2,
+              "one Health/Check RPC per wait: " + std::to_string(env.service.calls.load()));
+  for (const auto& svc : env.service.received_services) {
+    assert_true(svc.empty(), "HealthCheckRequest.service is empty");
+  }
+}
+
+void
+wait_until_ready_retries_not_serving_until_serving([[maybe_unused]] context& ctx)
+{
+  std::atomic<int> seen{ 0 };
+  local_health_env env([&seen](grpc::ServerContext*,
+                               const ::grpc::health::v1::HealthCheckRequest*,
+                               ::grpc::health::v1::HealthCheckResponse* resp) {
+    if (++seen <= 2) {
+      resp->set_status(::grpc::health::v1::HealthCheckResponse::NOT_SERVING);
+    } else {
+      resp->set_status(::grpc::health::v1::HealthCheckResponse::SERVING);
+    }
+    return grpc::Status::OK;
+  });
+
+  const auto err = env.wait(std::nullopt, 5s);
+  env.close();
+
+  assert_false(err.ec().operator bool(),
+               "wait succeeds after NOT_SERVING transitions to SERVING: " + err.ec().message());
+  assert_true(seen.load() == 3,
+              "expected 3 Health/Check calls, got " + std::to_string(seen.load()));
+}
+
+void
+wait_until_ready_retries_unavailable_until_serving([[maybe_unused]] context& ctx)
+{
+  std::atomic<int> seen{ 0 };
+  local_health_env env([&seen](grpc::ServerContext*,
+                               const ::grpc::health::v1::HealthCheckRequest*,
+                               ::grpc::health::v1::HealthCheckResponse* resp) {
+    if (++seen <= 2) {
+      return grpc::Status{ grpc::StatusCode::UNAVAILABLE, "gateway warming up" };
+    }
+    resp->set_status(::grpc::health::v1::HealthCheckResponse::SERVING);
+    return grpc::Status::OK;
+  });
+
+  const auto err = env.wait("default", 5s);
+  env.close();
+
+  assert_false(err.ec().operator bool(),
+               "wait succeeds after UNAVAILABLE transitions to SERVING: " + err.ec().message());
+  assert_true(seen.load() == 3,
+              "expected 3 Health/Check calls, got " + std::to_string(seen.load()));
+}
+
+void
+wait_until_ready_times_out_while_not_serving([[maybe_unused]] context& ctx)
+{
+  local_health_env env([](grpc::ServerContext*,
+                          const ::grpc::health::v1::HealthCheckRequest*,
+                          ::grpc::health::v1::HealthCheckResponse* resp) {
+    resp->set_status(::grpc::health::v1::HealthCheckResponse::NOT_SERVING);
+    return grpc::Status::OK;
+  });
+
+  const auto err = env.wait(std::nullopt, 250ms);
+  env.close();
+
+  assert_true(err.ec() == couchbase::errc::common::unambiguous_timeout,
+              "timeout while NOT_SERVING is unambiguous_timeout: " + err.ec().message());
+  const auto json_str = err.ctx().to_json();
+  const auto ctx_json = tao::json::from_string(json_str);
+  assert_true(json_contains_reason(ctx_json, "service_not_available"),
+              "retry_reasons contains service_not_available: " + json_str);
+  assert_true(ctx_json.at("retry_attempts").get_unsigned() >= 1,
+              "retry_attempts >= 1: " + json_str);
+  const auto last_error = ctx_json.at("last_error").get_string();
+  assert_true(last_error.find("NOT_SERVING") != std::string::npos,
+              "last_error mentions NOT_SERVING: " + last_error);
+}
+
+void
+wait_until_ready_times_out_while_unavailable([[maybe_unused]] context& ctx)
+{
+  local_health_env env([](grpc::ServerContext*,
+                          const ::grpc::health::v1::HealthCheckRequest*,
+                          ::grpc::health::v1::HealthCheckResponse*) {
+    return grpc::Status{ grpc::StatusCode::UNAVAILABLE, "gateway unavailable" };
+  });
+
+  const auto err = env.wait(std::nullopt, 250ms);
+  env.close();
+
+  assert_true(err.ec() == couchbase::errc::common::unambiguous_timeout,
+              "timeout while UNAVAILABLE is unambiguous_timeout: " + err.ec().message());
+  const auto json_str = err.ctx().to_json();
+  const auto ctx_json = tao::json::from_string(json_str);
+  assert_true(json_contains_reason(ctx_json, "service_not_available"),
+              "retry_reasons contains service_not_available: " + json_str);
+  assert_true(ctx_json.at("retry_attempts").get_unsigned() >= 1,
+              "retry_attempts >= 1: " + json_str);
+  const auto last_error = ctx_json.at("last_error").get_string();
+  assert_true(last_error.find("gateway unavailable") != std::string::npos,
+              "last_error preserves UNAVAILABLE message: " + last_error);
+}
+
+void
+wait_until_ready_preserves_last_error_across_deadline_exceeded([[maybe_unused]] context& ctx)
+{
+  std::atomic<int> seen{ 0 };
+  local_health_env env([&seen](grpc::ServerContext* srv_ctx,
+                               const ::grpc::health::v1::HealthCheckRequest*,
+                               ::grpc::health::v1::HealthCheckResponse*) {
+    if (++seen == 1) {
+      return grpc::Status{ grpc::StatusCode::UNAVAILABLE, "backend starting" };
+    }
+    const auto give_up = std::chrono::steady_clock::now() + 5s;
+    while (!srv_ctx->IsCancelled() && std::chrono::steady_clock::now() < give_up) {
+      std::this_thread::sleep_for(5ms);
+    }
+    return grpc::Status{ grpc::StatusCode::DEADLINE_EXCEEDED, "Deadline Exceeded" };
+  });
+
+  const auto err = env.wait(std::nullopt, 250ms);
+  env.close();
+
+  assert_true(err.ec() == couchbase::errc::common::unambiguous_timeout,
+              "stalled retry completes with unambiguous_timeout: " + err.ec().message());
+  const auto json_str = err.ctx().to_json();
+  const auto ctx_json = tao::json::from_string(json_str);
+  assert_true(json_contains_reason(ctx_json, "service_not_available"),
+              "retry_reasons contains service_not_available: " + json_str);
+  const auto last_error = ctx_json.at("last_error").get_string();
+  assert_true(last_error.find("backend starting") != std::string::npos,
+              "last_error preserves prior UNAVAILABLE message across DEADLINE_EXCEEDED: " +
+                last_error);
+}
+
+void
+wait_until_ready_fast_fails_on_non_retryable_error([[maybe_unused]] context& ctx)
+{
+  local_health_env env([](grpc::ServerContext*,
+                          const ::grpc::health::v1::HealthCheckRequest*,
+                          ::grpc::health::v1::HealthCheckResponse*) {
+    return grpc::Status{ grpc::StatusCode::UNIMPLEMENTED, "health service missing" };
+  });
+
+  const auto err = env.wait(std::nullopt, 5s);
+  env.close();
+
+  assert_true(err.ec() == couchbase::errc::common::feature_not_available,
+              "UNIMPLEMENTED maps to feature_not_available: " + err.ec().message());
+  assert_true(env.service.calls.load() == 1,
+              "non-retryable error fails fast on first attempt: " +
+                std::to_string(env.service.calls.load()));
+}
+
+void
+wait_until_ready_omits_authorization_header([[maybe_unused]] context& ctx)
+{
+  pin_callback_queue();
+  fake_health_service service([](grpc::ServerContext*,
+                                 const ::grpc::health::v1::HealthCheckRequest*,
+                                 ::grpc::health::v1::HealthCheckResponse* resp) {
+    resp->set_status(::grpc::health::v1::HealthCheckResponse::SERVING);
+    return grpc::Status::OK;
+  });
+
+  int port = 0;
+  grpc::ServerBuilder builder;
+  builder.RegisterService(&service);
+  builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+  auto server = builder.BuildAndStart();
+
+  asio::io_context io;
+  io_thread_guard runner{ io };
+  ::couchbase::core::protostellar::component_config cfg{};
+  cfg.channel =
+    grpc::CreateChannel("127.0.0.1:" + std::to_string(port), grpc::InsecureChannelCredentials());
+  cfg.credentials.username = "Administrator";
+  cfg.credentials.password = "password";
+
+  auto comp = std::make_unique<::couchbase::core::protostellar::component>(io, std::move(cfg));
+  std::promise<::couchbase::core::protostellar::health_check_result> done;
+  comp->health_check(5s, [&done](::couchbase::core::protostellar::health_check_result res) {
+    done.set_value(std::move(res));
+  });
+  const auto res = done.get_future().get();
+
+  comp.reset();
+  server->Shutdown(std::chrono::system_clock::now());
+
+  assert_false(static_cast<bool>(res.ec), "health_check succeeds: " + res.ec.message());
+  assert_true(res.status == ::couchbase::core::protostellar::health_status::serving,
+              "health_check returns serving");
+  assert_false(service.saw_authorization,
+               "Health/Check omits authorization metadata even when credentials are configured");
+}
+
 } // namespace
 
 auto
@@ -255,6 +620,16 @@ tests() -> test_suite
       { CASE(wait_until_ready_times_out_on_unreachable_gateway), {}, timeout::integration },
       { CASE(wait_until_ready_after_close_is_cluster_closed), {}, timeout::integration },
       { CASE(wait_until_ready_pending_at_close_is_cluster_closed), {}, timeout::slow },
+      { CASE(wait_until_ready_succeeds_immediately_when_serving), {}, timeout::integration },
+      { CASE(wait_until_ready_retries_not_serving_until_serving), {}, timeout::integration },
+      { CASE(wait_until_ready_retries_unavailable_until_serving), {}, timeout::integration },
+      { CASE(wait_until_ready_times_out_while_not_serving), {}, timeout::integration },
+      { CASE(wait_until_ready_times_out_while_unavailable), {}, timeout::integration },
+      { CASE(wait_until_ready_preserves_last_error_across_deadline_exceeded),
+        {},
+        timeout::integration },
+      { CASE(wait_until_ready_fast_fails_on_non_retryable_error), {}, timeout::integration },
+      { CASE(wait_until_ready_omits_authorization_header), {}, timeout::integration },
       { CASE(wait_until_ready_succeeds_against_gateway),
         { needs::real_cluster() },
         timeout::integration },
