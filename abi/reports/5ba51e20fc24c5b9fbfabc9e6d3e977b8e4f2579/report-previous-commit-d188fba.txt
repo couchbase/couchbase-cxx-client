@@ -1,0 +1,16 @@
+libcouchbase_cxx_client.so.1.6 against previous commit d188fba: no ABI change
+
+Leaf changes summary: 0 artifact changed
+Changed leaf types summary: 0 leaf type changed
+Removed/Changed/Added functions summary: 0 Removed, 0 Changed, 0 Added function
+Removed/Changed/Added variables summary: 0 Removed, 0 Changed, 0 Added variable
+Unreachable types summary: 0 removed, 0 changed, 5 added types
+
+5 added types unreachable from any public interface:
+
+  [A] 'class std::_Function_base::_Base_manager<couchbase::open_cluster_direct(std::string,constcluster_options&,cluster_connect_handler&&)::<lambda(couchbase::error,couchbase::cluster)>>' at std_function.h:123:1
+  [A] 'class std::_Function_handler<void(couchbase::error,couchbase::cluster),couchbase::open_cluster_direct(std::string,constcluster_options&,cluster_connect_handler&&)::<lambda(couchbase::error,couchbase::cluster)>>' at std_function.h:262:1
+  [A] 'struct std::__allocator_traits_base::__rebind<std::allocator<void>,std::_Sp_counted_ptr_inplace<std::atomic<bool>,std::allocator<void>,(__gnu_cxx::_Lock_policy)2>,void>' at alloc_traits.h:77:1
+  [A] 'struct std::allocator<void>::rebind<std::_Sp_counted_ptr_inplace<std::atomic<bool>,std::allocator<void>,(__gnu_cxx::_Lock_policy)2>>' at allocator.h:89:1
+  [A] 'struct std::remove_reference<constcouchbase::open_cluster_direct(std::string,constcluster_options&,cluster_connect_handler&&)::<lambda(couchbase::error,couchbase::cluster)>&>' at type_traits:1772:1
+
