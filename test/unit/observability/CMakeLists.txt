@@ -13,5 +13,11 @@ couchbase_add_test(unit/observability/logger_exit LABEL unit LINK_CLIENT)
 couchbase_add_test(unit/observability/meter_wrapper LABEL unit LINK_CLIENT)
 couchbase_add_test(unit/observability/metrics LABEL unit LINK_CLIENT)
 couchbase_add_test(unit/observability/orphan_reporter LABEL unit LINK_CLIENT)
+if(COUCHBASE_CXX_CLIENT_BUILD_OPENTELEMETRY)
+  couchbase_add_test(unit/observability/otel_span_clock LABEL unit LINK_CLIENT)
+  target_include_directories(
+    unit_observability_otel_span_clock SYSTEM
+    PRIVATE $<TARGET_PROPERTY:opentelemetry_api,INTERFACE_INCLUDE_DIRECTORIES>)
+endif()
 couchbase_add_test(unit/observability/recorder LABEL unit LINK_CLIENT)
 couchbase_add_test(unit/observability/request_span LABEL unit LINK_CLIENT)

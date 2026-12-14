@@ -21,6 +21,9 @@
 
 #include <opentelemetry/trace/tracer.h>
 
+#include <chrono>
+#include <optional>
+
 namespace couchbase::tracing
 {
 class otel_request_span
@@ -56,7 +59,24 @@ public:
   }
 
 private:
+  friend class otel_request_tracer;
+
+  struct clock_anchor {
+    std::chrono::system_clock::time_point system;
+    std::chrono::steady_clock::time_point steady;
+  };
+
+  otel_request_span(opentelemetry::nostd::shared_ptr<opentelemetry::trace::Span> span,
+                    clock_anchor anchor)
+    : span_(std::move(span))
+    , anchor_(anchor)
+  {
+  }
+
   opentelemetry::nostd::shared_ptr<opentelemetry::trace::Span> span_;
+  // The (system, steady) pair that the start times of this span's descendants are offset from.
+  // Unset unless started by otel_request_tracer::start_span; its children then read a new anchor.
+  std::optional<clock_anchor> anchor_{};
 };
 
 class otel_request_tracer : public couchbase::tracing::request_tracer
@@ -77,7 +97,21 @@ public:
     if (wrapped_parent) {
       opts.parent = wrapped_parent->wrapped_span()->GetContext();
     }
-    return std::make_shared<otel_request_span>(tracer_->StartSpan(name, opts));
+    // The OpenTelemetry SDK exports a span's end as its system start plus its steady duration.
+    // Both starts are one offset from a shared anchor, so every span started under the same
+    // anchored root ends on one timeline, and a child that ends first is exported inside its
+    // parent. The offset is in system_clock ticks so that both starts round alike.
+    const auto steady_now = std::chrono::steady_clock::now();
+    const auto anchor =
+      wrapped_parent && wrapped_parent->anchor_
+        ? *wrapped_parent->anchor_
+        : otel_request_span::clock_anchor{ std::chrono::system_clock::now(), steady_now };
+    const auto offset =
+      std::chrono::duration_cast<std::chrono::system_clock::duration>(steady_now - anchor.steady);
+    opts.start_system_time = anchor.system + offset;
+    opts.start_steady_time = anchor.steady + offset;
+    return std::shared_ptr<otel_request_span>(
+      new otel_request_span(tracer_->StartSpan(name, opts), anchor));
   }
 
   auto wrap_span(opentelemetry::nostd::shared_ptr<opentelemetry::trace::Span> span)
