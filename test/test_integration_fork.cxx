@@ -293,9 +293,6 @@ TEST_CASE("integration: cluster remains usable in a forked child", "[integration
     while ((reaped = waitpid(child_pid, &status, 0)) < 0 && errno == EINTR) {
       // reap the killed child so it cannot outlive this test
     }
-  }
-
-  if (child_wedged) {
     // Deliberately does not claim a cause. The first time this fired, the child had already
     // completed every operation and was sitting in valgrind's exit-time leak report; saying
     // "wedged in the post-fork reconnect" would have sent the reader in the wrong direction.
