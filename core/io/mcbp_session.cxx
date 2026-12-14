@@ -68,6 +68,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <map>
+#include <mutex>
 #include <utility>
 
 namespace
@@ -186,15 +188,22 @@ struct connection_endpoints {
   std::string local_address_with_port{};
 };
 
+// Resolved collection IDs for this session. mcbp_command::send() reads cid_map_ on caller
+// threads while GET_COLLECTION_ID replies write it on the I/O thread. Every cid_map_ access
+// holds mutex_, and update() publishes each entry with its ID via insert_or_assign().
+// A plain std::mutex keeps lookup/insert short and avoids reader-preferring writer starvation
+// on libstdc++'s std::shared_mutex.
 class collection_cache
 {
 private:
+  mutable std::mutex mutex_{};
   std::map<std::string, std::uint32_t> cid_map_{ { "_default._default", 0 } };
 
 public:
-  [[nodiscard]] auto get(const std::string& path) -> std::optional<std::uint32_t>
+  [[nodiscard]] auto get(const std::string& path) const -> std::optional<std::uint32_t>
   {
     Expects(!path.empty());
+    const std::scoped_lock lock(mutex_);
     if (auto ptr = cid_map_.find(path); ptr != cid_map_.end()) {
       return ptr->second;
     }
@@ -204,13 +213,15 @@ public:
   void update(const std::string& path, std::uint32_t id)
   {
     Expects(!path.empty());
-    cid_map_[path] = id;
+    const std::scoped_lock lock(mutex_);
+    cid_map_.insert_or_assign(path, id);
   }
 
   void reset()
   {
+    const std::scoped_lock lock(mutex_);
     cid_map_.clear();
-    cid_map_["_default._default"] = 0;
+    cid_map_.insert_or_assign("_default._default", 0);
   }
 };
 
