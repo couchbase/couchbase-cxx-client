@@ -49,6 +49,7 @@
 #include <couchbase/kv/v1/kv.grpc.pb.h>
 #include <couchbase/search/v1/search.grpc.pb.h>
 #include <couchbase/view/v1/view.grpc.pb.h>
+#include <grpc/health/v1/health.grpc.pb.h>
 
 #include <asio/post.hpp>
 
@@ -73,6 +74,7 @@ namespace bucket_admin_v1 = ::couchbase::admin::bucket::v1;
 namespace collection_admin_v1 = ::couchbase::admin::collection::v1;
 namespace query_admin_v1 = ::couchbase::admin::query::v1;
 namespace search_admin_v1 = ::couchbase::admin::search::v1;
+namespace health_v1 = ::grpc::health::v1;
 
 // Defined here rather than in the header so the generated gRPC types stay out of every consumer of
 // component.hxx.
@@ -86,6 +88,7 @@ struct component::stubs {
   std::unique_ptr<collection_admin_v1::CollectionAdminService::Stub> collection_admin;
   std::unique_ptr<query_admin_v1::QueryAdminService::Stub> query_admin;
   std::unique_ptr<search_admin_v1::SearchAdminService::Stub> search_admin;
+  std::unique_ptr<health_v1::Health::Stub> health;
 };
 
 namespace
@@ -227,7 +230,8 @@ component::component(asio::io_context& io, component_config config)
              bucket_admin_v1::BucketAdminService::NewStub(config.channel),
              collection_admin_v1::CollectionAdminService::NewStub(config.channel),
              query_admin_v1::QueryAdminService::NewStub(config.channel),
-             search_admin_v1::SearchAdminService::NewStub(config.channel) }) }
+             search_admin_v1::SearchAdminService::NewStub(config.channel),
+             health_v1::Health::NewStub(config.channel) }) }
   , authorization_{ authorization_header(config.credentials) }
   , timeouts_{ config.timeouts }
   , compression_{ config.compression }
@@ -242,6 +246,56 @@ auto
 component::channel() const -> const std::shared_ptr<grpc::Channel>&
 {
   return dispatcher_.channel();
+}
+
+auto
+component::health_check(std::chrono::milliseconds timeout,
+                        utils::movable_function<void(health_check_result)>&& handler)
+  -> pending_call
+{
+  if (timeout <= std::chrono::milliseconds::zero()) {
+    asio::post(io_, [handler = std::move(handler)]() mutable {
+      handler(health_check_result{ errc::common::unambiguous_timeout });
+    });
+    return {};
+  }
+  auto proto = std::make_shared<health_v1::HealthCheckRequest>();
+  auto* stub = stubs_->health.get();
+  return dispatcher_.unary<health_v1::HealthCheckResponse>(
+    timeout,
+    [stub, proto](grpc::ClientContext& ctx,
+                  health_v1::HealthCheckResponse& resp,
+                  std::function<void(grpc::Status)> cb) {
+      // SDK-RFC 77 requires Health/Check to be sent without authorization metadata.
+      stub->async()->Check(&ctx, proto.get(), &resp, std::move(cb));
+    },
+    [handler = std::move(handler), proto](grpc::Status status,
+                                          health_v1::HealthCheckResponse resp) mutable {
+      (void)proto;
+      health_check_result result{};
+      if (status.ok()) {
+        switch (resp.status()) {
+          case health_v1::HealthCheckResponse::SERVING:
+            result.status = health_status::serving;
+            break;
+          case health_v1::HealthCheckResponse::NOT_SERVING:
+            result.status = health_status::not_serving;
+            break;
+          case health_v1::HealthCheckResponse::SERVICE_UNKNOWN:
+            result.status = health_status::service_unknown;
+            break;
+          case health_v1::HealthCheckResponse::UNKNOWN:
+          default:
+            result.status = health_status::unknown;
+            break;
+        }
+      } else {
+        result.ec = map_status(status, operation_kind::read_only);
+        result.retryable = status.error_code() == grpc::StatusCode::UNAVAILABLE;
+        result.error_message = error_message(status);
+      }
+      handler(std::move(result));
+    });
 }
 
 auto

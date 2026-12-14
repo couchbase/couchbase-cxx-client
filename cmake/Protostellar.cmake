@@ -71,7 +71,9 @@ else()
   set(_ps_grpc_plugin_dep "${_ps_grpc_plugin}")
 endif()
 
-set(_ps_import_flags -I "${protostellar_SOURCE_DIR}" -I "${api_common_protos_SOURCE_DIR}")
+set(_ps_local_proto_dir "${PROJECT_SOURCE_DIR}/core/protostellar/proto")
+set(_ps_import_flags -I "${protostellar_SOURCE_DIR}" -I "${api_common_protos_SOURCE_DIR}"
+                     -I "${_ps_local_proto_dir}")
 # When protobuf is built from source (not a system package) protoc has no built-in path to the
 # well-known .proto files; GrpcProtobuf.cmake sets PROTOBUF_IMPORT_DIRS in that case.
 if(DEFINED PROTOBUF_IMPORT_DIRS)
@@ -144,6 +146,11 @@ _ps_generate_cpp("${api_common_protos_SOURCE_DIR}" "google/rpc/status.proto" _ps
 # ResourceInfo, …) that CNG packs into Status.details; RFC 77 error handling needs them decoded.
 _ps_generate_cpp(
   "${api_common_protos_SOURCE_DIR}" "google/rpc/error_details.proto" _ps_srcs _ps_hdrs)
+
+# grpc/health/v1/health.proto — standard gRPC health checking protocol used by couchbase2
+# wait_until_ready (SDK-RFC 77).
+_ps_generate_cpp("${_ps_local_proto_dir}" "grpc/health/v1/health.proto" _ps_srcs _ps_hdrs)
+_ps_generate_grpc("${_ps_local_proto_dir}" "grpc/health/v1/health.proto" _ps_srcs _ps_hdrs)
 
 foreach(_proto ${_ps_service_protos})
   _ps_generate_cpp("${protostellar_SOURCE_DIR}" "${_proto}" _ps_srcs _ps_hdrs)

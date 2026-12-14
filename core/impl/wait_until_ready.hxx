@@ -24,6 +24,7 @@
 #include "core/utils/movable_function.hxx"
 
 #include <couchbase/cluster_state.hxx>
+#include <couchbase/error.hxx>
 
 #include <atomic>
 #include <chrono>
@@ -85,17 +86,22 @@ vbucket_map_ready(const topology::configuration& config) -> bool;
 
 /**
  * Polls the cluster (or, when @p bucket_name is set, a bucket) until it reaches @p desired_state or
- * @p timeout elapses, then invokes @p handler exactly once with the resulting error code (empty on
+ * @p timeout elapses, then invokes @p handler exactly once with the resulting error (empty on
  * success, @c errc::common::unambiguous_timeout on timeout, @c errc::common::invalid_argument when
- * @p desired_state is @c cluster_state::offline, @c errc::network::cluster_closed when the
- * io_context is torn down while the wait is in flight).
+ * @p desired_state is @c cluster_state::offline on classic clusters,
+ * @c errc::network::cluster_closed when the cluster is closed or the io_context is torn down while
+ * the wait is in flight).
  *
- * Readiness is assessed with @c cluster::ping(). When @p desired_state is @c cluster_state::online
- * the bucket variant additionally waits until every vbucket has its active and
- * placeable_replicas() replica copies assigned -- the readiness that durable writes require and
- * that a freshly created bucket does not satisfy immediately. Replicas beyond what the data nodes
- * can hold are not awaited, and warn_if_replicas_unplaceable() logs them once per wait. The @c
- * degraded target is ping-only, since it deliberately tolerates partial availability.
+ * Over couchbase2, readiness is assessed with unauthenticated @c grpc.health.v1.Health/Check RPCs
+ * per SDK-RFC 77; @p desired_state and @p services are ignored, and failures carry structured retry
+ * context (@c retry_attempts, @c retry_reasons, @c last_error).
+ *
+ * On classic clusters, readiness is assessed with @c cluster::ping(). When @p desired_state is
+ * @c cluster_state::online the bucket variant additionally waits until every vbucket has its
+ * active and placeable_replicas() replica copies assigned -- the readiness that durable writes
+ * require and that a freshly created bucket does not satisfy immediately. Replicas beyond what the
+ * data nodes can hold are not awaited, and warn_if_replicas_unplaceable() logs them once per wait.
+ * The @c degraded target is ping-only, since it tolerates partial availability.
  *
  * The operation is fully asynchronous: it owns itself for its lifetime and drives the poll cadence
  * with an asio timer on the cluster's io_context; it does not block a thread.
@@ -106,5 +112,5 @@ wait_until_ready(core::cluster core,
                  std::chrono::milliseconds timeout,
                  couchbase::cluster_state desired_state,
                  std::set<service_type> services,
-                 utils::movable_function<void(std::error_code)> handler);
+                 utils::movable_function<void(couchbase::error)> handler);
 } // namespace couchbase::core::impl

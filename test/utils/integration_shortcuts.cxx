@@ -94,8 +94,8 @@ wait_until_ready(const couchbase::core::cluster& cluster,
                                           timeout,
                                           desired_state,
                                           std::move(services),
-                                          [barrier](std::error_code ec) mutable {
-                                            barrier->set_value(ec);
+                                          [barrier](couchbase::error err) mutable {
+                                            barrier->set_value(err.ec());
                                           });
   return f.get();
 }

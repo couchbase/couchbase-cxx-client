@@ -1300,30 +1300,47 @@ public:
     return protostellar_;
   }
 
-  // Whether the couchbase2 channel is READY. An idle channel is asked to connect, so polling this
-  // also establishes the connection. cluster_closed once the cluster is closed.
-  [[nodiscard]] auto protostellar_channel_ready() const -> std::pair<std::error_code, bool>
+  // Sends an unauthenticated grpc.health.v1.Health/Check unary RPC for couchbase2
+  // wait_until_ready (SDK-RFC 77). Completes on the io_context.
+  void protostellar_health_check(
+    std::chrono::milliseconds timeout,
+    utils::movable_function<void(protostellar_health_check_result)>&& handler)
   {
     const auto component = protostellar_component();
     if (stopped_ || component == nullptr) {
-      return { errc::network::cluster_closed, false };
+      asio::post(ctx_, [handler = std::move(handler)]() mutable {
+        handler(protostellar_health_check_result{ errc::network::cluster_closed });
+      });
+      return;
     }
-    const auto& channel = component->channel();
-    auto state = channel->GetState(/* try_to_connect */ true);
-    if (state != GRPC_CHANNEL_READY && state != GRPC_CHANNEL_SHUTDOWN) {
-      // On gRPC builds that progress a connection only under polling, an attempt stalls while no
-      // call is in flight. A wait whose deadline has already passed polls once without blocking.
-      channel->WaitForStateChange(state, std::chrono::system_clock::now());
-      state = channel->GetState(/* try_to_connect */ false);
-    }
-    switch (state) {
-      case GRPC_CHANNEL_READY:
-        return { {}, true };
-      case GRPC_CHANNEL_SHUTDOWN:
-        return { errc::network::cluster_closed, false };
-      default:
-        return { {}, false };
-    }
+    component->health_check(timeout,
+                            [self = shared_from_this(), handler = std::move(handler)](
+                              protostellar::health_check_result raw) mutable {
+                              protostellar_health_check_result result{};
+                              if (self->stopped_ && raw.ec == errc::common::request_canceled) {
+                                result.ec = errc::network::cluster_closed;
+                              } else {
+                                result.ec = raw.ec;
+                                result.retryable = raw.retryable;
+                                result.error_message = std::move(raw.error_message);
+                                switch (raw.status) {
+                                  case protostellar::health_status::serving:
+                                    result.status = protostellar_health_status::serving;
+                                    break;
+                                  case protostellar::health_status::not_serving:
+                                    result.status = protostellar_health_status::not_serving;
+                                    break;
+                                  case protostellar::health_status::service_unknown:
+                                    result.status = protostellar_health_status::service_unknown;
+                                    break;
+                                  case protostellar::health_status::unknown:
+                                  default:
+                                    result.status = protostellar_health_status::unknown;
+                                    break;
+                                }
+                              }
+                              handler(std::move(result));
+                            });
   }
 
   [[nodiscard]] auto protostellar_channel_failed() const -> bool
@@ -3811,15 +3828,24 @@ cluster::add_close_hook(std::weak_ptr<void> owner, utils::movable_function<void(
   return impl_->add_close_hook(std::move(owner), std::move(hook));
 }
 
-auto
-cluster::protostellar_channel_ready() const -> std::pair<std::error_code, bool>
+void
+cluster::protostellar_health_check(
+  [[maybe_unused]] std::chrono::milliseconds timeout,
+  utils::movable_function<void(protostellar_health_check_result)>&& handler) const
 {
 #ifdef COUCHBASE_CXX_CLIENT_BUILD_COUCHBASE2
   if (impl_ && impl_->is_protostellar()) {
-    return impl_->protostellar_channel_ready();
+    impl_->protostellar_health_check(timeout, std::move(handler));
+    return;
   }
 #endif
-  return { errc::common::feature_not_available, false };
+  if (impl_) {
+    asio::post(impl_->io_context(), [handler = std::move(handler)]() mutable {
+      handler(protostellar_health_check_result{ errc::common::feature_not_available });
+    });
+    return;
+  }
+  handler(protostellar_health_check_result{ errc::common::feature_not_available });
 }
 
 auto
