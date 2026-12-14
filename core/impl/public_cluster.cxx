@@ -74,6 +74,7 @@
 
 #include <gsl/assert>
 
+#include <atomic>
 #include <functional>
 #include <future>
 #include <memory>
@@ -81,6 +82,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <utility>
 
 namespace couchbase
@@ -279,6 +281,10 @@ public:
 
   ~cluster_impl()
   {
+    // do_close() waits on core_.close(), which posts teardown onto io_. Destroying cluster_impl on
+    // io_thread_ deadlocks io_thread_ against do_close().
+    Expects(std::this_thread::get_id() != io_thread_.get_id());
+
     std::promise<void> barrier;
     auto future = barrier.get_future();
 
@@ -323,10 +329,12 @@ public:
         if (ec) {
           return do_close_on_open(std::move(impl), std::move(handler), ec);
         }
+        auto core = impl->core_;
+        auto txns_options = impl->core_.origin().second.options().transactions;
         return core::transactions::transactions::create(
-          impl->core_,
-          impl->core_.origin().second.options().transactions,
-          [impl, handler = std::move(handler)](auto ec, auto txns) mutable {
+          std::move(core),
+          txns_options,
+          [impl = std::move(impl), handler = std::move(handler)](auto ec, auto txns) mutable {
             if (ec) {
               // Transactions need to open meta bucket, and this handler might be
               // called in the context of bootstrapping MCBP connection.
@@ -695,6 +703,11 @@ public:
     return couchbase::cluster{ std::move(impl) };
   }
 
+  [[nodiscard]] static auto use_count(const couchbase::cluster& c) -> long
+  {
+    return c.impl_.use_count();
+  }
+
 private:
   void do_close()
   {
@@ -830,6 +843,46 @@ extract_core_transactions(const couchbase::cluster& cluster)
   return reinterpret_cast<const std::shared_ptr<cluster_impl>*>(&cluster)
     ->get()
     ->core_transactions();
+}
+
+/*
+ * This function exists only for usage in the unit tests, and might be removed at any moment.
+ * Avoid using it unless it is absolutely necessary.
+ */
+auto
+cluster_impl_use_count(const couchbase::cluster& cluster) -> long
+{
+  return cluster_impl::use_count(cluster);
+}
+
+/*
+ * This function exists only for usage in the unit tests, and might be removed at any moment.
+ * Avoid using it unless it is absolutely necessary.
+ *
+ * Starts cluster_impl::open() and drops this function's local shared_ptr. An asynchronous
+ * completion waits for that drop before invoking handler, so handler sees only open()'s own
+ * references.
+ */
+void
+open_cluster_direct(std::string connection_string,
+                    const cluster_options& options,
+                    cluster_connect_handler&& handler)
+{
+  const auto caller_thread = std::this_thread::get_id();
+  auto caller_released = std::make_shared<std::atomic_bool>(false);
+  {
+    auto impl = std::make_shared<cluster_impl>(std::move(connection_string), options);
+    impl->open(
+      [caller_thread, caller_released, handler = std::move(handler)](error err, cluster c) mutable {
+        if (std::this_thread::get_id() != caller_thread) {
+          while (!caller_released->load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+          }
+        }
+        handler(std::move(err), std::move(c));
+      });
+  }
+  caller_released->store(true, std::memory_order_release);
 }
 
 void
