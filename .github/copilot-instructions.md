@@ -7,6 +7,9 @@ repository.
 
 Do not restate or guess what these files already specify:
 
+- [CONTRIBUTING.md](../CONTRIBUTING.md): pull-request standards, commit-history
+  policy (single commit by default, logical-layer splits only, no intra-PR
+  self-churn), commit-message format, and GitHub CLA requirements.
 - [README.md](../README.md): build commands, `ctest` environment variables,
   formatting and lint checks, and contributor conventions.
 - [test/README.md](../test/README.md): the standard every test is written and
@@ -35,9 +38,10 @@ Do not restate or guess what these files already specify:
   and `.github/workflows/abi.yml` already run `check-clang-format` (100 columns
   for C++ in `.clang-format`; `.cmake-format.yaml` sets 120 for CMake),
   `check-clang-tidy`, `check-clang-static-analyzer`, `check-cppcheck`,
-  `check-log-annotations`, `check-export-map`, `check-action-pins.rb`, and
-  `check-abi`. Do not count line columns, police include sorting or whitespace,
-  argue over naming taste, or flag numeric literals as "magic numbers".
+  `check-log-annotations`, `check-export-map`, `check-action-pins.rb`,
+  `check-commit-history.rb`, and `check-abi`. Do not count line columns, police
+  include sorting or whitespace, argue over naming taste, or flag numeric
+  literals as "magic numbers".
 - **Every suggested change requires a minimal reproducer and a test design.**
   Whenever you report a defect or suggest a code, build, or packaging change,
   include both:
@@ -70,10 +74,17 @@ Do not restate or guess what these files already specify:
   scope because a review comment hinted at broader cleanup. When a review
   comment is out of scope, speculative, or already handled, answer with concrete
   evidence from the tree rather than making unrelated edits.
+- **Keep commit history clean.** Follow [CONTRIBUTING.md](../CONTRIBUTING.md):
+  squash fixup and experimentation commits into one commit per logical layer
+  with no intra-PR self-churn, and wrap commit messages at 72 columns under
+  `Motivation` / `Modifications` / `Results`.
 - **Run local checks.** Format touched C++ files with `clang-format -i`, run
-  `./bin/check-log-annotations` when touching `CB_LOG_*` lines, and run
-  `CB_TIDY_DIFF_BASE=origin/main ./bin/check-clang-tidy` when modifying library
-  C++ sources.
+  `./bin/check-log-annotations` when touching `CB_LOG_*` lines, run
+  `CB_TIDY_DIFF_BASE=<target-base> ./bin/check-clang-tidy` when modifying
+  library C++ sources, and run `ruby bin/check-commit-history.rb --base
+  <target-base>`. Use `origin/main` when the PR targets `main`, or
+  `origin/release-X.Y` for maintenance branches (`release-X.Y` is branched from
+  `main` once `X.Y.0` is released).
 
 ## Architecture rules
 

@@ -1,35 +1,92 @@
 # Contributing
 
-Welcome, and thanks for lending a hand! Before we get started, please read the
-[Couchbase Code of Conduct](CODE_OF_CONDUCT.md).
+Read the [Couchbase Code of Conduct](CODE_OF_CONDUCT.md) before contributing.
 
 ## Discussion
 
-We'd love for you to join us on the [Couchbase Forum](https://forums.couchbase.com).
-For more interactive discussions we have `#c-and-cplusplus` channel on our [Discord](https://discord.com/invite/sQ5qbPZuTh).
+- [Couchbase Forum](https://forums.couchbase.com)
+- `#c-and-cplusplus` on [Discord](https://discord.com/invite/sQ5qbPZuTh)
 
 ## Reporting Issues
 
-The simplest way to help is to report bugs or request new features.
-
-We use Jira for issue tracking: [https://issues.couchbase.com/projects/CXXCBC/](https://issues.couchbase.com/projects/CXXCBC/)
-
-To create an issue, or comment on an existing issue, you'll need to sign up
-for an account. It's quick and painless (or if it's not, click on the
-"Report a problem" link on the signup page or get in touch via the forum).
+Report bugs and feature requests through
+[GitHub Issues](https://github.com/couchbase/couchbase-cxx-client/issues).
+The Couchbase Jira tracker (`CXXCBC`) is for maintainers only.
 
 ## Pull Requests
 
-We use Github for code review. But to allow us to integrate your changes, you need to register for a Gerrit account and
-sign a Contributor License Agreement (CLA).
+### Contributor License Agreement
 
-> We acknowledge Gerrit can be intimidating for new users.
-> We're considering alternates that will make it easier for GitHub
-> natives to contribute.
+Contributors must sign the Couchbase Contributor License Agreement (CLA) before
+a pull request can be merged. Opening a pull request triggers a CLAassistant
+comment with a link to sign or recheck the agreement.
 
-  1. Visit [https://review.couchbase.org](https://review.couchbase.org) and register for an account.
-  2. Review our [Contributor Licence Agreement (CLA)](https://review.couchbase.org/static/individual_agreement.html).
-  3. Agree to the CLA by visiting [https://review.couchbase.org/settings/#Agreements](https://review.couchbase.org/settings/#Agreements)
-     Otherwise, we won't be able to merge your changes.
+### Commit History
 
-If you need any help along the way, please contact us on the [Couchbase Forum](https://forums.couchbase.com).
+Pull requests are integrated with **rebase and merge**. Keep commit history
+free of fixup or trial commits:
+
+- **Single commit by default.** Squash intermediate iterations, CI fixes, and
+  review follow-ups into one commit for a single logical change.
+- **Logical separation only.** Split into multiple commits only when each
+  commit is a self-contained layer that builds on its own, for example:
+  - a prerequisite refactor, followed by its caller or feature;
+  - core implementation, followed by the public API;
+  - implementation, followed by tests or documentation.
+- **No intra-PR self-churn.** Later commits in a pull request must not rewrite
+  or remove code added by earlier commits in the same pull request. Each commit
+  should contribute to the net `base..head` diff.
+
+### Commit Messages
+
+Use an imperative subject and a three-section body wrapped at 72 columns
+(prefix with `CXXCBC-NNNN:` when a Jira ticket exists):
+
+```text
+CXXCBC-1234: lowercase imperative summary (<= 72 chars, no trailing period)
+
+Motivation
+----------
+What is wrong, missing, or blocked, and how it manifests.
+
+Modifications
+-------------
+What the code now guarantees, and any non-obvious rationale.
+
+Results
+-------
+What is true now, and anything still needing validation.
+```
+
+Rules:
+
+- Use lowercase after `CXXCBC-NNNN:` (or a prefix such as `GHA:`, `cmake:`,
+  `docs:`, `tests:` when no Jira ticket applies). Omit `(#N)`; GitHub appends
+  it on merge.
+- Hard-wrap body lines at 72 columns (URLs and trailers excepted).
+- Describe the end state, not review rounds (no `fixup!`, `WIP`, "address
+  review", or "fix CI" commits).
+- Omit test pass/fail counts; name the regression or property verified.
+
+### Pull Request Description
+
+- Start with the issue link (`Fixes #<number>`, or
+  `Fixes [CXXCBC-NNNN](https://jira.issues.couchbase.com/browse/CXXCBC-NNNN).`
+  when a Jira ticket exists).
+- Separate the problem, the change, and how it was verified.
+- Omit test pass/fail counts.
+- Update the description if rebases or review edits change the diff.
+
+### Local Checks
+
+See [README.md](README.md) for build commands and [test/README.md](test/README.md)
+for running and writing tests. Use `origin/main` when the pull request targets
+`main`, or `origin/release-X.Y` when targeting a maintenance branch (`main`
+branches into `release-X.Y` once `X.Y.0` is released):
+
+```shell
+clang-format -i <changed-files>
+./bin/check-log-annotations
+CB_TIDY_DIFF_BASE=origin/main ./bin/check-clang-tidy
+ruby bin/check-commit-history.rb --base origin/main
+```

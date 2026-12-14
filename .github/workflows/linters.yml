@@ -230,3 +230,23 @@ jobs:
       - name: Check the version against the release tags
         # The runner image's Ruby; the script needs only the standard library and git.
         run: ruby bin/check-version-bump.rb
+
+  commit_history:
+    if: ${{ github.ref_type != 'tag' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the commit-history checker against its fixtures
+        run: ruby bin/check-commit-history.rb --self-test
+      - name: Check pull-request commit history
+        if: ${{ github.event_name == 'pull_request' }}
+        run: ruby bin/check-commit-history.rb
+        env:
+          CB_COMMIT_HISTORY_BASE: ${{ github.event.pull_request.base.sha }}
+          CB_COMMIT_HISTORY_HEAD: ${{ github.event.pull_request.head.sha }}
