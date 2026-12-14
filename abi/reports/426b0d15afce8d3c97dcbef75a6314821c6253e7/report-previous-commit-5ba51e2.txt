@@ -1,0 +1,101 @@
+libcouchbase_cxx_client.so.1.6 against previous commit 5ba51e2: no ABI change
+
+Leaf changes summary: 0 artifact changed
+Changed leaf types summary: 0 leaf type changed
+Removed/Changed/Added functions summary: 0 Removed, 0 Changed, 0 Added function
+Removed/Changed/Added variables summary: 0 Removed, 0 Changed, 0 Added variable
+Unreachable types summary: 20 removed, 4 changed, 43 added types
+
+20 removed types unreachable from any public interface:
+
+  [D] 'class asio::couchbase_asio_v1_38_2::detail::binder1<couchbase::core::impl::(anonymous namespace)::wait_until_ready_operation::schedule_retry()::<lambda(std::error_code)>, std::error_code>' at bind_handler.hpp:85:1
+  [D] 'class asio::couchbase_asio_v1_38_2::detail::completion_handler_async_result<couchbase::core::impl::(anonymous namespace)::wait_until_ready_operation::schedule_retry()::<lambda(std::error_code)>, void(std::error_code)>' at async_result.hpp:309:1
+  [D] 'class asio::couchbase_asio_v1_38_2::detail::handler_work<couchbase::core::impl::(anonymous namespace)::wait_until_ready_operation::schedule_retry()::<lambda(std::error_code)>, asio::couchbase_asio_v1_38_2::any_io_executor, void>' at handler_work.hpp:443:1
+  [D] 'class asio::couchbase_asio_v1_38_2::detail::recycling_allocator<asio::couchbase_asio_v1_38_2::detail::executor_function::impl<asio::couchbase_asio_v1_38_2::detail::binder1<couchbase::core::impl::(anonymous namespace)::wait_until_ready_operation::schedule_retry()::<lambda(std::error_code)>, std::error_code>, std::allocator<void> >, asio::couchbase_asio_v1_38_2::detail::thread_info_base::executor_function_tag>' at recycling_allocator.hpp:30:1
+  [D] 'class asio::couchbase_asio_v1_38_2::detail::recycling_allocator<asio::couchbase_asio_v1_38_2::detail::wait_handler<couchbase::core::impl::(anonymous namespace)::wait_until_ready_operation::schedule_retry()::<lambda(std::error_code)>, asio::couchbase_asio_v1_38_2::any_io_executor>, asio::couchbase_asio_v1_38_2::detail::thread_info_base::default_tag>' at recycling_allocator.hpp:30:1
+  [D] 'class asio::couchbase_asio_v1_38_2::detail::wait_handler<couchbase::core::impl::(anonymous namespace)::wait_until_ready_operation::schedule_retry()::<lambda(std::error_code)>, asio::couchbase_asio_v1_38_2::any_io_executor>' at wait_handler.hpp:33:1
+  [D] 'struct asio::couchbase_asio_v1_38_2::detail::associated_allocator_impl<couchbase::core::impl::(anonymous namespace)::wait_until_ready_operation::schedule_retry()::<lambda(std::error_code)>, std::allocator<void>, void, void>' at associated_allocator.hpp:45:1
+  [D] 'struct asio::couchbase_asio_v1_38_2::detail::associated_cancellation_slot_impl<couchbase::core::impl::(anonymous namespace)::wait_until_ready_operation::schedule_retry()::<lambda(std::error_code)>, asio::couchbase_asio_v1_38_2::cancellation_slot, void, void>' at associated_cancellation_slot.hpp:46:1
+  [D] 'struct asio::couchbase_asio_v1_38_2::detail::executor_function::impl<asio::couchbase_asio_v1_38_2::detail::binder1<couchbase::core::impl::(anonymous namespace)::wait_until_ready_operation::schedule_retry()::<lambda(std::error_code)>, std::error_code>, std::allocator<void> >' at executor_function.hpp:74:1
+  [D] 'struct asio::couchbase_asio_v1_38_2::detail::non_const_lvalue<asio::couchbase_asio_v1_38_2::detail::binder1<couchbase::core::impl::(anonymous namespace)::wait_until_ready_operation::schedule_retry()::<lambda(std::error_code)>, std::error_code> >' at non_const_lvalue.hpp:28:1
+  [D] 'struct asio::couchbase_asio_v1_38_2::detail::non_const_lvalue<couchbase::core::impl::(anonymous namespace)::wait_until_ready_operation::schedule_retry()::<lambda(std::error_code)> >' at non_const_lvalue.hpp:28:1
+  [D] 'struct asio::couchbase_asio_v1_38_2::detail::recycling_allocator<void, asio::couchbase_asio_v1_38_2::detail::thread_info_base::default_tag>::rebind<asio::couchbase_asio_v1_38_2::detail::wait_handler<couchbase::core::impl::(anonymous namespace)::wait_until_ready_operation::schedule_retry()::<lambda(std::error_code)>, asio::couchbase_asio_v1_38_2::any_io_executor> >' at recycling_allocator.hpp:81:1
+  [D] 'struct asio::couchbase_asio_v1_38_2::detail::recycling_allocator<void, asio::couchbase_asio_v1_38_2::detail::thread_info_base::executor_function_tag>::rebind<asio::couchbase_asio_v1_38_2::detail::executor_function::impl<asio::couchbase_asio_v1_38_2::detail::binder1<couchbase::core::impl::(anonymous namespace)::wait_until_ready_operation::schedule_retry()::<lambda(std::error_code)>, std::error_code>, std::allocator<void> > >' at recycling_allocator.hpp:81:1
+  [D] 'struct asio::couchbase_asio_v1_38_2::type_identity<couchbase::core::impl::(anonymous namespace)::wait_until_ready_operation::schedule_retry()::<lambda(std::error_code)> >' at type_traits.hpp:186:1
+  [D] 'struct std::__allocator_traits_base::__rebind<asio::couchbase_asio_v1_38_2::detail::recycling_allocator<void,asio::couchbase_asio_v1_38_2::detail::thread_info_base::default_tag>,asio::couchbase_asio_v1_38_2::detail::wait_handler<couchbase::core::impl::(anonymousnamespace)::wait_until_ready_operation::schedule_retry()::<lambda(std::error_code)>,asio::couchbase_asio_v1_38_2::any_io_executor>,void>' at alloc_traits.h:77:1
+  [D] 'struct std::__allocator_traits_base::__rebind<asio::couchbase_asio_v1_38_2::detail::recycling_allocator<void,asio::couchbase_asio_v1_38_2::detail::thread_info_base::executor_function_tag>,asio::couchbase_asio_v1_38_2::detail::executor_function::impl<asio::couchbase_asio_v1_38_2::detail::binder1<couchbase::core::impl::(anonymousnamespace)::wait_until_ready_operation::schedule_retry()::<lambda(std::error_code)>,std::error_code>,std::allocator<void>>,void>' at alloc_traits.h:77:1
+  [D] 'struct std::conditional<true,asio::couchbase_asio_v1_38_2::detail::binder1<couchbase::core::impl::(anonymousnamespace)::wait_until_ready_operation::schedule_retry()::<lambda(std::error_code)>,std::error_code>&,asio::couchbase_asio_v1_38_2::detail::binder1<couchbase::core::impl::(anonymousnamespace)::wait_until_ready_operation::schedule_retry()::<lambda(std::error_code)>,std::error_code>>' at type_traits:2461:1
+  [D] 'struct std::conditional<true,couchbase::core::impl::(anonymousnamespace)::wait_until_ready_operation::schedule_retry()::<lambda(std::error_code)>&,couchbase::core::impl::(anonymousnamespace)::wait_until_ready_operation::schedule_retry()::<lambda(std::error_code)>>' at type_traits:2461:1
+  [D] 'struct std::tuple_element<0,conststd::pair<std::error_code,bool>>' at utility.h:89:1
+  [D] 'struct std::tuple_element<1,conststd::pair<std::error_code,bool>>' at utility.h:89:1
+
+4 changed types unreachable from any public interface:
+
+  [C] 'class std::_Sp_counted_ptr_inplace<couchbase::core::impl::(anonymousnamespace)::wait_until_ready_operation,std::allocator<void>,(__gnu_cxx::_Lock_policy)2>' changed:
+    type size changed from 2688 to 3392 (in bits)
+    there are data member changes:
+      type 'class std::_Sp_counted_ptr_inplace<couchbase::core::impl::(anonymousnamespace)::wait_until_ready_operation,std::allocator<void>,(__gnu_cxx::_Lock_policy)2>::_Impl' of 'std::_Sp_counted_ptr_inplace<couchbase::core::impl::(anonymousnamespace)::wait_until_ready_operation,std::allocator<void>,(__gnu_cxx::_Lock_policy)2>::_M_impl' changed:
+        type size changed from 2560 to 3264 (in bits)
+        there are data member changes:
+          type 'struct __gnu_cxx::__aligned_buffer<couchbase::core::impl::(anonymousnamespace)::wait_until_ready_operation>' of 'std::_Sp_counted_ptr_inplace<couchbase::core::impl::(anonymousnamespace)::wait_until_ready_operation,std::allocator<void>,(__gnu_cxx::_Lock_policy)2>::_Impl::_M_storage' changed:
+            type size changed from 2560 to 3264 (in bits)
+            there are data member changes:
+              type 'unsigned char[320]' of '__gnu_cxx::__aligned_buffer<couchbase::core::impl::(anonymousnamespace)::wait_until_ready_operation>::_M_storage' changed:
+                type name changed from 'unsigned char[320]' to 'unsigned char[408]'
+                array type size changed from 2560 to 3264
+                array type subrange 1 changed length from 320 to 408
+
+  [C] 'class std::_Sp_counted_ptr_inplace<couchbase::core::impl::(anonymousnamespace)::wait_until_ready_operation,std::allocator<void>,(__gnu_cxx::_Lock_policy)2>::_Impl' changed:
+    details were reported earlier
+
+  [C] 'struct __gnu_cxx::__aligned_buffer<couchbase::core::impl::(anonymousnamespace)::wait_until_ready_operation>' changed:
+    details were reported earlier
+
+  [C] 'struct std::__allocated_ptr<std::allocator<std::_Sp_counted_ptr_inplace<couchbase::core::impl::(anonymousnamespace)::wait_until_ready_operation,std::allocator<void>,(__gnu_cxx::_Lock_policy)2>>>' changed:
+
+43 added types unreachable from any public interface:
+
+  [A] 'class asio::couchbase_asio_v1_38_2::detail::binder0<couchbase::core::cluster::protostellar_health_check(std::chrono::milliseconds, couchbase::core::utils::movable_function<void(couchbase::core::protostellar_health_check_result)>&&) const::<lambda()> >' at bind_handler.hpp:30:1
+  [A] 'class asio::couchbase_asio_v1_38_2::detail::binder1<couchbase::core::impl::(anonymous namespace)::wait_until_ready_operation::schedule_retry(std::chrono::milliseconds)::<lambda(std::error_code)>, std::error_code>' at bind_handler.hpp:85:1
+  [A] 'class asio::couchbase_asio_v1_38_2::detail::completion_handler_async_result<couchbase::core::cluster::protostellar_health_check(std::chrono::milliseconds, couchbase::core::utils::movable_function<void(couchbase::core::protostellar_health_check_result)>&&) const::<lambda()>, void()>' at async_result.hpp:309:1
+  [A] 'class asio::couchbase_asio_v1_38_2::detail::completion_handler_async_result<couchbase::core::impl::(anonymous namespace)::wait_until_ready_operation::schedule_retry(std::chrono::milliseconds)::<lambda(std::error_code)>, void(std::error_code)>' at async_result.hpp:309:1
+  [A] 'class asio::couchbase_asio_v1_38_2::detail::executor_op<asio::couchbase_asio_v1_38_2::detail::binder0<couchbase::core::cluster::protostellar_health_check(std::chrono::milliseconds, couchbase::core::utils::movable_function<void(couchbase::core::protostellar_health_check_result)>&&) const::<lambda()> >, std::allocator<void>, asio::couchbase_asio_v1_38_2::detail::scheduler_operation>' at executor_op.hpp:31:1
+  [A] 'class asio::couchbase_asio_v1_38_2::detail::handler_work<couchbase::core::impl::(anonymous namespace)::wait_until_ready_operation::schedule_retry(std::chrono::milliseconds)::<lambda(std::error_code)>, asio::couchbase_asio_v1_38_2::any_io_executor, void>' at handler_work.hpp:443:1
+  [A] 'class asio::couchbase_asio_v1_38_2::detail::recycling_allocator<asio::couchbase_asio_v1_38_2::detail::executor_function::impl<asio::couchbase_asio_v1_38_2::detail::binder1<couchbase::core::impl::(anonymous namespace)::wait_until_ready_operation::schedule_retry(std::chrono::milliseconds)::<lambda(std::error_code)>, std::error_code>, std::allocator<void> >, asio::couchbase_asio_v1_38_2::detail::thread_info_base::executor_function_tag>' at recycling_allocator.hpp:30:1
+  [A] 'class asio::couchbase_asio_v1_38_2::detail::recycling_allocator<asio::couchbase_asio_v1_38_2::detail::wait_handler<couchbase::core::impl::(anonymous namespace)::wait_until_ready_operation::schedule_retry(std::chrono::milliseconds)::<lambda(std::error_code)>, asio::couchbase_asio_v1_38_2::any_io_executor>, asio::couchbase_asio_v1_38_2::detail::thread_info_base::default_tag>' at recycling_allocator.hpp:30:1
+  [A] 'class asio::couchbase_asio_v1_38_2::detail::wait_handler<couchbase::core::impl::(anonymous namespace)::wait_until_ready_operation::schedule_retry(std::chrono::milliseconds)::<lambda(std::error_code)>, asio::couchbase_asio_v1_38_2::any_io_executor>' at wait_handler.hpp:33:1
+  [A] 'enum couchbase::core::protostellar_health_status' at cluster.hxx:91:1
+  [A] 'struct asio::couchbase_asio_v1_38_2::detail::associated_allocator_impl<couchbase::core::cluster::protostellar_health_check(std::chrono::milliseconds, couchbase::core::utils::movable_function<void(couchbase::core::protostellar_health_check_result)>&&) const::<lambda()>, std::allocator<void>, void, void>' at associated_allocator.hpp:45:1
+  [A] 'struct asio::couchbase_asio_v1_38_2::detail::associated_allocator_impl<couchbase::core::impl::(anonymous namespace)::wait_until_ready_operation::schedule_retry(std::chrono::milliseconds)::<lambda(std::error_code)>, std::allocator<void>, void, void>' at associated_allocator.hpp:45:1
+  [A] 'struct asio::couchbase_asio_v1_38_2::detail::associated_cancellation_slot_impl<couchbase::core::impl::(anonymous namespace)::wait_until_ready_operation::schedule_retry(std::chrono::milliseconds)::<lambda(std::error_code)>, asio::couchbase_asio_v1_38_2::cancellation_slot, void, void>' at associated_cancellation_slot.hpp:46:1
+  [A] 'struct asio::couchbase_asio_v1_38_2::detail::associated_executor_impl<couchbase::core::cluster::protostellar_health_check(std::chrono::milliseconds, couchbase::core::utils::movable_function<void(couchbase::core::protostellar_health_check_result)>&&) const::<lambda()>, asio::couchbase_asio_v1_38_2::io_context::basic_executor_type<std::allocator<void>, 0>, void, void>' at associated_executor.hpp:49:1
+  [A] 'struct asio::couchbase_asio_v1_38_2::detail::executor_function::impl<asio::couchbase_asio_v1_38_2::detail::binder1<couchbase::core::impl::(anonymous namespace)::wait_until_ready_operation::schedule_retry(std::chrono::milliseconds)::<lambda(std::error_code)>, std::error_code>, std::allocator<void> >' at executor_function.hpp:74:1
+  [A] 'struct asio::couchbase_asio_v1_38_2::detail::executor_op<asio::couchbase_asio_v1_38_2::detail::binder0<couchbase::core::transactions::transaction_context::new_attempt_context(couchbase::core::transactions::async_attempt_context::VoidCallback&&)::<lambda()> >, std::allocator<void>, asio::couchbase_asio_v1_38_2::detail::scheduler_operation>::ptr' at executor_op.hpp:34:1
+  [A] 'struct asio::couchbase_asio_v1_38_2::detail::non_const_lvalue<asio::couchbase_asio_v1_38_2::detail::binder1<couchbase::core::impl::(anonymous namespace)::wait_until_ready_operation::schedule_retry(std::chrono::milliseconds)::<lambda(std::error_code)>, std::error_code> >' at non_const_lvalue.hpp:28:1
+  [A] 'struct asio::couchbase_asio_v1_38_2::detail::non_const_lvalue<couchbase::core::impl::(anonymous namespace)::wait_until_ready_operation::schedule_retry(std::chrono::milliseconds)::<lambda(std::error_code)> >' at non_const_lvalue.hpp:28:1
+  [A] 'struct asio::couchbase_asio_v1_38_2::detail::recycling_allocator<void, asio::couchbase_asio_v1_38_2::detail::thread_info_base::default_tag>::rebind<asio::couchbase_asio_v1_38_2::detail::wait_handler<couchbase::core::impl::(anonymous namespace)::wait_until_ready_operation::schedule_retry(std::chrono::milliseconds)::<lambda(std::error_code)>, asio::couchbase_asio_v1_38_2::any_io_executor> >' at recycling_allocator.hpp:81:1
+  [A] 'struct asio::couchbase_asio_v1_38_2::detail::recycling_allocator<void, asio::couchbase_asio_v1_38_2::detail::thread_info_base::executor_function_tag>::rebind<asio::couchbase_asio_v1_38_2::detail::executor_function::impl<asio::couchbase_asio_v1_38_2::detail::binder1<couchbase::core::impl::(anonymous namespace)::wait_until_ready_operation::schedule_retry(std::chrono::milliseconds)::<lambda(std::error_code)>, std::error_code>, std::allocator<void> > >' at recycling_allocator.hpp:81:1
+  [A] 'struct asio::couchbase_asio_v1_38_2::type_identity<couchbase::core::cluster::protostellar_health_check(std::chrono::milliseconds, couchbase::core::utils::movable_function<void(couchbase::core::protostellar_health_check_result)>&&) const::<lambda()> >' at type_traits.hpp:186:1
+  [A] 'struct asio::couchbase_asio_v1_38_2::type_identity<couchbase::core::impl::(anonymous namespace)::wait_until_ready_operation::schedule_retry(std::chrono::milliseconds)::<lambda(std::error_code)> >' at type_traits.hpp:186:1
+  [A] 'struct couchbase::core::utils::movable_function<void()>::vtable'
+  [A] 'struct couchbase::core::utils::movable_function<void(const std::optional<couchbase::core::transactions::client_error>&)>::vtable' at movable_function.hxx:134:1
+  [A] 'struct std::__allocator_traits_base::__rebind<asio::couchbase_asio_v1_38_2::detail::recycling_allocator<void,asio::couchbase_asio_v1_38_2::detail::thread_info_base::default_tag>,asio::couchbase_asio_v1_38_2::detail::wait_handler<couchbase::core::impl::(anonymousnamespace)::wait_until_ready_operation::schedule_retry(std::chrono::milliseconds)::<lambda(std::error_code)>,asio::couchbase_asio_v1_38_2::any_io_executor>,void>' at alloc_traits.h:77:1
+  [A] 'struct std::__allocator_traits_base::__rebind<asio::couchbase_asio_v1_38_2::detail::recycling_allocator<void,asio::couchbase_asio_v1_38_2::detail::thread_info_base::executor_function_tag>,asio::couchbase_asio_v1_38_2::detail::executor_function::impl<asio::couchbase_asio_v1_38_2::detail::binder1<couchbase::core::impl::(anonymousnamespace)::wait_until_ready_operation::schedule_retry(std::chrono::milliseconds)::<lambda(std::error_code)>,std::error_code>,std::allocator<void>>,void>' at alloc_traits.h:77:1
+  [A] 'struct std::conditional<true,asio::couchbase_asio_v1_38_2::detail::binder1<couchbase::core::impl::(anonymousnamespace)::wait_until_ready_operation::schedule_retry(std::chrono::milliseconds)::<lambda(std::error_code)>,std::error_code>&,asio::couchbase_asio_v1_38_2::detail::binder1<couchbase::core::impl::(anonymousnamespace)::wait_until_ready_operation::schedule_retry(std::chrono::milliseconds)::<lambda(std::error_code)>,std::error_code>>' at type_traits:2461:1
+  [A] 'struct std::conditional<true,couchbase::core::impl::(anonymousnamespace)::wait_until_ready_operation::schedule_retry(std::chrono::milliseconds)::<lambda(std::error_code)>&,couchbase::core::impl::(anonymousnamespace)::wait_until_ready_operation::schedule_retry(std::chrono::milliseconds)::<lambda(std::error_code)>>' at type_traits:2461:1
+  [A] 'struct std::decay<asio::couchbase_asio_v1_38_2::detail::binder0<couchbase::core::cluster::protostellar_health_check(std::chrono::milliseconds,couchbase::core::utils::movable_function<void(couchbase::core::protostellar_health_check_result)>&&)const::<lambda()>>>' at type_traits:2387:1
+  [A] 'struct std::integer_sequence<longunsignedint,10>'
+  [A] 'struct std::integer_sequence<longunsignedint,11>'
+  [A] 'struct std::integer_sequence<longunsignedint,12>'
+  [A] 'struct std::integer_sequence<longunsignedint,13>'
+  [A] 'struct std::integer_sequence<longunsignedint,18446744073709551615>'
+  [A] 'struct std::integer_sequence<longunsignedint,1>'
+  [A] 'struct std::integer_sequence<longunsignedint,2>'
+  [A] 'struct std::integer_sequence<longunsignedint,3>'
+  [A] 'struct std::integer_sequence<longunsignedint,4>'
+  [A] 'struct std::integer_sequence<longunsignedint,5>'
+  [A] 'struct std::integer_sequence<longunsignedint,6>'
+  [A] 'struct std::integer_sequence<longunsignedint,7>'
+  [A] 'struct std::integer_sequence<longunsignedint,8>'
+  [A] 'struct std::integer_sequence<longunsignedint,9>'
+
