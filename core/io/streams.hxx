@@ -150,6 +150,11 @@ public:
 
   [[nodiscard]] auto log_prefix() const -> std::string_view;
 
+  [[nodiscard]] auto is_tls() const noexcept -> bool
+  {
+    return tls_;
+  }
+
   [[nodiscard]] auto id() const -> const std::string&;
 
   [[nodiscard]] auto get_executor() const noexcept

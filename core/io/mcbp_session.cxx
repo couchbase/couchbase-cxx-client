@@ -943,6 +943,7 @@ public:
   mcbp_session_impl(std::string_view client_id,
                     std::string_view node_uuid,
                     asio::io_context& ctx,
+                    std::unique_ptr<stream_impl> stream,
                     couchbase::core::origin origin,
                     std::shared_ptr<impl::bootstrap_state_listener> state_listener,
                     std::optional<std::string> bucket_name = {},
@@ -950,7 +951,7 @@ public:
     : client_id_(client_id)
     , node_uuid_(node_uuid)
     , ctx_(ctx)
-    , stream_(std::make_unique<plain_stream_impl>(ctx_))
+    , stream_(std::move(stream))
     , resolver_(stream_->get_executor())
     , bootstrap_deadline_(stream_->get_executor())
     , resolve_deadline_(stream_->get_executor())
@@ -962,7 +963,7 @@ public:
     , bucket_name_{ std::move(bucket_name) }
     , supported_features_{ std::move(known_features) }
     , supported_features_mask_{ compute_features_mask(supported_features_) }
-    , is_tls_{ false }
+    , is_tls_{ stream_->is_tls() }
     , state_listener_{ std::move(state_listener) }
     , codec_{ { supported_features_.begin(), supported_features_.end() } }
   {
@@ -974,33 +975,38 @@ public:
   mcbp_session_impl(std::string_view client_id,
                     std::string_view node_uuid,
                     asio::io_context& ctx,
+                    couchbase::core::origin origin,
+                    std::shared_ptr<impl::bootstrap_state_listener> state_listener,
+                    std::optional<std::string> bucket_name = {},
+                    std::vector<protocol::hello_feature> known_features = {})
+    : mcbp_session_impl(client_id,
+                        node_uuid,
+                        ctx,
+                        std::make_unique<plain_stream_impl>(ctx),
+                        std::move(origin),
+                        std::move(state_listener),
+                        std::move(bucket_name),
+                        std::move(known_features))
+  {
+  }
+
+  mcbp_session_impl(std::string_view client_id,
+                    std::string_view node_uuid,
+                    asio::io_context& ctx,
                     tls_context_provider& tls,
                     couchbase::core::origin origin,
                     std::shared_ptr<impl::bootstrap_state_listener> state_listener,
                     std::optional<std::string> bucket_name = {},
                     std::vector<protocol::hello_feature> known_features = {})
-    : client_id_(client_id)
-    , node_uuid_(node_uuid)
-    , ctx_(ctx)
-    , stream_(std::make_unique<tls_stream_impl>(ctx_, tls))
-    , resolver_(stream_->get_executor())
-    , bootstrap_deadline_(stream_->get_executor())
-    , resolve_deadline_(stream_->get_executor())
-    , connection_deadline_(stream_->get_executor())
-    , reauth_deadline_(stream_->get_executor())
-    , retry_backoff_(stream_->get_executor())
-    , ping_timeout_(stream_->get_executor())
-    , origin_(std::move(origin))
-    , bucket_name_(std::move(bucket_name))
-    , supported_features_(std::move(known_features))
-    , supported_features_mask_{ compute_features_mask(supported_features_) }
-    , is_tls_{ true }
-    , state_listener_{ std::move(state_listener) }
-    , codec_{ { supported_features_.begin(), supported_features_.end() } }
+    : mcbp_session_impl(client_id,
+                        node_uuid,
+                        ctx,
+                        std::make_unique<tls_stream_impl>(ctx, tls),
+                        std::move(origin),
+                        std::move(state_listener),
+                        std::move(bucket_name),
+                        std::move(known_features))
   {
-    init_bootstrap_address();
-    log_prefix_ = fmt::format(
-      "[{}/{}/{}/{}]", client_id_, id_, stream_->log_prefix(), log_prefix_bucket_name());
   }
 
   void init_bootstrap_address()
@@ -2231,13 +2237,20 @@ private:
       if (stream_->is_open()) {
         stream_->close([self = shared_from_this(), next_address = ++it](std::error_code ec) {
           if (ec) {
-            CB_LOG_WARNING(
-              "{} unable to close socket, but continue connecting attempt to {}: {}",
-              self->log_prefix_,
-              logger::system_data(fmt::format("{}:{}",
-                                              next_address->endpoint().address().to_string(),
-                                              next_address->endpoint().port())),
-              ec.value());
+            if (next_address != self->endpoints_.end()) {
+              CB_LOG_WARNING(
+                "{} unable to close socket, but continue connecting attempt to {}: {}",
+                self->log_prefix_,
+                logger::system_data(fmt::format("{}:{}",
+                                                next_address->endpoint().address().to_string(),
+                                                next_address->endpoint().port())),
+                ec.value());
+            } else {
+              CB_LOG_WARNING("{} unable to close socket after exhausting endpoints for \"{}\": {}",
+                             self->log_prefix_,
+                             logger::system_data(self->bootstrap_address_),
+                             ec.value());
+            }
           }
           self->do_connect(next_address);
         });
@@ -2816,6 +2829,27 @@ auto
 mcbp_session::unit_test_api() const -> mcbp_session_unit_test_api
 {
   return mcbp_session_unit_test_api(impl_);
+}
+
+auto
+mcbp_session_unit_test_api::make_session_with_stream(
+  const std::string& client_id,
+  const std::string& node_uuid,
+  asio::io_context& ctx,
+  std::unique_ptr<stream_impl> stream,
+  couchbase::core::origin origin,
+  std::shared_ptr<impl::bootstrap_state_listener> state_listener,
+  std::optional<std::string> bucket_name,
+  std::vector<protocol::hello_feature> known_features) -> mcbp_session
+{
+  return mcbp_session{ std::make_shared<mcbp_session_impl>(client_id,
+                                                           node_uuid,
+                                                           ctx,
+                                                           std::move(stream),
+                                                           std::move(origin),
+                                                           std::move(state_listener),
+                                                           std::move(bucket_name),
+                                                           std::move(known_features)) };
 }
 
 mcbp_session_unit_test_api::mcbp_session_unit_test_api(std::shared_ptr<mcbp_session_impl> impl)
