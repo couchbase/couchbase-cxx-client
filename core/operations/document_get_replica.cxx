@@ -27,7 +27,8 @@
 namespace couchbase::core::operations
 {
 auto
-get_replica_request::resolve_route(const topology::configuration& config) const
+get_replica_request::resolve_route(const topology::configuration& config,
+                                   bool use_forward_map) const
   -> std::optional<impl::replica_route_decision>
 {
   // The replica fan-out callers share this type but leave the strategy unset:
@@ -40,7 +41,8 @@ get_replica_request::resolve_route(const topology::configuration& config) const
   // Named vbucket rather than partition: the request carries a partition member,
   // and MSVC rejects a local that hides it.
   const auto vbucket = config.map_key(id.key(), 0).first;
-  return impl::resolve_replica_index(config, vbucket, selection->replica_index, selection->wrap);
+  return impl::resolve_replica_index(
+    config, vbucket, selection->replica_index, selection->wrap, use_forward_map);
 }
 
 auto

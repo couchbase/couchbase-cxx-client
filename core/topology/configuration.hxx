@@ -174,6 +174,7 @@ struct configuration {
   std::optional<std::string> uuid{};
   std::optional<std::string> bucket{};
   std::optional<vbucket_map> vbmap{};
+  std::optional<vbucket_map> vbmap_forward{};
   std::optional<std::uint64_t> collections_manifest_uid{};
   configuration_capabilities capabilities{};
   node_locator_type node_locator{ node_locator_type::unknown };
@@ -189,6 +190,11 @@ struct configuration {
     auto operator==(const revision_id& other) const noexcept -> bool
     {
       return epoch.value_or(0) == other.epoch.value_or(0) && rev == other.rev;
+    }
+
+    auto operator!=(const revision_id& other) const noexcept -> bool
+    {
+      return !(*this == other);
     }
 
     auto operator<(const revision_id& other) const noexcept -> bool
@@ -257,8 +263,18 @@ struct configuration {
     -> std::pair<std::uint16_t, std::optional<std::size_t>>;
   auto map_key_by_hash(std::uint32_t crc, std::size_t index) const
     -> std::pair<std::uint16_t, std::optional<std::size_t>>;
+  auto map_key_with_forward(const std::string& key, std::size_t index) const
+    -> std::pair<std::uint16_t, std::optional<std::size_t>>;
+  auto map_key_with_forward(const std::vector<std::byte>& key, std::size_t index) const
+    -> std::pair<std::uint16_t, std::optional<std::size_t>>;
+  auto map_key_by_hash_with_forward(std::uint32_t crc, std::size_t index) const
+    -> std::pair<std::uint16_t, std::optional<std::size_t>>;
 
   auto server_by_vbucket(std::uint16_t vbucket, std::size_t index) const
+    -> std::optional<std::size_t>;
+  auto server_by_vbucket_forward(std::uint16_t vbucket, std::size_t index) const
+    -> std::optional<std::size_t>;
+  auto server_by_vbucket_with_forward(std::uint16_t vbucket, std::size_t index) const
     -> std::optional<std::size_t>;
 };
 

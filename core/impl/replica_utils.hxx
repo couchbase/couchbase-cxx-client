@@ -84,7 +84,8 @@ auto
 resolve_replica_index(const topology::configuration& config,
                       std::uint16_t vbucket,
                       std::size_t requested_replica,
-                      bool wrap) -> replica_route_decision;
+                      bool wrap,
+                      bool use_forward_map = false) -> replica_route_decision;
 
 /**
  * Builds the error a replica read completes with.

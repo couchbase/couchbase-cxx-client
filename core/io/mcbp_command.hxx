@@ -246,6 +246,22 @@ struct mcbp_command
   std::chrono::time_point<std::chrono::steady_clock> deadline_expiry_{ started_at_ + timeout_ };
   std::optional<std::chrono::microseconds> last_server_duration_{};
   std::chrono::microseconds total_server_duration_{};
+  // Bucket-local monotonic config generation (0 = unset).
+  std::uint32_t dispatched_config_generation_{ 0 };
+  std::uint32_t refused_config_generation_{ 0 };
+
+  [[nodiscard]] auto should_use_forward_map(std::uint32_t current_generation) const noexcept -> bool
+  {
+    return refused_config_generation_ != 0 && refused_config_generation_ == current_generation;
+  }
+
+  void record_dispatched_config_generation(std::uint32_t generation) noexcept
+  {
+    dispatched_config_generation_ = generation;
+    if (refused_config_generation_ != 0 && refused_config_generation_ != generation) {
+      refused_config_generation_ = 0;
+    }
+  }
 
   static auto make_command_strand(asio::io_context& ctx) -> command_strand
   {
@@ -703,6 +719,12 @@ struct mcbp_command
           if (self->completed_before_retry()) {
             return;
           }
+          if (reason == retry_reason::key_value_not_my_vbucket ||
+              (msg.header.magic != 0 &&
+               msg.header.status() ==
+                 static_cast<std::uint16_t>(key_value_status_code::not_my_vbucket))) {
+            self->refused_config_generation_ = self->dispatched_config_generation_;
+          }
           return self->retry_answer(reason, ec, msg.header.magic != 0);
         }
         key_value_status_code status = key_value_status_code::invalid;
@@ -716,6 +738,7 @@ struct mcbp_command
           if (self->completed_before_retry()) {
             return;
           }
+          self->refused_config_generation_ = self->dispatched_config_generation_;
           return self->retry_answer(
             retry_reason::key_value_not_my_vbucket, ec, msg.header.magic != 0);
         }

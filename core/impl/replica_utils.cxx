@@ -48,7 +48,8 @@ auto
 resolve_replica_index(const topology::configuration& config,
                       std::uint16_t vbucket,
                       std::size_t requested_replica,
-                      bool wrap) -> replica_route_decision
+                      bool wrap,
+                      bool use_forward_map) -> replica_route_decision
 {
   replica_route_decision decision{};
   decision.partition = vbucket;
@@ -76,12 +77,50 @@ resolve_replica_index(const topology::configuration& config,
     return decision;
   }
 
+  if (!wrap && requested_replica >= number_of_replicas) {
+    decision.ec = errc::key_value::replica_index_out_of_bounds;
+    return decision;
+  }
+
+  auto try_chain = [&](const auto& lookup_server) -> bool {
+    if (!wrap) {
+      if (const auto server = lookup_server(requested_replica); server.has_value()) {
+        decision.replica_position = requested_replica + 1;
+        decision.server_index = server;
+        return true;
+      }
+      return false;
+    }
+
+    // wrap walks num_replicas, not the row, so an index past a short row still
+    // reaches the replicas the row does list.
+    const auto start = requested_replica % number_of_replicas;
+    for (std::size_t offset = 0; offset < number_of_replicas; ++offset) {
+      const auto replica = (start + offset) % number_of_replicas;
+      if (const auto server = lookup_server(replica); server.has_value()) {
+        decision.replica_position = replica + 1;
+        decision.server_index = server;
+        return true;
+      }
+    }
+    return false;
+  };
+
+  if (use_forward_map) {
+    auto readable_forward = [&](std::size_t replica) -> std::optional<std::size_t> {
+      return config.server_by_vbucket_forward(vbucket, replica + 1);
+    };
+    if (try_chain(readable_forward)) {
+      return decision;
+    }
+  }
+
   // The row carries the active at position 0, so replica N is at N + 1 and the
   // chain is one shorter than the row.
   const auto& chain = config.vbmap->at(vbucket);
   const auto chain_length = chain.empty() ? 0 : chain.size() - 1;
 
-  const auto readable = [&](std::size_t replica) -> std::optional<std::size_t> {
+  const auto readable_current = [&](std::size_t replica) -> std::optional<std::size_t> {
     if (replica >= chain_length) {
       return {};
     }
@@ -94,30 +133,8 @@ resolve_replica_index(const topology::configuration& config,
     return {};
   };
 
-  if (!wrap) {
-    if (requested_replica >= number_of_replicas) {
-      decision.ec = errc::key_value::replica_index_out_of_bounds;
-      return decision;
-    }
-    if (const auto server = readable(requested_replica); server.has_value()) {
-      decision.replica_position = requested_replica + 1;
-      decision.server_index = server;
-      return decision;
-    }
-    decision.ec = errc::key_value::replica_index_currently_unavailable;
+  if (try_chain(readable_current)) {
     return decision;
-  }
-
-  // wrap walks num_replicas, not the row, so an index past a short row still
-  // reaches the replicas the row does list.
-  const auto start = requested_replica % number_of_replicas;
-  for (std::size_t offset = 0; offset < number_of_replicas; ++offset) {
-    const auto replica = (start + offset) % number_of_replicas;
-    if (const auto server = readable(replica); server.has_value()) {
-      decision.replica_position = replica + 1;
-      decision.server_index = server;
-      return decision;
-    }
   }
 
   decision.ec = errc::key_value::replica_index_currently_unavailable;

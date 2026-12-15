@@ -40,7 +40,7 @@ inline constexpr bool is_cancellable_operation_v = is_cancellable_operation<T>::
  * routed by the vbucket map alone.
  *
  * Specialize this only for a request that provides
- * @c resolve_route(const topology::configuration&) returning an
+ * @c resolve_route(const topology::configuration&, bool) returning an
  * @c std::optional<impl::replica_route_decision>, and a writable @c partition
  * member: that is the whole interface @c bucket::map_and_send() calls through
  * this trait. An empty optional declines self-routing for that request, and the
