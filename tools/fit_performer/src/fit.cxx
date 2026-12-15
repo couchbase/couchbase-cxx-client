@@ -92,6 +92,10 @@ main(int argc, const char* argv[])
 
   TxnService service;
   grpc::ServerBuilder builder;
+  // Large-value FIT suites send payloads above 20 MiB (plus protobuf framing), exceeding gRPC's
+  // 4 MiB default server message limit.
+  builder.SetMaxReceiveMessageSize(-1);
+  builder.SetMaxSendMessageSize(-1);
   builder.AddListeningPort(server_address, ::grpc::InsecureServerCredentials());
   builder.RegisterService(&service);
 

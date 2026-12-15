@@ -1587,6 +1587,8 @@ TxnService::performerCapsFetch(grpc::ServerContext* /*context*/,
   response->add_performer_caps(protocol::performer::Caps::CLUSTER_CONFIG_INSECURE);
   response->add_performer_caps(protocol::performer::Caps::CUSTOM_SERIALIZATION_SUPPORT_FOR_SEARCH);
   response->add_performer_caps(protocol::performer::Caps::CONTENT_AS_PERFORMER_VALIDATION);
+  response->add_performer_caps(protocol::performer::Caps::TIMING_ON_FAILED_OPS);
+  response->add_performer_caps(protocol::performer::Caps::LARGE_VALUES);
 #ifdef COUCHBASE_CXX_CLIENT_BUILD_OPENTELEMETRY
   response->add_performer_caps(protocol::performer::Caps::OBSERVABILITY_1);
 #endif
