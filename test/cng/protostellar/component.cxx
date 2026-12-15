@@ -29,6 +29,7 @@
 #include "core/cluster_credentials.hxx"
 #include "core/document_id.hxx"
 #include "core/error_context/key_value.hxx"
+#include "core/impl/error.hxx"
 #include "core/origin.hxx"
 #include "core/protostellar/component.hxx"
 #include "core/protostellar/credentials.hxx"
@@ -38,6 +39,7 @@
 
 #include <couchbase/error_codes.hxx>
 
+#include <couchbase/admin/bucket/v1/bucket.grpc.pb.h>
 #include <couchbase/kv/v1/kv.grpc.pb.h>
 
 #include <asio/executor_work_guard.hpp>
@@ -1089,6 +1091,116 @@ get_projected_negotiates_and_decodes_compression([[maybe_unused]] context& ctx)
             "projected value decompressed via snappy");
 }
 
+class test_bucket_admin_service final
+  : public ::couchbase::admin::bucket::v1::BucketAdminService::Service
+{
+public:
+  auto CreateBucket(grpc::ServerContext* /* context */,
+                    const ::couchbase::admin::bucket::v1::CreateBucketRequest* request,
+                    ::couchbase::admin::bucket::v1::CreateBucketResponse* /* response */)
+    -> grpc::Status override
+  {
+    if (request->bucket_name() == "invalid-replicas") {
+      return { grpc::StatusCode::INVALID_ARGUMENT,
+               "ReplicaNumber must be an integer between 0 and 3" };
+    }
+    return grpc::Status::OK;
+  }
+
+  auto DeleteBucket(grpc::ServerContext* /* context */,
+                    const ::couchbase::admin::bucket::v1::DeleteBucketRequest* request,
+                    ::couchbase::admin::bucket::v1::DeleteBucketResponse* /* response */)
+    -> grpc::Status override
+  {
+    if (request->bucket_name() == "missing") {
+      return { grpc::StatusCode::NOT_FOUND, "bucket not found on gateway" };
+    }
+    return grpc::Status::OK;
+  }
+};
+
+void
+management_errors_populate_http_body_and_public_error_context([[maybe_unused]] context& ctx)
+{
+  pin_callback_queue();
+  test_bucket_admin_service admin_service;
+  grpc::ServerBuilder builder;
+  builder.RegisterService(&admin_service);
+  auto server = builder.BuildAndStart();
+
+  asio::io_context io;
+  component comp{ io,
+                  component_config{ server->InProcessChannel(grpc::ChannelArguments{}),
+                                    cluster_credentials{},
+                                    { 5000ms } } };
+
+  {
+    io.restart();
+    auto work = asio::make_work_guard(io);
+    ops::management::bucket_create_request request;
+    request.bucket.name = "invalid-replicas";
+    request.bucket.ram_quota_mb = 128;
+
+    ops::management::bucket_create_response outcome;
+    comp.execute(request, [&](ops::management::bucket_create_response response) {
+      outcome = std::move(response);
+      work.reset();
+    });
+    io.run();
+
+    assert_true(outcome.ctx.ec == couchbase::errc::common::invalid_argument,
+                "INVALID_ARGUMENT maps to invalid_argument");
+    assert_eq(outcome.ctx.http_body,
+              std::string{ "ReplicaNumber must be an integer between 0 and 3" },
+              "gateway message populates error_context::http::http_body");
+    assert_eq(outcome.error_message,
+              outcome.ctx.http_body,
+              "bucket_create_response::error_message matches http_body");
+    const auto public_err = ::couchbase::core::impl::make_error(outcome.ctx);
+    assert_true(public_err.ctx().to_json().find("ReplicaNumber") != std::string::npos,
+                "public error context JSON includes gateway message");
+  }
+
+  {
+    io.restart();
+    auto work = asio::make_work_guard(io);
+    ops::management::bucket_create_request request;
+    request.bucket.name = "valid-bucket";
+    request.bucket.ram_quota_mb = 128;
+
+    ops::management::bucket_create_response outcome;
+    comp.execute(request, [&](ops::management::bucket_create_response response) {
+      outcome = std::move(response);
+      work.reset();
+    });
+    io.run();
+
+    assert_false(static_cast<bool>(outcome.ctx.ec), "valid create_bucket succeeded");
+    assert_true(outcome.ctx.http_body.empty(), "successful RPC leaves http_body empty");
+  }
+
+  {
+    io.restart();
+    auto work = asio::make_work_guard(io);
+    ops::management::bucket_drop_request request;
+    request.name = "missing";
+
+    ops::management::bucket_drop_response outcome;
+    comp.execute(request, [&](ops::management::bucket_drop_response response) {
+      outcome = std::move(response);
+      work.reset();
+    });
+    io.run();
+
+    assert_true(static_cast<bool>(outcome.ctx.ec), "drop missing bucket fails");
+    assert_eq(outcome.ctx.http_body,
+              std::string{ "bucket not found on gateway" },
+              "non-create management RPC populates http_body on failure");
+  }
+
+  server->Shutdown(std::chrono::system_clock::now());
+}
+
 } // namespace
 
 auto
@@ -1119,6 +1231,7 @@ tests() -> test_suite
       { CASE(authorization_header_passed_to_grpc_context), {}, timeout::network },
       { CASE(update_credentials_changes_authorization_header), {}, timeout::network },
       { CASE(cluster_update_credentials_propagates_to_couchbase2_calls), {}, timeout::network },
+      { CASE(management_errors_populate_http_body_and_public_error_context), {}, timeout::network },
     },
   };
 }

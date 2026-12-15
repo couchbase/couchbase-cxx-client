@@ -18,6 +18,7 @@
 #include "core/protostellar/component.hxx"
 
 #include "core/error_context/analytics.hxx"
+#include "core/error_context/http.hxx"
 #include "core/error_context/key_value.hxx"
 #include "core/error_context/query.hxx"
 #include "core/error_context/search.hxx"
@@ -215,6 +216,17 @@ set_ok_status(Response& response)
 {
   if (!response.ctx.ec) {
     response.status = "ok";
+  }
+}
+
+// Maps a management gRPC status onto error_context::http and records the gateway error text in
+// http_body so public error contexts expose the server reason on couchbase2://.
+void
+set_management_status(error_context::http& ctx, const grpc::Status& status, operation_kind kind)
+{
+  ctx.ec = map_status(status, kind);
+  if (ctx.ec) {
+    ctx.http_body = error_message(status);
   }
 }
 } // namespace
@@ -1452,7 +1464,7 @@ component::execute(
       (void)proto; // kept only to keep the request alive for the call
       operations::management::bucket_get_all_response response;
       response.ctx.client_context_id = client_context_id;
-      response.ctx.ec = map_status(status, operation_kind::read_only);
+      set_management_status(response.ctx, status, operation_kind::read_only);
       for (const auto& bucket : resp.buckets()) {
         response.buckets.push_back(bucket_admin::decode_bucket(bucket));
       }
@@ -1491,7 +1503,7 @@ component::execute(
       (void)proto; // kept only to keep the request alive for the call
       operations::management::bucket_get_response response;
       response.ctx.client_context_id = client_context_id;
-      response.ctx.ec = map_status(status, operation_kind::read_only);
+      set_management_status(response.ctx, status, operation_kind::read_only);
       if (!response.ctx.ec) {
         bool found = false;
         for (const auto& bucket : resp.buckets()) {
@@ -1550,9 +1562,9 @@ component::execute(
       (void)proto; // kept only to keep the request alive for the call
       operations::management::bucket_create_response response;
       response.ctx.client_context_id = client_context_id;
-      response.ctx.ec = map_status(status, operation_kind::mutating);
+      set_management_status(response.ctx, status, operation_kind::mutating);
       if (response.ctx.ec) {
-        response.error_message = error_message(status);
+        response.error_message = response.ctx.http_body;
       }
       handler(std::move(response));
     });
@@ -1588,9 +1600,9 @@ component::execute(
       (void)proto; // kept only to keep the request alive for the call
       operations::management::bucket_update_response response;
       response.ctx.client_context_id = client_context_id;
-      response.ctx.ec = map_status(status, operation_kind::mutating);
+      set_management_status(response.ctx, status, operation_kind::mutating);
       if (response.ctx.ec) {
-        response.error_message = error_message(status);
+        response.error_message = response.ctx.http_body;
       }
       handler(std::move(response));
     });
@@ -1626,7 +1638,7 @@ component::execute(
       (void)proto; // kept only to keep the request alive for the call
       operations::management::bucket_drop_response response;
       response.ctx.client_context_id = client_context_id;
-      response.ctx.ec = map_status(status, operation_kind::mutating);
+      set_management_status(response.ctx, status, operation_kind::mutating);
       handler(std::move(response));
     });
 }
@@ -1661,7 +1673,7 @@ component::execute(
       (void)proto; // kept only to keep the request alive for the call
       operations::management::bucket_flush_response response;
       response.ctx.client_context_id = client_context_id;
-      response.ctx.ec = map_status(status, operation_kind::mutating);
+      set_management_status(response.ctx, status, operation_kind::mutating);
       handler(std::move(response));
     });
 }
@@ -1696,7 +1708,7 @@ component::execute(
       (void)proto; // kept only to keep the request alive for the call
       operations::management::scope_get_all_response response;
       response.ctx.client_context_id = client_context_id;
-      response.ctx.ec = map_status(status, operation_kind::read_only);
+      set_management_status(response.ctx, status, operation_kind::read_only);
       if (!response.ctx.ec) {
         response.manifest = collection_admin::decode_manifest(resp);
       }
@@ -1735,7 +1747,7 @@ component::execute(
       (void)proto; // kept only to keep the request alive for the call
       operations::management::scope_create_response response;
       response.ctx.client_context_id = client_context_id;
-      response.ctx.ec = map_status(status, operation_kind::mutating);
+      set_management_status(response.ctx, status, operation_kind::mutating);
       response.uid = resp.manifest_uid();
       handler(std::move(response));
     });
@@ -1772,7 +1784,7 @@ component::execute(
       (void)proto; // kept only to keep the request alive for the call
       operations::management::scope_drop_response response;
       response.ctx.client_context_id = client_context_id;
-      response.ctx.ec = map_status(status, operation_kind::mutating);
+      set_management_status(response.ctx, status, operation_kind::mutating);
       response.uid = resp.manifest_uid();
       handler(std::move(response));
     });
@@ -1835,7 +1847,7 @@ component::execute(
       (void)proto; // kept only to keep the request alive for the call
       operations::management::collection_create_response response;
       response.ctx.client_context_id = client_context_id;
-      response.ctx.ec = map_status(status, operation_kind::mutating);
+      set_management_status(response.ctx, status, operation_kind::mutating);
       response.uid = resp.manifest_uid();
       handler(std::move(response));
     });
@@ -1910,7 +1922,7 @@ component::execute(
       (void)proto; // kept only to keep the request alive for the call
       operations::management::collection_update_response response;
       response.ctx.client_context_id = client_context_id;
-      response.ctx.ec = map_status(status, operation_kind::mutating);
+      set_management_status(response.ctx, status, operation_kind::mutating);
       response.uid = resp.manifest_uid();
       handler(std::move(response));
     });
@@ -1948,7 +1960,7 @@ component::execute(
       (void)proto; // kept only to keep the request alive for the call
       operations::management::collection_drop_response response;
       response.ctx.client_context_id = client_context_id;
-      response.ctx.ec = map_status(status, operation_kind::mutating);
+      set_management_status(response.ctx, status, operation_kind::mutating);
       response.uid = resp.manifest_uid();
       handler(std::move(response));
     });
@@ -1984,7 +1996,7 @@ component::execute(
       (void)proto; // kept only to keep the request alive for the call
       operations::management::query_index_get_all_response response;
       response.ctx.client_context_id = client_context_id;
-      response.ctx.ec = map_status(status, operation_kind::read_only);
+      set_management_status(response.ctx, status, operation_kind::read_only);
       for (const auto& index : resp.indexes()) {
         response.indexes.push_back(query_index_admin::decode_index(index));
       }
@@ -2034,7 +2046,7 @@ component::execute(
         (void)proto; // kept only to keep the request alive for the call
         operations::management::query_index_create_response response;
         response.ctx.client_context_id = client_context_id;
-        response.ctx.ec = map_status(status, operation_kind::mutating);
+        set_management_status(response.ctx, status, operation_kind::mutating);
         handler(std::move(response));
       });
   }
@@ -2056,7 +2068,7 @@ component::execute(
       (void)proto; // kept only to keep the request alive for the call
       operations::management::query_index_create_response response;
       response.ctx.client_context_id = client_context_id;
-      response.ctx.ec = map_status(status, operation_kind::mutating);
+      set_management_status(response.ctx, status, operation_kind::mutating);
       handler(std::move(response));
     });
 }
@@ -2093,7 +2105,7 @@ component::execute(
         (void)proto; // kept only to keep the request alive for the call
         operations::management::query_index_drop_response response;
         response.ctx.client_context_id = client_context_id;
-        response.ctx.ec = map_status(status, operation_kind::mutating);
+        set_management_status(response.ctx, status, operation_kind::mutating);
         handler(std::move(response));
       });
   }
@@ -2115,7 +2127,7 @@ component::execute(
       (void)proto; // kept only to keep the request alive for the call
       operations::management::query_index_drop_response response;
       response.ctx.client_context_id = client_context_id;
-      response.ctx.ec = map_status(status, operation_kind::mutating);
+      set_management_status(response.ctx, status, operation_kind::mutating);
       handler(std::move(response));
     });
 }
@@ -2150,7 +2162,7 @@ component::execute(
       (void)proto; // kept only to keep the request alive for the call
       operations::management::query_index_build_deferred_response response;
       response.ctx.client_context_id = client_context_id;
-      response.ctx.ec = map_status(status, operation_kind::mutating);
+      set_management_status(response.ctx, status, operation_kind::mutating);
       handler(std::move(response));
     });
 }
@@ -2211,7 +2223,7 @@ component::execute(
     [handler = std::move(handler), client_context_id, name](grpc::Status status) mutable {
       operations::management::search_index_upsert_response response;
       response.ctx.client_context_id = client_context_id;
-      response.ctx.ec = map_status(status, operation_kind::mutating);
+      set_management_status(response.ctx, status, operation_kind::mutating);
       response.name = name;
       set_ok_status(response);
       handler(std::move(response));
@@ -2288,7 +2300,7 @@ component::execute(
       (void)proto; // kept only to keep the request alive for the call
       operations::management::search_index_get_response response;
       response.ctx.client_context_id = client_context_id;
-      response.ctx.ec = map_status(status, operation_kind::read_only);
+      set_management_status(response.ctx, status, operation_kind::read_only);
       if (!response.ctx.ec) {
         // A success carrying no index describes no index. Reporting it as one -- the response
         // would hold a default-constructed definition with an empty name -- is worse than saying
@@ -2341,7 +2353,7 @@ component::execute(
       (void)proto; // kept only to keep the request alive for the call
       operations::management::search_index_get_all_response response;
       response.ctx.client_context_id = client_context_id;
-      response.ctx.ec = map_status(status, operation_kind::read_only);
+      set_management_status(response.ctx, status, operation_kind::read_only);
       for (const auto& index : resp.indexes()) {
         auto decoded = search_index_admin::decode_index(index);
         if (!decoded.has_value()) {
@@ -2397,7 +2409,7 @@ component::execute(
       (void)proto; // kept only to keep the request alive for the call
       operations::management::search_index_drop_response response;
       response.ctx.client_context_id = client_context_id;
-      response.ctx.ec = map_status(status, operation_kind::mutating);
+      set_management_status(response.ctx, status, operation_kind::mutating);
       set_ok_status(response);
       handler(std::move(response));
     });
@@ -2443,7 +2455,7 @@ component::execute(
       (void)proto; // kept only to keep the request alive for the call
       operations::management::search_index_analyze_document_response response;
       response.ctx.client_context_id = client_context_id;
-      response.ctx.ec = map_status(status, operation_kind::read_only);
+      set_management_status(response.ctx, status, operation_kind::read_only);
       response.analysis = resp.analyzed();
       // The only response in this service that relays FTS's own status string; the rest infer it
       // from the RPC. Prefer what the server said, and fall back only when it said nothing.
@@ -2492,7 +2504,7 @@ component::execute(
       (void)proto; // kept only to keep the request alive for the call
       operations::management::search_index_get_documents_count_response response;
       response.ctx.client_context_id = client_context_id;
-      response.ctx.ec = map_status(status, operation_kind::read_only);
+      set_management_status(response.ctx, status, operation_kind::read_only);
       response.count = resp.count();
       set_ok_status(response);
       handler(std::move(response));
@@ -2521,7 +2533,7 @@ component::execute(
   auto invoke = [handler = std::move(handler), client_context_id](grpc::Status status) mutable {
     operations::management::search_index_control_ingest_response response;
     response.ctx.client_context_id = client_context_id;
-    response.ctx.ec = map_status(status, operation_kind::mutating);
+    set_management_status(response.ctx, status, operation_kind::mutating);
     set_ok_status(response);
     handler(std::move(response));
   };
@@ -2595,7 +2607,7 @@ component::execute(
   auto invoke = [handler = std::move(handler), client_context_id](grpc::Status status) mutable {
     operations::management::search_index_control_query_response response;
     response.ctx.client_context_id = client_context_id;
-    response.ctx.ec = map_status(status, operation_kind::mutating);
+    set_management_status(response.ctx, status, operation_kind::mutating);
     set_ok_status(response);
     handler(std::move(response));
   };
@@ -2669,7 +2681,7 @@ component::execute(
   auto invoke = [handler = std::move(handler), client_context_id](grpc::Status status) mutable {
     operations::management::search_index_control_plan_freeze_response response;
     response.ctx.client_context_id = client_context_id;
-    response.ctx.ec = map_status(status, operation_kind::mutating);
+    set_management_status(response.ctx, status, operation_kind::mutating);
     set_ok_status(response);
     handler(std::move(response));
   };
