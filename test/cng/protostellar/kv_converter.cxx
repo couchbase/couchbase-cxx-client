@@ -216,21 +216,56 @@ expiry_encodes_every_branch_for_get_and_touch_and_the_counters([[maybe_unused]] 
   }
 }
 
-// preserve_expiry wins over expiry, which is what upsert_options and replace_options document, and
-// the gateway's encoding for it is an omitted oneof (kvserver.go:484 for upsert, :581 for replace).
+// Preserve-expiry encoding on UpsertRequest and ReplaceRequest:
+//   * UpsertRequest with preserve_expiry and expiry == 0 omits the oneof and the flag;
+//   * UpsertRequest with preserve_expiry and expiry > 0 sends the expiry oneof for inserts and sets
+//     preserve_expiry_on_existing=true so existing documents keep their TTL;
+//   * ReplaceRequest has no preserve_expiry_on_existing field, so preserve_expiry omits the oneof.
 void
-preserve_expiry_omits_the_expiry_oneof([[maybe_unused]] context& ctx)
+preserve_expiry_encodes_upsert_and_replace_expiry([[maybe_unused]] context& ctx)
 {
-  ops::upsert_request upsert;
-  upsert.id = test_id();
-  upsert.value = cu::to_binary("v");
-  upsert.expiry = 300U;
-  upsert.preserve_expiry = true;
-  const auto upsert_proto = pk::encode(upsert, pk::compression_settings{});
-  assert_true(upsert_proto.expiry_case() == v1::UpsertRequest::EXPIRY_NOT_SET,
-              "upsert expresses preserve by omitting the expiry oneof");
+  ops::upsert_request upsert_zero;
+  upsert_zero.id = test_id();
+  upsert_zero.value = cu::to_binary("v");
+  upsert_zero.expiry = 0U;
+  upsert_zero.preserve_expiry = true;
+  const auto upsert_zero_proto = pk::encode(upsert_zero, pk::compression_settings{});
+  assert_true(upsert_zero_proto.expiry_case() == v1::UpsertRequest::EXPIRY_NOT_SET,
+              "upsert preserve with zero expiry omits the expiry oneof");
+  assert_false(upsert_zero_proto.has_preserve_expiry_on_existing(),
+               "upsert preserve with zero expiry leaves preserve_expiry_on_existing unset");
 
-  // ReplaceRequest has no preserve_expiry_on_existing field at all, so an absent oneof is the only
+  ops::upsert_request upsert_rel;
+  upsert_rel.id = test_id();
+  upsert_rel.value = cu::to_binary("v");
+  upsert_rel.expiry = 300U;
+  upsert_rel.preserve_expiry = true;
+  const auto upsert_rel_proto = pk::encode(upsert_rel, pk::compression_settings{});
+  assert_true(upsert_rel_proto.expiry_case() == v1::UpsertRequest::kExpirySecs,
+              "upsert preserve with relative expiry sends expiry_secs");
+  assert_eq(upsert_rel_proto.expiry_secs(),
+            static_cast<std::uint32_t>(300),
+            "upsert preserve carries the relative expiry value");
+  assert_true(upsert_rel_proto.has_preserve_expiry_on_existing() &&
+                upsert_rel_proto.preserve_expiry_on_existing(),
+              "upsert preserve with non-zero expiry sets preserve_expiry_on_existing");
+
+  ops::upsert_request upsert_abs;
+  upsert_abs.id = test_id();
+  upsert_abs.value = cu::to_binary("v");
+  upsert_abs.expiry = 2'592'001U;
+  upsert_abs.preserve_expiry = true;
+  const auto upsert_abs_proto = pk::encode(upsert_abs, pk::compression_settings{});
+  assert_true(upsert_abs_proto.expiry_case() == v1::UpsertRequest::kExpiryTime,
+              "upsert preserve with absolute expiry sends expiry_time");
+  assert_eq(upsert_abs_proto.expiry_time().seconds(),
+            static_cast<std::int64_t>(2'592'001),
+            "upsert preserve carries the absolute expiry timestamp");
+  assert_true(upsert_abs_proto.has_preserve_expiry_on_existing() &&
+                upsert_abs_proto.preserve_expiry_on_existing(),
+              "upsert preserve with absolute expiry sets preserve_expiry_on_existing");
+
+  // ReplaceRequest has no preserve_expiry_on_existing field, so an absent oneof is the only
   // available encoding there.
   ops::replace_request replace;
   replace.id = test_id();
@@ -241,7 +276,7 @@ preserve_expiry_omits_the_expiry_oneof([[maybe_unused]] context& ctx)
                 v1::ReplaceRequest::EXPIRY_NOT_SET,
               "replace expresses preserve by omitting the expiry oneof");
 
-  // ...and with the flag off, a default replace must clear the TTL rather than inherit it.
+  // With the flag off, a default replace sends expiry_secs=0 to clear the TTL.
   ops::replace_request plain;
   plain.id = test_id();
   plain.value = cu::to_binary("v");
@@ -254,13 +289,11 @@ preserve_expiry_omits_the_expiry_oneof([[maybe_unused]] context& ctx)
 // The gateway rejects two Upsert shapes with InvalidArgument, so the encoder must never emit them
 // for any combination of the two inputs it derives them from:
 //
-//   * preserve_expiry_on_existing set while the expiry oneof is absent -- "Cannot specify preserve
-//     expiry with no expiry, leave expiry undefined to preserve expiry." (kvserver.go:478-482);
-//   * preserve_expiry_on_existing set while the oneof carries a zero (kvserver.go:498-501).
+//   * preserve_expiry_on_existing set while the expiry oneof is absent;
+//   * preserve_expiry_on_existing set while the oneof carries a zero.
 //
-// Both are avoided by never setting the flag: an omitted oneof already means preserve (:484). The
-// flag is only legal alongside a non-zero expiry, where it would mean the same thing, so it carries
-// no information this encoder needs.
+// When preserve_expiry is true and expiry is non-zero, both the expiry oneof and
+// preserve_expiry_on_existing=true are sent so inserts get the TTL and updates keep theirs.
 void
 upsert_never_emits_a_gateway_rejected_expiry_shape([[maybe_unused]] context& ctx)
 {
@@ -275,14 +308,19 @@ upsert_never_emits_a_gateway_rejected_expiry_shape([[maybe_unused]] context& ctx
 
       const std::string label = std::string{ "preserve=" } + (preserve ? "true" : "false") +
                                 " expiry=" + std::to_string(expected.expiry);
-      assert_false(proto.has_preserve_expiry_on_existing(),
-                   label + ": preserve_expiry_on_existing is never set");
-      if (preserve) {
+      if (preserve && expected.expiry == 0U) {
+        assert_false(proto.has_preserve_expiry_on_existing(),
+                     label + ": preserve_expiry_on_existing is unset when expiry is zero");
         assert_true(proto.expiry_case() == v1::UpsertRequest::EXPIRY_NOT_SET,
-                    label + ": preserve omits the oneof");
+                    label + ": preserve with zero expiry omits the oneof");
+      } else if (preserve) {
+        assert_true(proto.has_preserve_expiry_on_existing() && proto.preserve_expiry_on_existing(),
+                    label + ": preserve_expiry_on_existing is set when expiry is non-zero");
+        assert_expiry(proto, expected, label);
       } else {
-        assert_true(proto.expiry_case() != v1::UpsertRequest::EXPIRY_NOT_SET,
-                    label + ": a non-preserving upsert always sets the oneof");
+        assert_false(proto.has_preserve_expiry_on_existing(),
+                     label + ": preserve_expiry_on_existing is unset when preserve is false");
+        assert_expiry(proto, expected, label);
       }
     }
   }
@@ -1224,7 +1262,7 @@ tests() -> test_suite
       { CASE(expiry_encodes_every_branch_explicitly) },
       { CASE(expiry_encodes_every_branch_for_get_and_touch_and_the_counters) },
       { CASE(counter_initial_value_is_optional_and_encodes_its_upper_bound) },
-      { CASE(preserve_expiry_omits_the_expiry_oneof) },
+      { CASE(preserve_expiry_encodes_upsert_and_replace_expiry) },
       { CASE(touch_always_sends_an_expiry_arm) },
       { CASE(upsert_never_emits_a_gateway_rejected_expiry_shape) },
       { CASE(upsert_request_encodes_all_fields) },

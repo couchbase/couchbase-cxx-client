@@ -305,12 +305,17 @@ encode(const operations::upsert_request& request, const compression_settings& co
   set_location(proto, request.id);
   set_write_content(proto, request.value, compression);
   proto.set_content_flags(request.flags);
-  // preserve_expiry is expressed by omitting the oneof, NOT through the proto's
-  // preserve_expiry_on_existing flag. The gateway rejects that flag outright whenever the oneof is
-  // absent -- "Cannot specify preserve expiry with no expiry, leave expiry undefined to preserve
-  // expiry." (kvserver.go:478-482) -- and again when the oneof carries a zero (:498-501), while a
-  // nil oneof already means preserve (:484). Setting both is an InvalidArgument, not a redundancy.
-  set_expiry(proto, request.expiry, request.preserve_expiry);
+  // UpsertRequest encodes preserve_expiry in two forms depending on expiry:
+  //   - preserve_expiry with expiry == 0: omit the expiry oneof and leave
+  //     preserve_expiry_on_existing unset (CNG rejects the flag with an absent or zero expiry).
+  //   - preserve_expiry with expiry > 0: send the expiry oneof for newly created documents and set
+  //     preserve_expiry_on_existing=true so an existing document keeps its current TTL.
+  if (request.preserve_expiry && request.expiry != 0) {
+    set_expiry(proto, request.expiry, false);
+    proto.set_preserve_expiry_on_existing(true);
+  } else {
+    set_expiry(proto, request.expiry, request.preserve_expiry);
+  }
   if (const auto level = to_proto_durability(request.durability_level); level) {
     proto.set_durability_level(*level);
   }
