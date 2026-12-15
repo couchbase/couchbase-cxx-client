@@ -922,6 +922,22 @@ public:
                "Cannot change authenticator type when updating credentials" };
     }
 
+#ifdef COUCHBASE_CXX_CLIENT_BUILD_COUCHBASE2
+    if (is_protostellar()) {
+      // gRPC binds mTLS client certificates to the channel at open time; only per-call
+      // authorization metadata (password and JWT) updates live.
+      if (auth.uses_certificate()) {
+        return { errc::common::feature_not_available,
+                 "Updating certificate credentials is not supported on couchbase2" };
+      }
+      origin_.update_credentials(auth);
+      if (auto component = protostellar_component(); component) {
+        component->update_credentials(auth);
+      }
+      return {};
+    }
+#endif
+
     origin_.update_credentials(auth);
 
     // Separately update bucket and mcbp sessions as they have their own copies of the origin

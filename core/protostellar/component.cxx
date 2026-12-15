@@ -248,6 +248,21 @@ component::channel() const -> const std::shared_ptr<grpc::Channel>&
   return dispatcher_.channel();
 }
 
+void
+component::update_credentials(const cluster_credentials& credentials)
+{
+  auto next = authorization_header(credentials);
+  const std::scoped_lock lock(authorization_mutex_);
+  authorization_ = std::move(next);
+}
+
+auto
+component::current_authorization() const -> std::string
+{
+  const std::scoped_lock lock(authorization_mutex_);
+  return authorization_;
+}
+
 auto
 component::health_check(std::chrono::milliseconds timeout,
                         utils::movable_function<void(health_check_result)>&& handler)
@@ -311,7 +326,7 @@ component::execute(const operations::get_request& request,
   const auto id = request.id;
   const auto retry_attempts = request.retries.retry_attempts();
   const auto retry_reasons = request.retries.retry_reasons();
-  const auto auth = authorization_;
+  const auto auth = current_authorization();
   auto* stub = stubs_->kv.get();
   return dispatcher_.unary<v1::GetResponse>(
     timeout,
@@ -348,7 +363,7 @@ component::execute(const operations::get_projected_request& request,
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired(io_, request, handler);
   }
-  const auto auth = authorization_;
+  const auto auth = current_authorization();
   auto* stub = stubs_->kv.get();
   return dispatcher_.unary<v1::GetResponse>(
     timeout,
@@ -381,7 +396,7 @@ component::execute(const operations::upsert_request& request,
   const auto id = request.id;
   const auto retry_attempts = request.retries.retry_attempts();
   const auto retry_reasons = request.retries.retry_reasons();
-  const auto auth = authorization_;
+  const auto auth = current_authorization();
   auto* stub = stubs_->kv.get();
   return dispatcher_.unary<v1::UpsertResponse>(
     timeout,
@@ -414,7 +429,7 @@ component::execute(const operations::insert_request& request,
   const auto id = request.id;
   const auto retry_attempts = request.retries.retry_attempts();
   const auto retry_reasons = request.retries.retry_reasons();
-  const auto auth = authorization_;
+  const auto auth = current_authorization();
   auto* stub = stubs_->kv.get();
   return dispatcher_.unary<v1::InsertResponse>(
     timeout,
@@ -447,7 +462,7 @@ component::execute(const operations::replace_request& request,
   const auto id = request.id;
   const auto retry_attempts = request.retries.retry_attempts();
   const auto retry_reasons = request.retries.retry_reasons();
-  const auto auth = authorization_;
+  const auto auth = current_authorization();
   auto* stub = stubs_->kv.get();
   return dispatcher_.unary<v1::ReplaceResponse>(
     timeout,
@@ -480,7 +495,7 @@ component::execute(const operations::remove_request& request,
   const auto id = request.id;
   const auto retry_attempts = request.retries.retry_attempts();
   const auto retry_reasons = request.retries.retry_reasons();
-  const auto auth = authorization_;
+  const auto auth = current_authorization();
   auto* stub = stubs_->kv.get();
   return dispatcher_.unary<v1::RemoveResponse>(
     timeout,
@@ -513,7 +528,7 @@ component::execute(const operations::touch_request& request,
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired(io_, request, handler);
   }
-  const auto auth = authorization_;
+  const auto auth = current_authorization();
   auto* stub = stubs_->kv.get();
   return dispatcher_.unary<v1::TouchResponse>(
     timeout,
@@ -546,7 +561,7 @@ component::execute(const operations::exists_request& request,
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired(io_, request, handler, operation_kind::read_only);
   }
-  const auto auth = authorization_;
+  const auto auth = current_authorization();
   auto* stub = stubs_->kv.get();
   return dispatcher_.unary<v1::ExistsResponse>(
     timeout,
@@ -579,7 +594,7 @@ component::execute(const operations::get_and_lock_request& request,
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired(io_, request, handler);
   }
-  const auto auth = authorization_;
+  const auto auth = current_authorization();
   auto* stub = stubs_->kv.get();
   return dispatcher_.unary<v1::GetAndLockResponse>(
     timeout,
@@ -613,7 +628,7 @@ component::execute(const operations::unlock_request& request,
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired(io_, request, handler);
   }
-  const auto auth = authorization_;
+  const auto auth = current_authorization();
   auto* stub = stubs_->kv.get();
   return dispatcher_.unary<v1::UnlockResponse>(
     timeout,
@@ -646,7 +661,7 @@ component::execute(const operations::get_and_touch_request& request,
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired(io_, request, handler);
   }
-  const auto auth = authorization_;
+  const auto auth = current_authorization();
   auto* stub = stubs_->kv.get();
   return dispatcher_.unary<v1::GetAndTouchResponse>(
     timeout,
@@ -731,7 +746,7 @@ component::execute(const operations::increment_request& request,
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired(io_, request, handler);
   }
-  const auto auth = authorization_;
+  const auto auth = current_authorization();
   auto* stub = stubs_->kv.get();
   return dispatcher_.unary<v1::IncrementResponse>(
     timeout,
@@ -767,7 +782,7 @@ component::execute(const operations::decrement_request& request,
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired(io_, request, handler);
   }
-  const auto auth = authorization_;
+  const auto auth = current_authorization();
   auto* stub = stubs_->kv.get();
   return dispatcher_.unary<v1::DecrementResponse>(
     timeout,
@@ -800,7 +815,7 @@ component::execute(const operations::append_request& request,
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired(io_, request, handler);
   }
-  const auto auth = authorization_;
+  const auto auth = current_authorization();
   auto* stub = stubs_->kv.get();
   return dispatcher_.unary<v1::AppendResponse>(
     timeout,
@@ -939,7 +954,7 @@ component::execute(const operations::prepend_request& request,
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired(io_, request, handler);
   }
-  const auto auth = authorization_;
+  const auto auth = current_authorization();
   auto* stub = stubs_->kv.get();
   return dispatcher_.unary<v1::PrependResponse>(
     timeout,
@@ -978,7 +993,7 @@ component::execute(const operations::lookup_in_request& request,
   const auto id = request.id;
   const auto retry_attempts = request.retries.retry_attempts();
   const auto retry_reasons = request.retries.retry_reasons();
-  const auto auth = authorization_;
+  const auto auth = current_authorization();
   auto* stub = stubs_->kv.get();
   return dispatcher_.unary<v1::LookupInResponse>(
     timeout,
@@ -1019,7 +1034,7 @@ component::execute(const operations::mutate_in_request& request,
   const auto id = request.id;
   const auto retry_attempts = request.retries.retry_attempts();
   const auto retry_reasons = request.retries.retry_reasons();
-  const auto auth = authorization_;
+  const auto auth = current_authorization();
   auto* stub = stubs_->kv.get();
   return dispatcher_.unary<v1::MutateInResponse>(
     timeout,
@@ -1081,7 +1096,7 @@ component::execute(const operations::query_request& request,
   }
 
   auto proto = std::make_shared<query_v1::QueryRequest>(query::encode(request));
-  const auto auth = authorization_;
+  const auto auth = current_authorization();
   // N1QL is the one service where read-only-ness is a property of the statement rather than of
   // the operation, and the request already carries the flag, so a timed-out read-only query is
   // reported as unambiguous exactly like a KV read.
@@ -1197,7 +1212,7 @@ component::execute(const operations::analytics_request& request,
   }
 
   auto proto = std::make_shared<analytics_v1::AnalyticsQueryRequest>(analytics::encode(request));
-  const auto auth = authorization_;
+  const auto auth = current_authorization();
   // Analytics carries the same readonly flag as N1QL, so the same RFC 77 rule applies.
   const auto kind = request.readonly ? operation_kind::read_only : operation_kind::mutating;
   auto* stub = stubs_->analytics.get();
@@ -1316,7 +1331,7 @@ component::execute(const operations::search_request& request,
   }
 
   auto proto = std::make_shared<search_v1::SearchQueryRequest>(std::move(*encoded));
-  const auto auth = authorization_;
+  const auto auth = current_authorization();
   auto* stub = stubs_->search.get();
   auto response = std::make_shared<operations::search_response>();
 
@@ -1380,7 +1395,7 @@ component::execute(const operations::document_view_request& request,
   }
 
   auto proto = std::make_shared<view_v1::ViewQueryRequest>(view::encode(request));
-  const auto auth = authorization_;
+  const auto auth = current_authorization();
   auto* stub = stubs_->view.get();
   auto response = std::make_shared<operations::document_view_response>();
 
@@ -1420,7 +1435,7 @@ component::execute(
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired_ctx(io_, handler, stamped_management(request));
   }
-  const auto auth = authorization_;
+  const auto auth = current_authorization();
   auto* stub = stubs_->bucket_admin.get();
   return dispatcher_.unary<bucket_admin_v1::ListBucketsResponse>(
     timeout,
@@ -1458,7 +1473,7 @@ component::execute(
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired_ctx(io_, handler, stamped_management(request));
   }
-  const auto auth = authorization_;
+  const auto auth = current_authorization();
   const auto name = request.name;
   auto* stub = stubs_->bucket_admin.get();
   return dispatcher_.unary<bucket_admin_v1::ListBucketsResponse>(
@@ -1518,7 +1533,7 @@ component::execute(
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired_ctx(io_, handler, stamped_management(request));
   }
-  const auto auth = authorization_;
+  const auto auth = current_authorization();
   auto* stub = stubs_->bucket_admin.get();
   return dispatcher_.unary<bucket_admin_v1::CreateBucketResponse>(
     timeout,
@@ -1556,7 +1571,7 @@ component::execute(
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired_ctx(io_, handler, stamped_management(request));
   }
-  const auto auth = authorization_;
+  const auto auth = current_authorization();
   auto* stub = stubs_->bucket_admin.get();
   return dispatcher_.unary<bucket_admin_v1::UpdateBucketResponse>(
     timeout,
@@ -1594,7 +1609,7 @@ component::execute(
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired_ctx(io_, handler, stamped_management(request));
   }
-  const auto auth = authorization_;
+  const auto auth = current_authorization();
   auto* stub = stubs_->bucket_admin.get();
   return dispatcher_.unary<bucket_admin_v1::DeleteBucketResponse>(
     timeout,
@@ -1629,7 +1644,7 @@ component::execute(
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired_ctx(io_, handler, stamped_management(request));
   }
-  const auto auth = authorization_;
+  const auto auth = current_authorization();
   auto* stub = stubs_->bucket_admin.get();
   return dispatcher_.unary<bucket_admin_v1::FlushBucketResponse>(
     timeout,
@@ -1664,7 +1679,7 @@ component::execute(
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired_ctx(io_, handler, stamped_management(request));
   }
-  const auto auth = authorization_;
+  const auto auth = current_authorization();
   auto* stub = stubs_->collection_admin.get();
   return dispatcher_.unary<collection_admin_v1::ListCollectionsResponse>(
     timeout,
@@ -1703,7 +1718,7 @@ component::execute(
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired_ctx(io_, handler, stamped_management(request));
   }
-  const auto auth = authorization_;
+  const auto auth = current_authorization();
   auto* stub = stubs_->collection_admin.get();
   return dispatcher_.unary<collection_admin_v1::CreateScopeResponse>(
     timeout,
@@ -1740,7 +1755,7 @@ component::execute(
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired_ctx(io_, handler, stamped_management(request));
   }
-  const auto auth = authorization_;
+  const auto auth = current_authorization();
   auto* stub = stubs_->collection_admin.get();
   return dispatcher_.unary<collection_admin_v1::DeleteScopeResponse>(
     timeout,
@@ -1803,7 +1818,7 @@ component::execute(
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired_ctx(io_, handler, stamped_management(request));
   }
-  const auto auth = authorization_;
+  const auto auth = current_authorization();
   auto* stub = stubs_->collection_admin.get();
   return dispatcher_.unary<collection_admin_v1::CreateCollectionResponse>(
     timeout,
@@ -1878,7 +1893,7 @@ component::execute(
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired_ctx(io_, handler, stamped_management(request));
   }
-  const auto auth = authorization_;
+  const auto auth = current_authorization();
   auto* stub = stubs_->collection_admin.get();
   return dispatcher_.unary<collection_admin_v1::UpdateCollectionResponse>(
     timeout,
@@ -1916,7 +1931,7 @@ component::execute(
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired_ctx(io_, handler, stamped_management(request));
   }
-  const auto auth = authorization_;
+  const auto auth = current_authorization();
   auto* stub = stubs_->collection_admin.get();
   return dispatcher_.unary<collection_admin_v1::DeleteCollectionResponse>(
     timeout,
@@ -1952,7 +1967,7 @@ component::execute(
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired_ctx(io_, handler, stamped_management(request));
   }
-  const auto auth = authorization_;
+  const auto auth = current_authorization();
   auto* stub = stubs_->query_admin.get();
   return dispatcher_.unary<query_admin_v1::GetAllIndexesResponse>(
     timeout,
@@ -1998,7 +2013,7 @@ component::execute(
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired_ctx(io_, handler, stamped_management(request));
   }
-  const auto auth = authorization_;
+  const auto auth = current_authorization();
   auto* stub = stubs_->query_admin.get();
 
   if (request.is_primary) {
@@ -2057,7 +2072,7 @@ component::execute(
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired_ctx(io_, handler, stamped_management(request));
   }
-  const auto auth = authorization_;
+  const auto auth = current_authorization();
   auto* stub = stubs_->query_admin.get();
 
   if (request.is_primary) {
@@ -2118,7 +2133,7 @@ component::execute(
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired_ctx(io_, handler, stamped_management(request));
   }
-  const auto auth = authorization_;
+  const auto auth = current_authorization();
   auto* stub = stubs_->query_admin.get();
   return dispatcher_.unary<query_admin_v1::BuildDeferredIndexesResponse>(
     timeout,
@@ -2154,7 +2169,7 @@ component::execute(
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired_ctx(io_, handler, stamped_management(request));
   }
-  const auto auth = authorization_;
+  const auto auth = current_authorization();
   const auto name = request.index.name;
   auto* stub = stubs_->search_admin.get();
 
@@ -2256,7 +2271,7 @@ component::execute(
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired_ctx(io_, handler, stamped_management(request));
   }
-  const auto auth = authorization_;
+  const auto auth = current_authorization();
   auto* stub = stubs_->search_admin.get();
   return dispatcher_.unary<search_admin_v1::GetIndexResponse>(
     timeout,
@@ -2309,7 +2324,7 @@ component::execute(
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired_ctx(io_, handler, stamped_management(request));
   }
-  const auto auth = authorization_;
+  const auto auth = current_authorization();
   auto* stub = stubs_->search_admin.get();
   return dispatcher_.unary<search_admin_v1::ListIndexesResponse>(
     timeout,
@@ -2365,7 +2380,7 @@ component::execute(
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired_ctx(io_, handler, stamped_management(request));
   }
-  const auto auth = authorization_;
+  const auto auth = current_authorization();
   auto* stub = stubs_->search_admin.get();
   return dispatcher_.unary<search_admin_v1::DeleteIndexResponse>(
     timeout,
@@ -2411,7 +2426,7 @@ component::execute(
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired_ctx(io_, handler, stamped_management(request));
   }
-  const auto auth = authorization_;
+  const auto auth = current_authorization();
   auto* stub = stubs_->search_admin.get();
   return dispatcher_.unary<search_admin_v1::AnalyzeDocumentResponse>(
     timeout,
@@ -2460,7 +2475,7 @@ component::execute(
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired_ctx(io_, handler, stamped_management(request));
   }
-  const auto auth = authorization_;
+  const auto auth = current_authorization();
   auto* stub = stubs_->search_admin.get();
   return dispatcher_.unary<search_admin_v1::GetIndexedDocumentsCountResponse>(
     timeout,
@@ -2498,7 +2513,7 @@ component::execute(
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired_ctx(io_, handler, stamped_management(request));
   }
-  const auto auth = authorization_;
+  const auto auth = current_authorization();
   const auto name = request.index_name;
   const auto bucket = request.bucket_name;
   const auto scope = request.scope_name;
@@ -2572,7 +2587,7 @@ component::execute(
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired_ctx(io_, handler, stamped_management(request));
   }
-  const auto auth = authorization_;
+  const auto auth = current_authorization();
   const auto name = request.index_name;
   const auto bucket = request.bucket_name;
   const auto scope = request.scope_name;
@@ -2646,7 +2661,7 @@ component::execute(
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired_ctx(io_, handler, stamped_management(request));
   }
-  const auto auth = authorization_;
+  const auto auth = current_authorization();
   const auto name = request.index_name;
   const auto bucket = request.bucket_name;
   const auto scope = request.scope_name;

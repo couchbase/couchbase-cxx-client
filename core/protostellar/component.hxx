@@ -86,6 +86,7 @@
 
 #include <chrono>
 #include <memory>
+#include <mutex>
 #include <string>
 
 namespace couchbase::core::protostellar
@@ -216,6 +217,9 @@ public:
 
   // The channel every call of this component is issued on.
   [[nodiscard]] auto channel() const -> const std::shared_ptr<grpc::Channel>&;
+
+  // Updates the authorization metadata sent on subsequent calls.
+  void update_credentials(const cluster_credentials& credentials);
 
   // Unauthenticated grpc.health.v1.Health/Check unary RPC for couchbase2 wait_until_ready
   // (SDK-RFC 77). Sends an empty HealthCheckRequest with no authorization metadata.
@@ -405,8 +409,11 @@ private:
   // the interface, and the stub count grows with every service the transport learns to speak.
   struct stubs;
 
+  [[nodiscard]] auto current_authorization() const -> std::string;
+
   asio::io_context& io_;
   std::unique_ptr<stubs> stubs_;
+  mutable std::mutex authorization_mutex_;
   std::string authorization_;
   component_timeouts timeouts_;
   kv::compression_settings compression_;
