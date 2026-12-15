@@ -34,6 +34,7 @@
 #include <couchbase/tracing/request_tracer.hxx>
 
 #include <mutex>
+#include <optional>
 #include <string_view>
 #include <utility>
 
@@ -60,6 +61,11 @@ struct http_command : public std::enable_shared_from_this<http_command<Request>>
   std::weak_ptr<io::http_session> session_{};
   handler_type handler_{};
   std::mutex handler_mutex_{};
+  // True while send() encodes or invoke_handler() decodes request/encoded. A concurrent cancel()
+  // records pending_cancel_ec_ and returns false so neither path races on those fields, and a
+  // final non-retrying response wins over a simultaneous deadline.
+  bool busy_{ false };
+  std::error_code pending_cancel_ec_{};
   // Set by send_to() if the request had not completed, guarded by handler_mutex_. Until then
   // session_for_check_in() returns null, so a completion before send_to() never pools the session.
   bool sent_{ false };
@@ -126,12 +132,20 @@ struct http_command : public std::enable_shared_from_this<http_command<Request>>
   // and check_in refuses a stopped one. Returns false, and stops nothing, when the handler was
   // already taken, as by a response handled before a deadline completion already queued:
   // deadline.cancel() does not retract it, and the session then belongs to the pool.
+  // Defers cancellation while the strand is encoding or decoding so a non-retrying response wins
+  // over a simultaneous deadline and a retry aborts with `ec`.
   auto cancel(std::error_code ec) -> bool
   {
     handler_type handler{};
     std::shared_ptr<io::http_session> session;
     {
       const std::scoped_lock lock(handler_mutex_);
+      if (busy_) {
+        if (!pending_cancel_ec_) {
+          pending_cancel_ec_ = ec;
+        }
+        return false;
+      }
       handler = std::move(handler_);
       session = session_.lock();
     }
@@ -147,72 +161,119 @@ struct http_command : public std::enable_shared_from_this<http_command<Request>>
 
   void invoke_handler(std::error_code ec, io::http_response&& msg)
   {
-    complete(take_handler(), ec, std::move(msg));
+    {
+      const std::scoped_lock lock(handler_mutex_);
+      if (!handler_) {
+        return;
+      }
+      if (busy_) {
+        if (ec && !pending_cancel_ec_) {
+          pending_cancel_ec_ = ec;
+        }
+        return;
+      }
+      busy_ = true;
+    }
+
+    encoded_response_type encoded_resp{ std::move(msg) };
+    std::optional<response_type> resp{};
+    bool retry = false;
+    try {
+      resp.emplace(decode_response(ec, encoded_resp));
+    } catch (const priv::retry_http_request&) {
+      retry = true;
+    } catch (...) {
+      const std::scoped_lock lock(handler_mutex_);
+      busy_ = false;
+      throw;
+    }
+
+    if (retry) {
+      if (finish_deferred_cancel()) {
+        return;
+      }
+      throw priv::retry_http_request{};
+    }
+
+    handler_type handler{};
+    {
+      const std::scoped_lock lock(handler_mutex_);
+      busy_ = false;
+      handler = std::move(handler_);
+    }
+    finish_response(std::move(handler), ec, std::move(*resp));
   }
 
-  // The handler is the token for completing the request. The deadline completion runs on the
-  // io_context and the response on the session strand, so it is taken under handler_mutex_.
-  auto take_handler() -> handler_type
+  auto decode_response(std::error_code ec, encoded_response_type& encoded_resp) -> response_type
   {
-    const std::scoped_lock lock(handler_mutex_);
-    return std::move(handler_);
+    auto make_context = [&]() {
+      error_context_type ctx{};
+      ctx.ec = ec;
+      ctx.client_context_id = client_context_id_;
+      ctx.method = encoded.method;
+      ctx.path = encoded.path;
+      ctx.http_status = encoded_resp.status_code;
+      ctx.http_body = encoded_resp.body.data();
+      {
+        const std::scoped_lock lock(handler_mutex_);
+        // A request completed before any dispatch leaves last_dispatched_from/to unset.
+        if (!dispatched_to_.empty()) {
+          // A resend after a refused client certificate writes the request on a new connection.
+          if (const auto session = session_.lock(); session) {
+            if (auto [from, to] = session->dispatched_endpoints(); !to.empty()) {
+              dispatched_from_ = std::move(from);
+              dispatched_to_ = std::move(to);
+            }
+          }
+          ctx.last_dispatched_from = dispatched_from_;
+          ctx.last_dispatched_to = dispatched_to_;
+        }
+        ctx.hostname = target_hostname_;
+        ctx.port = target_port_;
+      }
+      return ctx;
+    };
+
+    // Can raise priv::retry_http_request when a retry is required.
+    return io::complete_http_response(request, make_context, encoded_resp);
   }
 
   void complete(handler_type handler, std::error_code ec, io::http_response&& msg)
   {
-    if (handler) {
-      std::string node_uuid;
-      {
-        const std::scoped_lock lock(handler_mutex_);
-        node_uuid = target_node_uuid_;
-      }
-      auto telemetry_recorder = app_telemetry_meter_->value_recorder(node_uuid, {});
-      telemetry_recorder->update_counter(total_counter_for_service_type(request.type));
-      if (ec == errc::common::ambiguous_timeout || ec == errc::common::unambiguous_timeout) {
-        telemetry_recorder->update_counter(timedout_counter_for_service_type(request.type));
-      } else if (ec == errc::common::request_canceled) {
-        telemetry_recorder->update_counter(canceled_counter_for_service_type(request.type));
-      }
-      encoded_response_type encoded_resp{ std::move(msg) };
-      auto make_context = [&]() {
-        error_context_type ctx{};
-        ctx.ec = ec;
-        ctx.client_context_id = client_context_id_;
-        ctx.method = encoded.method;
-        ctx.path = encoded.path;
-        ctx.http_status = encoded_resp.status_code;
-        ctx.http_body = encoded_resp.body.data();
-        {
-          const std::scoped_lock lock(handler_mutex_);
-          // A request completed before any dispatch leaves last_dispatched_from/to unset.
-          if (!dispatched_to_.empty()) {
-            // A resend after a refused client certificate writes the request on a new connection.
-            if (const auto session = session_.lock(); session) {
-              if (auto [from, to] = session->dispatched_endpoints(); !to.empty()) {
-                dispatched_from_ = std::move(from);
-                dispatched_to_ = std::move(to);
-              }
-            }
-            ctx.last_dispatched_from = dispatched_from_;
-            ctx.last_dispatched_to = dispatched_to_;
-          }
-          ctx.hostname = target_hostname_;
-          ctx.port = target_port_;
-        }
-        return ctx;
-      };
+    if (!handler) {
+      deadline.cancel();
+      return;
+    }
+    encoded_response_type encoded_resp{ std::move(msg) };
+    auto resp = decode_response(ec, encoded_resp);
+    finish_response(std::move(handler), ec, std::move(resp));
+  }
 
-      // Can raise priv::retry_http_request when a retry is required
-      auto resp = io::complete_http_response(request, make_context, encoded_resp);
+  void finish_response(handler_type handler, std::error_code ec, response_type&& resp)
+  {
+    deadline.cancel();
+    if (!handler) {
+      return;
+    }
+    std::string node_uuid;
+    {
+      const std::scoped_lock lock(handler_mutex_);
+      node_uuid = target_node_uuid_;
+    }
+    auto telemetry_recorder = app_telemetry_meter_->value_recorder(node_uuid, {});
+    telemetry_recorder->update_counter(total_counter_for_service_type(request.type));
+    if (ec == errc::common::ambiguous_timeout || ec == errc::common::unambiguous_timeout) {
+      telemetry_recorder->update_counter(timedout_counter_for_service_type(request.type));
+    } else if (ec == errc::common::request_canceled) {
+      telemetry_recorder->update_counter(canceled_counter_for_service_type(request.type));
+    }
 
 #ifdef COUCHBASE_CXX_CLIENT_CREATE_OPERATION_SPAN_IN_CORE
-      span_->end();
-      span_ = nullptr;
+    span_->end();
+    span_ = nullptr;
 #endif
 
-      handler(std::move(resp));
-    }
-    deadline.cancel();
+    handler(std::move(resp));
   }
 
   void send_to()
@@ -257,17 +318,68 @@ struct http_command : public std::enable_shared_from_this<http_command<Request>>
   }
 
 private:
+  // Clears busy_ and completes any cancellation deferred while encoding or decoding. Returns true
+  // when a deferred cancellation completed the command.
+  auto finish_deferred_cancel() -> bool
+  {
+    std::error_code cancel_ec{};
+    handler_type handler{};
+    std::shared_ptr<io::http_session> cancel_session;
+    {
+      const std::scoped_lock lock(handler_mutex_);
+      busy_ = false;
+      if (pending_cancel_ec_) {
+        cancel_ec = std::exchange(pending_cancel_ec_, {});
+        handler = std::move(handler_);
+        cancel_session = session_.lock();
+      }
+    }
+    if (!cancel_ec) {
+      return false;
+    }
+    if (cancel_session) {
+      cancel_session->stop();
+    }
+    complete(std::move(handler), cancel_ec, {});
+    return true;
+  }
+
   void send()
   {
+    std::shared_ptr<io::http_session> session;
+    {
+      const std::scoped_lock lock(handler_mutex_);
+      if (!handler_) {
+        return;
+      }
+      busy_ = true;
+      session = session_.lock();
+    }
+
+    if (!session) {
+      if (finish_deferred_cancel()) {
+        return;
+      }
+      return invoke_handler(errc::common::request_canceled, {});
+    }
+
+    encoded = {};
     encoded.type = request.type;
     encoded.client_context_id = client_context_id_;
     encoded.timeout = timeout_;
-    const auto session = session_.lock();
-    if (!session) {
-      return invoke_handler(errc::common::request_canceled, {});
+    std::error_code encode_ec{};
+    try {
+      encode_ec = request.encode_to(encoded, session->http_context());
+    } catch (...) {
+      const std::scoped_lock lock(handler_mutex_);
+      busy_ = false;
+      throw;
     }
-    if (auto ec = request.encode_to(encoded, session->http_context()); ec) {
-      return invoke_handler(ec, {});
+    if (encode_ec) {
+      if (finish_deferred_cancel()) {
+        return;
+      }
+      return invoke_handler(encode_ec, {});
     }
     encoded.headers["client-context-id"] = client_context_id_;
 
@@ -283,9 +395,28 @@ private:
     auto dispatch_span = create_dispatch_span(*session);
 
     {
-      const std::scoped_lock lock(handler_mutex_);
-      dispatched_from_ = session->local_address();
-      dispatched_to_ = session->remote_address();
+      std::error_code cancel_ec{};
+      handler_type handler{};
+      std::shared_ptr<io::http_session> cancel_session;
+      {
+        const std::scoped_lock lock(handler_mutex_);
+        busy_ = false;
+        if (pending_cancel_ec_) {
+          cancel_ec = std::exchange(pending_cancel_ec_, {});
+          handler = std::move(handler_);
+          cancel_session = session_.lock();
+        } else {
+          dispatched_from_ = session->local_address();
+          dispatched_to_ = session->remote_address();
+        }
+      }
+      if (cancel_ec) {
+        dispatch_span->end();
+        if (cancel_session) {
+          cancel_session->stop();
+        }
+        return complete(std::move(handler), cancel_ec, {});
+      }
     }
 
     session->write_and_subscribe(
@@ -319,7 +450,6 @@ private:
         }
 #endif
 
-        self->deadline.cancel();
         CB_LOG_TRACE(R"({} HTTP response: {}, client_context_id="{}", ec={}, status={}, body={})",
                      session->log_prefix(),
                      self->request.type,
