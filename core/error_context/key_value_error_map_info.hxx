@@ -130,6 +130,11 @@ public:
     return attributes_.count(key_value_error_map_attribute::retry_now) > 0;
   }
 
+  [[nodiscard]] auto has_conn_state_invalidated_attribute() const -> bool
+  {
+    return attributes_.count(key_value_error_map_attribute::conn_state_invalidated) > 0;
+  }
+
 private:
   std::uint16_t code_{};
   std::string name_{};

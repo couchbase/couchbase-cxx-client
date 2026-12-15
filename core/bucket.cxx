@@ -269,6 +269,9 @@ public:
                        std::error_code& error,
                        io::mcbp_message& msg) -> std::shared_ptr<mcbp::queue_response>
   {
+    if (msg.header.magic == 0) {
+      return nullptr;
+    }
     auto header = msg.header_data();
     auto [packet, size, err] =
       codec_.decode_packet(gsl::span(header.data(), header.size()), msg.body);
@@ -562,21 +565,36 @@ public:
       // and update_config()).
       return true;
     }
+    if (auto it = sessions_.find(index); it != sessions_.end() && !it->second.is_stopped()) {
+      return true;
+    }
 
-    if (index >= config_->nodes.size()) {
-      // The index was resolved against an earlier configuration and the node it
+    const topology::configuration::node* target_node{ nullptr };
+    std::size_t kv_node_index{ 0 };
+    for (const auto& candidate : config_->nodes) {
+      const auto candidate_port = candidate.port_or(
+        origin_.options().network, service_type::key_value, origin_.options().enable_tls, 0);
+      if (candidate_port == 0) {
+        continue;
+      }
+      if (kv_node_index == index) {
+        target_node = &candidate;
+        break;
+      }
+      ++kv_node_index;
+    }
+    if (target_node == nullptr) {
+      // The index was resolved against an earlier configuration and the KV node it
       // named is no longer in the topology, so there is nothing to connect to.
       return false;
     }
 
-    const auto& node = config_->nodes[index];
+    const auto& node = *target_node;
 
     const auto& hostname = node.hostname_for(origin_.options().network);
     auto port = node.port_or(
       origin_.options().network, service_type::key_value, origin_.options().enable_tls, 0);
     if (port == 0) {
-      // The node is in the topology but advertises no key-value port, so there
-      // is no session to open for it either.
       return false;
     }
 
@@ -728,7 +746,7 @@ public:
       CB_LOG_DEBUG(R"({} rev={}, restart idx={}, session="{}", address="{}")",
                    log_prefix_,
                    config_->rev_str(),
-                   node.index,
+                   kv_node_index,
                    session.id(),
                    logger::system_data(fmt::format("{}:{}", hostname, port)));
       session.bootstrap(
@@ -746,7 +764,7 @@ public:
           self->drain_deferred_queue({});
         },
         true);
-      sessions_.insert_or_assign(index, std::move(session));
+      sessions_.insert_or_assign(kv_node_index, std::move(session));
       ++kv_node_index;
     }
   }
@@ -754,26 +772,29 @@ public:
   void remove_session(const std::string& id)
   {
     bool found{ false };
-    const std::scoped_lock lock(sessions_mutex_);
-    for (auto ptr = sessions_.cbegin(); ptr != sessions_.cend();) {
-      if (ptr->second.id() == id) {
-        CB_LOG_DEBUG(R"({} removed session id="{}", address="{}", bootstrap_address="{}")",
-                     log_prefix_,
-                     ptr->second.id(),
-                     logger::system_data(ptr->second.remote_address()),
-                     logger::system_data(ptr->second.bootstrap_address()));
-        reconnect_schedule_.session_lost(ptr->second.bootstrap_address(),
-                                         std::chrono::steady_clock::now());
-        ptr = sessions_.erase(ptr);
-        found = true;
-      } else {
-        ptr = std::next(ptr);
+    {
+      const std::scoped_lock lock(sessions_mutex_);
+      for (auto ptr = sessions_.cbegin(); ptr != sessions_.cend();) {
+        if (ptr->second.id() == id) {
+          CB_LOG_DEBUG(R"({} removed session id="{}", address="{}", bootstrap_address="{}")",
+                       log_prefix_,
+                       ptr->second.id(),
+                       logger::system_data(ptr->second.remote_address()),
+                       logger::system_data(ptr->second.bootstrap_address()));
+          reconnect_schedule_.session_lost(ptr->second.bootstrap_address(),
+                                           std::chrono::steady_clock::now());
+          ptr = sessions_.erase(ptr);
+          found = true;
+        } else {
+          ptr = std::next(ptr);
+        }
       }
     }
 
-    if (found) {
+    if (found && !closed_) {
       asio::post(ctx_, [self = shared_from_this()]() {
-        return self->restart_sessions();
+        self->restart_sessions();
+        self->drain_deferred_queue({});
       });
     }
   }
@@ -1645,6 +1666,9 @@ public:
         listener->update_config(*published_config);
       }
     }
+    if (!closed_) {
+      drain_deferred_queue({});
+    }
     return true;
   }
 
@@ -1744,13 +1768,53 @@ public:
   void ping(const std::shared_ptr<diag::ping_collector>& collector,
             std::optional<std::chrono::milliseconds> timeout)
   {
+    std::shared_ptr<topology::configuration> config;
+    {
+      const std::shared_lock lock(config_mutex_);
+      config = config_;
+    }
     std::map<size_t, io::mcbp_session> sessions;
     {
       const std::shared_lock lock(sessions_mutex_);
       sessions = sessions_;
     }
+    std::vector<std::shared_ptr<diag::ping_reporter>> missing_reporters;
+    std::vector<std::string> missing_remotes;
+    std::vector<std::size_t> missing_indices;
+    if (config != nullptr) {
+      std::size_t kv_node_index{ 0 };
+      for (const auto& node : config->nodes) {
+        const auto port = node.port_or(
+          origin_.options().network, service_type::key_value, origin_.options().enable_tls, 0);
+        if (port == 0) {
+          continue;
+        }
+        if (sessions.find(kv_node_index) == sessions.end()) {
+          missing_reporters.push_back(collector->build_reporter());
+          missing_remotes.push_back(
+            fmt::format("{}:{}", node.hostname_for(origin_.options().network), port));
+          missing_indices.push_back(kv_node_index);
+        }
+        ++kv_node_index;
+      }
+    }
+    for (const auto idx : missing_indices) {
+      static_cast<void>(connect_session(idx));
+    }
     for (const auto& [index, session] : sessions) {
       session.ping(collector->build_reporter(), timeout);
+    }
+    for (std::size_t i = 0; i < missing_reporters.size(); ++i) {
+      missing_reporters[i]->report({
+        service_type::key_value,
+        {},
+        std::chrono::microseconds::zero(),
+        missing_remotes[i],
+        {},
+        diag::ping_state::error,
+        name_,
+        "no active KV session",
+      });
     }
   }
 

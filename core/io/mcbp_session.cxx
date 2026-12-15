@@ -844,6 +844,17 @@ class mcbp_session_impl
                                resp.opaque());
                 session_->stop(retry_reason::do_not_retry);
                 return;
+              } else if (session_->bucket_name_.has_value() &&
+                         (resp.status() == key_value_status_code::no_bucket ||
+                          session_->is_conn_state_invalidated(status))) {
+                CB_LOG_WARNING("{} received connection-invalidating status {} for {}, opaque={}; "
+                               "stopping session",
+                               session_->log_prefix_,
+                               protocol::status_to_string(status),
+                               resp.opcode(),
+                               opaque);
+                session_->invalidate_and_stop(opcode, status, opaque, std::move(reply_msg));
+                return;
               } else {
                 CB_LOG_WARNING("{} unexpected message status: {} (opaque={})",
                                session_->log_prefix_,
@@ -897,7 +908,21 @@ class mcbp_session_impl
                 return;
               }
 
-              std::uint32_t opaque = utils::network_to_host(msg.header.opaque);
+              const std::uint32_t opaque = utils::network_to_host(msg.header.opaque);
+              if (status != static_cast<std::uint16_t>(key_value_status_code::success) &&
+                  session_->bucket_name_.has_value() &&
+                  (status == static_cast<std::uint16_t>(key_value_status_code::no_bucket) ||
+                   session_->is_conn_state_invalidated(status))) {
+                CB_LOG_WARNING("{} received connection-invalidating status {} for {}, opaque={}; "
+                               "stopping session",
+                               session_->log_prefix_,
+                               protocol::status_to_string(status),
+                               protocol::client_opcode(msg.header.opcode),
+                               opaque);
+                session_->invalidate_and_stop(opcode, status, opaque, std::move(msg));
+                return;
+              }
+
               if (session_->handle_request(opcode, status, opaque, std::move(msg))) {
                 CB_LOG_TRACE("{} MCBP invoked operation handler: opcode={}, opaque={}, status={}",
                              session_->log_prefix_,
@@ -1598,6 +1623,10 @@ public:
       auto self_snapshot = weak_from_this().lock();
       for (auto& [opaque, operation] : operations) {
         auto& [request, handler] = operation;
+        if (request) {
+          operation_map* expected = this;
+          request->waiting_in_.compare_exchange_strong(expected, nullptr);
+        }
         if (handler) {
           CB_LOG_DEBUG("{} MCBP cancel operation during session close, opaque={}, ec={}",
                        stop_log_prefix,
@@ -1710,6 +1739,8 @@ public:
         handler = pair->second.second;
         if (!request->persistent_) {
           operations_.erase(pair);
+          operation_map* expected = this;
+          request->waiting_in_.compare_exchange_strong(expected, nullptr);
         }
       }
     }
@@ -1947,6 +1978,65 @@ public:
       }
     }
     return {};
+  }
+
+  [[nodiscard]] auto is_conn_state_invalidated(std::uint16_t status) -> bool
+  {
+    if (status == static_cast<std::uint16_t>(key_value_status_code::success)) {
+      return false;
+    }
+    const auto info = decode_error_code(status);
+    return info.has_value() && info->has_conn_state_invalidated_attribute();
+  }
+
+  void invalidate_and_stop(protocol::client_opcode opcode,
+                           std::uint16_t status,
+                           std::uint32_t opaque,
+                           io::mcbp_message&& msg)
+  {
+    // Extract the affected operation before stop() so stop() removes this dead session from the
+    // bucket first and cancels unrelated in-flight operations with socket_closed_while_in_flight.
+    // NO_BUCKET means no bucket was selected on this connection, so retrying on a fresh session is
+    // safe; other conn-state-invalidated responses preserve their wire status and error-map
+    // attributes so normal retry rules decide.
+    command_handler fun{};
+    {
+      const std::scoped_lock lock(command_handlers_mutex_);
+      fun = command_handlers_.take(opaque);
+    }
+    std::shared_ptr<mcbp::queue_request> request{};
+    std::shared_ptr<response_handler> handler{};
+    if (!fun) {
+      const std::scoped_lock lock(operations_mutex_);
+      if (auto pair = operations_.find(opaque); pair != operations_.end() && pair->second.first) {
+        request = pair->second.first;
+        handler = pair->second.second;
+        operations_.erase(pair);
+        operation_map* expected = this;
+        request->waiting_in_.compare_exchange_strong(expected, nullptr);
+      }
+    }
+    const auto error_info = decode_error_code(status);
+    stop(retry_reason::socket_closed_while_in_flight);
+    const bool is_no_bucket =
+      status == static_cast<std::uint16_t>(key_value_status_code::no_bucket);
+    const auto ec =
+      is_no_bucket ? errc::common::request_canceled : protocol::map_status_code(opcode, status);
+    const auto reason =
+      is_no_bucket ? retry_reason::socket_not_available : retry_reason::do_not_retry;
+    if (fun) {
+      fun(ec,
+          reason,
+          is_no_bucket ? io::mcbp_message{} : std::move(msg),
+          is_no_bucket ? std::nullopt : error_info);
+    } else if (request && handler) {
+      handler->handle_response(std::move(request),
+                               io::mcbp_session(shared_from_this()),
+                               ec,
+                               reason,
+                               is_no_bucket ? io::mcbp_message{} : std::move(msg),
+                               is_no_bucket ? std::nullopt : error_info);
+    }
   }
 
   void on_configuration_update(std::shared_ptr<config_listener> handler)
