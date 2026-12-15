@@ -420,6 +420,22 @@ decode_meta_data_leaves_absent_optionals_unset([[maybe_unused]] context& ctx)
   assert_false(meta.warnings.has_value(), "absent warnings stay unset");
 }
 
+void
+decode_meta_data_treats_json_null_as_absent([[maybe_unused]] context& ctx)
+{
+  v1::QueryResponse_MetaData proto;
+  proto.set_request_id("req-9");
+  proto.set_status(v1::QueryResponse_MetaData_Status_STATUS_SUCCESS);
+  proto.set_signature("null");
+  proto.set_profile("null");
+
+  ops::query_response::query_meta_data meta;
+  pq::decode_meta_data(proto, meta);
+
+  assert_false(meta.signature.has_value(), "json null signature stays unset");
+  assert_false(meta.profile.has_value(), "json null profile stays unset");
+}
+
 // Every Status the schema defines has a string. A value with no case would decode as "unknown",
 // which the SDK surface cannot distinguish from the schema's own STATUS_UNKNOWN.
 void
@@ -474,6 +490,7 @@ tests() -> test_suite
       { CASE(can_encode_rejects_unsupported_features) },
       { CASE(decode_meta_data_maps_status_metrics_warnings) },
       { CASE(decode_meta_data_leaves_absent_optionals_unset) },
+      { CASE(decode_meta_data_treats_json_null_as_absent) },
       { CASE(every_metadata_status_decodes_to_its_own_string) },
     },
   };
