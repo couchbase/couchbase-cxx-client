@@ -23,13 +23,18 @@
 #include "framework/test_registry.hxx"
 
 #include "callback_queue_keepalive.hxx"
+#include "cng/fixtures/live_fixture.hxx"
 
+#include "core/cluster.hxx"
 #include "core/cluster_credentials.hxx"
 #include "core/document_id.hxx"
 #include "core/error_context/key_value.hxx"
+#include "core/origin.hxx"
 #include "core/protostellar/component.hxx"
+#include "core/protostellar/credentials.hxx"
 #include "core/protostellar/kv_converter.hxx"
 #include "core/utils/binary.hxx"
+#include "core/utils/connection_string.hxx"
 
 #include <couchbase/error_codes.hxx>
 
@@ -38,14 +43,41 @@
 #include <asio/executor_work_guard.hpp>
 #include <asio/io_context.hpp>
 
+#include <grpcpp/security/server_credentials.h>
 #include <grpcpp/server_builder.h>
+
+// BoringSSL's vendored headers are passed via -I so they take precedence over system OpenSSL;
+// suppress C-style cast and GNU extension warnings emitted by BoringSSL's own headers under
+// -Werror.
+#if defined(__clang__) || defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wold-style-cast"
+#pragma GCC diagnostic ignored "-Wpedantic"
+#endif
+#if defined(__clang__)
+#pragma clang diagnostic ignored "-Wgnu-anonymous-struct"
+#pragma clang diagnostic ignored "-Wnested-anon-types"
+#endif
+#include <openssl/bio.h>
+#include <openssl/ec.h>
+#include <openssl/evp.h>
+#include <openssl/obj_mac.h>
+#include <openssl/pem.h>
+#include <openssl/x509.h>
+#if defined(__clang__) || defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
 
 #include <snappy.h>
 
 #include <chrono>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <future>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
@@ -172,10 +204,15 @@ public:
 
   std::vector<std::string> last_project{};
   std::optional<v1::CompressionEnabled> last_get_compression{};
-  std::string last_auth_header{};
   v1::UpsertRequest::ContentCase last_upsert_content_case{ v1::UpsertRequest::CONTENT_NOT_SET };
   std::string last_upsert_compressed_payload{};
   std::string last_upsert_uncompressed_payload{};
+
+  [[nodiscard]] auto last_auth_header() const -> std::string
+  {
+    const std::scoped_lock lock(auth_mutex_);
+    return last_auth_header_;
+  }
 
   // Test knobs. `reply_delay` makes every handler sleep before answering, so a client-side deadline
   // can fire while the call is genuinely in flight. `calls_received` counts the requests that
@@ -185,13 +222,21 @@ public:
   std::atomic<int> calls_received{ 0 };
 
 private:
+  mutable std::mutex auth_mutex_{};
+  std::string last_auth_header_{};
+
   void record_auth(grpc::ServerContext* context)
   {
     calls_received.fetch_add(1);
     const auto& meta = context->client_metadata();
     auto it = meta.find("authorization");
-    if (it != meta.end()) {
-      last_auth_header = std::string(it->second.data(), it->second.length());
+    {
+      const std::scoped_lock lock(auth_mutex_);
+      if (it != meta.end()) {
+        last_auth_header_ = std::string(it->second.data(), it->second.length());
+      } else {
+        last_auth_header_.clear();
+      }
     }
     if (const auto delay = reply_delay.load(); delay > std::chrono::milliseconds::zero()) {
       std::this_thread::sleep_for(delay);
@@ -532,10 +577,259 @@ authorization_header_passed_to_grpc_context([[maybe_unused]] context& ctx)
   io.run();
 
   assert_false(static_cast<bool>(outcome.ctx.ec()), "get succeeded");
-  assert_false(server.service().last_auth_header.empty(), "authorization header received");
-  assert_eq(server.service().last_auth_header,
+  assert_false(server.service().last_auth_header().empty(), "authorization header received");
+  assert_eq(server.service().last_auth_header(),
             "Basic QWRtaW5pc3RyYXRvcjpwYXNzd29yZA==",
             "auth header matches expected basic auth");
+}
+
+void
+update_credentials_changes_authorization_header([[maybe_unused]] context& ctx)
+{
+  in_process_server server;
+  asio::io_context io;
+  cluster_credentials initial;
+  initial.username = "wrong";
+  initial.password = "wrong";
+
+  component comp{ io, component_config{ server.channel(), initial, { 5000ms } } };
+
+  auto run_get = [&]() {
+    io.restart();
+    auto work = asio::make_work_guard(io);
+    ops::get_request request;
+    request.id = make_id("k1");
+    ops::get_response outcome;
+    comp.execute(std::move(request), [&](ops::get_response response) {
+      outcome = std::move(response);
+      work.reset();
+    });
+    io.run();
+    assert_false(static_cast<bool>(outcome.ctx.ec()), "get succeeded");
+  };
+
+  run_get();
+  assert_eq(server.service().last_auth_header(),
+            ::couchbase::core::protostellar::basic_auth_value("wrong", "wrong"),
+            "initial basic auth header sent");
+
+  cluster_credentials rotated;
+  rotated.username = "Administrator";
+  rotated.password = "password";
+  comp.update_credentials(rotated);
+  run_get();
+  assert_eq(server.service().last_auth_header(),
+            ::couchbase::core::protostellar::basic_auth_value("Administrator", "password"),
+            "updated basic auth header sent");
+
+  cluster_credentials jwt;
+  jwt.jwt_token = "rotated-jwt";
+  comp.update_credentials(jwt);
+  run_get();
+  assert_eq(server.service().last_auth_header(),
+            std::string{ "Bearer rotated-jwt" },
+            "updated bearer header sent");
+
+  comp.update_credentials(cluster_credentials{});
+  run_get();
+  assert_true(server.service().last_auth_header().empty(), "empty credentials omit auth header");
+}
+
+struct ephemeral_tls_pair {
+  std::string private_key_pem{};
+  std::string certificate_pem{};
+};
+
+auto
+make_ephemeral_self_signed_tls() -> ephemeral_tls_pair
+{
+  std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)> key_ctx{
+    EVP_PKEY_CTX_new_id(EVP_PKEY_EC, nullptr), &EVP_PKEY_CTX_free
+  };
+  assert_true(key_ctx != nullptr && EVP_PKEY_keygen_init(key_ctx.get()) == 1 &&
+                EVP_PKEY_CTX_set_ec_paramgen_curve_nid(key_ctx.get(), NID_X9_62_prime256v1) == 1,
+              "EC keygen context initialized");
+  EVP_PKEY* raw_key = nullptr;
+  assert_true(EVP_PKEY_keygen(key_ctx.get(), &raw_key) == 1 && raw_key != nullptr,
+              "ephemeral EC key generated");
+  std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key{ raw_key, &EVP_PKEY_free };
+
+  std::unique_ptr<X509, decltype(&X509_free)> cert{ X509_new(), &X509_free };
+  assert_true(cert != nullptr, "X509 allocated");
+  ASN1_INTEGER_set(X509_get_serialNumber(cert.get()), 1);
+  X509_gmtime_adj(X509_getm_notBefore(cert.get()), 0);
+  X509_gmtime_adj(X509_getm_notAfter(cert.get()), 3600);
+  X509_set_pubkey(cert.get(), key.get());
+  auto* name = X509_get_subject_name(cert.get());
+  X509_NAME_add_entry_by_txt(
+    name, "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>("127.0.0.1"), -1, -1, 0);
+  X509_set_issuer_name(cert.get(), name);
+  assert_true(X509_sign(cert.get(), key.get(), EVP_sha256()) > 0, "certificate signed");
+
+  auto bio_to_string = [](BIO* bio) -> std::string {
+    char* data = nullptr;
+    const auto len = BIO_ctrl(bio, BIO_CTRL_INFO, 0, &data);
+    assert_true(len > 0 && data != nullptr, "PEM serialized to memory BIO");
+    return std::string(data, static_cast<std::size_t>(len));
+  };
+
+  std::unique_ptr<BIO, decltype(&BIO_free)> key_bio{ BIO_new(BIO_s_mem()), &BIO_free };
+  assert_true(
+    key_bio != nullptr &&
+      PEM_write_bio_PrivateKey(key_bio.get(), key.get(), nullptr, nullptr, 0, nullptr, nullptr) > 0,
+    "private key serialized");
+  std::unique_ptr<BIO, decltype(&BIO_free)> cert_bio{ BIO_new(BIO_s_mem()), &BIO_free };
+  assert_true(cert_bio != nullptr && PEM_write_bio_X509(cert_bio.get(), cert.get()) > 0,
+              "certificate serialized");
+
+  return { bio_to_string(key_bio.get()), bio_to_string(cert_bio.get()) };
+}
+
+void
+cluster_update_credentials_propagates_to_couchbase2_calls([[maybe_unused]] context& ctx)
+{
+  pin_callback_queue();
+  const auto tls = make_ephemeral_self_signed_tls();
+  grpc::SslServerCredentialsOptions ssl_opts;
+  ssl_opts.pem_key_cert_pairs.push_back({ tls.private_key_pem, tls.certificate_pem });
+
+  test_kv_service service;
+  int port = 0;
+  grpc::ServerBuilder builder;
+  builder.RegisterService(&service);
+  builder.AddListeningPort("127.0.0.1:0", grpc::SslServerCredentials(ssl_opts), &port);
+  auto server = builder.BuildAndStart();
+  assert_true(server != nullptr && port > 0, "local TLS gRPC server started");
+
+  const auto run_cluster_case = [&](const cluster_credentials& initial,
+                                    const cluster_credentials& updated,
+                                    const std::string& expected_initial,
+                                    const std::string& expected_updated,
+                                    const cluster_credentials& mismatched) {
+    asio::io_context io;
+    io_thread_guard runner{ io };
+    ::couchbase::core::cluster core{ io };
+
+    auto parsed = ::couchbase::core::utils::parse_connection_string(
+      "couchbase2://127.0.0.1:" + std::to_string(port) + "?tls_verify=none");
+    ::couchbase::core::origin origin{ initial, parsed };
+
+    std::promise<std::error_code> opened;
+    core.open(origin, [&opened](std::error_code ec) {
+      opened.set_value(ec);
+    });
+    assert_false(static_cast<bool>(opened.get_future().get()), "couchbase2 cluster opened");
+
+    auto run_get = [&]() {
+      std::promise<ops::get_response> done;
+      ops::get_request req;
+      req.id = make_id("k1");
+      core.execute(std::move(req), [&done](ops::get_response resp) {
+        done.set_value(std::move(resp));
+      });
+      auto resp = done.get_future().get();
+      assert_false(static_cast<bool>(resp.ctx.ec()), "get succeeded");
+    };
+
+    run_get();
+    assert_eq(service.last_auth_header(), expected_initial, "initial cluster auth header observed");
+
+    const auto mismatch_err = core.update_credentials(mismatched);
+    assert_true(mismatch_err.ec == couchbase::errc::common::invalid_argument,
+                "changing authenticator type is rejected");
+
+    run_get();
+    assert_eq(service.last_auth_header(),
+              expected_initial,
+              "rejected update leaves previous credentials active");
+
+    const auto update_err = core.update_credentials(updated);
+    assert_false(static_cast<bool>(update_err.ec), "update_credentials succeeded");
+
+    run_get();
+    assert_eq(service.last_auth_header(), expected_updated, "updated cluster auth header observed");
+
+    std::promise<void> closed;
+    core.close([&closed]() {
+      closed.set_value();
+    });
+    closed.get_future().get();
+  };
+
+  cluster_credentials initial_pw;
+  initial_pw.username = "wrong";
+  initial_pw.password = "wrong";
+  cluster_credentials updated_pw;
+  updated_pw.username = "Administrator";
+  updated_pw.password = "password";
+  cluster_credentials initial_jwt;
+  initial_jwt.jwt_token = "token-one";
+  cluster_credentials updated_jwt;
+  updated_jwt.jwt_token = "token-two";
+
+  run_cluster_case(initial_pw,
+                   updated_pw,
+                   ::couchbase::core::protostellar::basic_auth_value("wrong", "wrong"),
+                   ::couchbase::core::protostellar::basic_auth_value("Administrator", "password"),
+                   initial_jwt);
+  run_cluster_case(initial_jwt,
+                   updated_jwt,
+                   std::string{ "Bearer token-one" },
+                   std::string{ "Bearer token-two" },
+                   initial_pw);
+
+  {
+    const auto tmp_dir =
+      std::filesystem::temp_directory_path() /
+      ("cng_cert_update_" +
+       std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(tmp_dir);
+    struct dir_guard {
+      std::filesystem::path dir;
+      ~dir_guard()
+      {
+        std::error_code ignored;
+        std::filesystem::remove_all(dir, ignored);
+      }
+    } cleanup{ tmp_dir };
+
+    const auto key_path = tmp_dir / "client.key";
+    const auto cert_path = tmp_dir / "client.crt";
+    {
+      std::ofstream(key_path, std::ios::binary) << tls.private_key_pem;
+      std::ofstream(cert_path, std::ios::binary) << tls.certificate_pem;
+    }
+
+    cluster_credentials cert_creds;
+    cert_creds.certificate_path = cert_path.string();
+    cert_creds.key_path = key_path.string();
+
+    asio::io_context io;
+    io_thread_guard runner{ io };
+    ::couchbase::core::cluster core{ io };
+
+    auto parsed = ::couchbase::core::utils::parse_connection_string(
+      "couchbase2://127.0.0.1:" + std::to_string(port) + "?tls_verify=none");
+    ::couchbase::core::origin origin{ cert_creds, parsed };
+
+    std::promise<std::error_code> opened;
+    core.open(origin, [&opened](std::error_code ec) {
+      opened.set_value(ec);
+    });
+    assert_false(static_cast<bool>(opened.get_future().get()), "cert couchbase2 cluster opened");
+
+    const auto cert_update_err = core.update_credentials(cert_creds);
+    assert_true(cert_update_err.ec == couchbase::errc::common::feature_not_available,
+                "updating certificate credentials on couchbase2 returns feature_not_available");
+
+    std::promise<void> closed;
+    core.close([&closed]() {
+      closed.set_value();
+    });
+    closed.get_future().get();
+  }
+
+  server->Shutdown(std::chrono::system_clock::now());
 }
 
 // The deadline actually fires. Nothing else in this file exercises the timeout the component
@@ -823,6 +1117,8 @@ tests() -> test_suite
       { CASE(an_exhausted_default_timeout_is_also_rejected), {}, timeout::network },
       { CASE(cancellation_completes_the_handler_once), {}, timeout::network },
       { CASE(authorization_header_passed_to_grpc_context), {}, timeout::network },
+      { CASE(update_credentials_changes_authorization_header), {}, timeout::network },
+      { CASE(cluster_update_credentials_propagates_to_couchbase2_calls), {}, timeout::network },
     },
   };
 }

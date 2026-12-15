@@ -7,6 +7,10 @@
 #
 # The leak originates in the RAND_get0_public / RAND_get0_private paths
 # triggered by SSL_CTX_new_ex when the first asio::ssl::context is created.
+# OpenSSL allocates per-thread error state lazily on first ERR_clear_error call
+# (for example on gRPC TLS worker threads) and retains it at process exit
+# (matching openssl-1 in .valgrind_suppressions.txt).
 leak:EVP_RAND_CTX_new
 leak:RAND_get0_public
 leak:RAND_get0_private
+leak:ERR_clear_error
