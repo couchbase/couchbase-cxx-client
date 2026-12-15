@@ -180,6 +180,19 @@ decode_meta_data_maps_status_metrics_warnings([[maybe_unused]] context& ctx)
   assert_eq(meta.warnings.at(0).code, std::uint64_t{ 99 }, "warning code decoded");
 }
 
+void
+decode_meta_data_treats_json_null_signature_as_absent([[maybe_unused]] context& ctx)
+{
+  v1::AnalyticsQueryResponse_MetaData proto;
+  proto.set_status("success");
+  proto.set_signature("null");
+
+  ops::analytics_response::analytics_meta_data meta;
+  pa::decode_meta_data(proto, meta);
+
+  assert_false(meta.signature.has_value(), "json null analytics signature stays unset");
+}
+
 // decode_meta_data replaces the warning list rather than appending to it, matching the query
 // converter. Appending would duplicate warnings on this path only, and would grow without bound if
 // a gateway ever sent more than one MetaData message on a stream.
@@ -239,6 +252,7 @@ tests() -> test_suite
       { CASE(can_encode_rejects_unsupported_features) },
       { CASE(can_encode_rejects_every_scope_qualification) },
       { CASE(decode_meta_data_maps_status_metrics_warnings) },
+      { CASE(decode_meta_data_treats_json_null_signature_as_absent) },
       { CASE(warnings_are_replaced_when_metadata_is_decoded_again) },
       { CASE(status_strings_map_to_the_core_enum) },
     },

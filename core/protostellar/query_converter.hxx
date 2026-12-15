@@ -230,10 +230,12 @@ decode_meta_data(const v1::QueryResponse_MetaData& proto,
   meta.request_id = proto.request_id();
   meta.client_context_id = proto.client_context_id();
   meta.status = status_to_string(proto.status());
-  if (!proto.signature().empty()) {
+  // CNG serializes absent JSON metadata fields as the literal "null"; treat that as unset so
+  // callers see std::nullopt, matching the classic HTTP response when the key is omitted.
+  if (!proto.signature().empty() && proto.signature() != "null") {
     meta.signature = proto.signature();
   }
-  if (!proto.profile().empty()) {
+  if (!proto.profile().empty() && proto.profile() != "null") {
     meta.profile = proto.profile();
   }
   if (proto.has_metrics()) {
