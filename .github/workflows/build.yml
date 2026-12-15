@@ -127,6 +127,7 @@ jobs:
             patch
             mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-go
+            mingw-w64-ucrt-x86_64-lld
             mingw-w64-ucrt-x86_64-nasm
             mingw-w64-ucrt-x86_64-ninja
             mingw-w64-ucrt-x86_64-ruby
@@ -136,13 +137,17 @@ jobs:
           submodules: recursive
           persist-credentials: false
       - name: Toolchain
-        run: gcc --version
+        run: |
+          gcc --version
+          ld.lld --version
       - name: Build tests
         timeout-minutes: 120
         env:
           CMAKE_GENERATOR: Ninja
           CB_FIT_PERFORMER: 0
           CB_OPENTELEMETRY: 0
+          # Link the static test binaries with lld so linking stays within the job timeout.
+          LDFLAGS: -fuse-ld=lld
         run: ruby ./bin/build-tests.rb
       - name: Run unit tests
         timeout-minutes: 30
