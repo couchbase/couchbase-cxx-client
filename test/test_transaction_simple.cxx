@@ -1234,3 +1234,87 @@ TEST_CASE("transactions: extract core transactions from public API transactions"
     REQUIRE_FALSE(res.has_value());
   });
 }
+
+TEST_CASE("transactions: get_multi with empty spec list completes in every mode", "[transactions]")
+{
+  auto test_ctx = test::utils::test_context::load_from_environment();
+  test_ctx.number_of_io_threads = 4;
+  test::utils::integration_test_guard integration{ test_ctx };
+
+  auto txn = integration.transactions();
+  test::utils::open_bucket(integration.cluster, integration.ctx.bucket);
+
+  const std::vector<couchbase::core::document_id> empty_ids{};
+
+  REQUIRE_NOTHROW(
+    txn->run([&empty_ids](std::shared_ptr<couchbase::core::transactions::attempt_context> ctx) {
+      using couchbase::core::transactions::transaction_get_multi_mode;
+      using couchbase::core::transactions::
+        transaction_get_multi_replicas_from_preferred_server_group_mode;
+
+      for (const auto mode : { transaction_get_multi_mode::prioritise_latency,
+                               transaction_get_multi_mode::disable_read_skew_detection,
+                               transaction_get_multi_mode::prioritise_read_skew_detection }) {
+        auto res = ctx->get_multi(empty_ids, mode);
+        REQUIRE(res.content().empty());
+      }
+
+      for (const auto mode : {
+             transaction_get_multi_replicas_from_preferred_server_group_mode::prioritise_latency,
+             transaction_get_multi_replicas_from_preferred_server_group_mode::
+               disable_read_skew_detection,
+             transaction_get_multi_replicas_from_preferred_server_group_mode::
+               prioritise_read_skew_detection,
+           }) {
+        auto res = ctx->get_multi_replicas_from_preferred_server_group(empty_ids, mode);
+        REQUIRE(res.content().empty());
+      }
+    }));
+}
+
+TEST_CASE("transactions: get_multi fetches large batch across multiple IO threads",
+          "[transactions]")
+{
+  auto test_ctx = test::utils::test_context::load_from_environment();
+  test_ctx.number_of_io_threads = 4;
+  test::utils::integration_test_guard integration{ test_ctx };
+
+  auto txn = integration.transactions();
+  test::utils::open_bucket(integration.cluster, integration.ctx.bucket);
+
+  constexpr std::size_t total_docs = 250;
+  std::vector<couchbase::core::document_id> ids;
+  ids.reserve(total_docs);
+
+  for (std::size_t i = 0; i < total_docs; ++i) {
+    ids.emplace_back(
+      integration.ctx.bucket, "_default", "_default", test::utils::uniq_id("txn_gm"));
+    if (i % 5 == 0) {
+      auto encoded = couchbase::codec::default_json_transcoder::encode(
+        tao::json::value{ { "index", static_cast<std::uint64_t>(i) } });
+      couchbase::core::operations::upsert_request req{ ids.back(), encoded.data };
+      req.flags = encoded.flags;
+      auto resp = test::utils::execute(integration.cluster, req);
+      REQUIRE_SUCCESS(resp.ctx.ec());
+    }
+  }
+
+  for (int iter = 0; iter < 5; ++iter) {
+    REQUIRE_NOTHROW(
+      txn->run([&ids](std::shared_ptr<couchbase::core::transactions::attempt_context> ctx) {
+        auto res = ctx->get_multi(
+          ids, couchbase::core::transactions::transaction_get_multi_mode::prioritise_latency);
+        REQUIRE(res.content().size() == total_docs);
+        for (std::size_t i = 0; i < total_docs; ++i) {
+          if (i % 5 == 0) {
+            REQUIRE(res.content()[i].has_value());
+            auto decoded = couchbase::codec::default_json_transcoder::decode<tao::json::value>(
+              res.content()[i].value());
+            REQUIRE(decoded.at("index").get_unsigned() == i);
+          } else {
+            REQUIRE_FALSE(res.content()[i].has_value());
+          }
+        }
+      }));
+  }
+}

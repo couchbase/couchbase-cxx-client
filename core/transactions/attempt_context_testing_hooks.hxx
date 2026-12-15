@@ -36,6 +36,8 @@ using error_func2 =
 
 static const std::string STAGE_ROLLBACK = "rollback";
 static const std::string STAGE_GET = "get";
+static const std::string STAGE_GET_MULTI = "getMulti";
+static const std::string STAGE_GET_MULTI_INDIVIDUAL_DOCUMENT = "getMultiIndividualDocument";
 static const std::string STAGE_INSERT = "insert";
 static const std::string STAGE_REPLACE = "replace";
 static const std::string STAGE_REMOVE = "remove";

@@ -123,24 +123,6 @@ any_other_class_classifies_as_fail_with_rollback([[maybe_unused]] context& ctx)
 }
 
 void
-a_bound_exceeded_document_with_a_prior_value_keeps_it([[maybe_unused]] context& ctx)
-{
-  assert_eq(get_multi_bound_exceeded_action(true),
-            bound_exceeded_action::preserve_prior_value,
-            "a document fetched in an earlier round survives into the best-effort snapshot");
-}
-
-// Regression guard: after reset_and_retry clears the slots, a transient at the elapsed bound
-// must not leave the slot blank (which the result mapping would misreport as not-found).
-void
-a_bound_exceeded_document_with_no_value_fails_retryably([[maybe_unused]] context& ctx)
-{
-  assert_eq(get_multi_bound_exceeded_action(false),
-            bound_exceeded_action::fail_retryable,
-            "a document with no fetched value fails retryably rather than reading as absent");
-}
-
-void
 a_remaining_larger_than_the_key_value_default_is_capped([[maybe_unused]] context& ctx)
 {
   assert_eq(get_multi_fetch_timeout(10s, 2500ms).count(),
@@ -186,12 +168,33 @@ no_mutations() -> std::optional<std::vector<doc_record>>
 }
 
 void
-a_document_that_does_not_exist_is_never_a_victim([[maybe_unused]] context& ctx)
+an_absent_document_inserted_or_replaced_by_t1_is_a_victim([[maybe_unused]] context& ctx)
+{
+  assert_true(
+    is_read_skew_victim(
+      false, std::nullopt, "attempt-1", victim_id(), mutating_t1(), no_mutations(), no_mutations()),
+    "a document absent before T1 inserted it must be refetched");
+  assert_true(
+    is_read_skew_victim(
+      false, std::nullopt, "attempt-1", victim_id(), no_mutations(), mutating_t1(), no_mutations()),
+    "a document absent before T1 replaced it must be refetched");
+}
+
+void
+an_absent_document_removed_or_untouched_by_t1_is_not_a_victim([[maybe_unused]] context& ctx)
 {
   assert_false(
     is_read_skew_victim(
-      false, std::nullopt, "attempt-1", victim_id(), mutating_t1(), no_mutations(), no_mutations()),
-    "there is nothing to re-fetch for a document that was not read");
+      false, std::nullopt, "attempt-1", victim_id(), no_mutations(), no_mutations(), mutating_t1()),
+    "an absent document that T1 removed is already absent");
+  assert_false(is_read_skew_victim(false,
+                                   std::nullopt,
+                                   "attempt-1",
+                                   victim_id(),
+                                   no_mutations(),
+                                   no_mutations(),
+                                   no_mutations()),
+               "an absent document that T1 never touched is not a victim");
 }
 
 void
@@ -246,6 +249,67 @@ the_replaced_and_removed_lists_are_matched_too([[maybe_unused]] context& ctx)
       true, std::nullopt, "attempt-1", victim_id(), no_mutations(), no_mutations(), mutating_t1()),
     "a document T1 removed is a victim");
 }
+
+void
+atr_timeout_retries_only_under_prioritise_read_skew_detection([[maybe_unused]] context& ctx)
+{
+  assert_eq(classify_get_multi_atr_error(couchbase::errc::common::unambiguous_timeout, true),
+            get_multi_atr_error_outcome::retry_round,
+            "unambiguous timeout retries under prioritise_read_skew_detection");
+  assert_eq(classify_get_multi_atr_error(couchbase::errc::common::ambiguous_timeout, true),
+            get_multi_atr_error_outcome::retry_round,
+            "ambiguous timeout retries under prioritise_read_skew_detection");
+  assert_eq(classify_get_multi_atr_error(couchbase::errc::common::unambiguous_timeout, false),
+            get_multi_atr_error_outcome::bound_exceeded,
+            "unambiguous timeout returns best-effort snapshot under latency mode");
+  assert_eq(classify_get_multi_atr_error(couchbase::errc::common::ambiguous_timeout, false),
+            get_multi_atr_error_outcome::bound_exceeded,
+            "ambiguous timeout returns best-effort snapshot under latency mode");
+}
+
+void
+atr_request_canceled_retries_round_in_both_modes([[maybe_unused]] context& ctx)
+{
+  assert_eq(classify_get_multi_atr_error(couchbase::errc::common::request_canceled, true),
+            get_multi_atr_error_outcome::retry_round,
+            "a canceled ATR read retries the round under prioritise_read_skew_detection");
+  assert_eq(classify_get_multi_atr_error(couchbase::errc::common::request_canceled, false),
+            get_multi_atr_error_outcome::retry_round,
+            "a canceled ATR read retries the round under prioritise_latency");
+}
+
+void
+non_timeout_atr_error_fails_retryably([[maybe_unused]] context& ctx)
+{
+  assert_eq(classify_get_multi_atr_error(couchbase::errc::common::temporary_failure, true),
+            get_multi_atr_error_outcome::fail_retryable,
+            "non-timeout ATR failure fails retryably in read-skew mode");
+  assert_eq(classify_get_multi_atr_error(couchbase::errc::key_value::path_invalid, false),
+            get_multi_atr_error_outcome::fail_retryable,
+            "non-timeout ATR failure fails retryably in latency mode");
+}
+
+void
+committed_staged_removal_resolves_as_absent([[maybe_unused]] context& ctx)
+{
+  assert_eq(resolve_get_multi_committed_doc(true),
+            get_multi_staged_resolution::treat_as_absent,
+            "a committed staged removal hides the document");
+  assert_eq(resolve_get_multi_committed_doc(false),
+            get_multi_staged_resolution::use_staged_content,
+            "a committed staged insert or replace exposes its staged content");
+}
+
+void
+uncommitted_staged_insert_resolves_as_absent([[maybe_unused]] context& ctx)
+{
+  assert_eq(resolve_get_multi_uncommitted_doc(true),
+            get_multi_staged_resolution::treat_as_absent,
+            "an uncommitted staged insert stays invisible");
+  assert_eq(resolve_get_multi_uncommitted_doc(false),
+            get_multi_staged_resolution::keep_body,
+            "an uncommitted staged replace or remove keeps the pre-transaction body");
+}
 } // namespace
 
 auto
@@ -263,17 +327,21 @@ tests() -> test_suite
       { CASE(fail_expiry_classifies_as_fail_expired), {}, timeout::instant },
       { CASE(fail_hard_classifies_as_fail_without_rollback), {}, timeout::instant },
       { CASE(any_other_class_classifies_as_fail_with_rollback), {}, timeout::instant },
-      { CASE(a_bound_exceeded_document_with_a_prior_value_keeps_it), {}, timeout::instant },
-      { CASE(a_bound_exceeded_document_with_no_value_fails_retryably), {}, timeout::instant },
       { CASE(a_remaining_larger_than_the_key_value_default_is_capped), {}, timeout::instant },
       { CASE(a_remaining_smaller_than_the_key_value_default_is_used_as_is), {}, timeout::instant },
       { CASE(a_non_positive_remaining_collapses_to_the_millisecond_floor), {}, timeout::instant },
-      { CASE(a_document_that_does_not_exist_is_never_a_victim), {}, timeout::instant },
+      { CASE(an_absent_document_inserted_or_replaced_by_t1_is_a_victim), {}, timeout::instant },
+      { CASE(an_absent_document_removed_or_untouched_by_t1_is_not_a_victim), {}, timeout::instant },
       { CASE(a_document_already_fetched_as_part_of_t1_is_not_a_victim), {}, timeout::instant },
       { CASE(a_document_outside_t1_that_t1_mutated_is_a_victim), {}, timeout::instant },
       { CASE(a_document_from_another_attempt_that_t1_mutated_is_a_victim), {}, timeout::instant },
       { CASE(a_document_in_none_of_t1s_mutation_lists_is_not_a_victim), {}, timeout::instant },
       { CASE(the_replaced_and_removed_lists_are_matched_too), {}, timeout::instant },
+      { CASE(atr_timeout_retries_only_under_prioritise_read_skew_detection), {}, timeout::instant },
+      { CASE(atr_request_canceled_retries_round_in_both_modes), {}, timeout::instant },
+      { CASE(non_timeout_atr_error_fails_retryably), {}, timeout::instant },
+      { CASE(committed_staged_removal_resolves_as_absent), {}, timeout::instant },
+      { CASE(uncommitted_staged_insert_resolves_as_absent), {}, timeout::instant },
     },
   };
 }

@@ -22,11 +22,14 @@
 #include "get_multi_transaction_id.hxx"
 #include "internal/doc_record.hxx"
 
+#include <couchbase/error_codes.hxx>
+
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <system_error>
 #include <vector>
 
 // Pure decision helpers for the get_multi orchestrator, factored out of get_multi_orchestrator.cxx
@@ -43,25 +46,52 @@ enum class get_multi_fetch_outcome : std::uint8_t {
   fail_with_rollback,
 };
 
-enum class bound_exceeded_action : std::uint8_t {
-  preserve_prior_value,
+enum class get_multi_atr_error_outcome : std::uint8_t {
+  retry_round,
+  bound_exceeded,
   fail_retryable,
 };
 
+enum class get_multi_staged_resolution : std::uint8_t {
+  keep_body,
+  use_staged_content,
+  treat_as_absent,
+};
+
 /**
- * Decides what a bound-exceeded fetch does with its slot. A document already fetched in an earlier
- * round is kept for the best-effort snapshot the spec's BoundExceeded return allows. But when no
- * value is held for the document -- e.g. reset_and_retry() cleared every slot and the re-fetch hit
- * a transient with the (fixed, already-elapsed) bound -- leaving the slot blank would misreport the
- * document as not-found: a transient is never a document-not-found. The spec's "Global signal
- * handling" instead raises a retryable error when a document is unresolved at the bound, so the
- * enclosing transaction retries rather than returning a wrong absent result.
+ * Maps an ATR lookup error during read-skew resolution to the action required by the ExtGetMulti
+ * spec ("Read skew resolution"). A timeout retries the round under
+ * prioritise_read_skew_detection and stops with a best-effort snapshot under the other modes; a
+ * canceled request (e.g. connection closing) retries the round; any other error fails retryably so
+ * the enclosing transaction can retry.
  */
 [[nodiscard]] inline auto
-get_multi_bound_exceeded_action(bool has_prior_value) -> bound_exceeded_action
+classify_get_multi_atr_error(std::error_code ec, bool prioritise_read_skew_detection)
+  -> get_multi_atr_error_outcome
 {
-  return has_prior_value ? bound_exceeded_action::preserve_prior_value
-                         : bound_exceeded_action::fail_retryable;
+  if (ec == couchbase::errc::common::unambiguous_timeout ||
+      ec == couchbase::errc::common::ambiguous_timeout) {
+    return prioritise_read_skew_detection ? get_multi_atr_error_outcome::retry_round
+                                          : get_multi_atr_error_outcome::bound_exceeded;
+  }
+  if (ec == couchbase::errc::common::request_canceled) {
+    return get_multi_atr_error_outcome::retry_round;
+  }
+  return get_multi_atr_error_outcome::fail_retryable;
+}
+
+[[nodiscard]] inline auto
+resolve_get_multi_committed_doc(bool is_being_removed) -> get_multi_staged_resolution
+{
+  return is_being_removed ? get_multi_staged_resolution::treat_as_absent
+                          : get_multi_staged_resolution::use_staged_content;
+}
+
+[[nodiscard]] inline auto
+resolve_get_multi_uncommitted_doc(bool is_being_inserted) -> get_multi_staged_resolution
+{
+  return is_being_inserted ? get_multi_staged_resolution::treat_as_absent
+                           : get_multi_staged_resolution::keep_body;
 }
 
 /**
@@ -147,7 +177,8 @@ is_read_skew_victim(bool doc_exists,
                     const std::optional<std::vector<doc_record>>& t1_removed_ids) -> bool
 {
   if (!doc_exists) {
-    return false;
+    // A document absent on the first read still suffers read skew when T1 inserted or replaced it.
+    return contains_mutation(t1_inserted_ids, id) || contains_mutation(t1_replaced_ids, id);
   }
   const bool fetched_as_part_of_t1 =
     doc_transaction_id.has_value() && doc_transaction_id->attempt == t1_attempt_id;

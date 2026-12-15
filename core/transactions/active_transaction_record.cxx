@@ -31,8 +31,8 @@
 namespace couchbase::core::transactions
 {
 auto
-process_document_ids(const tao::json::value& entry,
-                     const std::string& key) -> std::optional<std::vector<doc_record>>
+process_document_ids(const tao::json::value& entry, const std::string& key)
+  -> std::optional<std::vector<doc_record>>
 {
   const auto* items = entry.find(key);
   if (items == nullptr || !items->is_array()) {
@@ -109,7 +109,18 @@ active_transaction_record::get_atr(
   const core::document_id& atr_id,
   std::function<void(std::error_code, std::optional<active_transaction_record>)>&& cb)
 {
+  get_atr(cluster, atr_id, std::nullopt, std::move(cb));
+}
+
+void
+active_transaction_record::get_atr(
+  const core::cluster& cluster,
+  const core::document_id& atr_id,
+  std::optional<std::chrono::milliseconds> timeout,
+  std::function<void(std::error_code, std::optional<active_transaction_record>)>&& cb)
+{
   core::operations::lookup_in_request req{ atr_id };
+  req.timeout = timeout;
   req.specs =
     lookup_in_specs{
       lookup_in_specs::get(ATR_FIELD_ATTEMPTS).xattr(),

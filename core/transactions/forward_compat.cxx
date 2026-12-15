@@ -124,7 +124,7 @@ struct forward_compat_extension_requirement : public forward_compat_requirement 
 };
 
 auto
-create_forward_compat_stage(const std::string& str) -> forward_compat_stage
+parse_forward_compat_stage(const std::string& str) -> std::optional<forward_compat_stage>
 {
   if (str == "WW_R") {
     return forward_compat_stage::WRITE_WRITE_CONFLICT_READING_ATR;
@@ -162,7 +162,7 @@ create_forward_compat_stage(const std::string& str) -> forward_compat_stage
   if (str == "GM_G") {
     return forward_compat_stage::GET_MULTI_GET;
   }
-  throw std::runtime_error(fmt::format("Unknown forward compatibility stage: {}", str));
+  return std::nullopt;
 }
 
 class forward_compat
@@ -172,22 +172,35 @@ public:
     : json_(json)
   {
     CB_TXN_LOG_TRACE("creating forward_compat from {}", core::utils::json::generate(json_));
-    // parse it into the map
+    if (!json_.is_object()) {
+      return;
+    }
+    // Parse known interaction points into the map and skip unknown keys per the extensions spec.
     for (const auto& [key, value] : json_.get_object()) {
-      auto stage = create_forward_compat_stage(key);
+      auto stage = parse_forward_compat_stage(key);
+      if (!stage) {
+        CB_TXN_LOG_TRACE("ignoring unknown forward compatibility stage: {}", key);
+        continue;
+      }
+      if (!value.is_array()) {
+        continue;
+      }
       // the value is an array of forward_compat_behavior_full objects
       for (const auto& item : value.get_array()) {
         const forward_compat_behavior_full behavior(item);
         if (const auto* b = item.find("b"); b != nullptr) {
           if (const auto* e = item.find("e")) {
             const std::string ext = e->get_string();
-            compat_map_[stage].push_back(
+            compat_map_[*stage].push_back(
               std::make_unique<forward_compat_extension_requirement>(behavior, ext));
           } else if (const auto* p = item.find("p")) {
             const std::string proto_string = p->get_string();
             auto proto = core::utils::split_string(proto_string, '.');
-            compat_map_[stage].push_back(std::make_unique<forward_compat_protocol_requirement>(
-              behavior, std::stoul(proto[0]), std::stoul(proto[1])));
+            const unsigned long min_major = std::stoul(proto.empty() ? proto_string : proto[0]);
+            const unsigned long min_minor =
+              (proto.size() >= 2 && !proto[1].empty()) ? std::stoul(proto[1]) : 0UL;
+            compat_map_[*stage].push_back(std::make_unique<forward_compat_protocol_requirement>(
+              behavior, min_major, min_minor));
           }
         }
       }
