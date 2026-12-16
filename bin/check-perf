@@ -106,7 +106,6 @@
 # Exit status: 0 done, 1 a case failed at head, 3 usage or environment error, 4 the revision has no
 # test/benchmark/, 5 the build failed.
 
-require "English"
 require "etc"
 require "fileutils"
 require "json"
@@ -120,7 +119,7 @@ require "uri"
 
 require_relative "pages_site"
 
-module CheckPerf
+module CheckPerf # rubocop:disable Metrics/ModuleLength
   class Error < StandardError
     def status = 3
   end
@@ -181,21 +180,21 @@ module CheckPerf
     nil
   end
 
-  # The zero-based ranks k and n-1-k of the distribution-free 95% CI of a median. k is the largest
-  # rank with 2 * P(Bin(n, 1/2) <= k) <= 0.05, as median_with_ci in test/benchmark/statistics.cxx
-  # computes it. nil when no rank qualifies, which is every n < 6.
-  def self.ci_ranks(n)
-    log_term = -n * Math.log(2)
+  # The zero-based ranks k and count-1-k of the distribution-free 95% CI of a median. k is the largest
+  # rank with 2 * P(Bin(count, 1/2) <= k) <= 0.05, as median_with_ci in test/benchmark/statistics.cxx
+  # computes it. nil when no rank qualifies, which is every count < 6.
+  def self.ci_ranks(count)
+    log_term = -count * Math.log(2)
     tail = 0.0
     rank = nil
-    (0...n).each do |k|
+    (0...count).each do |k|
       tail += Math.exp(log_term)
       break if 2 * tail > 0.05
 
       rank = k
-      log_term += Math.log((n - k).to_f / (k + 1))
+      log_term += Math.log((count - k).to_f / (k + 1))
     end
-    rank && [rank, n - 1 - rank]
+    rank && [rank, count - 1 - rank]
   end
 
   # lower and upper are nil when the values are too few for a 95% CI.
@@ -224,19 +223,19 @@ module CheckPerf
   end
 
   # The sides in the order round runs them.
-  def self.order(round) = round.even? ? %i[base head] : %i[head base]
+  def self.order(round) = round.even? ? [:base, :head] : [:head, :base]
 
   MEASURED = %w[measured suspect].freeze
 
   # base and head hold one case of the result JSON, or nil, per round. Returns nil for a key that
   # neither side measured, such as one skipped on both.
   def self.row(key, base, head, harness_changed: false)
-    measured = ->(c) { c && MEASURED.include?(c["status"]) && c.dig("latency_ns", "median").to_f.positive? }
+    measured = lambda { |c| c && MEASURED.include?(c["status"]) && c.dig("latency_ns", "median").to_f.positive? }
     summary = lambda do |cases|
       medians = cases.select(&measured).map { |c| c.dig("latency_ns", "median").to_f }
       medians.empty? ? nil : median_ci(medians)
     end
-    errors = ->(cases) { cases.compact.sum { |c| c["errors"].to_i } }
+    errors = lambda { |cases| cases.compact.sum { |c| c["errors"].to_i } }
     pairs = base.zip(head).select { |b, h| measured.call(b) && measured.call(h) }
     ratios = pairs.map { |b, h| h.dig("latency_ns", "median").to_f / b.dig("latency_ns", "median") }
     reason = nil
@@ -260,14 +259,14 @@ module CheckPerf
               else
                 verdict(ratios, base.select(&measured).map { |c| c.dig("latency_ns", "median").to_f })
               end
-    ci_of = ->(values) { values.empty? ? nil : median_ci(values) }
-    cpu = ->(c) { (v = measured.call(c) && c["cpu_ns_per_op"]).is_a?(Numeric) && v.positive? ? v.to_f : nil }
-    cpu_ratios = base.zip(head).filter_map { |b, h| (x = cpu.call(b)) && (y = cpu.call(h)) && y / x }
+    ci_of = lambda { |values| values.empty? ? nil : median_ci(values) }
+    cpu = lambda { |c| (v = measured.call(c) && c["cpu_ns_per_op"]).is_a?(Numeric) && v.positive? ? v.to_f : nil }
+    cpu_ratios = base.zip(head).filter_map { |b, h| (x = cpu.call(b)) && (y = cpu.call(h)) && (y / x) }
     base_cpu = base.filter_map(&cpu)
     rss = lambda do |cases|
       ci_of.call(cases.filter_map { |c| (v = measured.call(c) && c["max_rss_bytes"]).is_a?(Integer) ? v : nil })&.dig(:median)&.round
     end
-    ops = ->(c) { (v = measured.call(c) && c["ops_per_second"]).is_a?(Numeric) && v.positive? ? v.to_f : nil }
+    ops = lambda { |c| (v = measured.call(c) && c["ops_per_second"]).is_a?(Numeric) && v.positive? ? v.to_f : nil }
     ops_pairs = base.zip(head).filter_map { |b, h| (x = ops.call(b)) && (y = ops.call(h)) && [x, y] }
     base_ops = base.filter_map(&ops)
     head_ops = head.filter_map(&ops)
@@ -311,11 +310,19 @@ module CheckPerf
     logical = Etc.nprocessors if logical.zero?
     smt = read("/sys/devices/system/cpu/smt/active")
     meminfo = read("/proc/meminfo").to_s
-    kib = ->(field) { (v = meminfo[/^#{field}:\s+(\d+) kB/, 1]) && v.to_i * 1024 }
-    fstype, device = (Open3.capture2("findmnt", "-n", "-o", "FSTYPE,SOURCE", "-T", ".").first.split rescue [])
+    kib = lambda { |field| (v = meminfo[/^#{field}:\s+(\d+) kB/, 1]) && (v.to_i * 1024) }
+    fstype, device = begin
+      Open3.capture2("findmnt", "-n", "-o", "FSTYPE,SOURCE", "-T", ".").first.split
+    rescue StandardError
+      []
+    end
     cache = read(File.join(build.to_s, "CMakeCache.txt")).to_s
     compiler = cache[/^CMAKE_CXX_COMPILER:\w+=(.+)$/, 1]
-    version = compiler && (Open3.capture2(compiler, "--version").first.lines.first&.strip rescue nil)
+    version = compiler && begin
+      Open3.capture2(compiler, "--version").first.lines.first&.strip
+    rescue StandardError
+      nil
+    end
     {
       cpu: {model: cpuinfo[/^model name\s*:\s*(.+)$/, 1], logical_cores: logical,
             physical_cores: cores.empty? ? nil : cores.size,
@@ -323,7 +330,7 @@ module CheckPerf
             smt: smt ? smt == "1" : !cores.empty? && logical > cores.size},
       memory: {total_bytes: kib.call("MemTotal"), available_bytes: kib.call("MemAvailable")},
       disk: {filesystem: fstype, device: device},
-      network: Dir["/sys/class/net/*/mtu"].sort.to_h { |f| [File.basename(File.dirname(f)), read(f).to_i] },
+      network: Dir["/sys/class/net/*/mtu"].to_h { |f| [File.basename(File.dirname(f)), read(f).to_i] },
       os: {kernel: Etc.uname[:release], distribution: read("/etc/os-release").to_s[/^PRETTY_NAME="?([^"\n]*)/, 1]},
       runner: %w[ImageOS ImageVersion RUNNER_NAME].to_h { |k| [k, ENV.fetch(k, nil)] },
       compiler: compiler && {path: compiler, version: version},
@@ -526,26 +533,34 @@ module CheckPerf
     rows.any? { |r| r[:verdict] == "failed" } ? 1 : 0
   end
 
-  def self.duration(ns)
-    return "-" unless ns
+  # The value with two decimals below 10, one below 100 and none above.
+  def self.digits(value)
+    precision = if value >= 100 then 0
+                elsif value >= 10 then 1
+                else 2
+                end
+    format("%.#{precision}f", value)
+  end
 
-    unit, scale = [["s", 1_000_000_000.0], ["ms", 1_000_000.0], ["µs", 1_000.0]].find { |_, s| ns >= s } || ["ns", 1]
-    v = ns / scale
-    format(v >= 100 ? "%.0f %s" : v >= 10 ? "%.1f %s" : "%.2f %s", v, unit)
+  def self.duration(nanoseconds)
+    return "-" unless nanoseconds
+
+    unit, scale = [["s", 1_000_000_000.0], ["ms", 1_000_000.0], ["µs", 1_000.0]].find { |_, s| nanoseconds >= s } || ["ns", 1]
+    "#{digits(nanoseconds / scale)} #{unit}"
   end
 
   # Operations per second with k and M, as the benchmark runner prints them.
-  def self.rate(v)
-    return "-" unless v
+  def self.rate(value)
+    return "-" unless value
 
-    value, suffix = v >= 1_000_000 ? [v / 1_000_000.0, "M"] : v >= 1_000 ? [v / 1_000.0, "k"] : [v, ""]
-    format(value >= 100 ? "%.0f%s" : value >= 10 ? "%.1f%s" : "%.2f%s", value, suffix)
+    suffix, scale = [["M", 1_000_000.0], ["k", 1_000.0]].find { |_, s| value >= s } || ["", 1]
+    "#{digits(value / scale)}#{suffix}"
   end
 
   def self.change(ratio)
     return "-" unless ratio
 
-    pct = ->(r) { format("%+.1f%%", (r - 1) * 100) }
+    pct = lambda { |r| format("%+.1f%%", (r - 1) * 100) }
     return pct[ratio[:median]] unless ratio[:lower]
 
     "#{pct[ratio[:median]]} [#{pct[ratio[:lower]]}, #{pct[ratio[:upper]]}]"
@@ -560,7 +575,7 @@ module CheckPerf
 
   def self.machine(meta)
     cpu = meta[:cpu]
-    gib = meta.dig(:memory, :total_bytes).to_f / 2**30
+    gib = meta.dig(:memory, :total_bytes).to_f / (2**30)
     runner = meta[:runner].values_at("ImageOS", "ImageVersion").compact.join(" ")
     ["CPU: #{cpu[:model]}, #{cpu[:logical_cores]} logical / #{cpu[:physical_cores]} physical cores, " \
      "SMT #{cpu[:smt] ? 'on' : 'off'}, governor #{cpu[:governor] || 'unknown'}",
@@ -576,17 +591,18 @@ module CheckPerf
     "Every case is new: #{base[:reason]}." unless base[:status] == "built"
   end
 
-  # The bound on the rate of a likely verdict per unchanged key over n rounds, 2 * P(Bin(n, 1/2) <= k)
-  # with k = ci_ranks(n), as [numerator, 2**n]. nil when n rounds give no CI.
-  def self.likely_rate(n)
-    k, = n.is_a?(Integer) ? ci_ranks(n) : nil
+  # The bound on the rate of a likely verdict per unchanged key, 2 * P(Bin(rounds, 1/2) <= k)
+  # with k the first of ci_ranks(rounds), as [numerator, 2**rounds]. nil when the rounds give no CI.
+  def self.likely_rate(rounds)
+    k, = rounds.is_a?(Integer) ? ci_ranks(rounds) : nil
     return nil unless k
 
-    [2 * (0..k).sum { |i| (0...i).reduce(1) { |c, j| c * (n - j) / (j + 1) } }, 2**n]
+    [2 * (0..k).sum { |i| (0...i).reduce(1) { |c, j| c * (rounds - j) / (j + 1) } }, 2**rounds]
   end
 
   def self.likely_note(result)
-    return unless result[:rows].any? { |r| [r[:verdict], r.dig(:cpu, :verdict), r.dig(:throughput, :verdict)].compact.any? { |v| v.start_with?("likely") } }
+    verdicts = result[:rows].flat_map { |r| [r[:verdict], r.dig(:cpu, :verdict), r.dig(:throughput, :verdict)] }
+    return unless verdicts.compact.any? { |v| v.start_with?("likely") }
 
     rate = likely_rate(result[:rounds]) or return
     "A likely row is a hint to re-run: with #{result[:rounds]} rounds an unchanged key reads likely with " \
@@ -741,7 +757,7 @@ module CheckPerf
     Integer(text, 10)
   end
 
-  KEY = %r{\A[A-Za-z_][A-Za-z0-9_]*(?:/[A-Za-z_][A-Za-z0-9_]*)*\z}
+  KEY = /\A[A-Za-z_][A-Za-z0-9_]*(?:\/[A-Za-z_][A-Za-z0-9_]*)*\z/
   VERDICTS = ["faster", "slower", "likely faster", "likely slower", "noisy", "no change", "new", "removed", "failed"].freeze
   BASE_STATUSES = %w[built missing failed].freeze
   # The longest free-text field that comment renders from an artifact.
@@ -754,12 +770,12 @@ module CheckPerf
   def self.plain(text)
     return nil unless text.is_a?(String)
 
-    text = text.scrub("").gsub(%r{[^A-Za-z0-9 ._\-+()/,@]}, "").strip[0, TEXT_LIMIT]
+    text = text.scrub("").gsub(/[^A-Za-z0-9 ._\-+()\/,@]/, "").strip[0, TEXT_LIMIT]
                .gsub("@", "@\u200b").gsub(/(www)\./i, "\\1\u200b.").gsub(/\b(gh)-(?=\d)/i, "\\1\u200b-")
     text.empty? ? nil : text
   end
 
-  def self.number?(v) = v.is_a?(Numeric) && v.to_f.finite?
+  def self.number?(value) = value.is_a?(Numeric) && value.to_f.finite?
 
   def self.number_or_nil(value) = number?(value) ? value : nil
 
@@ -792,10 +808,10 @@ module CheckPerf
       raise Error, "result.json is not a result written by bin/check-perf"
     end
 
-    at = ->(*path) { path.reduce(raw) { |v, k| v.is_a?(Hash) ? v[k] : nil } }
-    sha = ->(v) { v.is_a?(String) && v.match?(/\A\h{7,40}\z/) ? v : "?" }
-    integer = ->(v) { v.is_a?(Integer) ? v : nil }
-    keys = ->(v) { v.is_a?(Array) ? v.select { |k| k.is_a?(String) && k.match?(KEY) } : [] }
+    at = lambda { |*path| path.reduce(raw) { |v, k| v.is_a?(Hash) ? v[k] : nil } }
+    sha = lambda { |v| v.is_a?(String) && v.match?(/\A\h{7,40}\z/) ? v : "?" }
+    integer = lambda { |v| v.is_a?(Integer) ? v : nil }
+    keys = lambda { |v| v.is_a?(Array) ? v.select { |k| k.is_a?(String) && k.match?(KEY) } : [] }
     status = at.call("base", "status")
     cluster = at.call("metadata", "cluster")
     {base: {sha: sha.call(at.call("base", "sha")), status: BASE_STATUSES.include?(status) ? status : "?",
@@ -855,7 +871,7 @@ module CheckPerf
     end
     number = pr_number(dirs)
     repo = env["GITHUB_REPOSITORY"].to_s
-    raise Error, "GITHUB_REPOSITORY is not OWNER/NAME" unless repo.match?(%r{\A[\w.-]+/[\w.-]+\z})
+    raise Error, "GITHUB_REPOSITORY is not OWNER/NAME" unless repo.match?(/\A[\w.-]+\/[\w.-]+\z/)
 
     expected = env["HEAD_SHA"].to_s
     raise Error, "HEAD_SHA is not set" if expected.empty?
@@ -1117,7 +1133,7 @@ module CheckPerf
   def self.render_site(from, to, abi_page: ABI_PAGE)
     FileUtils.rm_rf(to)
     FileUtils.mkdir_p(to)
-    no_link = ->(path) { raise Error, "#{path} is a symbolic link" if File.symlink?(path) }
+    no_link = lambda { |path| raise Error, "#{path} is a symbolic link" if File.symlink?(path) }
     small = lambda do |path|
       next true if File.size(path) <= SITE_FILE_LIMIT
 
@@ -1140,7 +1156,9 @@ module CheckPerf
       no_link.call(dir)
       next unless File.directory?(dir)
 
-      reports = Dir.children(dir).grep(/\Areport-[\w.-]+\.txt\z/).map { |f| File.join(dir, f) }.each(&no_link).select { |f| File.file?(f) }.select(&small)
+      reports = Dir.children(dir).grep(/\Areport-[\w.-]+\.txt\z/).map { |f| File.join(dir, f) }
+      reports.each(&no_link)
+      reports = reports.select { |f| File.file?(f) && small.call(f) }
       next if reports.empty?
 
       FileUtils.mkdir_p(File.join(to, "abi", "reports", commit))
@@ -1169,6 +1187,7 @@ module CheckPerf
       result = JSON.parse(File.read(path))
       raise Error, "#{path} is not a result written by bin/check-perf" unless result.is_a?(Hash) && result["rows"].is_a?(Array) &&
                                                                               result["head"].is_a?(Hash)
+
       if result.dig("head", "sha") != commit
         puts "Skipped #{path}: it is the result of #{result.dig('head', 'sha').to_s[0, 12]}, not #{commit[0, 12]}"
         next
@@ -1190,11 +1209,9 @@ module CheckPerf
 
         head = row["head"]
         next if head.nil? || row["verdict"] == "failed"
-        unless head.is_a?(Hash) && number?(head["median"])
-          raise Error, "#{path}: the head of #{row['key']} has no numeric median"
-        end
+        raise Error, "#{path}: the head of #{row['key']} has no numeric median" unless head.is_a?(Hash) && number?(head["median"])
 
-        at = ->(*path) { path.reduce(row) { |v, k| v.is_a?(Hash) ? v[k] : nil } }
+        at = lambda { |*path| path.reduce(row) { |v, k| v.is_a?(Hash) ? v[k] : nil } }
         usage = {"cpu_ns_per_op" => at.call("cpu", "head", "median"), "max_rss_bytes" => at.call("max_rss_bytes", "head"),
                  "ops_per_second" => at.call("throughput", "head", "median")}
         rows[row["key"]] = head.slice("median", "lower", "upper").select { |_, v| number?(v) }.merge("cpu_model" => cpu)
@@ -1240,7 +1257,11 @@ module CheckPerf
         # The ref is writable by more than this job, so an entry that cannot be sorted is dropped
         # rather than failing every later publish.
         index = (index.is_a?(Array) ? index : []).select do |e|
-          e.is_a?(Hash) && e["sha"].is_a?(String) && (Time.iso8601(e["run"] || e["date"]) rescue false)
+          e.is_a?(Hash) && e["sha"].is_a?(String) && begin
+            Time.iso8601(e["run"] || e["date"])
+          rescue StandardError
+            false
+          end
         end
         # An entry written before runs were kept has no run; its commit date stands in for it.
         index = index.reject { |e| e["id"] == id }
@@ -1257,7 +1278,9 @@ module CheckPerf
   end
 
   def self.self_test
-    check = ->(name, actual, expected) { raise "#{name}: expected #{expected.inspect}, got #{actual.inspect}" unless actual == expected }
+    check = lambda { |name, actual, expected|
+      raise "#{name}: expected #{expected.inspect}, got #{actual.inspect}" unless actual == expected
+    }
     flat = [100.0] * 7
     faster = [0.80, 0.82, 0.81, 0.83, 0.79, 0.81, 0.80]
     ci = median_ci(faster)
@@ -1286,23 +1309,31 @@ module CheckPerf
     check.call("ci new branch", ci_plan("push", {}, NULL_SHA), [NULL_SHA, "HEAD", nil])
     check.call("ci dispatch", ci_plan("workflow_dispatch", {}, ""), ["HEAD^1", "HEAD", nil])
     check.call("ci schedule", ci_plan("schedule", {}, nil), ["HEAD^1", "HEAD", nil])
-    status = ->(&block) { block.call rescue $ERROR_INFO.status }
+    status = lambda do |&block|
+      block.call
+    rescue StandardError => e
+      e.status
+    end
     check.call("ci unknown event", status.call { ci_plan("release", {}, nil) }, 3)
     check.call("ci payload without number", status.call { ci_plan("pull_request", {}, nil) }, 3)
     check.call("ci payload not an object", status.call { ci_plan("pull_request", [], nil) }, 3)
     check.call("ci no event env", status.call { ci_event({}) }, 3)
-    check.call("ci missing payload file", status.call { ci_event("GITHUB_EVENT_NAME" => "push", "GITHUB_EVENT_PATH" => "/nonexistent/event.json") }, 3)
+    check.call("ci missing payload file", status.call do
+      ci_event("GITHUB_EVENT_NAME" => "push", "GITHUB_EVENT_PATH" => "/nonexistent/event.json")
+    end, 3)
     Dir.mktmpdir("check-perf-event") do |dir|
       bad = File.join(dir, "event.json")
       File.write(bad, "{")
       check.call("ci malformed payload", status.call { ci_event("GITHUB_EVENT_NAME" => "push", "GITHUB_EVENT_PATH" => bad) }, 3)
     end
-    check.call("order", (0..3).map { |r| order(r) }, [%i[base head], %i[head base], %i[base head], %i[head base]])
+    check.call("order", (0..3).map { |r| order(r) }, [[:base, :head], [:head, :base], [:base, :head], [:head, :base]])
     check.call("verdict noisy", verdict(faster, [100.0, 111.0, 101.0, 99.0, 100.0, 100.0, 100.0]), "noisy")
     check.call("verdict noisy boundary", verdict(faster, [100.0, 109.0, 101.0, 99.0, 100.0, 100.0, 100.0]), "faster")
 
-    kase = ->(key, median, status = "measured") { {"key" => key, "status" => status, "latency_ns" => {"median" => median}, "errors" => 0} }
-    rounds = ->(key, median) { Array.new(7) { kase.call(key, median) } }
+    kase = lambda { |key, median, status = "measured"|
+      {"key" => key, "status" => status, "latency_ns" => {"median" => median}, "errors" => 0}
+    }
+    rounds = lambda { |key, median| Array.new(7) { kase.call(key, median) } }
     none = Array.new(7)
     check.call("new", row("a", none, rounds.call("a", 10.0))[:verdict], "new")
     check.call("removed", row("a", rounds.call("a", 10.0), none)[:verdict], "removed")
@@ -1333,14 +1364,19 @@ module CheckPerf
     check.call("measured is not suspect", verdict_text(row("a", rounds.call("a", 10.0), rounds.call("a", 10.0))), "no change")
     check.call("harness changed", verdict_text(row("a", rounds.call("a", 10.0), rounds.call("a", 10.0), harness_changed: true)),
                "no change (harness changed)")
-    with_cpu = ->(key, median, cpu) { Array.new(7) { kase.call(key, median).merge("cpu_ns_per_op" => cpu, "max_rss_bytes" => 1 << 20) } }
+    with_cpu = lambda { |key, median, cpu|
+      Array.new(7) do
+        kase.call(key, median).merge("cpu_ns_per_op" => cpu, "max_rss_bytes" => 1 << 20)
+      end
+    }
     cpu_row = row("a", with_cpu.call("a", 10.0, 200.0), with_cpu.call("a", 10.0, 150.0))
     check.call("cpu verdict", [cpu_row[:verdict], cpu_row[:cpu][:verdict], cpu_row[:cpu][:ratio][:median]], ["no change", "faster", 0.75])
     check.call("cpu peak rss", cpu_row[:max_rss_bytes], {base: 1 << 20, head: 1 << 20})
     no_cpu = row("a", rounds.call("a", 10.0), with_cpu.call("a", 10.0, 150.0))
-    check.call("cpu absent at base", [no_cpu[:cpu][:verdict], no_cpu[:cpu][:base], cpu_columns(no_cpu)], [nil, nil, ["-", "150 ns", "-", "-"]])
+    check.call("cpu absent at base", [no_cpu[:cpu][:verdict], no_cpu[:cpu][:base], cpu_columns(no_cpu)],
+               [nil, nil, ["-", "150 ns", "-", "-"]])
     check.call("cpu null", row("a", with_cpu.call("a", 10.0, nil), with_cpu.call("a", 10.0, nil))[:cpu][:verdict], nil)
-    with_ops = ->(median, ops) { Array.new(7) { kase.call("a", median).merge("ops_per_second" => ops) } }
+    with_ops = lambda { |median, ops| Array.new(7) { kase.call("a", median).merge("ops_per_second" => ops) } }
     # Slower per operation, yet more operations per second in all.
     more = row("a", with_ops.call(10.0, 100_000.0), with_ops.call(12.0, 125_000.0))
     check.call("throughput higher is faster", [more[:verdict], more[:throughput][:verdict], throughput_columns(more)],
@@ -1385,13 +1421,16 @@ module CheckPerf
       run_compare = lambda do |dir, *binaries|
         FileUtils.mkdir_p(dir)
         File.write(File.join(dir, "benchmarks.txt"), binaries.join("\n"))
-        out, err = $stdout, $stderr
-        $stdout = $stderr = null = File.open(File::NULL, "w")
+        out = $stdout
+        err = $stderr
+        $stdout = $stderr = StringIO.new
         code = compare(dir, dir, rounds: 1, suites: [], out: File.join(dir, "out"), work: File.join(tmp, "work"))
         [code, JSON.parse(File.read(File.join(dir, "out", "result.json")))["rows"].map { |r| [r["key"], r["verdict"]] }]
       ensure
-        $stdout, $stderr = out, err if out
-        null&.close
+        if out
+          $stdout = out
+          $stderr = err
+        end
       end
       check.call("case_level_results_qualified",
                  run_compare.call(File.join(tmp, "a"), fake.call("kv_fake", "kv_get"), fake.call("kv_cluster", "kv_get")),
@@ -1441,7 +1480,7 @@ module CheckPerf
                  [true, true])
     end
 
-    Dir.mktmpdir("check-perf-comment") do |tmp|
+    Dir.mktmpdir("check-perf-comment") do |tmp| # rubocop:disable Metrics/BlockLength
       minimal = {"base" => {"sha" => "a" * 40, "status" => "built"}, "head" => {"sha" => "b" * 40}, "suites" => ["x"],
                  "rounds" => 7, "metadata" => {}, "rows" => [], "skipped" => []}
       dir = lambda do |name, number: nil, text: JSON.generate(minimal)|
@@ -1458,9 +1497,9 @@ module CheckPerf
       check.call("pr-number trailing newline", pr_number([dir.call("good", number: "42\n")]), 42)
       check.call("pr-number from the first dir that has one", pr_number([dir.call("none"), dir.call("second", number: "7")]), 7)
       check.call("pr-number missing", status.call { pr_number([dir.call("none")]) }, 3)
-      check.call("comment_truncates", [comment_body(["x" * 70_000]).length <= BODY_LIMIT, comment_body(["x" * 70_000]).end_with?(TRUNCATED)],
-                 [true, true])
-      check.call("comment_marker_first", comment_body(["a", "b"]), "#{MARKER}\na\n\nb\n")
+      truncated = comment_body(["x" * 70_000])
+      check.call("comment_truncates", [truncated.length <= BODY_LIMIT, truncated.end_with?(TRUNCATED)], [true, true])
+      check.call("comment_marker_first", comment_body(%w[a b]), "#{MARKER}\na\n\nb\n")
       check.call("comment_marker_first untrusted text", comment_body(["#{MARKER}\n"]).start_with?("#{MARKER}\n#{MARKER}"), true)
 
       calls = []
@@ -1468,8 +1507,8 @@ module CheckPerf
       http = lambda do |verb, path, body = nil|
         calls << [verb, path, body]
         case path
-        when %r{/pulls/} then {"head" => {"sha" => "abc"}}
-        when %r{/comments\?per_page=100&page=(\d+)} then existing[Regexp.last_match(1).to_i - 1] || []
+        when /\/pulls\// then {"head" => {"sha" => "abc"}}
+        when /\/comments\?per_page=100&page=(\d+)/ then existing[Regexp.last_match(1).to_i - 1] || []
         else {"id" => 1}
         end
       end
@@ -1521,12 +1560,12 @@ module CheckPerf
       # JSON.parse reads 1e400 as Infinity, which JSON.generate refuses to write.
       rendered_hostile = comment(comment_result(JSON.parse(JSON.generate(hostile).sub('"INFINITE"', "1e400"))))
       unmarked = VERDICT_MARKUP.values.reduce(rendered_hostile) { |text, markup| text.gsub(markup, "") }
+      payload = ["<", "&", "#4", "#1", "#7", "`|", "](", "@couchbase", "@team", "bogus", "a`b", "zz"]
       check.call("hostile result renders none of its payload",
-                 ["<", "&", "#4", "#1", "#7", "`|", "](", "@couchbase", "@team", "bogus", "a`b", "zz"].reject { |p| !unmarked.include?(p) } +
-                   unmarked.scan(/www\./i),
-                 [])
+                 payload.select { |p| unmarked.include?(p) } + unmarked.scan(/www\./i), [])
       check.call("hostile result keeps the valid rows",
-                 [rendered_hostile.include?("| `good/t1` | - | - | +10.0% | #{VERDICT_MARKUP['slower']} (see 12 x40org ix/i www\u200b.r.example) | " \
+                 [rendered_hostile.include?("| `good/t1` | - | - | +10.0% | #{VERDICT_MARKUP['slower']} " \
+                                            "(see 12 x40org ix/i www\u200b.r.example) | " \
                                             "- | - | - | - | - | 2.00M | - | #{VERDICT_MARKUP['faster']} |\n"),
                   rendered_hostile.include?("`s/t1`"), rendered_hostile.include?("base `?`, head `?`")],
                  [true, true, true])
@@ -1536,10 +1575,16 @@ module CheckPerf
                  [nil, {median: 0.75, lower: nil, upper: nil}])
       check.call("comment_result not a result", status.call { comment_result([]) }, 3)
       check.call("comment_result rows not an array", status.call { comment_result(minimal.merge("rows" => {})) }, 3)
-      check.call("plain", [plain("a@b <c>&#64;"), plain(""), plain(5), plain("x" * 300).length, plain("see www.x.example"), plain("GH-12 gh-3 GH-x")],
+      check.call("plain", [plain("a@b <c>&#64;"), plain(""), plain(5), plain("x" * 300).length,
+                           plain("see www.x.example"), plain("GH-12 gh-3 GH-x")],
                  ["a@\u200bb c64", nil, nil, TEXT_LIMIT, "see www\u200b.x.example", "GH\u200b-12 gh\u200b-3 GH-x"])
       injected = dir.call("injected", number: "5", text: %({"rows":"x\n::error title=t::forged"}))
-      check.call("parse error quotes no input", (read_result(File.join(injected, "result.json")) rescue $ERROR_INFO.message),
+      parse_error = begin
+        read_result(File.join(injected, "result.json"))
+      rescue StandardError => e
+        e.message
+      end
+      check.call("parse error quotes no input", parse_error,
                  "#{File.join(injected, 'result.json')} is not JSON")
       check.call("malformed result.json fails", status.call { quietly_in_dir.call(dir.call("broken", number: "5", text: "{")) }, 3)
       check.call("no HEAD_SHA", status.call { quietly.call(env: {"GITHUB_REPOSITORY" => "o/r"}, http: http) }, 3)
@@ -1559,8 +1604,8 @@ module CheckPerf
     end
 
     meta = metadata
-    check.call("metadata_shape", meta.keys.sort, %i[build_type compiler cpu disk memory network os runner])
-    check.call("metadata_shape cpu", meta[:cpu].keys.sort, %i[governor logical_cores model physical_cores smt])
+    check.call("metadata_shape", meta.keys.sort, [:build_type, :compiler, :cpu, :disk, :memory, :network, :os, :runner])
+    check.call("metadata_shape cpu", meta[:cpu].keys.sort, [:governor, :logical_cores, :model, :physical_cores, :smt])
     # A field the machine does not provide, such as the CPU model on some ARM kernels, is nil; one
     # it provides has its type.
     check.call("metadata_shape cpu types",
@@ -1591,7 +1636,8 @@ module CheckPerf
     sample = {base: {sha: "a" * 40, status: "built"}, head: {sha: "b" * 40}, suites: ["x"], rounds: 5, metadata: meta, skipped: [],
               rows: Array.new(5000) { |i| row("case_#{i}/v", rounds.call("x", 10.0), rounds.call("x", 10.0)) }}
     raise "comment over the limit" unless comment(sample).length <= COMMENT_LIMIT + 100
-    Dir.mktmpdir do |tmp|
+
+    Dir.mktmpdir do |tmp| # rubocop:disable Metrics/BlockLength
       Dir.mkdir(File.join(tmp, "abi"))
       Dir.mkdir(File.join(tmp, "perf"))
       Dir.mkdir(File.join(tmp, "empty"))
@@ -1630,7 +1676,9 @@ module CheckPerf
       File.write(File.join(always, "hooks", "pre-receive"), "#!/bin/sh\nexit 1\n")
       File.chmod(0o755, File.join(always, "hooks", "pre-receive"))
       failure = quiet.call do
-        PagesSite.publish(url: always, token: nil, site: File.join(tmp, "s2"), message: "m", attempts: 2) { |d| File.write(File.join(d, "x"), "x") }
+        PagesSite.publish(url: always, token: nil, site: File.join(tmp, "s2"), message: "m", attempts: 2) do |d|
+          File.write(File.join(d, "x"), "x")
+        end
       rescue PagesSite::Error => e
         e.message
       end
@@ -1667,7 +1715,7 @@ module CheckPerf
         File.write(File.join(d, "result.json"), JSON.generate(doc))
         d
       end
-      stat = ->(m) { {"median" => m, "lower" => m, "upper" => m} }
+      stat = lambda { |m| {"median" => m, "lower" => m, "upper" => m} }
       dirs_for = lambda do |sha|
         [write_result.call("a", sha, [{"key" => "k/t1", "verdict" => "no change", "head" => stat.call(5.0).merge("extra" => 1),
                                        "cpu" => {"head" => stat.call(3.0)}, "max_rss_bytes" => {"head" => 1024},
@@ -1677,7 +1725,8 @@ module CheckPerf
                            {"k" => "Measures k.", "bad name" => "x", "z" => "two\nlines"}),
          File.join(tmp, "missing"),
          write_result.call("b", sha, [{"key" => "c/t2", "verdict" => "new", "head" => stat.call(7.0)},
-                                      {"key" => "c/<b>", "verdict" => "new", "head" => stat.call(7.0)}], "Model Y", "8.0.3-5933-enterprise"),
+                                      {"key" => "c/<b>", "verdict" => "new",
+                                       "head" => stat.call(7.0)}], "Model Y", "8.0.3-5933-enterprise"),
          write_result.call("cpu", sha, [{"key" => "d/t1", "verdict" => "new", "head" => stat.call(1.0)}], "Model\nW"),
          write_result.call("old", "f" * 40, [{"key" => "stale/t1", "verdict" => "new", "head" => stat.call(9.0)}], "Model Z")]
       end
@@ -1689,7 +1738,7 @@ module CheckPerf
           end
         end
       end
-      show = ->(path) { run("git", "-C", remote, "show", "#{PagesSite::REF}:#{path}", quiet: true) }
+      show = lambda { |path| run("git", "-C", remote, "show", "#{PagesSite::REF}:#{path}", quiet: true) }
       index = JSON.parse(show.call("perf/data/index.json"))
       check.call("publish keeps every run", [index.map { |e| e["sha"] }, index.first["cpu_model"], index.first["run"]],
                  [[older, newer, older], "Model X", "2026-01-02T03:00:00Z"])
@@ -1702,10 +1751,11 @@ module CheckPerf
       check.call("publish descriptions", data["descriptions"], {"k" => "Measures k."})
       # A version that is not version-like, as in dir a, a key that is not a key, and a CPU model that
       # is not one line of text are dropped.
-      check.call("publish rows", data["rows"], {"c/t2" => stat.call(7.0).merge("cpu_model" => "Model Y", "server_version" => "8.0.3-5933-enterprise"),
-                                                "d/t1" => stat.call(1.0).merge("cpu_model" => nil),
-                                                "k/t1" => stat.call(5.0).merge("cpu_model" => "Model X", "cpu_ns_per_op" => 3.0,
-                                                                              "max_rss_bytes" => 1024, "ops_per_second" => 2_500.0)})
+      check.call("publish rows", data["rows"],
+                 {"c/t2" => stat.call(7.0).merge("cpu_model" => "Model Y", "server_version" => "8.0.3-5933-enterprise"),
+                  "d/t1" => stat.call(1.0).merge("cpu_model" => nil),
+                  "k/t1" => stat.call(5.0).merge("cpu_model" => "Model X", "cpu_ns_per_op" => 3.0,
+                                                 "max_rss_bytes" => 1024, "ops_per_second" => 2_500.0)})
       check.call("publish pages", [show.call("perf/index.html").include?(%(REPO_URL = "https://github.com/#{repository}")),
                                    show.call("index.html").include?(%(href="perf/">))], [true, true])
 
@@ -1713,9 +1763,10 @@ module CheckPerf
       tamper = lambda do |&block|
         PagesSite.publish(url: remote, token: nil, site: File.join(tmp, "tamper"), message: "tamper") { |root| block.call(root) }
       end
-      index_path = ->(root) { File.join(root, "perf", "data", "index.json") }
+      index_path = lambda { |root| File.join(root, "perf", "data", "index.json") }
       tamper.call do |root|
-        File.write(index_path.call(root), JSON.generate([nil, {"sha" => "x", "run" => "soon"}] + JSON.parse(File.read(index_path.call(root)))))
+        File.write(index_path.call(root),
+                   JSON.generate([nil, {"sha" => "x", "run" => "soon"}] + JSON.parse(File.read(index_path.call(root)))))
       end
       Dir.chdir(repo) { quiet.call { publish(newer, dirs_for.call(newer), url: remote, token: nil, at: Time.utc(2026, 1, 2, 4)) } }
       check.call("publish drops a malformed index entry", JSON.parse(show.call("perf/data/index.json")).map { |e| e["sha"] },
@@ -1789,14 +1840,16 @@ module CheckPerf
       end
       check.call("not an object", message.call("[]").nil?, false)
       check.call("not json", message.call("{").nil?, false)
-      row = ->(head) { JSON.generate("head" => {"sha" => newer}, "rows" => [{"key" => "k", "head" => head}]) }
+      row = lambda { |head| JSON.generate("head" => {"sha" => newer}, "rows" => [{"key" => "k", "head" => head}]) }
       check.call("non-numeric median", message.call(row.call({"median" => "5", "lower" => 1, "upper" => 2})).nil?, false)
       malformed = File.join(tmp, "malformed")
       Dir.mkdir(malformed)
       File.write(File.join(malformed, "result.json"),
-                 JSON.generate("head" => {"sha" => newer}, "rows" => [{"key" => "k", "head" => stat.call(1.0), "cpu" => "x", "max_rss_bytes" => {"head" => "1"},
-                                                    "throughput" => {"head" => {"median" => "1"}}}]))
-      check.call("malformed cpu, rss and throughput left out", push_data(newer, "2026-02-01T00:00:00Z", [malformed])["rows"], {"k" => stat.call(1.0).merge("cpu_model" => nil)})
+                 JSON.generate("head" => {"sha" => newer},
+                               "rows" => [{"key" => "k", "head" => stat.call(1.0), "cpu" => "x", "max_rss_bytes" => {"head" => "1"},
+                                           "throughput" => {"head" => {"median" => "1"}}}]))
+      check.call("malformed cpu, rss and throughput left out", push_data(newer, "2026-02-01T00:00:00Z", [malformed])["rows"],
+                 {"k" => stat.call(1.0).merge("cpu_model" => nil)})
       check.call("symlinked result ignored", begin
         d = File.join(tmp, "link")
         Dir.mkdir(d)
@@ -1816,7 +1869,8 @@ module CheckPerf
     cases = []
     cpus = nil
     parser = OptionParser.new do |o|
-      o.banner = "usage: bin/check-perf {metadata [BUILD] | build REV DIR | compare BASE HEAD | ci | comment DIR... | publish COMMIT DIR... | site FROM TO | --self-test}"
+      o.banner = "usage: bin/check-perf {metadata [BUILD] | build REV DIR | compare BASE HEAD | ci | " \
+                 "comment DIR... | publish COMMIT DIR... | site FROM TO | --self-test}"
       o.on("--rounds N", Integer, "rounds of compare (default #{ROUNDS})") { |n| rounds = n }
       o.on("--suite NAME", "a binary benchmark_NAME to compare; repeatable (default all)") { |s| suites << s }
       o.on("--out DIR", "where compare writes its reports (default #{out})") { |d| out = d }
