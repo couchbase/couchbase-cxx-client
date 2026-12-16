@@ -33,6 +33,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -40,6 +41,11 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+
+#ifndef _WIN32
+#include <poll.h>
+#include <unistd.h>
+#endif
 
 namespace
 {
@@ -208,6 +214,9 @@ update_protocol_logger(std::shared_ptr<spdlog::logger> new_logger)
 }
 
 std::atomic<bool> periodic_flusher_started{ false };
+
+// Set once the warning has been written or suppressed.
+std::atomic<bool> logging_disabled_warning_done{ false };
 
 std::mutex fork_mutex;
 std::mutex error_report_mutex;
@@ -459,6 +468,30 @@ auto
 is_initialized() -> bool
 {
   return get_file_logger() != nullptr;
+}
+
+void
+warn_if_logging_disabled(std::string_view message)
+{
+  if (is_initialized() || has_custom_callback() || logging_disabled_warning_done.exchange(true)) {
+    return;
+  }
+#ifndef _WIN32
+  // A write to a pipe without a reader raises SIGPIPE, and a write to a full one blocks. The
+  // warning is dropped instead, because the application did not ask for this output.
+  pollfd stderr_state{ STDERR_FILENO, POLLOUT, 0 };
+  if (poll(&stderr_state, 1, 0) == 0 || (stderr_state.revents & (POLLERR | POLLHUP)) != 0) {
+    return;
+  }
+#endif
+  const auto line = fmt::format("{}\n", message);
+  std::fputs(line.c_str(), stderr);
+}
+
+void
+suppress_logging_disabled_warning()
+{
+  logging_disabled_warning_done = true;
 }
 
 void

@@ -298,6 +298,24 @@ auto
 is_initialized() -> bool;
 
 /**
+ * Writes the message and a newline to stderr when neither a logger nor a log callback is installed.
+ * Writes at most once per process, and not at all when stderr is a pipe that is full or has no
+ * reader. The level is not considered, and the protocol logger does not count as a logger.
+ *
+ * couchbase::cluster::connect() calls this with advice for C++ applications. A wrapper that
+ * connects through it calls this function first, with its own advice, or calls
+ * suppress_logging_disabled_warning().
+ */
+void
+warn_if_logging_disabled(std::string_view message);
+
+/**
+ * Makes every later warn_if_logging_disabled() in this process, and in children it forks, a no-op.
+ */
+void
+suppress_logging_disabled_warning();
+
+/**
  * Enable or disable log redaction.
  *
  * Redaction state is process-wide. When enabled, values wrapped by the helpers in

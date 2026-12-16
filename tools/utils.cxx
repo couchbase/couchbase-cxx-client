@@ -1000,6 +1000,8 @@ add_common_options(CLI::App* app, common_options& options)
 void
 apply_logger_options(const logger_options& options)
 {
+  couchbase::core::logger::suppress_logging_disabled_warning();
+
   auto level = couchbase::core::logger::level_from_str(options.level);
 
   if (level != couchbase::core::logger::level::off) {
