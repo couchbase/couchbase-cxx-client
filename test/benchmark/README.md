@@ -113,14 +113,14 @@ A batched key fails when no batch reached 1 ms before `--max-time`. It has no sa
 | `benchmark_json` | `json_generate_binary`, `json_streaming_lexer` | JSON encoding, and the streaming lexer on a query response. |
 | `benchmark_mcbp_parser` | `mcbp_parser_next` | Parsing MCBP response frames fed in 16 KiB reads, as a session reads its socket, plain and Snappy-compressed. |
 | `benchmark_mcbp_session` | `mcbp_session_dispatch_lookups`, `mcbp_protocol_key`, `mcbp_command_upsert`, `mcbp_get_make_response` | Session lookups of one KV dispatch on 1 and 8 threads, protocol key encoding, `mcbp_command` construction, and `get_request::make_response`. |
-| `benchmark_observability` | `meter_wrapper_logging`, `meter_wrapper_noop`, `tracer_wrapper_threshold`, `kv_error_context_success` | Metric recording, span creation, and KV error context construction on 1 and 8 threads. |
+| `benchmark_observability` | `meter_wrapper_logging`, `meter_wrapper_noop`, `tracer_wrapper_threshold`, `stats_recorder`, `kv_error_context_success` | Metric recording, span creation, attempt statistics, and KV error context construction on 1 and 8 threads. |
 | `benchmark_streaming` | `row_streamer_drain`, `query_stream_sync_wrapper` | Draining a 1,000-row query response via `next_row()` vs `next_rows(16/64)`, on one `io_context` thread and across a synchronous binding thread boundary. |
-| `benchmark_kv_fake` | `kv_get`, `kv_upsert`, `kv_upsert_get` | The KV round trip against an in-process fake server. |
+| `benchmark_kv_fake` | `kv_get`, `kv_upsert`, `kv_upsert_get`, `kv_get_core` | The KV round trip against an in-process fake server. |
 | `benchmark_kv_cluster` | `kv_get`, `kv_upsert`, `kv_upsert_get` | The same KV round trip against a real cluster. |
 
 The first five are component cases. They need no server, and every key is batched.
 
-The KV cases share one implementation in `test/benchmark/kv_cases.hxx`. Both targets get the same documents, the same key sequence and the same cluster options. Their rows are therefore comparable. `kv_get` and `kv_upsert` connect once per profile:
+`kv_get`, `kv_upsert` and `kv_upsert_get` share one implementation in `test/benchmark/kv_cases.hxx`. Both targets get the same documents, the same key sequence and the same cluster options. Their rows are therefore comparable. `kv_get` and `kv_upsert` connect once per profile:
 
 - `default` sets the SDK's default values explicitly: metrics, tracing, application telemetry, compression, and transaction cleanup of lost and of client attempts are all on. A change of an SDK default therefore does not shift the numbers; the profile measures the new default once `connect_options()` is updated to it.
 - `bare` turns off metrics, tracing, application telemetry and both transaction cleanups. Compression stays on. The gap between the two profiles is what those features cost.
@@ -154,6 +154,8 @@ Read together, they split the cost of one operation:
 `kv_upsert_get` seeds documents, connects every `cluster` object, and opens the trace log even when a filter selects fewer variants.
 
 When `t20/mixed/trace` is selected, any prerequisite, setup, operation, drain, or write failure marks that key `failed` without measurements. When `t20/mixed/trace` is filtered out, a trace setup or teardown failure fails the case. In every other variant, a failed GET or UPSERT fails the active key and stops later variants.
+
+`kv_get_core` runs in `benchmark_kv_fake` only. Its one variant, `fake/io4/t8`, has eight threads share a `core::cluster` whose `io_context` runs on four threads, each with one GET in flight. The public `cluster` object of the other KV cases runs one I/O thread, so only this key shows contention between the I/O threads of one cluster. The fake server has one node, so every GET uses the same session; the key does not cover several sessions working at once.
 
 The target is the second segment of the key. `fake` is `test/benchmark/fake_server.cxx`, an MCBP server in the same process. It answers from memory, so the SDK's own cost dominates. `cluster` is the server from `TEST_CONNECTION_STRING`, so network and server time are included.
 
