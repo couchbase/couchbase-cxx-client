@@ -1384,12 +1384,12 @@ public:
           if (ec == asio::error::operation_aborted || self->stopped_) {
             return;
           }
+          if (!ec) {
+            ec = errc::common::unambiguous_timeout;
+          }
           if (self->state_listener_) {
             self->state_listener_->report_bootstrap_error(
               fmt::format("{}:{}", self->bootstrap_hostname_, self->bootstrap_port_), ec);
-          }
-          if (!ec) {
-            ec = errc::common::unambiguous_timeout;
           }
           CB_LOG_WARNING("{} unable to bootstrap in time, bootstrap_timeout: {}",
                          self->log_prefix_,
@@ -1463,6 +1463,11 @@ public:
       if (ec == asio::error::operation_aborted || self->stopped_) {
         return;
       }
+      if (self->state_listener_) {
+        self->state_listener_->report_bootstrap_error(
+          fmt::format("{}:{}", self->bootstrap_hostname_, self->bootstrap_port_),
+          errc::common::unambiguous_timeout);
+      }
       self->initiate_bootstrap();
     });
     async_resolve(origin_.options().use_ip_protocol,
@@ -1502,6 +1507,7 @@ public:
 
   void on_stop(utils::movable_function<void()> handler)
   {
+    const std::scoped_lock lock(session_info_mutex_);
     on_stop_handler_ = std::move(handler);
   }
 
@@ -1605,12 +1611,14 @@ public:
       }
       operations_.clear();
     }
+    utils::movable_function<void()> on_stop{};
     {
       const std::scoped_lock lock(session_info_mutex_);
       config_listeners_.clear();
+      on_stop = std::move(on_stop_handler_);
     }
     state_ = diag::endpoint_state::disconnected;
-    if (auto on_stop = std::move(on_stop_handler_); on_stop) {
+    if (on_stop) {
       on_stop();
     }
   }
@@ -2009,8 +2017,10 @@ public:
     {
       const std::scoped_lock listeners_lock(session_info_mutex_);
       for (const auto& listener : config_listeners_) {
-        asio::post(ctx_, [listener, c = *config_]() mutable {
-          return listener->update_config(std::move(c));
+        asio::post(ctx_, [weak_self = weak_from_this(), listener, c = *config_]() mutable {
+          if (auto self = weak_self.lock(); self != nullptr && !self->stopped_) {
+            listener->update_config(std::move(c));
+          }
         });
       }
     }
@@ -2193,6 +2203,10 @@ private:
     if (ec) {
       CB_LOG_ERROR("{} error on resolve: {} ({})", log_prefix_, ec.value(), ec.message());
       last_bootstrap_error_ = { ec, ec.message(), bootstrap_hostname_, bootstrap_port_ };
+      if (state_listener_) {
+        state_listener_->report_bootstrap_error(
+          fmt::format("{}:{}", bootstrap_hostname_, bootstrap_port_), ec);
+      }
       return initiate_bootstrap();
     }
     endpoints_ = endpoints;
@@ -2227,6 +2241,11 @@ private:
                        self->log_prefix_,
                        logger::system_data(fmt::format("{}:{}", hostname, port)),
                        logger::system_data(self->bootstrap_address_));
+          if (self->state_listener_) {
+            self->state_listener_->report_bootstrap_error(
+              fmt::format("{}:{}", self->bootstrap_hostname_, self->bootstrap_port_),
+              errc::common::unambiguous_timeout);
+          }
           self->initiate_bootstrap();
         });
       stream_->async_connect(

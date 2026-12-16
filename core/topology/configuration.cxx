@@ -380,7 +380,7 @@ make_blank_configuration(const std::vector<std::pair<std::string, std::string>>&
   result.id = couchbase::core::uuid::random();
   result.epoch = 0;
   result.rev = 0;
-  result.nodes.resize(endpoints.size());
+  result.nodes.reserve(endpoints.size());
   std::size_t idx{ 0 };
   for (const auto& [hostname, port] : endpoints) {
     configuration::node node{ false, idx++, hostname };

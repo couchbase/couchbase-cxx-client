@@ -22,6 +22,7 @@
 #include "io/mcbp_command.hxx"
 #include "logger/redaction.hxx"
 #include "operations.hxx"
+#include "origin.hxx"
 #include "tls_context_provider.hxx"
 
 #include <asio/dispatch.hpp>
@@ -286,6 +287,7 @@ public:
   void update_config(topology::configuration config) override;
   void update_credentials(cluster_credentials credentials);
   void bootstrap(utils::movable_function<void(std::error_code, topology::configuration)>&& handler);
+  void rebootstrap(const origin::node_list& seeds);
   void with_configuration(
     utils::movable_function<void(std::error_code, std::shared_ptr<topology::configuration>)>&&
       handler);
