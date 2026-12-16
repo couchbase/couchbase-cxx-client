@@ -63,6 +63,7 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace couchbase::test
@@ -477,6 +478,40 @@ http_session_multithreaded_connect_write_and_stop([[maybe_unused]] context& ctx)
   }
 }
 
+auto
+bind_matched_tcp_and_udp_loopback(asio::strand<asio::io_context::executor_type>& strand)
+  -> std::pair<asio::ip::tcp::acceptor, asio::ip::udp::socket>
+{
+  // Keep rejected TCP acceptors open across attempts so each iteration receives a distinct
+  // ephemeral port when TCP and UDP port tables diverge (e.g. Windows excluded UDP ranges).
+  std::vector<asio::ip::tcp::acceptor> rejected_acceptors;
+  std::error_code last_ec;
+  constexpr int max_attempts = 32;
+
+  for (int attempt = 0; attempt < max_attempts; ++attempt) {
+    asio::ip::tcp::acceptor tcp_acceptor(
+      strand, asio::ip::tcp::endpoint(asio::ip::address_v4::loopback(), 0));
+    const auto port = tcp_acceptor.local_endpoint().port();
+
+    asio::ip::udp::socket udp_server(strand);
+    std::error_code ec;
+    udp_server.open(asio::ip::udp::v4(), ec);
+    if (!ec) {
+      udp_server.bind(asio::ip::udp::endpoint(asio::ip::address_v4::loopback(), port), ec);
+    }
+    if (!ec) {
+      return { std::move(tcp_acceptor), std::move(udp_server) };
+    }
+    last_ec = ec;
+    if (ec != asio::error::address_in_use && ec != asio::error::access_denied) {
+      break;
+    }
+    rejected_acceptors.push_back(std::move(tcp_acceptor));
+  }
+
+  throw std::system_error(last_ec, "bind matched TCP/UDP loopback port");
+}
+
 void
 dns_srv_command_multithreaded_timeout_and_tcp_fallback_single_callback(
   [[maybe_unused]] context& ctx)
@@ -488,12 +523,10 @@ dns_srv_command_multithreaded_timeout_and_tcp_fallback_single_callback(
     auto guard = asio::make_work_guard(io);
     auto server_strand = asio::make_strand(io);
 
-    asio::ip::tcp::acceptor tcp_acceptor(
-      server_strand, asio::ip::tcp::endpoint(asio::ip::address_v4::loopback(), 0));
+    auto matched_sockets = bind_matched_tcp_and_udp_loopback(server_strand);
+    auto tcp_acceptor = std::move(matched_sockets.first);
+    auto udp_server = std::move(matched_sockets.second);
     const auto port = tcp_acceptor.local_endpoint().port();
-
-    asio::ip::udp::socket udp_server(
-      server_strand, asio::ip::udp::endpoint(asio::ip::address_v4::loopback(), port));
     std::array<std::uint8_t, 512> udp_req{};
     asio::ip::udp::endpoint udp_peer{};
     udp_server.async_receive_from(
