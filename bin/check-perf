@@ -629,6 +629,17 @@ module CheckPerf
     ].join("\n")
   end
 
+  # GitHub strips text colour from a comment, so a dot carries it. The nested sub and sup shrink the
+  # dot and keep it centred on the line.
+  VERDICT_MARKUP = {
+    "faster" => "<sub><sup>🟢</sup></sub> faster",
+    "slower" => "<sub><sup>🔴</sup></sub> slower",
+  }.freeze
+
+  # A cell of the comment with a leading faster or slower marked. Every other cell, a likely verdict
+  # included, is returned as is.
+  def self.marked(cell) = cell.sub(/\A(?:faster|slower)\b/, VERDICT_MARKUP)
+
   def self.comment(result)
     head = [
       "### Benchmarks of #{result[:suites].join(', ')}: base `#{short(result[:base][:sha])}`, " \
@@ -643,7 +654,7 @@ module CheckPerf
     text = "#{head.join("\n")}\n"
     result[:rows].each_with_index do |r, i|
       line = "| `#{r[:key]}` | #{duration(r.dig(:base, :median))} | #{duration(r.dig(:head, :median))} | " \
-             "#{change(r[:ratio])} | #{verdict_text(r)} | #{(cpu_columns(r) + throughput_columns(r)).join(' | ')} |\n"
+             "#{change(r[:ratio])} | #{[verdict_text(r), *cpu_columns(r), *throughput_columns(r)].map { |c| marked(c) }.join(' | ')} |\n"
       if text.length + line.length > COMMENT_LIMIT
         text += "\n#{result[:rows].size - i} more rows are in result.json.\n"
         break
@@ -1314,6 +1325,10 @@ module CheckPerf
     check.call("base failed", verdict_text(base_failed), "new (base failed)")
     check.call("new is not base failed", verdict_text(row("a", none, rounds.call("a", 10.0))), "new")
     suspect = row("a", Array.new(7) { kase.call("a", 0.2, "suspect") }, Array.new(7) { kase.call("a", 0.2, "suspect") })
+    cells = VERDICTS + ["slower (suspect)", "new (base failed)", "-"]
+    check.call("marked verdicts", cells.to_h { |v| [v, marked(v)] }.reject { |k, v| k == v },
+               {"faster" => "<sub><sup>🟢</sup></sub> faster", "slower" => "<sub><sup>🔴</sup></sub> slower",
+                "slower (suspect)" => "<sub><sup>🔴</sup></sub> slower (suspect)"})
     check.call("suspect noted", verdict_text(suspect), "no change (suspect)")
     check.call("measured is not suspect", verdict_text(row("a", rounds.call("a", 10.0), rounds.call("a", 10.0))), "no change")
     check.call("harness changed", verdict_text(row("a", rounds.call("a", 10.0), rounds.call("a", 10.0), harness_changed: true)),
@@ -1505,12 +1520,14 @@ module CheckPerf
       )
       # JSON.parse reads 1e400 as Infinity, which JSON.generate refuses to write.
       rendered_hostile = comment(comment_result(JSON.parse(JSON.generate(hostile).sub('"INFINITE"', "1e400"))))
+      unmarked = VERDICT_MARKUP.values.reduce(rendered_hostile) { |text, markup| text.gsub(markup, "") }
       check.call("hostile result renders none of its payload",
-                 ["<", "&", "#4", "#1", "#7", "`|", "](", "@couchbase", "@team", "bogus", "a`b", "zz"].reject { |p| !rendered_hostile.include?(p) } +
-                   rendered_hostile.scan(/www\./i),
+                 ["<", "&", "#4", "#1", "#7", "`|", "](", "@couchbase", "@team", "bogus", "a`b", "zz"].reject { |p| !unmarked.include?(p) } +
+                   unmarked.scan(/www\./i),
                  [])
       check.call("hostile result keeps the valid rows",
-                 [rendered_hostile.include?("| `good/t1` | - | - | +10.0% | slower (see 12 x40org ix/i www\u200b.r.example) | - | - | - | - | - | 2.00M | - | faster |\n"),
+                 [rendered_hostile.include?("| `good/t1` | - | - | +10.0% | #{VERDICT_MARKUP['slower']} (see 12 x40org ix/i www\u200b.r.example) | " \
+                                            "- | - | - | - | - | 2.00M | - | #{VERDICT_MARKUP['faster']} |\n"),
                   rendered_hostile.include?("`s/t1`"), rendered_hostile.include?("base `?`, head `?`")],
                  [true, true, true])
       check.call("cpu verdict outside the known set left out",
