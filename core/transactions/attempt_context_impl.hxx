@@ -517,13 +517,16 @@ private:
               std::optional<std::string> resolving_missing_atr_entry,
               Handler&& cb);
 
+  // timed_out is set when the lookup failed because a response did not arrive in time, including a
+  // replica read whose error is document_irretrievable.
   void get_doc(const core::document_id& id,
                bool allow_replica,
                std::optional<std::chrono::milliseconds> timeout,
                std::function<void(std::optional<error_class>,
                                   std::optional<external_exception>,
                                   std::optional<std::string>,
-                                  std::optional<transaction_get_result>)>&& cb);
+                                  std::optional<transaction_get_result>,
+                                  bool timed_out)>&& cb);
 
   auto create_document_metadata(const std::string& operation_type,
                                 const std::string& operation_id,

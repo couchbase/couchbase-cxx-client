@@ -44,6 +44,7 @@
 
 #include <cassert>
 #include <optional>
+#include <type_traits>
 
 namespace couchbase::core::transactions
 {
@@ -3409,7 +3410,8 @@ attempt_context_impl::do_get(const core::document_id& id,
            cb = std::move(cb)](std::optional<error_class> ec,
                                std::optional<external_exception> cause,
                                const std::optional<std::string>& err_message,
-                               std::optional<transaction_get_result> doc) mutable {
+                               std::optional<transaction_get_result> doc,
+                               bool /* timed_out */) mutable {
             if (!ec && !doc) {
               // it just isn't there.
               return cb(std::nullopt, std::nullopt, std::nullopt, std::nullopt);
@@ -3547,6 +3549,19 @@ attempt_context_impl::do_get(const core::document_id& id,
 
 namespace
 {
+template<typename Response>
+auto
+lookup_timed_out(const Response& resp) -> bool
+{
+  if constexpr (std::is_same_v<Response, core::operations::lookup_in_any_replica_response>) {
+    if (resp.timed_out) {
+      return true;
+    }
+  }
+  return resp.ctx.ec() == errc::common::unambiguous_timeout ||
+         resp.ctx.ec() == errc::common::ambiguous_timeout;
+}
+
 template<typename LookupInRequest, typename Callback>
 void
 execute_lookup(const std::shared_ptr<attempt_context_impl>& ctx,
@@ -3564,14 +3579,21 @@ execute_lookup(const std::shared_ptr<attempt_context_impl>& ctx,
             return cb(ec,
                       external_exception_from_response(resp),
                       resp.ctx.ec().message(),
-                      transaction_get_result::create_from(resp));
+                      transaction_get_result::create_from(resp),
+                      false);
           default:
-            return cb(
-              ec, external_exception_from_response(resp), resp.ctx.ec().message(), std::nullopt);
+            return cb(ec,
+                      external_exception_from_response(resp),
+                      resp.ctx.ec().message(),
+                      std::nullopt,
+                      lookup_timed_out(resp));
         }
       } else {
-        return cb(
-          std::nullopt, std::nullopt, std::nullopt, transaction_get_result::create_from(resp));
+        return cb(std::nullopt,
+                  std::nullopt,
+                  std::nullopt,
+                  transaction_get_result::create_from(resp),
+                  false);
       }
     });
 }
@@ -3584,7 +3606,8 @@ attempt_context_impl::get_doc(const core::document_id& id,
                               std::function<void(std::optional<error_class>,
                                                  std::optional<external_exception>,
                                                  std::optional<std::string>,
-                                                 std::optional<transaction_get_result>)>&& cb)
+                                                 std::optional<transaction_get_result>,
+                                                 bool timed_out)>&& cb)
 {
   const auto specs =
     lookup_in_specs{
@@ -3622,7 +3645,7 @@ attempt_context_impl::get_doc(const core::document_id& id,
       execute_lookup(shared_from_this(), req, cb);
     }
   } catch (const std::exception& e) {
-    return cb(FAIL_OTHER, std::nullopt, e.what(), std::nullopt);
+    return cb(FAIL_OTHER, std::nullopt, e.what(), std::nullopt, false);
   }
 }
 
@@ -3722,7 +3745,8 @@ attempt_context_impl::create_staged_insert_error_handler(const core::document_id
               std::optional<error_class> ec3,
               std::optional<external_exception> /* cause */,
               std::optional<std::string> err_message,
-              std::optional<transaction_get_result> doc) mutable {
+              std::optional<transaction_get_result> doc,
+              bool /* timed_out */) mutable {
               if (!ec3) {
                 if (doc) {
                   CB_ATTEMPT_CTX_LOG_DEBUG(
