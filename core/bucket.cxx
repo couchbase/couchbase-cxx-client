@@ -936,14 +936,190 @@ public:
     }
   }
 
-  void fetch_config()
-  {
-    if (closed_) {
-      return;
+  struct config_poll_state {
+    asio::steady_timer timer;
+    std::vector<io::mcbp_session> candidates{};
+    std::size_t next_candidate{ 0 };
+    std::optional<io::mcbp_session> active_session{};
+    std::uint32_t active_opaque{ 0 };
+    bool completed{ false };
+    bool saw_invalid_config{ false };
+
+    explicit config_poll_state(asio::io_context& ctx)
+      : timer(ctx)
+    {
     }
+  };
+
+  void try_next_config_poll_candidate(const std::shared_ptr<config_poll_state>& state)
+  {
     std::optional<io::mcbp_session> session{};
     {
-      const std::scoped_lock lock(sessions_mutex_);
+      const std::scoped_lock lock(poll_mutex_);
+      if (closed_ || state->completed) {
+        if (active_poll_ == state) {
+          active_poll_.reset();
+        }
+        return;
+      }
+      while (state->next_candidate < state->candidates.size()) {
+        auto candidate = state->candidates[state->next_candidate++];
+        if (candidate.is_bootstrapped() && !candidate.is_stopped()) {
+          session.emplace(std::move(candidate));
+          break;
+        }
+      }
+      if (!session) {
+        bool schedule_followup = false;
+        state->completed = true;
+        state->active_session.reset();
+        state->active_opaque = 0;
+        if (active_poll_ == state) {
+          active_poll_.reset();
+          if (pending_followup_poll_ || state->saw_invalid_config) {
+            pending_followup_poll_ = false;
+            schedule_followup = !closed_;
+          }
+        }
+        CB_LOG_DEBUG(R"({} config poll exhausted all candidate sessions, retry in {})",
+                     log_prefix_,
+                     heartbeat_interval_);
+        if (schedule_followup) {
+          const auto target =
+            std::chrono::steady_clock::now() + origin_.options().config_poll_floor;
+          if (!heartbeat_timer_armed_ || heartbeat_timer_.expiry() > target) {
+            heartbeat_timer_armed_ = true;
+            heartbeat_timer_.expires_at(target);
+            heartbeat_timer_.async_wait([self = shared_from_this()](std::error_code e) {
+              if (e == asio::error::operation_aborted) {
+                return;
+              }
+              self->poll_config(e);
+            });
+          }
+        }
+        return;
+      }
+    }
+
+    protocol::client_request<protocol::get_cluster_config_request_body> req;
+    const auto opaque = session->next_opaque();
+    req.opaque(opaque);
+
+    auto attempt_done = std::make_shared<std::atomic_bool>(false);
+    // Subscribe before arming the fetch timer so timeout or close() cannot call discard()
+    // before the opaque is registered on the session.
+    session->write_and_subscribe(
+      opaque,
+      req.data(),
+      [self = shared_from_this(), state, opaque, attempt_done](
+        std::error_code ec,
+        retry_reason /* reason */,
+        io::mcbp_message&& /* msg */,
+        const std::optional<key_value_error_map_info>& /* error_info */) mutable {
+        if (attempt_done->exchange(true, std::memory_order_acq_rel)) {
+          return;
+        }
+        bool schedule_followup = false;
+        {
+          const std::scoped_lock lock(self->poll_mutex_);
+          state->timer.cancel();
+          state->active_session.reset();
+          state->active_opaque = 0;
+          if (!ec || self->closed_ || state->completed) {
+            state->completed = true;
+            if (self->active_poll_ == state) {
+              self->active_poll_.reset();
+              if (self->pending_followup_poll_) {
+                self->pending_followup_poll_ = false;
+                schedule_followup = !self->closed_;
+              }
+            }
+            if (schedule_followup) {
+              const auto target =
+                std::chrono::steady_clock::now() + self->origin_.options().config_poll_floor;
+              if (!self->heartbeat_timer_armed_ || self->heartbeat_timer_.expiry() > target) {
+                self->heartbeat_timer_armed_ = true;
+                self->heartbeat_timer_.expires_at(target);
+                self->heartbeat_timer_.async_wait([self](std::error_code e) {
+                  if (e == asio::error::operation_aborted) {
+                    return;
+                  }
+                  self->poll_config(e);
+                });
+              }
+            }
+            return;
+          }
+          if (ec == errc::key_value::document_not_found) {
+            state->saw_invalid_config = true;
+          }
+        }
+        CB_LOG_DEBUG(R"({} config poll failed (opaque={}, ec={}), trying next session)",
+                     self->log_prefix_,
+                     opaque,
+                     ec.message());
+        self->try_next_config_poll_candidate(state);
+      });
+
+    bool discard_needed = false;
+    {
+      const std::scoped_lock lock(poll_mutex_);
+      if (attempt_done->load(std::memory_order_acquire)) {
+        return;
+      }
+      if (closed_ || state->completed) {
+        if (active_poll_ == state) {
+          active_poll_.reset();
+        }
+        discard_needed = true;
+      } else {
+        state->active_session = session;
+        state->active_opaque = opaque;
+        const auto fetch_timeout =
+          std::min(heartbeat_interval_, origin_.options().key_value_timeout);
+        state->timer.expires_after(fetch_timeout);
+        state->timer.async_wait(
+          [self = shared_from_this(), state, session = *session, opaque, attempt_done](
+            std::error_code timer_ec) mutable {
+            if (timer_ec == asio::error::operation_aborted) {
+              return;
+            }
+            if (attempt_done->exchange(true, std::memory_order_acq_rel)) {
+              return;
+            }
+            static_cast<void>(session.discard(opaque));
+            CB_LOG_DEBUG(
+              R"({} config poll timed out on session="{}" (opaque={}), trying next session)",
+              self->log_prefix_,
+              session.id(),
+              opaque);
+            self->try_next_config_poll_candidate(state);
+          });
+      }
+    }
+    if (discard_needed) {
+      static_cast<void>(session->discard(opaque));
+    }
+  }
+
+  void fetch_config(bool request_followup = true)
+  {
+    {
+      const std::scoped_lock lock(poll_mutex_);
+      if (closed_) {
+        return;
+      }
+      if (active_poll_ != nullptr) {
+        if (request_followup) {
+          pending_followup_poll_ = true;
+        }
+        return;
+      }
+    }
+    std::vector<io::mcbp_session> candidates{};
+    {
+      const std::shared_lock lock(sessions_mutex_);
       if (sessions_.empty()) {
         CB_LOG_DEBUG(R"({} unable to find connected session (sessions_ is empty), retry in {})",
                      log_prefix_,
@@ -951,27 +1127,66 @@ public:
         return;
       }
 
-      const std::size_t start = heartbeat_next_index_.fetch_add(1);
-      std::size_t i = start;
-      do {
-        // By position, not key: a node in reconnect backoff leaves its index out of sessions_.
-        const auto ptr =
-          std::next(sessions_.begin(), static_cast<std::ptrdiff_t>(i % sessions_.size()));
-        if (ptr->second.is_bootstrapped() && ptr->second.supports_gcccp()) {
-          session = ptr->second;
+      candidates.reserve(sessions_.size());
+      for (const auto& [index, session] : sessions_) {
+        if (session.is_bootstrapped() && !session.is_stopped()) {
+          candidates.push_back(session);
         }
-        i = heartbeat_next_index_.fetch_add(1);
-      } while (start % sessions_.size() != i % sessions_.size());
+      }
+      if (!candidates.empty()) {
+        const std::size_t start = heartbeat_next_index_.fetch_add(1) % candidates.size();
+        std::rotate(candidates.begin(),
+                    candidates.begin() + static_cast<std::ptrdiff_t>(start),
+                    candidates.end());
+      }
     }
-    if (session) {
-      protocol::client_request<protocol::get_cluster_config_request_body> req;
-      req.opaque(session->next_opaque());
-      session->write_and_flush(req.data());
-    } else {
-      CB_LOG_DEBUG(R"({} unable to find connected session with GCCCP support, retry in {})",
+    if (candidates.empty()) {
+      CB_LOG_DEBUG(R"({} unable to find bootstrapped session for config poll, retry in {})",
                    log_prefix_,
                    heartbeat_interval_);
+      return;
     }
+
+    auto state = std::make_shared<config_poll_state>(ctx_);
+    state->candidates = std::move(candidates);
+    {
+      const std::scoped_lock lock(poll_mutex_);
+      if (closed_) {
+        return;
+      }
+      if (active_poll_ != nullptr) {
+        if (request_followup) {
+          pending_followup_poll_ = true;
+        }
+        return;
+      }
+      active_poll_ = state;
+    }
+    try_next_config_poll_candidate(state);
+  }
+
+  void schedule_config_poll(std::chrono::milliseconds delay)
+  {
+    const std::scoped_lock lock(poll_mutex_);
+    if (closed_) {
+      return;
+    }
+    if (active_poll_ != nullptr) {
+      pending_followup_poll_ = true;
+      return;
+    }
+    const auto target = std::chrono::steady_clock::now() + delay;
+    if (heartbeat_timer_armed_ && heartbeat_timer_.expiry() <= target) {
+      return;
+    }
+    heartbeat_timer_armed_ = true;
+    heartbeat_timer_.expires_at(target);
+    heartbeat_timer_.async_wait([self = shared_from_this()](std::error_code e) {
+      if (e == asio::error::operation_aborted) {
+        return;
+      }
+      self->poll_config(e);
+    });
   }
 
   void poll_config(std::error_code ec)
@@ -979,19 +1194,25 @@ public:
     if (ec == asio::error::operation_aborted || closed_) {
       return;
     }
-    if (heartbeat_timer_.expiry() > std::chrono::steady_clock::now()) {
-      return;
-    }
-
-    fetch_config();
-
-    heartbeat_timer_.expires_after(heartbeat_interval_);
-    return heartbeat_timer_.async_wait([self = shared_from_this()](std::error_code e) {
-      if (e == asio::error::operation_aborted) {
+    {
+      const std::scoped_lock lock(poll_mutex_);
+      if (closed_) {
         return;
       }
-      self->poll_config(e);
-    });
+      if (heartbeat_timer_armed_ && heartbeat_timer_.expiry() > std::chrono::steady_clock::now()) {
+        return;
+      }
+      heartbeat_timer_armed_ = true;
+      heartbeat_timer_.expires_after(heartbeat_interval_);
+      heartbeat_timer_.async_wait([self = shared_from_this()](std::error_code e) {
+        if (e == asio::error::operation_aborted) {
+          return;
+        }
+        self->poll_config(e);
+      });
+    }
+
+    fetch_config(/*request_followup=*/false);
   }
 
   void close()
@@ -1000,7 +1221,25 @@ public:
       return;
     }
 
-    heartbeat_timer_.cancel();
+    std::optional<std::pair<io::mcbp_session, std::uint32_t>> poll_to_cancel{};
+    {
+      const std::scoped_lock lock(poll_mutex_);
+      heartbeat_timer_armed_ = false;
+      heartbeat_timer_.cancel();
+      if (active_poll_ != nullptr) {
+        active_poll_->completed = true;
+        active_poll_->timer.cancel();
+        if (active_poll_->active_session.has_value()) {
+          poll_to_cancel.emplace(*active_poll_->active_session, active_poll_->active_opaque);
+          active_poll_->active_session.reset();
+          active_poll_->active_opaque = 0;
+        }
+        active_poll_.reset();
+      }
+    }
+    if (poll_to_cancel.has_value()) {
+      static_cast<void>(poll_to_cancel->first.discard(poll_to_cancel->second));
+    }
 
     drain_deferred_queue(errc::common::request_canceled);
 
@@ -1076,6 +1315,7 @@ public:
     std::vector<topology::configuration::node> added{};
     std::vector<topology::configuration::node> removed{};
     bool sequence_changed = false;
+    bool empty_vbmap = false;
     {
       const std::scoped_lock lock(config_mutex_);
       // MB-60405 fixes this for 7.6.2, but for earlier versions we need to protect against using a
@@ -1095,57 +1335,61 @@ public:
                          config_->rev_str(),
                          config.rev_str());
         }
-        // this is to make sure we can get a correct config soon
-        poll_config(errc::network::configuration_not_available);
-        return;
+        empty_vbmap = true;
       }
-      if (!config_) {
-        CB_LOG_DEBUG("{} initialize configuration rev={}", log_prefix_, config.rev_str());
-      } else if (config.force) {
-        CB_LOG_DEBUG("{} forced to accept configuration rev={}", log_prefix_, config.rev_str());
-      } else if (!config.vbmap) {
-        CB_LOG_DEBUG("{} will not update the configuration old={} -> new={}, because new config "
-                     "does not have partition map",
-                     log_prefix_,
-                     config_->rev_str(),
-                     config.rev_str());
-        return;
-      } else if (*config_ < config) {
-        CB_LOG_DEBUG("{} will update the configuration old={} -> new={}",
-                     log_prefix_,
-                     config_->rev_str(),
-                     config.rev_str());
-      } else {
-        return;
-      }
+      if (!empty_vbmap) {
+        if (!config_) {
+          CB_LOG_DEBUG("{} initialize configuration rev={}", log_prefix_, config.rev_str());
+        } else if (config.force) {
+          CB_LOG_DEBUG("{} forced to accept configuration rev={}", log_prefix_, config.rev_str());
+        } else if (!config.vbmap) {
+          CB_LOG_DEBUG("{} will not update the configuration old={} -> new={}, because new config "
+                       "does not have partition map",
+                       log_prefix_,
+                       config_->rev_str(),
+                       config.rev_str());
+          return;
+        } else if (*config_ < config) {
+          CB_LOG_DEBUG("{} will update the configuration old={} -> new={}",
+                       log_prefix_,
+                       config_->rev_str(),
+                       config.rev_str());
+        } else {
+          return;
+        }
 
-      if (config_) {
-        diff_nodes(config_->nodes, config.nodes, added);
-        diff_nodes(config.nodes, config_->nodes, removed);
-        if (added.empty() && removed.empty() && config.nodes.size() == config_->nodes.size()) {
-          for (std::size_t i = 0; i < config.nodes.size(); ++i) {
-            if (config.nodes[i] != config_->nodes[i]) {
-              sequence_changed = true;
-              break;
+        if (config_) {
+          diff_nodes(config_->nodes, config.nodes, added);
+          diff_nodes(config.nodes, config_->nodes, removed);
+          if (added.empty() && removed.empty() && config.nodes.size() == config_->nodes.size()) {
+            for (std::size_t i = 0; i < config.nodes.size(); ++i) {
+              if (config.nodes[i] != config_->nodes[i]) {
+                sequence_changed = true;
+                break;
+              }
             }
+          } else {
+            sequence_changed = true;
           }
         } else {
           sequence_changed = true;
+          added = config.nodes;
         }
-      } else {
-        sequence_changed = true;
-        added = config.nodes;
-      }
-      config_.reset();
-      config_ = std::make_shared<topology::configuration>(config);
-      configured_ = true;
+        config_.reset();
+        config_ = std::make_shared<topology::configuration>(config);
+        configured_ = true;
 
-      {
-        const std::scoped_lock listeners_lock(config_listeners_mutex_);
-        for (const auto& listener : config_listeners_) {
-          listener->update_config(*config_);
+        {
+          const std::scoped_lock listeners_lock(config_listeners_mutex_);
+          for (const auto& listener : config_listeners_) {
+            listener->update_config(*config_);
+          }
         }
       }
+    }
+    if (empty_vbmap) {
+      schedule_config_poll(origin_.options().config_poll_floor);
+      return;
     }
     std::vector<io::mcbp_session> dropped_sessions{};
     if (!added.empty() || !removed.empty() || sequence_changed) {
@@ -1430,6 +1674,10 @@ private:
   asio::steady_timer heartbeat_timer_;
   std::chrono::milliseconds heartbeat_interval_;
   std::atomic_size_t heartbeat_next_index_{ 0 };
+  bool heartbeat_timer_armed_{ false };
+  bool pending_followup_poll_{ false };
+  std::shared_ptr<config_poll_state> active_poll_{};
+  std::mutex poll_mutex_{};
   // When each KV node, keyed by bootstrap address, may be connected to again. Guarded by
   // sessions_mutex_.
   io::reconnect_schedule reconnect_schedule_{ io::kv_reconnect_backoff, io::kv_stable_session_age };

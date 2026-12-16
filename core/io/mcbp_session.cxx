@@ -801,6 +801,11 @@ class mcbp_session_impl
           Expects(protocol::is_valid_client_opcode(msg.header.opcode));
           switch (auto opcode = static_cast<protocol::client_opcode>(msg.header.opcode)) {
             case protocol::client_opcode::get_cluster_config: {
+              const std::uint16_t status = utils::network_to_host(msg.header.specific);
+              const std::uint32_t opaque = utils::network_to_host(msg.header.opaque);
+              io::mcbp_message reply_msg{};
+              reply_msg.header = msg.header;
+              reply_msg.body = msg.body;
               protocol::cmd_info info{ session_->bootstrap_hostname_,
                                        session_->bootstrap_port_number_ };
               protocol::client_response<protocol::get_cluster_config_response_body> resp(
@@ -818,9 +823,19 @@ class mcbp_session_impl
                                logger::not_redacted(text.value()));
                 }
               }
+              bool valid_config{ false };
               if (resp.status() == key_value_status_code::success) {
                 if (session_ != nullptr && resp.body().config_text().has_value()) {
-                  session_->update_configuration(resp.body().config());
+                  const auto& cfg = resp.body().config();
+                  const bool missing_bucket_vbmap =
+                    session_->bucket_name_.has_value() &&
+                    cfg.node_locator != topology::configuration::node_locator_type::ketama &&
+                    (!cfg.vbmap || cfg.vbmap->empty());
+                  const bool empty_vbmap = cfg.vbmap && cfg.vbmap->empty();
+                  if (!missing_bucket_vbmap && !empty_vbmap) {
+                    valid_config = true;
+                    session_->update_configuration(cfg);
+                  }
                 }
               } else if (resp.status() == key_value_status_code::auth_stale) {
                 CB_LOG_WARNING("{} received auth stale status for {}, opaque={}",
@@ -828,11 +843,20 @@ class mcbp_session_impl
                                resp.opcode(),
                                resp.opaque());
                 session_->stop(retry_reason::do_not_retry);
+                return;
               } else {
                 CB_LOG_WARNING("{} unexpected message status: {} (opaque={})",
                                session_->log_prefix_,
                                resp.error_message(),
                                resp.opaque());
+              }
+              if (session_ != nullptr) {
+                const auto effective_status =
+                  (resp.status() == key_value_status_code::success && !valid_config)
+                    ? static_cast<std::uint16_t>(key_value_status_code::not_found)
+                    : status;
+                static_cast<void>(
+                  session_->handle_request(opcode, effective_status, opaque, std::move(reply_msg)));
               }
             } break;
             case protocol::client_opcode::noop:
