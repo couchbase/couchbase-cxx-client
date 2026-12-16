@@ -21,8 +21,11 @@
 #include "core/error_context/query_json.hxx"
 #include "core/utils/json.hxx"
 
+#include <couchbase/error_codes.hxx>
+
 #include <tao/json/value.hpp>
 
+#include <atomic>
 #include <mutex>
 #include <utility>
 
@@ -65,13 +68,43 @@ public:
   void next_row(
     utils::movable_function<void(std::optional<std::string>, std::error_code)>&& handler)
   {
+    bool expected = false;
+    if (!pull_in_flight_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+      return handler(std::nullopt, errc::common::invalid_argument);
+    }
     inner_.next_row([self = shared_from_this(), handler = std::move(handler)](
                       std::optional<std::string> row, std::error_code ec) mutable {
       if (row) {
+        self->pull_in_flight_.store(false, std::memory_order_release);
         return handler(std::move(row), {});
       }
-      handler(std::nullopt, self->finish(ec));
+      const auto terminal_ec = self->finish(ec);
+      self->pull_in_flight_.store(false, std::memory_order_release);
+      handler(std::nullopt, terminal_ec);
     });
+  }
+
+  void next_rows(std::size_t max_rows,
+                 utils::movable_function<void(std::vector<std::string>, std::error_code)>&& handler)
+  {
+    if (max_rows == 0) {
+      return handler({}, errc::common::invalid_argument);
+    }
+    bool expected = false;
+    if (!pull_in_flight_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+      return handler({}, errc::common::invalid_argument);
+    }
+    inner_.next_rows(max_rows,
+                     [self = shared_from_this(), handler = std::move(handler)](
+                       std::vector<std::string> rows, std::error_code ec) mutable {
+                       if (!rows.empty()) {
+                         self->pull_in_flight_.store(false, std::memory_order_release);
+                         return handler(std::move(rows), {});
+                       }
+                       const auto terminal_ec = self->finish(ec);
+                       self->pull_in_flight_.store(false, std::memory_order_release);
+                       handler({}, terminal_ec);
+                     });
   }
 
   [[nodiscard]] auto fields() const -> response_fields
@@ -120,6 +153,7 @@ private:
   core::query_stream inner_;
   std::optional<chat_operation> op_;
   mutable std::mutex mutex_{};
+  std::atomic_bool pull_in_flight_{ false };
   response_fields fields_{};
   error_context::conversational_query ctx_;
 };
@@ -154,6 +188,20 @@ stream::next_row(
     return handler(std::nullopt, {});
   }
   impl_->next_row(std::move(handler));
+}
+
+void
+stream::next_rows(
+  std::size_t max_rows,
+  utils::movable_function<void(std::vector<std::string>, std::error_code)>&& handler)
+{
+  if (max_rows == 0) {
+    return handler({}, errc::common::invalid_argument);
+  }
+  if (!impl_) {
+    return handler({}, {});
+  }
+  impl_->next_rows(max_rows, std::move(handler));
 }
 
 auto
@@ -193,20 +241,24 @@ struct drain_state {
 void
 drain_next(std::shared_ptr<drain_state> state)
 {
+  constexpr std::size_t drain_batch_size = 64;
   auto source = state->source;
-  source.next_row([state](std::optional<std::string> row, std::error_code ec) mutable {
-    if (row) {
-      state->result.rows.push_back(std::move(row.value()));
-      return drain_next(std::move(state));
-    }
-    state->result.fields = state->source.fields();
-    state->result.meta =
-      state->source.meta_data().value_or(operations::query_response::query_meta_data{});
-    state->result.ctx = state->source.context();
-    state->result.ctx.base.ec = ec;
-    const auto handler = std::move(state->handler);
-    handler(std::move(state->result));
-  });
+  source.next_rows(
+    drain_batch_size, [state](std::vector<std::string> rows, std::error_code ec) mutable {
+      if (!rows.empty()) {
+        for (auto& row : rows) {
+          state->result.rows.push_back(std::move(row));
+        }
+        return drain_next(std::move(state));
+      }
+      state->result.fields = state->source.fields();
+      state->result.meta =
+        state->source.meta_data().value_or(operations::query_response::query_meta_data{});
+      state->result.ctx = state->source.context();
+      state->result.ctx.base.ec = ec;
+      const auto handler = std::move(state->handler);
+      handler(std::move(state->result));
+    });
 }
 } // namespace
 
