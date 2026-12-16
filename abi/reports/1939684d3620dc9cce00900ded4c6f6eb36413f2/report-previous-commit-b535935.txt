@@ -1,0 +1,13 @@
+libcouchbase_cxx_client.so.1.6 against previous commit b535935: no ABI change
+
+Leaf changes summary: 0 artifact changed
+Changed leaf types summary: 0 leaf type changed
+Removed/Changed/Added functions summary: 0 Removed, 0 Changed, 0 Added function
+Removed/Changed/Added variables summary: 0 Removed, 0 Changed, 0 Added variable
+Unreachable types summary: 0 removed, 0 changed, 2 added types
+
+2 added types unreachable from any public interface:
+
+  [A] 'class std::reverse_iterator<__gnu_cxx::__normal_iterator<conststd::shared_ptr<couchbase::core::diag::ping_reporter>*,std::vector<std::shared_ptr<couchbase::core::diag::ping_reporter>,std::allocator<std::shared_ptr<couchbase::core::diag::ping_reporter>>>>>'
+  [A] 'class std::reverse_iterator<__gnu_cxx::__normal_iterator<std::shared_ptr<couchbase::core::diag::ping_reporter>*,std::vector<std::shared_ptr<couchbase::core::diag::ping_reporter>,std::allocator<std::shared_ptr<couchbase::core::diag::ping_reporter>>>>>'
+
