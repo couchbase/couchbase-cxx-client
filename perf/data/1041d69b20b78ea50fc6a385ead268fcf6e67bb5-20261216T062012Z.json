@@ -1,0 +1,627 @@
+{
+  "sha": "1041d69b20b78ea50fc6a385ead268fcf6e67bb5",
+  "date": "2026-12-15T21:30:18-08:00",
+  "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+  "rows": {
+    "json_generate_binary/escaped": {
+      "median": 8717.4765625,
+      "lower": 8540.109375,
+      "upper": 9323.71875,
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "cpu_ns_per_op": 8755.947412353924,
+      "max_rss_bytes": 35237888
+    },
+    "json_generate_binary/large": {
+      "median": 27576.265625,
+      "lower": 27242.0625,
+      "upper": 27977.765625,
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "cpu_ns_per_op": 27652.453399122805,
+      "max_rss_bytes": 35237888
+    },
+    "json_generate_binary/small": {
+      "median": 234.59075927734375,
+      "lower": 228.6343994140625,
+      "upper": 251.535888671875,
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "cpu_ns_per_op": 235.24361313187143,
+      "max_rss_bytes": 35237888
+    },
+    "json_streaming_lexer/metadata_no_header": {
+      "median": 3236.78125,
+      "lower": 3228.02734375,
+      "upper": 3257.4453125,
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "cpu_ns_per_op": 3256.6925149546205,
+      "max_rss_bytes": 35237888
+    },
+    "json_streaming_lexer/rows_10": {
+      "median": 2733.8046875,
+      "lower": 2727.15234375,
+      "upper": 2740.689453125,
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "cpu_ns_per_op": 2743.3862865344468,
+      "max_rss_bytes": 35237888
+    },
+    "json_streaming_lexer/rows_1000": {
+      "median": 162648.5625,
+      "lower": 160651.1875,
+      "upper": 164674.0,
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "cpu_ns_per_op": 163222.39313471504,
+      "max_rss_bytes": 35237888
+    },
+    "kv_error_context_success/t1": {
+      "median": 135.4686279296875,
+      "lower": 134.6771240234375,
+      "upper": 138.71258544921875,
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "cpu_ns_per_op": 136.01952149521364,
+      "max_rss_bytes": 35237888
+    },
+    "kv_get/cluster/bare/q64": {
+      "median": 9126.765625,
+      "lower": 9026.6171875,
+      "upper": 9183.33984375,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 13630.870877502944,
+      "max_rss_bytes": 34844672,
+      "server_version": "8.0.4"
+    },
+    "kv_get/cluster/bare/t1": {
+      "median": 120064.0,
+      "lower": 118528.0,
+      "upper": 122624.0,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 79484.18922337465,
+      "max_rss_bytes": 34844672,
+      "ops_per_second": 7897.831028534424,
+      "server_version": "8.0.4"
+    },
+    "kv_get/cluster/q64": {
+      "median": 10409.6171875,
+      "lower": 10336.74609375,
+      "upper": 11500.86328125,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 15716.711051930759,
+      "max_rss_bytes": 34844672,
+      "server_version": "8.0.4"
+    },
+    "kv_get/cluster/t1": {
+      "median": 135680.0,
+      "lower": 125184.0,
+      "upper": 190976.0,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 88210.96810296587,
+      "max_rss_bytes": 34844672,
+      "ops_per_second": 6236.585787756403,
+      "server_version": "8.0.4"
+    },
+    "kv_get/cluster/t8": {
+      "median": 256512.0,
+      "lower": 249344.0,
+      "upper": 300032.0,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 49588.24069989708,
+      "max_rss_bytes": 34844672,
+      "ops_per_second": 29685.727983186545,
+      "server_version": "8.0.4"
+    },
+    "kv_get/fake/bare/q64": {
+      "median": 4703.40234375,
+      "lower": 4636.171875,
+      "upper": 5234.71484375,
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "cpu_ns_per_op": 9168.525734139448,
+      "max_rss_bytes": 35237888
+    },
+    "kv_get/fake/bare/t1": {
+      "median": 48000.0,
+      "lower": 45696.0,
+      "upper": 49536.0,
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "cpu_ns_per_op": 53901.74683293745,
+      "max_rss_bytes": 35237888,
+      "ops_per_second": 20193.910658049106
+    },
+    "kv_get/fake/q64": {
+      "median": 6265.357421875,
+      "lower": 5841.810546875,
+      "upper": 6449.34765625,
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "cpu_ns_per_op": 11373.176676114152,
+      "max_rss_bytes": 35237888
+    },
+    "kv_get/fake/t1": {
+      "median": 50560.0,
+      "lower": 46208.0,
+      "upper": 54400.0,
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "cpu_ns_per_op": 57262.983194375476,
+      "max_rss_bytes": 35237888,
+      "ops_per_second": 19116.021305628874
+    },
+    "kv_get/fake/t8": {
+      "median": 100608.0,
+      "lower": 100096.0,
+      "upper": 103168.0,
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "cpu_ns_per_op": 24066.242890598864,
+      "max_rss_bytes": 35237888,
+      "ops_per_second": 78675.0803221961
+    },
+    "kv_get_node_down/t1/idle": {
+      "median": 47232.0,
+      "lower": 45952.0,
+      "upper": 50048.0,
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "cpu_ns_per_op": 54673.079363467936,
+      "max_rss_bytes": 87523328,
+      "ops_per_second": 19686.81871423841
+    },
+    "kv_get_node_down/t1/retrying": {
+      "median": 47488.0,
+      "lower": 45952.0,
+      "upper": 50048.0,
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "cpu_ns_per_op": 54066.68662352914,
+      "max_rss_bytes": 87523328,
+      "ops_per_second": 19700.58372652205
+    },
+    "kv_get_node_down/t1/retrying/short_bootstrap": {
+      "median": 49280.0,
+      "lower": 46208.0,
+      "upper": 52608.0,
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "cpu_ns_per_op": 57152.44356899489,
+      "max_rss_bytes": 124080128,
+      "ops_per_second": 18582.656957767173
+    },
+    "kv_get_node_down/t8/idle": {
+      "median": 101632.0,
+      "lower": 100096.0,
+      "upper": 102656.0,
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "cpu_ns_per_op": 24169.319615338292,
+      "max_rss_bytes": 87523328,
+      "ops_per_second": 78129.2008413044
+    },
+    "kv_get_node_down/t8/retrying": {
+      "median": 100608.0,
+      "lower": 100096.0,
+      "upper": 102144.0,
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "cpu_ns_per_op": 24119.91786971382,
+      "max_rss_bytes": 87523328,
+      "ops_per_second": 78393.74924303085
+    },
+    "kv_get_node_down/t8/retrying/short_bootstrap": {
+      "median": 101120.0,
+      "lower": 99072.0,
+      "upper": 102144.0,
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "cpu_ns_per_op": 25284.5671301698,
+      "max_rss_bytes": 152502272,
+      "ops_per_second": 71627.92020804036
+    },
+    "kv_upsert/cluster/bare/q64": {
+      "median": 44655.390625,
+      "lower": 36833.1171875,
+      "upper": 50403.8359375,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 21060.251828457447,
+      "max_rss_bytes": 34844672,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert/cluster/bare/t1": {
+      "median": 291840.0,
+      "lower": 275456.0,
+      "upper": 308224.0,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 115881.78829717291,
+      "max_rss_bytes": 34844672,
+      "ops_per_second": 2785.939281015296,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert/cluster/q64": {
+      "median": 46400.60546875,
+      "lower": 41626.875,
+      "upper": 56363.2578125,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 23459.117169595113,
+      "max_rss_bytes": 34844672,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert/cluster/t1": {
+      "median": 273408.0,
+      "lower": 265216.0,
+      "upper": 330752.0,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 119155.91897416837,
+      "max_rss_bytes": 34844672,
+      "ops_per_second": 3153.766268968652,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert/cluster/t8": {
+      "median": 866304.0,
+      "lower": 755712.0,
+      "upper": 964608.0,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 69896.63740268345,
+      "max_rss_bytes": 34844672,
+      "ops_per_second": 8266.984961381944,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert/fake/bare/q64": {
+      "median": 4558.2822265625,
+      "lower": 4452.830078125,
+      "upper": 4599.638671875,
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "cpu_ns_per_op": 10095.701990122023,
+      "max_rss_bytes": 35237888
+    },
+    "kv_upsert/fake/bare/t1": {
+      "median": 49024.0,
+      "lower": 47232.0,
+      "upper": 49792.0,
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "cpu_ns_per_op": 56041.94561746833,
+      "max_rss_bytes": 35237888,
+      "ops_per_second": 19405.240414054824
+    },
+    "kv_upsert/fake/q64": {
+      "median": 5671.90234375,
+      "lower": 5483.06640625,
+      "upper": 5692.458984375,
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "cpu_ns_per_op": 12032.54737246744,
+      "max_rss_bytes": 35237888
+    },
+    "kv_upsert/fake/t1": {
+      "median": 49792.0,
+      "lower": 48256.0,
+      "upper": 57472.0,
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "cpu_ns_per_op": 58487.25440265902,
+      "max_rss_bytes": 35237888,
+      "ops_per_second": 18600.22597860535
+    },
+    "kv_upsert/fake/t8": {
+      "median": 101632.0,
+      "lower": 99072.0,
+      "upper": 102656.0,
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "cpu_ns_per_op": 27467.909582689335,
+      "max_rss_bytes": 35237888,
+      "ops_per_second": 77147.07426021434
+    },
+    "kv_upsert_get/cluster/c20": {
+      "median": 4186112.0,
+      "lower": 3301376.0,
+      "upper": 4603904.0,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 226945.70377086778,
+      "max_rss_bytes": 66039808,
+      "ops_per_second": 4468.892090881611,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert_get/cluster/c20/mixed": {
+      "median": 4341760.0,
+      "lower": 3317760.0,
+      "upper": 4931584.0,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 224763.57641582622,
+      "max_rss_bytes": 66535424,
+      "ops_per_second": 4370.558105450252,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert_get/cluster/t20": {
+      "median": 2367488.0,
+      "lower": 2170880.0,
+      "upper": 2695168.0,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 111432.79718986874,
+      "max_rss_bytes": 34844672,
+      "ops_per_second": 7644.357932794516,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert_get/cluster/t20/mixed": {
+      "median": 2416640.0,
+      "lower": 2093056.0,
+      "upper": 2711552.0,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 108253.72755857592,
+      "max_rss_bytes": 34844672,
+      "ops_per_second": 7705.924712406509,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert_get/cluster/t20/mixed/bare": {
+      "median": 2334720.0,
+      "lower": 2027520.0,
+      "upper": 2514944.0,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 100848.58175750835,
+      "max_rss_bytes": 34844672,
+      "ops_per_second": 7949.955580396276,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert_get/cluster/t20/mixed/trace": {
+      "median": 2695168.0,
+      "lower": 2580480.0,
+      "upper": 2924544.0,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 155255.4783538215,
+      "max_rss_bytes": 66535424,
+      "ops_per_second": 6556.117651046621,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert_get/cluster/t20/raw": {
+      "median": 2269184.0,
+      "lower": 2035712.0,
+      "upper": 2629632.0,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 101788.07009905302,
+      "max_rss_bytes": 34844672,
+      "ops_per_second": 7773.532360897913,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert_get/fake/c20": {
+      "median": 718848.0,
+      "lower": 706560.0,
+      "upper": 727040.0,
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "cpu_ns_per_op": 126092.85887014268,
+      "max_rss_bytes": 87048192,
+      "ops_per_second": 26908.867827291837
+    },
+    "kv_upsert_get/fake/c20/mixed": {
+      "median": 694272.0,
+      "lower": 690176.0,
+      "upper": 702464.0,
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "cpu_ns_per_op": 122590.31795742874,
+      "max_rss_bytes": 87523328,
+      "ops_per_second": 27670.16044373147
+    },
+    "kv_upsert_get/fake/t20": {
+      "median": 404480.0,
+      "lower": 400384.0,
+      "upper": 406528.0,
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "cpu_ns_per_op": 46912.84328572013,
+      "max_rss_bytes": 62230528,
+      "ops_per_second": 48595.76002331917
+    },
+    "kv_upsert_get/fake/t20/mixed": {
+      "median": 402432.0,
+      "lower": 398336.0,
+      "upper": 406528.0,
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "cpu_ns_per_op": 44899.411182431395,
+      "max_rss_bytes": 62328832,
+      "ops_per_second": 48835.09370014393
+    },
+    "kv_upsert_get/fake/t20/mixed/bare": {
+      "median": 371712.0,
+      "lower": 367616.0,
+      "upper": 375808.0,
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "cpu_ns_per_op": 41736.299246622955,
+      "max_rss_bytes": 62910464,
+      "ops_per_second": 52796.119770608166
+    },
+    "kv_upsert_get/fake/t20/mixed/trace": {
+      "median": 546816.0,
+      "lower": 542720.0,
+      "upper": 555008.0,
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "cpu_ns_per_op": 77506.59726594748,
+      "max_rss_bytes": 87523328,
+      "ops_per_second": 35491.3573685121
+    },
+    "kv_upsert_get/fake/t20/raw": {
+      "median": 396288.0,
+      "lower": 390144.0,
+      "upper": 398336.0,
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "cpu_ns_per_op": 41869.45143633385,
+      "max_rss_bytes": 62300160,
+      "ops_per_second": 49784.12921612459
+    },
+    "mcbp_command_upsert/kib_1": {
+      "median": 102.9798583984375,
+      "lower": 101.57177734375,
+      "upper": 103.98883056640625,
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "cpu_ns_per_op": 103.40437362823997,
+      "max_rss_bytes": 35237888
+    },
+    "mcbp_command_upsert/kib_64": {
+      "median": 102.28363037109375,
+      "lower": 101.7890625,
+      "upper": 103.9976806640625,
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "cpu_ns_per_op": 102.61697538116124,
+      "max_rss_bytes": 35237888
+    },
+    "mcbp_get_make_response/kib_1": {
+      "median": 81.97711181640625,
+      "lower": 81.7423095703125,
+      "upper": 87.3177490234375,
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "cpu_ns_per_op": 82.40184105937709,
+      "max_rss_bytes": 35237888
+    },
+    "mcbp_get_make_response/kib_64": {
+      "median": 1244.81787109375,
+      "lower": 1242.3046875,
+      "upper": 1250.3671875,
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "cpu_ns_per_op": 1250.1608967477734,
+      "max_rss_bytes": 35237888
+    },
+    "mcbp_parser_next/plain": {
+      "median": 37.292755126953125,
+      "lower": 36.60931396484375,
+      "upper": 37.941619873046875,
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "cpu_ns_per_op": 37.549987681114466,
+      "max_rss_bytes": 35237888
+    },
+    "mcbp_parser_next/small": {
+      "median": 7.963554382324219,
+      "lower": 7.926727294921875,
+      "upper": 8.569099426269531,
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "cpu_ns_per_op": 7.979706923166911,
+      "max_rss_bytes": 35237888
+    },
+    "mcbp_parser_next/snappy": {
+      "median": 145.28326416015625,
+      "lower": 144.5118408203125,
+      "upper": 154.271484375,
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "cpu_ns_per_op": 145.95739207762216,
+      "max_rss_bytes": 35237888
+    },
+    "mcbp_protocol_key/default_collection": {
+      "median": 61.116607666015625,
+      "lower": 60.660430908203125,
+      "upper": 61.743865966796875,
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "cpu_ns_per_op": 61.16987649299515,
+      "max_rss_bytes": 35237888
+    },
+    "mcbp_protocol_key/named_collection": {
+      "median": 61.396575927734375,
+      "lower": 60.53117370605469,
+      "upper": 62.6641845703125,
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "cpu_ns_per_op": 61.51692627196535,
+      "max_rss_bytes": 35237888
+    },
+    "mcbp_session_dispatch_lookups/t1": {
+      "median": 9.803878784179688,
+      "lower": 9.531326293945312,
+      "upper": 9.811100006103516,
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "cpu_ns_per_op": 9.836602822328226,
+      "max_rss_bytes": 35237888
+    },
+    "mcbp_session_dispatch_lookups/t8": {
+      "median": 10.950630187988281,
+      "lower": 10.394523620605469,
+      "upper": 14.432998657226562,
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "cpu_ns_per_op": 10.952239109606007,
+      "max_rss_bytes": 35237888
+    },
+    "meter_wrapper_logging/t1": {
+      "median": 74.104736328125,
+      "lower": 73.99163818359375,
+      "upper": 74.20465087890625,
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "cpu_ns_per_op": 74.42894120314389,
+      "max_rss_bytes": 35237888
+    },
+    "meter_wrapper_logging/t8": {
+      "median": 209.956298828125,
+      "lower": 209.2340087890625,
+      "upper": 211.11407470703125,
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "cpu_ns_per_op": 209.29923828538887,
+      "max_rss_bytes": 35237888
+    },
+    "meter_wrapper_noop/t1": {
+      "median": 32.788543701171875,
+      "lower": 32.77423095703125,
+      "upper": 32.79925537109375,
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "cpu_ns_per_op": 32.97277392079075,
+      "max_rss_bytes": 35237888
+    },
+    "tracer_wrapper_threshold/t1": {
+      "median": 112.53900146484375,
+      "lower": 112.4974365234375,
+      "upper": 115.7200927734375,
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "cpu_ns_per_op": 112.81364732752732,
+      "max_rss_bytes": 35237888
+    },
+    "tracer_wrapper_threshold/t8": {
+      "median": 204.25677490234375,
+      "lower": 177.4039306640625,
+      "upper": 206.27581787109375,
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "cpu_ns_per_op": 204.0869313055022,
+      "max_rss_bytes": 35237888
+    },
+    "vbucket_hash/crc32_64b_t1": {
+      "median": 25.92108917236328,
+      "lower": 25.888763427734375,
+      "upper": 26.163467407226562,
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "cpu_ns_per_op": 26.04500722076933,
+      "max_rss_bytes": 35237888
+    },
+    "vbucket_hash/crc32_t1": {
+      "median": 6.351848602294922,
+      "lower": 6.348064422607422,
+      "upper": 6.360584259033203,
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "cpu_ns_per_op": 6.3714513358530755,
+      "max_rss_bytes": 35237888
+    },
+    "vbucket_hash/map_key_64b_t1": {
+      "median": 34.96136474609375,
+      "lower": 34.890106201171875,
+      "upper": 35.178955078125,
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "cpu_ns_per_op": 35.08907655025819,
+      "max_rss_bytes": 35237888
+    },
+    "vbucket_hash/map_key_64b_t8": {
+      "median": 46.72747802734375,
+      "lower": 46.69691467285156,
+      "upper": 47.607421875,
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "cpu_ns_per_op": 46.70095659489006,
+      "max_rss_bytes": 35237888
+    },
+    "vbucket_hash/map_key_t1": {
+      "median": 15.274032592773438,
+      "lower": 15.260669708251953,
+      "upper": 15.294746398925781,
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "cpu_ns_per_op": 15.335258483886719,
+      "max_rss_bytes": 35237888
+    },
+    "vbucket_hash/map_key_t8": {
+      "median": 23.490127563476562,
+      "lower": 23.431900024414062,
+      "upper": 23.508224487304688,
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "cpu_ns_per_op": 23.467293333208733,
+      "max_rss_bytes": 35237888
+    }
+  },
+  "descriptions": {
+    "json_generate_binary": "Serialises a small JSON document and an 80-item nested document with core::utils::json::generate_binary.",
+    "json_streaming_lexer": "Parses a query response of 10 or 1,000 rows with core::utils::json::streaming_lexer, fed in 4 KiB chunks.",
+    "kv_error_context_success": "Builds key_value_error_context for a successful KV response.",
+    "kv_get": "Gets one of 1,000 small JSON documents per operation, blocking on 1 or 8 threads, or 64 in flight.",
+    "kv_get_node_down": "Gets one of 1,000 small JSON documents on a live node, blocking on 1 or 8 threads, while a second node refuses connections: idle, or with 1,024 gets to that node retrying in the background; short_bootstrap keeps 16,384 such gets with a 500 ms bootstrap_timeout.",
+    "kv_upsert": "Upserts one of 1,000 small JSON documents per operation, blocking on 1 or 8 threads, or 64 in flight.",
+    "kv_upsert_get": "Upserts, then gets, one of 100,000 512-byte JSON documents per operation on 20 threads, sharing one cluster or with one each, with and without trace logging.",
+    "mcbp_command_upsert": "Constructs an mcbp_command for an upsert_request carrying a 1 KiB or 64 KiB value.",
+    "mcbp_get_make_response": "Decodes a 1 KiB or 64 KiB GET response frame and builds get_response with get_request::make_response.",
+    "mcbp_parser_next": "Decodes one GET response frame per iteration with mcbp_parser::next, plain and Snappy-compressed.",
+    "mcbp_protocol_key": "Constructs a document_id and encodes its MCBP protocol key for the default and a named collection.",
+    "mcbp_session_dispatch_lookups": "Performs the four session lookups of one KV dispatch per iteration on 1 and 8 threads.",
+    "meter_wrapper_logging": "Records a cached KV metric through meter_wrapper and logging_meter on 1 and 8 threads.",
+    "meter_wrapper_noop": "Records a KV metric through meter_wrapper when metrics use noop_meter.",
+    "tracer_wrapper_threshold": "Creates and ends a KV span through tracer_wrapper and threshold_logging_tracer on 1 and 8 threads.",
+    "vbucket_hash": "Hashes a key with CRC32, and maps it to its vBucket and node in a 1,024-vBucket map."
+  },
+  "run": "2026-12-16T06:20:12Z"
+}
