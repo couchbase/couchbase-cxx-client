@@ -98,19 +98,17 @@ resolve_get_multi_uncommitted_doc(bool is_being_inserted) -> get_multi_staged_re
  * Maps a failed individual get_multi fetch to the action required by the ExtGetMulti spec's
  * "Fetching an individual document / Error handling" section, adapted to this SDK's error model.
  *
- * The spec branches on a distinct TimeoutException, which this SDK does not have: a read timeout
- * classifies as FAIL_TRANSIENT (unambiguous_timeout) or FAIL_AMBIGUOUS (ambiguous_timeout), the
- * same classes as a genuine transient failure. Rather than guess which occurred, a transient class
- * is disambiguated by whether the operation's read-skew bound has elapsed: before the bound it is a
- * transient error to retry (spec FAIL_TRANSIENT: exponential backoff from 1ms), once the bound has
- * elapsed the SDK stops resolving and returns the best-effort snapshot (spec BoundExceeded).
+ * A timeout and a temporary failure have the same error class, FAIL_TRANSIENT or FAIL_AMBIGUOUS.
+ * Those classes retry with exponential backoff (spec FAIL_TRANSIENT) unless bound_exceeded is set,
+ * which ends the fetch (spec BoundExceeded). The caller sets it once the read-skew bound has
+ * elapsed, and for a timeout outside prioritise_read_skew_detection.
  * A FAIL_EXPIRY is surfaced as fail_expired so the caller can mark the operation expired (raising
  * TRANSACTION_EXPIRED) rather than a generic failure.
  */
 [[nodiscard]] inline auto
 classify_get_multi_fetch_error(std::optional<error_class> ec,
                                std::optional<external_exception> cause,
-                               bool read_skew_bound_exceeded) -> get_multi_fetch_outcome
+                               bool bound_exceeded) -> get_multi_fetch_outcome
 {
   if (!ec.has_value()) {
     return get_multi_fetch_outcome::document_absent;
@@ -120,8 +118,8 @@ classify_get_multi_fetch_error(std::optional<error_class> ec,
     return get_multi_fetch_outcome::document_absent;
   }
   if (ec == FAIL_TRANSIENT || ec == FAIL_AMBIGUOUS) {
-    return read_skew_bound_exceeded ? get_multi_fetch_outcome::bound_exceeded
-                                    : get_multi_fetch_outcome::retry_after_backoff;
+    return bound_exceeded ? get_multi_fetch_outcome::bound_exceeded
+                          : get_multi_fetch_outcome::retry_after_backoff;
   }
   if (ec == FAIL_EXPIRY) {
     return get_multi_fetch_outcome::fail_expired;

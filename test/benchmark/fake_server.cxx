@@ -567,11 +567,11 @@ fake_server::impl::impl(nodes n)
     vbucket_map += i == 0 ? "" : ",";
     vbucket_map += refusing_node && i % 2 == 1 ? "[1]" : "[0]";
   }
-  bucket_config =
-    R"({"rev":1,"name":")" + bucket +
-    R"(","nodeLocator":"vbucket","bucketCapabilities":["collections","xattr","cccp"],)" +
-    nodes_ext + R"(,"vBucketServerMap":{"hashAlgorithm":"CRC","numReplicas":0,)" +
-    R"("serverList":[)" + server_list + R"(],"vBucketMap":[)" + vbucket_map + "]}}";
+  bucket_config = R"({"rev":1,"name":")" + bucket +
+                  R"(","nodeLocator":"vbucket",)"
+                  R"("bucketCapabilities":["collections","xattr","cccp","subdoc.ReplicaRead"],)" +
+                  nodes_ext + R"(,"vBucketServerMap":{"hashAlgorithm":"CRC","numReplicas":0,)" +
+                  R"("serverList":[)" + server_list + R"(],"vBucketMap":[)" + vbucket_map + "]}}";
 }
 
 void
