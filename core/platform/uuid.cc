@@ -19,6 +19,8 @@
 
 #include "string_hex.h"
 
+#include "core/utils/process_id.hxx"
+
 #include <cstddef>
 #include <cstdint>
 #include <random>
@@ -26,10 +28,31 @@
 #include <string>
 #include <string_view>
 
+namespace
+{
+auto
+random_seed() -> std::uint64_t
+{
+  std::random_device device;
+  const auto high = static_cast<std::uint64_t>(device());
+  const auto low = static_cast<std::uint64_t>(device());
+  return (high << 32U) | low;
+}
+} // namespace
+
 void
 couchbase::core::uuid::random(couchbase::core::uuid::uuid_t& uuid)
 {
-  static thread_local std::mt19937_64 gen{ std::random_device()() };
+  // A forked child inherits the generator state, so it is reseeded when the process ID changes. Not
+  // detected: a descendant with the stored process ID, either in a different PID namespace or
+  // because the process that seeded the state has exited and its ID was reused.
+  const auto pid = utils::current_process_id();
+  static thread_local std::mt19937_64 gen{ random_seed() };
+  static thread_local std::int64_t seeded_in{ pid };
+  if (pid != seeded_in) {
+    gen.seed(random_seed());
+    seeded_in = pid;
+  }
   std::uniform_int_distribution<std::uint64_t> dis;
 
   // The uuid is 16 bytes, which is the same as two 64-bit integers
