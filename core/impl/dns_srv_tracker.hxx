@@ -24,7 +24,11 @@
 
 #include <asio/fwd.hpp>
 
+#include <atomic>
+#include <chrono>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -36,10 +40,13 @@ class dns_srv_tracker
   , public bootstrap_state_listener
 {
 public:
+  using refresh_callback = utils::movable_function<void(origin::node_list)>;
+
   dns_srv_tracker(asio::io_context& ctx,
                   std::string address,
                   io::dns::dns_config config,
-                  bool use_tls);
+                  bool use_tls,
+                  std::chrono::milliseconds refresh_cooldown = std::chrono::seconds(10));
   void get_srv_nodes(
     utils::movable_function<void(origin::node_list nodes, std::error_code ec)> callback);
 
@@ -48,6 +55,10 @@ public:
 
   void register_config_listener(std::shared_ptr<config_listener> listener) override;
   void unregister_config_listener(std::shared_ptr<config_listener> listener) override;
+
+  void on_refresh(refresh_callback callback);
+  void clear_refresh_callback();
+  [[nodiscard]] auto listener_count() -> std::size_t;
 
 private:
   void do_dns_refresh();
@@ -58,11 +69,17 @@ private:
   io::dns::dns_config config_;
   bool use_tls_;
   std::string service_;
+  std::chrono::milliseconds refresh_cooldown_;
   std::set<std::string, std::less<>> known_endpoints_{};
+  std::optional<std::chrono::steady_clock::time_point> last_refresh_{};
   std::mutex known_endpoints_mutex_;
 
-  std::set<std::shared_ptr<config_listener>> config_listeners_{};
+  std::set<std::weak_ptr<config_listener>, std::owner_less<std::weak_ptr<config_listener>>>
+    config_listeners_{};
   std::mutex config_listeners_mutex_;
+
+  std::shared_ptr<refresh_callback> on_refresh_{};
+  std::mutex refresh_callback_mutex_;
 
   std::atomic_bool refresh_in_progress_{ false };
 };

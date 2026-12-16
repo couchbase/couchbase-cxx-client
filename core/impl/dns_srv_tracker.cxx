@@ -67,13 +67,15 @@ node_addresses(const origin::node_list& nodes) -> std::vector<std::string>
 dns_srv_tracker::dns_srv_tracker(asio::io_context& ctx,
                                  std::string address,
                                  io::dns::dns_config config,
-                                 bool use_tls)
+                                 bool use_tls,
+                                 std::chrono::milliseconds refresh_cooldown)
   : ctx_{ ctx }
   , dns_client_{ ctx_ }
   , address_{ std::move(address) }
   , config_{ std::move(config) }
   , use_tls_{ use_tls }
   , service_{ use_tls_ ? "_couchbases" : "_couchbase" }
+  , refresh_cooldown_{ refresh_cooldown }
 {
 }
 
@@ -138,20 +140,16 @@ dns_srv_tracker::do_dns_refresh()
         self->refresh_in_progress_.compare_exchange_strong(expected_state, false);
         return;
       }
-      std::set<std::shared_ptr<config_listener>> listeners;
+      CB_LOG_DEBUG("resolved DNS-SRV refresh seeds for \"{}\": [{}]",
+                   logger::system_data(self->address_),
+                   logger::system_data_list(node_addresses(nodes), logger::list_entries::quoted));
+      std::shared_ptr<refresh_callback> callback{};
       {
-        const std::scoped_lock lock(self->config_listeners_mutex_);
-        listeners = self->config_listeners_;
+        const std::scoped_lock lock(self->refresh_callback_mutex_);
+        callback = self->on_refresh_;
       }
-
-      if (!listeners.empty()) {
-        auto config = topology::make_blank_configuration(nodes, self->use_tls_, true);
-        CB_LOG_DEBUG("generated configuration from DNS-SRV response \"{}\": [{}]",
-                     logger::system_data(self->address_),
-                     logger::system_data_list(node_addresses(nodes), logger::list_entries::quoted));
-        for (const auto& listener : listeners) {
-          listener->update_config(config);
-        }
+      if (callback && *callback) {
+        (*callback)(nodes);
       }
       self->refresh_in_progress_.compare_exchange_strong(expected_state, false);
     });
@@ -166,15 +164,20 @@ dns_srv_tracker::report_bootstrap_error(const std::string& endpoint, std::error_
     const std::scoped_lock lock(known_endpoints_mutex_);
     known_endpoints_.erase(endpoint);
     if (known_endpoints_.empty()) {
-      trigger_dns_srv_refresh = true;
+      const auto now = std::chrono::steady_clock::now();
+      if (!last_refresh_.has_value() || (now - *last_refresh_) >= refresh_cooldown_) {
+        bool expected_state{ false };
+        if (refresh_in_progress_.compare_exchange_strong(expected_state, true)) {
+          last_refresh_ = now;
+          trigger_dns_srv_refresh = true;
+        }
+      }
     }
   } else {
     return;
   }
 
-  bool expected_state{ false };
-  if (trigger_dns_srv_refresh &&
-      refresh_in_progress_.compare_exchange_strong(expected_state, true)) {
+  if (trigger_dns_srv_refresh) {
     CB_LOG_DEBUG(
       "all nodes failed to bootstrap, triggering DNS-SRV refresh, ec={}, last endpoint=\"{}\"",
       ec.message(),
@@ -197,7 +200,16 @@ void
 dns_srv_tracker::register_config_listener(std::shared_ptr<config_listener> listener)
 {
   const std::scoped_lock lock(config_listeners_mutex_);
-  config_listeners_.insert(listener);
+  for (auto it = config_listeners_.begin(); it != config_listeners_.end();) {
+    if (it->expired()) {
+      it = config_listeners_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  if (listener != nullptr) {
+    config_listeners_.insert(listener);
+  }
 }
 
 void
@@ -205,5 +217,40 @@ dns_srv_tracker::unregister_config_listener(std::shared_ptr<config_listener> lis
 {
   const std::scoped_lock lock(config_listeners_mutex_);
   config_listeners_.erase(listener);
+  for (auto it = config_listeners_.begin(); it != config_listeners_.end();) {
+    if (it->expired()) {
+      it = config_listeners_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
+void
+dns_srv_tracker::on_refresh(refresh_callback callback)
+{
+  const std::scoped_lock lock(refresh_callback_mutex_);
+  on_refresh_ = callback ? std::make_shared<refresh_callback>(std::move(callback)) : nullptr;
+}
+
+void
+dns_srv_tracker::clear_refresh_callback()
+{
+  const std::scoped_lock lock(refresh_callback_mutex_);
+  on_refresh_ = nullptr;
+}
+
+auto
+dns_srv_tracker::listener_count() -> std::size_t
+{
+  const std::scoped_lock lock(config_listeners_mutex_);
+  for (auto it = config_listeners_.begin(); it != config_listeners_.end();) {
+    if (it->expired()) {
+      it = config_listeners_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  return config_listeners_.size();
 }
 } // namespace couchbase::core::impl

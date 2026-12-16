@@ -723,6 +723,11 @@ public:
       auto [hostname, port] = origin_.next_address();
       dns_srv_tracker_ = std::make_shared<impl::dns_srv_tracker>(
         ctx_, hostname, origin_.options().dns_config, origin_.options().enable_tls);
+      dns_srv_tracker_->on_refresh([weak_self = weak_from_this()](origin::node_list nodes) {
+        if (auto self = weak_self.lock(); self != nullptr) {
+          self->rebootstrap_from_seeds(std::move(nodes));
+        }
+      });
       {
         // close() completes the open itself rather than waiting out the lookup.
         const std::scoped_lock lock(dns_srv_open_handler_mutex_);
@@ -839,51 +844,85 @@ public:
         })) {
       return;
     }
+    std::vector<protocol::hello_feature> known_features;
+    couchbase::core::origin bucket_origin{};
+    {
+      const std::scoped_lock origin_lock(origin_mutex_);
+      bucket_origin = origin_;
+    }
+    std::optional<io::mcbp_session> cluster_session{};
+    {
+      const std::scoped_lock session_lock(update_credentials_mutex_);
+      cluster_session = session_;
+    }
+    if (cluster_session && cluster_session->has_config()) {
+      known_features = cluster_session->supported_features();
+      if (const auto config = cluster_session->config(); config.has_value()) {
+        bucket_origin = { bucket_origin, config.value() };
+      }
+    }
+
     std::shared_ptr<bucket> b{};
+    bool cluster_stopped{ false };
     {
       const std::scoped_lock lock(buckets_mutex_);
-      auto ptr = buckets_.find(bucket_name);
-      if (ptr == buckets_.end()) {
-        std::vector<protocol::hello_feature> known_features;
+      if (stopped_) {
+        cluster_stopped = true;
+      } else {
+        auto ptr = buckets_.find(bucket_name);
+        if (ptr == buckets_.end()) {
+          b = std::make_shared<bucket>(id_,
+                                       ctx_,
+                                       tls_,
+                                       tracer_,
+                                       meter_,
+                                       orphan_reporter_,
+                                       app_telemetry_meter_,
+                                       bucket_name,
+                                       std::move(bucket_origin),
+                                       std::move(known_features),
+                                       dns_srv_tracker_);
+          buckets_.try_emplace(bucket_name, b);
 
-        auto origin = origin_;
-        if (session_ && session_->has_config()) {
-          known_features = session_->supported_features();
-          if (const auto config = session_->config(); config.has_value()) {
-            origin = { origin_, config.value() };
-          }
+          // Register the tracer & the meter for config updates to track Cluster name & UUID
+          b->on_configuration_update(cluster_label_listener_);
+          b->on_configuration_update(app_telemetry_reporter_);
         }
-
-        b = std::make_shared<bucket>(id_,
-                                     ctx_,
-                                     tls_,
-                                     tracer_,
-                                     meter_,
-                                     orphan_reporter_,
-                                     app_telemetry_meter_,
-                                     bucket_name,
-                                     origin,
-                                     known_features,
-                                     dns_srv_tracker_);
-        buckets_.try_emplace(bucket_name, b);
-
-        // Register the tracer & the meter for config updates to track Cluster name & UUID
-        b->on_configuration_update(cluster_label_listener_);
-        b->on_configuration_update(app_telemetry_reporter_);
       }
+    }
+    if (cluster_stopped) {
+      return handler(errc::network::cluster_closed);
     }
     if (b == nullptr) {
       return handler({});
     }
 
     b->on_configuration_update(session_manager_);
-    b->bootstrap([self = shared_from_this(), bucket_name, handler = std::move(handler)](
+    b->bootstrap([self = shared_from_this(), b, bucket_name, handler = std::move(handler)](
                    std::error_code ec, const topology::configuration& config) mutable {
       if (ec) {
-        const std::scoped_lock lock(self->buckets_mutex_);
-        self->buckets_.erase(bucket_name);
-      } else if (self->session_ && !self->session_->supports_gcccp()) {
-        self->session_manager_->set_configuration(config, self->origin_.options());
+        {
+          const std::scoped_lock lock(self->buckets_mutex_);
+          if (auto it = self->buckets_.find(bucket_name);
+              it != self->buckets_.end() && it->second == b) {
+            self->buckets_.erase(it);
+          }
+        }
+        b->close();
+      } else {
+        std::optional<io::mcbp_session> current_session{};
+        {
+          const std::scoped_lock session_lock(self->update_credentials_mutex_);
+          current_session = self->session_;
+        }
+        if (current_session && !current_session->supports_gcccp()) {
+          cluster_options opts{};
+          {
+            const std::scoped_lock origin_lock(self->origin_mutex_);
+            opts = self->origin_.options();
+          }
+          self->session_manager_->set_configuration(config, opts);
+        }
       }
       handler(ec);
     });
@@ -1208,6 +1247,9 @@ public:
   {
     if (session_) {
       handler(session_.value());
+    }
+    if (rebootstrap_session_) {
+      handler(rebootstrap_session_.value());
     }
 
     for_each_bucket([&handler](const std::shared_ptr<bucket>& bucket) {
@@ -1764,11 +1806,13 @@ public:
         self->session_->on_configuration_update(self->cluster_label_listener_);
         self->app_telemetry_reporter_->update_config(config);
         self->cluster_label_listener_->update_config(config);
-        self->session_->on_stop([self]() {
-          if (self->session_) {
+        self->session_->on_stop([self, session_id = self->session_->id()]() {
+          const std::scoped_lock lock(self->update_credentials_mutex_);
+          if (self->session_ && self->session_->id() == session_id) {
             self->session_.reset();
           }
         });
+        self->open_completed_.store(true, std::memory_order_release);
       }
       if (ec) {
 #ifdef __clang_analyzer__
@@ -1784,6 +1828,124 @@ public:
       handler(ec);
       self->run_deferred_until_open();
     });
+  }
+
+  void rebootstrap_from_seeds(origin::node_list nodes)
+  {
+    if (stopped_ || !open_completed_.load(std::memory_order_acquire) || nodes.empty()) {
+      return;
+    }
+    std::optional<io::mcbp_session> new_session_opt{};
+    std::optional<io::mcbp_session> prev_rebootstrap{};
+    std::uint64_t generation{ 0 };
+    {
+      const std::scoped_lock lock(update_credentials_mutex_, origin_mutex_);
+      if (stopped_) {
+        return;
+      }
+      couchbase::core::origin seed_origin = origin_;
+      seed_origin.set_nodes(nodes);
+      new_session_opt.emplace(
+        seed_origin.options().enable_tls
+          ? io::mcbp_session(id_, {}, ctx_, tls_, seed_origin, dns_srv_tracker_)
+          : io::mcbp_session(id_, {}, ctx_, seed_origin, dns_srv_tracker_));
+      generation = ++rebootstrap_generation_;
+      prev_rebootstrap = std::exchange(rebootstrap_session_, *new_session_opt);
+    }
+    if (prev_rebootstrap) {
+      prev_rebootstrap->stop(retry_reason::do_not_retry);
+    }
+
+    auto new_session = std::move(*new_session_opt);
+    new_session.bootstrap(
+      [self = shared_from_this(), new_session, generation, seeds = std::move(nodes)](
+        std::error_code ec, topology::configuration config) mutable {
+        {
+          const std::scoped_lock lock(self->update_credentials_mutex_);
+          if (self->rebootstrap_session_ && self->rebootstrap_session_->id() == new_session.id()) {
+            self->rebootstrap_session_.reset();
+          }
+        }
+        if (self->stopped_ || ec == errc::common::request_canceled) {
+          new_session.stop(retry_reason::do_not_retry);
+          return;
+        }
+        origin::node_list bucket_seeds = seeds;
+        if (!ec) {
+          const bool has_gcccp = new_session.supports_gcccp();
+          config.force = true;
+          std::optional<io::mcbp_session> old_session{};
+          std::shared_ptr<io::http_session_manager> session_manager{};
+          {
+            const std::scoped_lock lock(self->update_credentials_mutex_, self->origin_mutex_);
+            if (self->stopped_ || generation != self->rebootstrap_generation_) {
+              new_session.stop(retry_reason::do_not_retry);
+              return;
+            }
+            if (has_gcccp) {
+              const auto network = self->origin_.options().network;
+              const auto enable_tls = self->origin_.options().enable_tls;
+              origin::node_list config_nodes;
+              config_nodes.reserve(config.nodes.size());
+              for (const auto& node : config.nodes) {
+                const auto kv_port = node.port_or(network, service_type::key_value, enable_tls, 0);
+                if (kv_port != 0) {
+                  config_nodes.emplace_back(node.hostname_for(network), std::to_string(kv_port));
+                }
+              }
+              if (!config_nodes.empty()) {
+                self->origin_.set_nodes(config_nodes);
+                bucket_seeds = std::move(config_nodes);
+              } else {
+                self->origin_.set_nodes(seeds);
+              }
+            } else {
+              self->origin_.set_nodes(seeds);
+            }
+            old_session = std::exchange(self->session_, new_session);
+            session_manager = self->session_manager_;
+          }
+          if (old_session) {
+            old_session->stop(retry_reason::do_not_retry);
+          }
+          if (has_gcccp) {
+            if (session_manager) {
+              new_session.on_configuration_update(session_manager);
+              session_manager->update_config(config);
+            }
+            new_session.on_configuration_update(self->app_telemetry_reporter_);
+            new_session.on_configuration_update(self->cluster_label_listener_);
+            self->app_telemetry_reporter_->update_config(config);
+            self->cluster_label_listener_->update_config(config);
+          }
+          new_session.on_stop([self, session_id = new_session.id()]() {
+            const std::scoped_lock lock(self->update_credentials_mutex_);
+            if (self->session_ && self->session_->id() == session_id) {
+              self->session_.reset();
+            }
+          });
+        } else {
+          new_session.stop(retry_reason::do_not_retry);
+          const std::scoped_lock lock(self->update_credentials_mutex_);
+          if (self->stopped_ || generation != self->rebootstrap_generation_) {
+            return;
+          }
+        }
+
+        std::vector<std::shared_ptr<bucket>> open_buckets;
+        {
+          const std::scoped_lock lock(self->buckets_mutex_);
+          open_buckets.reserve(self->buckets_.size());
+          for (const auto& [_, b] : self->buckets_) {
+            if (b != nullptr) {
+              open_buckets.push_back(b);
+            }
+          }
+        }
+        for (const auto& b : open_buckets) {
+          b->rebootstrap(bucket_seeds);
+        }
+      });
   }
 
   void with_bucket_configuration(
@@ -1935,18 +2097,18 @@ public:
     if (stopped_ || is_protostellar()) {
       return handler({ report_id.value(), couchbase::core::meta::sdk_id() });
     }
-    asio::post(
-      ctx_, [self = shared_from_this(), report_id, handler = std::move(handler)]() mutable {
-        diag::diagnostics_result res{ report_id.value(), couchbase::core::meta::sdk_id() };
-        if (self->session_) {
-          res.services[service_type::key_value].emplace_back(self->session_->diag_info());
-        }
-        self->for_each_bucket([&res](const auto& bucket) {
-          bucket->export_diag_info(res);
-        });
-        self->session_manager_->export_diag_info(res);
-        handler(std::move(res));
-      });
+    asio::post(ctx_,
+               [self = shared_from_this(), report_id, handler = std::move(handler)]() mutable {
+                 diag::diagnostics_result res{ report_id.value(), couchbase::core::meta::sdk_id() };
+                 if (self->session_) {
+                   res.services[service_type::key_value].emplace_back(self->session_->diag_info());
+                 }
+                 self->for_each_bucket([&res](const auto& bucket) {
+                   bucket->export_diag_info(res);
+                 });
+                 self->session_manager_->export_diag_info(res);
+                 handler(std::move(res));
+               });
   }
 
   // IMPORTANT — do not std::move observability members out of *self* below.
@@ -1979,43 +2141,50 @@ public:
       return handler();
     }
     stopped_ = true;
-    asio::post(
-      ctx_, [self = shared_from_this(), handler = std::move(handler)]() mutable {
-        // Re-issued after stopped_ is set, so each deferred request completes with cluster_closed.
-        self->run_deferred_until_open();
-        if (auto open_handler = self->take_dns_srv_open_handler(); open_handler) {
-          open_handler(errc::network::cluster_closed);
-        }
-        std::optional<io::mcbp_session> session{};
-        std::shared_ptr<io::http_session_manager> session_manager{};
-        {
-          // update_credentials() uses both from the caller's thread.
-          const std::scoped_lock lock(self->update_credentials_mutex_);
-          session = std::move(self->session_);
-          session_manager = std::move(self->session_manager_);
-        }
-        if (session) {
-          session->stop(retry_reason::do_not_retry);
-        }
+    asio::post(ctx_, [self = shared_from_this(), handler = std::move(handler)]() mutable {
+      // Re-issued after stopped_ is set, so each deferred request completes with cluster_closed.
+      self->run_deferred_until_open();
+      if (auto open_handler = self->take_dns_srv_open_handler(); open_handler) {
+        open_handler(errc::network::cluster_closed);
+      }
+      if (self->dns_srv_tracker_ != nullptr) {
+        self->dns_srv_tracker_->clear_refresh_callback();
+      }
+      std::optional<io::mcbp_session> session{};
+      std::optional<io::mcbp_session> rebootstrap_session{};
+      std::shared_ptr<io::http_session_manager> session_manager{};
+      {
+        // update_credentials() uses both from the caller's thread.
+        const std::scoped_lock lock(self->update_credentials_mutex_);
+        session = std::exchange(self->session_, std::nullopt);
+        rebootstrap_session = std::exchange(self->rebootstrap_session_, std::nullopt);
+        session_manager = std::move(self->session_manager_);
+      }
+      if (session) {
+        session->stop(retry_reason::do_not_retry);
+      }
+      if (rebootstrap_session) {
+        rebootstrap_session->stop(retry_reason::do_not_retry);
+      }
 
-        std::map<std::string, std::shared_ptr<bucket>> buckets{};
-        {
-          const std::scoped_lock lock(self->buckets_mutex_);
-          buckets = std::move(self->buckets_);
-        }
-        for (const auto& [_, bucket] : buckets) {
-          bucket->close();
-        }
-        // The rest of the teardown waits until every HTTP session is stopped and holds no
-        // read_some() call. The caller may stop the io_context as soon as `handler` runs, and an
-        // HTTP session whose stop is still queued then is never torn down.
-        if (session_manager) {
-          return session_manager->close([self, handler = std::move(handler)]() mutable {
-            self->finish_close(std::move(handler));
-          });
-        }
-        self->finish_close(std::move(handler));
-      });
+      std::map<std::string, std::shared_ptr<bucket>> buckets{};
+      {
+        const std::scoped_lock lock(self->buckets_mutex_);
+        buckets = std::move(self->buckets_);
+      }
+      for (const auto& [_, bucket] : buckets) {
+        bucket->close();
+      }
+      // The rest of the teardown waits until every HTTP session is stopped and holds no
+      // read_some() call. The caller may stop the io_context as soon as `handler` runs, and an
+      // HTTP session whose stop is still queued then is never torn down.
+      if (session_manager) {
+        return session_manager->close([self, handler = std::move(handler)]() mutable {
+          self->finish_close(std::move(handler));
+        });
+      }
+      self->finish_close(std::move(handler));
+    });
   }
 
   // The part of close() that runs once every HTTP session is stopped and holds no read_some() call.
@@ -2336,6 +2505,9 @@ private:
   std::shared_ptr<io::http_session_manager> session_manager_;
   std::shared_ptr<app_telemetry_reporter> app_telemetry_reporter_{};
   std::optional<io::mcbp_session> session_{};
+  std::optional<io::mcbp_session> rebootstrap_session_{};
+  std::uint64_t rebootstrap_generation_{ 0 };
+  std::atomic_bool open_completed_{ false };
   std::shared_ptr<impl::dns_srv_tracker> dns_srv_tracker_{};
   std::mutex buckets_mutex_{};
   // Orders update_credentials() against do_open() constructing session_, and against close() moving

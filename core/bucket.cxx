@@ -825,6 +825,9 @@ public:
           const std::scoped_lock lock(self->sessions_mutex_);
           self->bootstrapping_session_.reset();
         }
+        if (self->state_listener_ != nullptr) {
+          self->state_listener_->unregister_config_listener(self);
+        }
         // Deliver the failure inline rather than through the asio::post below: on cluster teardown
         // the io_context is stopped and any queued post is discarded, so a posted completion would
         // be dropped -- a std::future caller then observes broken_promise and a callback caller
@@ -833,6 +836,20 @@ public:
         return h(ec, cfg);
       }
       {
+        const bool missing_vbmap =
+          cfg.node_locator != topology::configuration::node_locator_type::ketama &&
+          (!cfg.vbmap || cfg.vbmap->empty());
+        if (missing_vbmap) {
+          {
+            const std::scoped_lock lock(self->sessions_mutex_);
+            self->bootstrapping_session_.reset();
+            new_session.stop(retry_reason::do_not_retry);
+          }
+          if (self->state_listener_ != nullptr) {
+            self->state_listener_->unregister_config_listener(self);
+          }
+          return h(errc::network::configuration_not_available, cfg);
+        }
         std::size_t this_index = 0;
         try {
           this_index = new_session.index();
@@ -841,6 +858,9 @@ public:
             const std::scoped_lock lock(self->sessions_mutex_);
             self->bootstrapping_session_.reset();
             new_session.stop(retry_reason::do_not_retry);
+          }
+          if (self->state_listener_ != nullptr) {
+            self->state_listener_->unregister_config_listener(self);
           }
           return h(errc::network::configuration_not_available, cfg);
         }
@@ -875,6 +895,70 @@ public:
       asio::post(self->ctx_, [h = std::move(h), ec, cfg = std::move(cfg)]() mutable {
         h(ec, cfg);
       });
+    });
+  }
+
+  void rebootstrap(const origin::node_list& seeds)
+  {
+    if (closed_ || seeds.empty()) {
+      return;
+    }
+    std::optional<io::mcbp_session> session_opt{};
+    std::optional<io::mcbp_session> previous{};
+    std::uint64_t generation{ 0 };
+    {
+      const std::scoped_lock lock(sessions_mutex_);
+      if (closed_ || bootstrapping_session_.has_value()) {
+        return;
+      }
+      origin seed_origin = origin_;
+      seed_origin.set_nodes(seeds);
+      session_opt.emplace(
+        seed_origin.options().enable_tls
+          ? io::mcbp_session(
+              client_id_, {}, ctx_, tls_, seed_origin, state_listener_, name_, known_features_)
+          : io::mcbp_session(
+              client_id_, {}, ctx_, seed_origin, state_listener_, name_, known_features_));
+      generation = ++rebootstrap_generation_;
+      previous = std::exchange(rebootstrap_session_, *session_opt);
+    }
+    if (previous) {
+      previous->stop(retry_reason::do_not_retry);
+    }
+    auto session = std::move(*session_opt);
+    session.bootstrap([self = shared_from_this(), session, generation](
+                        std::error_code ec, topology::configuration cfg) mutable {
+      {
+        const std::scoped_lock lock(self->sessions_mutex_);
+        if (self->rebootstrap_session_ && self->rebootstrap_session_->id() == session.id()) {
+          self->rebootstrap_session_.reset();
+        }
+      }
+      if (ec || self->closed_) {
+        CB_LOG_WARNING(R"({} rebootstrap session failed ec={}, keeping bucket="{}" open)",
+                       session.log_prefix(),
+                       ec.message(),
+                       logger::metadata(self->name_));
+        session.stop(retry_reason::do_not_retry);
+        return;
+      }
+      const bool missing_vbmap =
+        cfg.node_locator != topology::configuration::node_locator_type::ketama &&
+        (!cfg.vbmap || cfg.vbmap->empty());
+      if (missing_vbmap) {
+        CB_LOG_WARNING(
+          R"({} rebootstrap received bucket="{}" config without a vbucket map, ignoring)",
+          session.log_prefix(),
+          logger::metadata(self->name_));
+        session.stop(retry_reason::do_not_retry);
+        return;
+      }
+      cfg.force = true;
+      if (!self->apply_config(std::move(cfg), std::move(session), generation)) {
+        return;
+      }
+      self->drain_deferred_queue({});
+      self->poll_config({});
     });
   }
 
@@ -1262,11 +1346,13 @@ public:
 
     std::map<size_t, io::mcbp_session> old_sessions;
     std::optional<io::mcbp_session> bootstrapping_session;
+    std::optional<io::mcbp_session> rebootstrap_session;
     {
       const std::scoped_lock lock(sessions_mutex_);
       std::swap(old_sessions, sessions_);
       restart_timer_.cancel();
       std::swap(bootstrapping_session, bootstrapping_session_);
+      std::swap(rebootstrap_session, rebootstrap_session_);
     }
     for (auto& [index, session] : old_sessions) {
       session.stop(retry_reason::do_not_retry);
@@ -1275,6 +1361,9 @@ public:
     // error, releasing the continuation that would otherwise strand the session and this bucket.
     if (bootstrapping_session) {
       bootstrapping_session->stop(retry_reason::do_not_retry);
+    }
+    if (rebootstrap_session) {
+      rebootstrap_session->stop(retry_reason::do_not_retry);
     }
   }
 
@@ -1307,207 +1396,256 @@ public:
 
   void update_credentials(cluster_credentials credentials)
   {
+    const std::scoped_lock lock(sessions_mutex_);
     origin_.update_credentials(std::move(credentials));
   }
 
   void update_config(topology::configuration config) override
   {
+    static_cast<void>(apply_config(std::move(config), std::nullopt, std::nullopt));
+  }
+
+  auto apply_config(topology::configuration config,
+                    std::optional<io::mcbp_session> recovered_session,
+                    std::optional<std::uint64_t> recovered_generation) -> bool
+  {
     std::vector<topology::configuration::node> added{};
     std::vector<topology::configuration::node> removed{};
     bool sequence_changed = false;
-    bool empty_vbmap = false;
+    bool missing_vbmap = false;
+    bool superseded = false;
+    std::shared_ptr<topology::configuration> published_config{};
+    std::vector<io::mcbp_session> dropped_sessions{};
     {
-      const std::scoped_lock lock(config_mutex_);
-      // MB-60405 fixes this for 7.6.2, but for earlier versions we need to protect against using a
-      // config that has an empty vbucket map.  Ideally we only run into this condition on initial
-      // bootstrap and that is handled in the session's update_config(), but just in case, only
-      // accept a config w/ a non-empty vbucket map.
-      if (config.vbmap && config.vbmap->empty()) {
+      const std::scoped_lock lock(config_mutex_, sessions_mutex_);
+      if (recovered_generation.has_value() &&
+          (closed_ || *recovered_generation != rebootstrap_generation_)) {
+        superseded = true;
+        if (recovered_session) {
+          dropped_sessions.push_back(std::move(*recovered_session));
+          recovered_session.reset();
+        }
+      }
+      const bool requires_vbmap =
+        config.node_locator != topology::configuration::node_locator_type::ketama;
+      if (!superseded && requires_vbmap && (!config.vbmap || config.vbmap->empty())) {
         if (!config_) {
-          CB_LOG_WARNING(
-            "{} will not initialize configuration rev={} because config has an empty partition map",
-            log_prefix_,
-            config.rev_str());
+          CB_LOG_WARNING("{} will not initialize configuration rev={} because config has no "
+                         "non-empty partition map",
+                         log_prefix_,
+                         config.rev_str());
         } else {
           CB_LOG_WARNING("{} will not update the configuration old={} -> new={}, because new "
-                         "config has an empty partition map",
+                         "config has no non-empty partition map",
                          log_prefix_,
                          config_->rev_str(),
                          config.rev_str());
         }
-        empty_vbmap = true;
+        missing_vbmap = true;
       }
-      if (!empty_vbmap) {
+      if (!superseded && !missing_vbmap) {
         if (!config_) {
           CB_LOG_DEBUG("{} initialize configuration rev={}", log_prefix_, config.rev_str());
         } else if (config.force) {
           CB_LOG_DEBUG("{} forced to accept configuration rev={}", log_prefix_, config.rev_str());
-        } else if (!config.vbmap) {
-          CB_LOG_DEBUG("{} will not update the configuration old={} -> new={}, because new config "
-                       "does not have partition map",
-                       log_prefix_,
-                       config_->rev_str(),
-                       config.rev_str());
-          return;
         } else if (*config_ < config) {
           CB_LOG_DEBUG("{} will update the configuration old={} -> new={}",
                        log_prefix_,
                        config_->rev_str(),
                        config.rev_str());
         } else {
-          return;
+          if (recovered_session) {
+            dropped_sessions.push_back(std::move(*recovered_session));
+            recovered_session.reset();
+          }
+          superseded = true;
         }
 
-        if (config_) {
-          diff_nodes(config_->nodes, config.nodes, added);
-          diff_nodes(config.nodes, config_->nodes, removed);
-          if (added.empty() && removed.empty() && config.nodes.size() == config_->nodes.size()) {
-            for (std::size_t i = 0; i < config.nodes.size(); ++i) {
-              if (config.nodes[i] != config_->nodes[i]) {
-                sequence_changed = true;
-                break;
+        if (!superseded) {
+          if (config_) {
+            diff_nodes(config_->nodes, config.nodes, added);
+            diff_nodes(config.nodes, config_->nodes, removed);
+            if (added.empty() && removed.empty() && config.nodes.size() == config_->nodes.size()) {
+              for (std::size_t i = 0; i < config.nodes.size(); ++i) {
+                if (config.nodes[i] != config_->nodes[i]) {
+                  sequence_changed = true;
+                  break;
+                }
               }
+            } else {
+              sequence_changed = true;
             }
           } else {
             sequence_changed = true;
+            added = config.nodes;
           }
-        } else {
-          sequence_changed = true;
-          added = config.nodes;
-        }
-        config_.reset();
-        config_ = std::make_shared<topology::configuration>(config);
-        configured_ = true;
+          config_.reset();
+          config_ = std::make_shared<topology::configuration>(config);
+          published_config = config_;
+          configured_ = true;
 
-        {
-          const std::scoped_lock listeners_lock(config_listeners_mutex_);
-          for (const auto& listener : config_listeners_) {
-            listener->update_config(*config_);
-          }
-        }
-      }
-    }
-    if (empty_vbmap) {
-      schedule_config_poll(origin_.options().config_poll_floor);
-      return;
-    }
-    std::vector<io::mcbp_session> dropped_sessions{};
-    if (!added.empty() || !removed.empty() || sequence_changed) {
-      const std::scoped_lock lock(sessions_mutex_);
-      if (closed_) {
-        // The bucket was closed concurrently (close() sets closed_ before it swaps and stops
-        // sessions_ under sessions_mutex_). Do not rebuild the session list: any session created
-        // here would be established after close() has already torn everything down. Because each
-        // new session's bootstrap continuation strongly captures the session and this bucket (via
-        // on_configuration_update()/on_stop()), and nothing stops a session added after close(),
-        // it would strand the whole bucket/session graph as a pure cycle that LeakSanitizer reports
-        // as leaked. bootstrap() guards the initial session the same way (see closed_ there).
-        return;
-      }
-      std::map<size_t, io::mcbp_session> new_sessions{};
+          if (!closed_ && (recovered_session.has_value() || !added.empty() || !removed.empty() ||
+                           sequence_changed)) {
+            std::map<size_t, io::mcbp_session> new_sessions{};
 
-      std::size_t next_index{ 0 };
-      for (const auto& node : config.nodes) {
-        const auto& hostname = node.hostname_for(origin_.options().network);
-        auto port = node.port_or(
-          origin_.options().network, service_type::key_value, origin_.options().enable_tls, 0);
-        if (port == 0) {
-          continue;
-        }
+            std::size_t next_index{ 0 };
+            for (const auto& node : config.nodes) {
+              const auto& hostname = node.hostname_for(origin_.options().network);
+              auto port = node.port_or(origin_.options().network,
+                                       service_type::key_value,
+                                       origin_.options().enable_tls,
+                                       0);
+              if (port == 0) {
+                continue;
+              }
 
-        bool reused_session{ false };
-        for (auto it = sessions_.begin(); it != sessions_.end(); ++it) {
-          if (it->second.bootstrap_hostname() == hostname &&
-              it->second.bootstrap_port_number() == port) {
-            CB_LOG_DEBUG(R"({} rev={}, preserve session="{}", address="{}", index={}->{})",
-                         log_prefix_,
-                         config.rev_str(),
-                         it->second.id(),
-                         logger::system_data(it->second.bootstrap_address()),
-                         it->first,
-                         next_index);
-            new_sessions.insert_or_assign(next_index, std::move(it->second));
-            reused_session = true;
-            ++next_index;
-            sessions_.erase(it);
-            break;
-          }
-        }
-        if (reused_session) {
-          continue;
-        }
+              const bool recovered_matches_node =
+                recovered_session.has_value() &&
+                (node.this_node || (recovered_session->bootstrap_hostname() == hostname &&
+                                    recovered_session->bootstrap_port_number() == port));
 
-        if (origin_.options().enable_lazy_connections ||
-            !may_connect(fmt::format("{}:{}", hostname, port))) {
-          ++next_index;
-          continue;
-        }
-        const couchbase::core::origin origin(
-          origin_.credentials(), hostname, port, origin_.options());
-        io::mcbp_session session =
-          origin_.options().enable_tls
-            ? io::mcbp_session(client_id_,
-                               node.node_uuid,
-                               ctx_,
-                               tls_,
-                               origin,
-                               state_listener_,
-                               name_,
-                               known_features_)
-            : io::mcbp_session(
-                client_id_, node.node_uuid, ctx_, origin, state_listener_, name_, known_features_);
-        CB_LOG_DEBUG(R"({} rev={}, add session="{}", address="{}", index={})",
-                     log_prefix_,
-                     config.rev_str(),
-                     session.id(),
-                     logger::system_data(fmt::format("{}:{}", hostname, port)),
-                     node.index);
-        session.bootstrap(
-          [self = shared_from_this(), session, idx = next_index](
-            std::error_code err, topology::configuration cfg) mutable {
-            if (err) {
-              CB_LOG_WARNING(
-                R"({} failed to bootstrap session="{}", address="{}", index={}, ec={})",
-                session.log_prefix(),
-                session.id(),
-                logger::system_data(session.bootstrap_address()),
-                idx,
-                err.message());
-              return self->remove_session(session.id());
+              bool reused_session{ false };
+              for (auto it = sessions_.begin(); it != sessions_.end(); ++it) {
+                if (it->second.bootstrap_hostname() == hostname &&
+                    it->second.bootstrap_port_number() == port) {
+                  // When a recovered session targets this node, only keep an existing session if it
+                  // is already bootstrapped and healthy; otherwise replace it with the recovered
+                  // one.
+                  if (recovered_matches_node &&
+                      (!it->second.is_bootstrapped() || it->second.is_stopped())) {
+                    continue;
+                  }
+                  CB_LOG_DEBUG(R"({} rev={}, preserve session="{}", address="{}", index={}->{})",
+                               log_prefix_,
+                               config.rev_str(),
+                               it->second.id(),
+                               logger::system_data(it->second.bootstrap_address()),
+                               it->first,
+                               next_index);
+                  new_sessions.insert_or_assign(next_index, std::move(it->second));
+                  reused_session = true;
+                  ++next_index;
+                  sessions_.erase(it);
+                  if (recovered_matches_node) {
+                    dropped_sessions.push_back(std::move(*recovered_session));
+                    recovered_session.reset();
+                  }
+                  break;
+                }
+              }
+              if (reused_session) {
+                continue;
+              }
+
+              if (recovered_matches_node) {
+                auto session = std::move(*recovered_session);
+                recovered_session.reset();
+                session.on_configuration_update(shared_from_this());
+                session.on_stop([id = session.id(), self = shared_from_this()]() {
+                  self->remove_session(id);
+                });
+                new_sessions.insert_or_assign(next_index, std::move(session));
+                ++next_index;
+                continue;
+              }
+
+              if (origin_.options().enable_lazy_connections ||
+                  !may_connect(fmt::format("{}:{}", hostname, port))) {
+                ++next_index;
+                continue;
+              }
+              const couchbase::core::origin origin(
+                origin_.credentials(), hostname, port, origin_.options());
+              io::mcbp_session session = origin_.options().enable_tls
+                                           ? io::mcbp_session(client_id_,
+                                                              node.node_uuid,
+                                                              ctx_,
+                                                              tls_,
+                                                              origin,
+                                                              state_listener_,
+                                                              name_,
+                                                              known_features_)
+                                           : io::mcbp_session(client_id_,
+                                                              node.node_uuid,
+                                                              ctx_,
+                                                              origin,
+                                                              state_listener_,
+                                                              name_,
+                                                              known_features_);
+              CB_LOG_DEBUG(R"({} rev={}, add session="{}", address="{}", index={})",
+                           log_prefix_,
+                           config.rev_str(),
+                           session.id(),
+                           logger::system_data(fmt::format("{}:{}", hostname, port)),
+                           node.index);
+              session.bootstrap(
+                [self = shared_from_this(), session, idx = next_index](
+                  std::error_code err, topology::configuration cfg) mutable {
+                  if (err) {
+                    CB_LOG_WARNING(
+                      R"({} failed to bootstrap session="{}", address="{}", index={}, ec={})",
+                      session.log_prefix(),
+                      session.id(),
+                      logger::system_data(session.bootstrap_address()),
+                      idx,
+                      err.message());
+                    return self->remove_session(session.id());
+                  }
+                  self->record_session_bootstrapped(session.bootstrap_address());
+                  self->update_config(std::move(cfg));
+                  session.on_configuration_update(self);
+                  session.on_stop([id = session.id(), self]() {
+                    self->remove_session(id);
+                  });
+                  self->drain_deferred_queue({});
+                },
+                true);
+              new_sessions.insert_or_assign(next_index, std::move(session));
+              ++next_index;
             }
-            self->record_session_bootstrapped(session.bootstrap_address());
-            self->update_config(std::move(cfg));
-            session.on_configuration_update(self);
-            session.on_stop([id = session.id(), self]() {
-              self->remove_session(id);
-            });
-            self->drain_deferred_queue({});
-          },
-          true);
-        new_sessions.insert_or_assign(next_index, std::move(session));
-        ++next_index;
-      }
-      std::swap(sessions_, new_sessions);
+            std::swap(sessions_, new_sessions);
 
-      for (auto it = new_sessions.begin(); it != new_sessions.end(); ++it) {
-        CB_LOG_DEBUG(R"({} rev={}, drop session="{}", address="{}", index={})",
-                     log_prefix_,
-                     config.rev_str(),
-                     it->second.id(),
-                     logger::system_data(it->second.bootstrap_address()),
-                     it->first);
-        dropped_sessions.push_back(std::move(it->second));
+            for (auto it = new_sessions.begin(); it != new_sessions.end(); ++it) {
+              CB_LOG_DEBUG(R"({} rev={}, drop session="{}", address="{}", index={})",
+                           log_prefix_,
+                           config.rev_str(),
+                           it->second.id(),
+                           logger::system_data(it->second.bootstrap_address()),
+                           it->first);
+              dropped_sessions.push_back(std::move(it->second));
+            }
+          }
+          if (recovered_session) {
+            dropped_sessions.push_back(std::move(*recovered_session));
+            recovered_session.reset();
+          }
+        }
       }
     }
-    // Stop dropped sessions synchronously, after releasing sessions_mutex_ (stop() fires on_stop ->
-    // remove_session(), which re-acquires the mutex). Stopping synchronously -- rather than via
-    // asio::post -- clears each session's bucket-capturing handlers (config_listeners_,
-    // on_stop_handler_) right now. A posted stop can be abandoned by io_context shutdown before it
-    // runs, leaving those handlers set and stranding the whole bucket/session graph as a pure cycle
-    // (LeakSanitizer reports it as all-indirect leaks).
+    // Stop dropped sessions synchronously after releasing sessions_mutex_ (stop() fires on_stop ->
+    // remove_session(), which re-acquires the mutex) so bucket-capturing handlers are cleared
+    // immediately.
     for (auto& session : dropped_sessions) {
       session.stop(retry_reason::do_not_retry);
     }
+    if (superseded) {
+      return false;
+    }
+    if (missing_vbmap) {
+      schedule_config_poll(origin_.options().config_poll_floor);
+      return false;
+    }
+    if (published_config) {
+      std::vector<std::shared_ptr<config_listener>> listeners{};
+      {
+        const std::scoped_lock listeners_lock(config_listeners_mutex_);
+        listeners = config_listeners_;
+      }
+      for (const auto& listener : listeners) {
+        listener->update_config(*published_config);
+      }
+    }
+    return true;
   }
 
   [[nodiscard]] auto find_session_by_index(std::size_t index) const
@@ -1646,12 +1784,22 @@ public:
   void for_each_session(utils::movable_function<void(io::mcbp_session&)> handler)
   {
     std::map<size_t, io::mcbp_session> sessions;
+    std::optional<io::mcbp_session> bootstrapping_session;
+    std::optional<io::mcbp_session> rebootstrap_session;
     {
       const std::shared_lock lock(sessions_mutex_);
       sessions = sessions_;
+      bootstrapping_session = bootstrapping_session_;
+      rebootstrap_session = rebootstrap_session_;
     }
     for (auto& [index, session] : sessions) {
       handler(session);
+    }
+    if (bootstrapping_session) {
+      handler(*bootstrapping_session);
+    }
+    if (rebootstrap_session) {
+      handler(*rebootstrap_session);
     }
   }
 
@@ -1707,6 +1855,8 @@ private:
   // the session, the bucket, and the whole cluster graph. Track it here so close() can stop it and
   // let the continuation fire. Guarded by sessions_mutex_.
   std::optional<io::mcbp_session> bootstrapping_session_{};
+  std::optional<io::mcbp_session> rebootstrap_session_{};
+  std::uint64_t rebootstrap_generation_{ 0 };
   mutable std::shared_mutex sessions_mutex_{};
   std::atomic_size_t round_robin_next_{ 0 };
 };
@@ -1842,6 +1992,12 @@ void
 bucket::bootstrap(utils::movable_function<void(std::error_code, topology::configuration)>&& handler)
 {
   return impl_->bootstrap(std::move(handler));
+}
+
+void
+bucket::rebootstrap(const origin::node_list& seeds)
+{
+  return impl_->rebootstrap(seeds);
 }
 
 void
