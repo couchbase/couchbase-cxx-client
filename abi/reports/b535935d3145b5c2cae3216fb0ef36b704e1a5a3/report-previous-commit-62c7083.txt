@@ -1,0 +1,23 @@
+libcouchbase_cxx_client.so.1.6 against previous commit 62c7083: no ABI change
+
+Leaf changes summary: 0 artifact changed
+Changed leaf types summary: 0 leaf type changed
+Removed/Changed/Added functions summary: 0 Removed, 0 Changed, 0 Added function
+Removed/Changed/Added variables summary: 0 Removed, 0 Changed, 0 Added variable
+Unreachable types summary: 3 removed, 0 changed, 6 added types
+
+3 removed types unreachable from any public interface:
+
+  [D] 'struct std::binary_function<couchbase::core::config_listener*,couchbase::core::config_listener*,bool>' at stl_function.h:134:1
+  [D] 'struct std::binary_function<std::shared_ptr<couchbase::core::config_listener>,std::shared_ptr<couchbase::core::config_listener>,bool>' at stl_function.h:134:1
+  [D] 'struct std::unary_function<std::shared_ptr<couchbase::core::config_listener>,std::shared_ptr<couchbase::core::config_listener>>' at stl_function.h:120:1
+
+6 added types unreachable from any public interface:
+
+  [A] 'struct couchbase::core::utils::movable_function<void()>::vtable'
+  [A] 'struct std::__allocator_traits_base::__rebind<std::allocator<void>,std::_Sp_counted_ptr_inplace<couchbase::core::utils::movable_function<void(std::vector<std::pair<std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>,std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>>,std::allocator<std::pair<std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>,std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>>>>)>,std::allocator<void>,(__gnu_cxx::_Lock_policy)2>,void>' at alloc_traits.h:77:1
+  [A] 'struct std::allocator<void>::rebind<std::_Sp_counted_ptr_inplace<couchbase::core::utils::movable_function<void(std::vector<std::pair<std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>,std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>>,std::allocator<std::pair<std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>,std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>>>>)>,std::allocator<void>,(__gnu_cxx::_Lock_policy)2>>' at allocator.h:89:1
+  [A] 'struct std::binary_function<std::_Sp_counted_base<(__gnu_cxx::_Lock_policy)2>*,std::_Sp_counted_base<(__gnu_cxx::_Lock_policy)2>*,bool>' at stl_function.h:134:1
+  [A] 'struct std::binary_function<std::weak_ptr<couchbase::core::config_listener>,std::weak_ptr<couchbase::core::config_listener>,bool>' at stl_function.h:134:1
+  [A] 'struct std::unary_function<std::weak_ptr<couchbase::core::config_listener>,std::weak_ptr<couchbase::core::config_listener>>' at stl_function.h:120:1
+
