@@ -687,6 +687,9 @@ public:
       origin_ = std::move(origin);
     }
     apply_log_redaction();
+    if (const auto& warning = origin_.options().logging_disabled_warning; !warning.empty()) {
+      logger::warn_if_logging_disabled(warning);
+    }
     CB_LOG_DEBUG(R"(open cluster, id: "{}", core version: "{}", connection string: {}, {})",
                  id_,
                  couchbase::core::meta::sdk_semver(),

@@ -50,6 +50,13 @@ unregister_log_callback();
 void
 set_level(log_level level);
 
+/**
+ * Logs to standard error, at @ref log_level::info and above.
+ *
+ * @note @ref cluster::connect() writes a warning to standard error, at most once per process, when
+ * no console logger, file logger or log callback is installed. To run without SDK logging and
+ * without the warning, call this function and then @ref set_level() with @ref log_level::off.
+ */
 void
 initialize_console_logger();
 

@@ -123,6 +123,10 @@ public:
   bool enable_lazy_connections{ false };
   bool log_redaction{ false };
 
+  // Written to stderr, once per process, when the cluster opens and SDK logging is not enabled.
+  // Empty: the core does not warn.
+  std::string logging_disabled_warning{};
+
   // Tuning for the streaming query/analytics row engine. Internal-only for now (no public API);
   // sensible static defaults apply unless a core caller overrides them. idle_timeout is derived
   // per request from the operation timeout, so the value here is not used for it.
