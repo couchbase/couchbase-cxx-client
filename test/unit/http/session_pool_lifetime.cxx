@@ -485,6 +485,7 @@ auto
 loopback_config(std::uint16_t port) -> couchbase::core::topology::configuration
 {
   couchbase::core::topology::configuration config{};
+  config.rev = 1;
   couchbase::core::topology::configuration::node node{};
   node.hostname = "127.0.0.1";
   node.services_plain.management = port;
@@ -2746,6 +2747,7 @@ struct component_fixture {
   {
     const auto refused = refusing_port();
     auto config = loopback_config(f.server.port());
+    config.rev = 2;
     auto refusing = config.nodes.front();
     refusing.services_plain.management = refused;
     config.nodes.push_back(refusing);
@@ -3259,7 +3261,9 @@ a_completed_buffered_operation_does_not_hold_its_evicted_session([[maybe_unused]
     assert_eq(pooled_ids(*c.f.manager).size(),
               std::size_t{ 1 },
               "the completed request checks its session in");
-    c.f.manager->update_config({});
+    couchbase::core::topology::configuration empty{};
+    empty.rev = 2;
+    c.f.manager->update_config(std::move(empty));
   });
   assert_true(wait_until([&c]() {
                 return pooled_ids(*c.f.manager).empty();
@@ -4029,7 +4033,9 @@ a_query_stream_read_to_the_end_returns_its_session_to_the_pool([[maybe_unused]] 
   assert_eq(c.f.server.accepted(), std::size_t{ 1 }, "the next query reuses the connection");
 
   run_on(c.f.io, [&]() {
-    c.f.manager->update_config({});
+    couchbase::core::topology::configuration empty{};
+    empty.rev = 2;
+    c.f.manager->update_config(std::move(empty));
   });
   assert_true(wait_until([&c]() {
                 return pooled_ids(*c.f.manager).empty();

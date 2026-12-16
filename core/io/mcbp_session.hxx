@@ -21,6 +21,7 @@
 #include "core/protocol/hello_feature.hxx"
 #include "core/response_handler.hxx"
 #include "core/tls_context_provider.hxx"
+#include "core/topology/configuration.hxx"
 #include "core/utils/movable_function.hxx"
 #include "mcbp_context.hxx"
 #include "mcbp_message.hxx"
@@ -45,11 +46,6 @@ namespace couchbase::core
 {
 struct origin;
 class config_listener;
-
-namespace topology
-{
-struct configuration;
-} // namespace topology
 
 namespace diag
 {

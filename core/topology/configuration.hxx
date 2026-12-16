@@ -61,6 +61,18 @@ struct configuration {
     std::optional<std::uint16_t> views{};
     std::optional<std::uint16_t> query{};
     std::optional<std::uint16_t> eventing{};
+
+    auto operator==(const port_map& other) const -> bool
+    {
+      return key_value == other.key_value && management == other.management &&
+             analytics == other.analytics && search == other.search && views == other.views &&
+             query == other.query && eventing == other.eventing;
+    }
+
+    auto operator!=(const port_map& other) const -> bool
+    {
+      return !(*this == other);
+    }
   };
 
   struct alternate_address {
@@ -68,6 +80,17 @@ struct configuration {
     std::string hostname{};
     port_map services_plain{};
     port_map services_tls{};
+
+    auto operator==(const alternate_address& other) const -> bool
+    {
+      return name == other.name && hostname == other.hostname &&
+             services_plain == other.services_plain && services_tls == other.services_tls;
+    }
+
+    auto operator!=(const alternate_address& other) const -> bool
+    {
+      return !(*this == other);
+    }
   };
 
   struct node {
@@ -81,11 +104,16 @@ struct configuration {
     std::optional<std::string> app_telemetry_path{};
     std::string node_uuid{};
 
+    auto operator==(const node& other) const -> bool
+    {
+      return hostname == other.hostname &&
+             services_plain.key_value == other.services_plain.key_value &&
+             services_tls.key_value == other.services_tls.key_value && alt == other.alt;
+    }
+
     auto operator!=(const node& other) const -> bool
     {
-      return hostname != other.hostname ||
-             services_plain.key_value != other.services_plain.key_value ||
-             services_tls.key_value != other.services_tls.key_value;
+      return !(*this == other);
     }
 
     [[nodiscard]] auto port_or(service_type type, bool is_tls, std::uint16_t default_value) const
@@ -154,14 +182,59 @@ struct configuration {
   std::optional<std::string> prod{};
   bool force{ false };
 
+  struct revision_id {
+    std::optional<std::int64_t> epoch{};
+    std::optional<std::int64_t> rev{};
+
+    auto operator==(const revision_id& other) const noexcept -> bool
+    {
+      return epoch.value_or(0) == other.epoch.value_or(0) && rev == other.rev;
+    }
+
+    auto operator<(const revision_id& other) const noexcept -> bool
+    {
+      const auto lhs_epoch = epoch.value_or(0);
+      const auto rhs_epoch = other.epoch.value_or(0);
+      return lhs_epoch < rhs_epoch || (lhs_epoch == rhs_epoch && rev < other.rev);
+    }
+  };
+
+  [[nodiscard]] auto revision() const noexcept -> revision_id
+  {
+    return { epoch, rev };
+  }
+
+  // Tracks the highest accepted (epoch, rev) for a cluster-wide listener.
+  // ns_server derives bucket and GCCCP revisions from one global counter; force resets it.
+  class revision_tracker
+  {
+  public:
+    auto accept(const configuration& cfg) -> bool
+    {
+      const auto incoming = cfg.revision();
+      if (cfg.force) {
+        watermark_ = incoming;
+        return true;
+      }
+      if (watermark_.has_value() && !(*watermark_ < incoming)) {
+        return false;
+      }
+      watermark_ = incoming;
+      return true;
+    }
+
+  private:
+    std::optional<revision_id> watermark_{};
+  };
+
   auto operator==(const configuration& other) const -> bool
   {
-    return epoch == other.epoch && rev == other.rev;
+    return revision() == other.revision();
   }
 
   auto operator<(const configuration& other) const -> bool
   {
-    return epoch < other.epoch || (epoch == other.epoch && rev < other.rev);
+    return revision() < other.revision();
   }
 
   auto operator>(const configuration& other) const -> bool

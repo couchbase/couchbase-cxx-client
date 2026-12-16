@@ -87,6 +87,17 @@
 
 namespace
 {
+[[nodiscard]] auto
+compute_features_mask(
+  const std::vector<couchbase::core::protocol::hello_feature>& features) noexcept -> std::uint64_t
+{
+  std::uint64_t mask = 0;
+  for (const auto f : features) {
+    mask |= couchbase::core::feature_mask_bit(f);
+  }
+  return mask;
+}
+
 template<typename Container>
 struct mcbp_header_view {
   const Container& buf_;
@@ -1187,9 +1198,9 @@ public:
       });
   }
 
-  [[nodiscard]] auto context() const -> mcbp_context
+  [[nodiscard]] auto context() const noexcept -> mcbp_context
   {
-    return { config_, supported_features_mask_.load(std::memory_order_acquire) };
+    return { supported_features_mask_.load(std::memory_order_acquire) };
   }
 
   void reauthenticate()
@@ -1827,7 +1838,11 @@ public:
 
   auto config() const -> std::optional<topology::configuration>
   {
-    return config_;
+    const std::scoped_lock lock(config_mutex_);
+    if (config_) {
+      return *config_;
+    }
+    return std::nullopt;
   }
 
   [[nodiscard]] auto has_config() const -> bool
@@ -1839,7 +1854,7 @@ public:
   {
     const std::scoped_lock lock(config_mutex_);
     if (config_) {
-      return config_.value();
+      return *config_;
     }
     return {};
   }
@@ -1847,7 +1862,7 @@ public:
   [[nodiscard]] auto index() const -> std::size_t
   {
     const std::scoped_lock lock(config_mutex_);
-    Expects(config_.has_value());
+    Expects(config_ != nullptr);
     return config_->index_for_this_node();
   }
 
@@ -1928,7 +1943,7 @@ public:
                      log_prefix_);
         return;
       }
-      if (config == config_) {
+      if (config == *config_) {
         CB_LOG_TRACE(
           "{} received a configuration with identical revision (new={}, old={}), ignoring",
           log_prefix_,
@@ -1936,7 +1951,7 @@ public:
           config_->rev_str());
         return;
       }
-      if (config < config_) {
+      if (config < *config_) {
         CB_LOG_DEBUG("{} received a configuration with older revision (new={}, old={}), ignoring",
                      log_prefix_,
                      config.rev_str(),
@@ -1965,13 +1980,12 @@ public:
         }
       }
     }
-    config_.reset();
-    config_.emplace(std::move(config));
+    config_ = std::make_shared<const topology::configuration>(std::move(config));
     configured_ = true;
     {
       const std::scoped_lock listeners_lock(session_info_mutex_);
       for (const auto& listener : config_listeners_) {
-        asio::post(ctx_, [listener, c = config_.value()]() mutable {
+        asio::post(ctx_, [listener, c = *config_]() mutable {
           return listener->update_config(std::move(c));
         });
       }
@@ -2083,13 +2097,19 @@ private:
       return initiate_bootstrap();
     }
 
+    std::shared_ptr<const topology::configuration> cfg{};
+    {
+      const std::scoped_lock lock(config_mutex_);
+      cfg = config_;
+    }
+
     if (!bootstrapped_) {
       if (auto h = take_bootstrap_callback(); h) {
         bootstrap_deadline_.cancel();
-        if (config_ && state_listener_) {
+        if (cfg && state_listener_) {
           std::vector<std::string> endpoints;
-          endpoints.reserve(config_.value().nodes.size());
-          for (const auto& node : config_.value().nodes) {
+          endpoints.reserve(cfg->nodes.size());
+          for (const auto& node : cfg->nodes) {
             if (auto endpoint =
                   node.endpoint(origin_.options().network, service_type::key_value, is_tls_);
                 endpoint) {
@@ -2098,7 +2118,7 @@ private:
           }
           state_listener_->report_bootstrap_success(endpoints);
         }
-        h(ec, config_.value_or(topology::configuration{}));
+        h(ec, cfg ? *cfg : topology::configuration{});
       }
     }
     if (ec) {
@@ -2107,8 +2127,8 @@ private:
     if (stopped_) {
       return;
     }
-    if (config_.has_value()) {
-      for (const auto& node : config_.value().nodes) {
+    if (cfg) {
+      for (const auto& node : cfg->nodes) {
         if (node.this_node) {
           if (node_uuid_.empty()) {
             node_uuid_ = node.node_uuid;
@@ -2547,7 +2567,7 @@ private:
   mutable std::mutex session_info_mutex_{};
   std::vector<protocol::hello_feature> supported_features_;
   std::atomic<std::uint64_t> supported_features_mask_{ 0 };
-  std::optional<topology::configuration> config_;
+  std::shared_ptr<const topology::configuration> config_{};
   mutable std::mutex config_mutex_{};
   std::atomic_bool configured_{ false };
   std::optional<error_map> error_map_;

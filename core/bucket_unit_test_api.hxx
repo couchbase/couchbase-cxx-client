@@ -59,6 +59,9 @@ public:
   // route to a session the test drives.
   void add_session(std::size_t index, io::mcbp_session session);
 
+  [[nodiscard]] auto find_session_by_index(std::size_t index) const
+    -> std::optional<io::mcbp_session>;
+
 private:
   friend class bucket;
 

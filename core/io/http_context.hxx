@@ -18,19 +18,56 @@
 #pragma once
 
 #include "core/cluster_options_fwd.hxx"
-#include "core/topology/configuration.hxx"
 #include "query_cache.hxx"
+
+#include <cstdint>
+#include <exception>
+#include <memory>
+#include <string>
 
 namespace couchbase::core
 {
+enum class cluster_capability;
+class cluster_capabilities_holder;
+
+namespace topology
+{
+struct configuration;
+} // namespace topology
+
+[[nodiscard]] auto
+make_cluster_capabilities_holder() -> std::shared_ptr<cluster_capabilities_holder>;
+
+void
+update_cluster_capabilities(cluster_capabilities_holder& holder,
+                            const topology::configuration& config) noexcept;
+
 struct http_context {
-  const topology::configuration& config;
+  std::shared_ptr<const cluster_capabilities_holder> capabilities;
   const cluster_options& options;
   query_cache& cache;
   std::string hostname;
   std::uint16_t port;
   std::string canonical_hostname;
   std::uint16_t canonical_port;
+
+  http_context(std::shared_ptr<const cluster_capabilities_holder> caps,
+               const cluster_options& opts,
+               query_cache& qcache,
+               std::string host,
+               std::uint16_t p,
+               std::string canonical_host,
+               std::uint16_t canonical_p);
+
+  http_context(const topology::configuration& cfg,
+               const cluster_options& opts,
+               query_cache& qcache,
+               std::string host,
+               std::uint16_t p,
+               std::string canonical_host,
+               std::uint16_t canonical_p);
+
+  [[nodiscard]] auto supports_cluster_capability(cluster_capability cap) const noexcept -> bool;
 };
 
 namespace priv

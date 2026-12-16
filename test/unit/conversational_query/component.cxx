@@ -224,8 +224,9 @@ query_node(std::string uuid, std::uint16_t port) -> config_t::node
 auto
 chat_config(std::vector<config_t::node> nodes) -> config_t
 {
+  static std::atomic<std::int64_t> next_rev{ 1 };
   config_t config{};
-  config.rev = 1;
+  config.rev = next_rev.fetch_add(1, std::memory_order_relaxed);
   config.nodes = std::move(nodes);
   config.capabilities.cluster.insert(
     couchbase::core::cluster_capability::n1ql_conversational_query);

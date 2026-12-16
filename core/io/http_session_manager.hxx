@@ -98,7 +98,11 @@ public:
     std::vector<std::shared_ptr<http_session>> evicted;
     {
       std::scoped_lock config_lock(config_mutex_, sessions_mutex_, next_index_mutex_);
+      if (!revision_tracker_.accept(config)) {
+        return;
+      }
       config_ = std::move(config);
+      update_cluster_capabilities(*cluster_capabilities_, config_);
       if (!config_.nodes.empty() && next_index_ >= config_.nodes.size()) {
         next_index_ = 0;
       }
@@ -136,8 +140,12 @@ public:
     {
       std::scoped_lock lock(config_mutex_, next_index_mutex_);
       options_ = options;
+      if (!revision_tracker_.accept(config)) {
+        return;
+      }
       next_index_ = next_index;
       config_ = config;
+      update_cluster_capabilities(*cluster_capabilities_, config_);
     }
   }
 
@@ -814,7 +822,7 @@ private:
                                                node.hostname,
                                                std::to_string(node.port),
                                                http_context{
-                                                 config_,
+                                                 cluster_capabilities_,
                                                  options_,
                                                  query_cache_,
                                                  node.hostname,
@@ -832,7 +840,7 @@ private:
                                                node.hostname,
                                                std::to_string(node.port),
                                                http_context{
-                                                 config_,
+                                                 cluster_capabilities_,
                                                  options_,
                                                  query_cache_,
                                                  node.hostname,
@@ -1006,6 +1014,10 @@ private:
   cluster_options options_{};
 
   topology::configuration config_{};
+  topology::configuration::revision_tracker revision_tracker_{};
+  std::shared_ptr<cluster_capabilities_holder> cluster_capabilities_{
+    make_cluster_capabilities_holder()
+  };
   mutable std::mutex config_mutex_{};
   std::map<service_type, std::list<std::shared_ptr<http_session>>> busy_sessions_{};
   std::map<service_type, std::list<std::shared_ptr<http_session>>> idle_sessions_{};

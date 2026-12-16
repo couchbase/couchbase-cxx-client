@@ -18,12 +18,9 @@
 #pragma once
 
 #include "core/protocol/hello_feature.hxx"
-#include "core/topology/configuration.hxx"
 
 #include <cstdint>
 #include <limits>
-#include <optional>
-#include <vector>
 
 namespace couchbase::core
 {
@@ -39,24 +36,13 @@ feature_mask_bit(protocol::hello_feature feature) noexcept -> std::uint64_t
   return bit < feature_mask_width ? (std::uint64_t{ 1 } << bit) : 0;
 }
 
-[[nodiscard]] inline auto
-compute_features_mask(const std::vector<protocol::hello_feature>& features) noexcept
-  -> std::uint64_t
-{
-  std::uint64_t mask = 0;
-  for (const auto f : features) {
-    mask |= feature_mask_bit(f);
-  }
-  return mask;
-}
-
 struct mcbp_context {
-  const std::optional<topology::configuration>& config;
   std::uint64_t supported_features_mask{ 0 };
 
-  mcbp_context(const std::optional<topology::configuration>& cfg, std::uint64_t mask) noexcept
-    : config{ cfg }
-    , supported_features_mask{ mask }
+  mcbp_context() noexcept = default;
+
+  mcbp_context(std::uint64_t mask) noexcept
+    : supported_features_mask{ mask }
   {
   }
 

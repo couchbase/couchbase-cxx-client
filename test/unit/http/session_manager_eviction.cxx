@@ -159,6 +159,7 @@ idle_connections_to_a_removed_node_are_closed([[maybe_unused]] context& ctx)
   manager->set_app_telemetry_meter(std::make_shared<couchbase::core::app_telemetry_meter>());
 
   couchbase::core::topology::configuration config{};
+  config.rev = 1;
   couchbase::core::topology::configuration::node node{};
   node.hostname = "127.0.0.1";
   node.services_plain.management = port;
@@ -174,7 +175,9 @@ idle_connections_to_a_removed_node_are_closed([[maybe_unused]] context& ctx)
     std::make_shared<notifying_ping_collector>([&](couchbase::core::diag::ping_state state) {
       reported_state = state;
       asio::post(io, [&]() {
-        manager->update_config(couchbase::core::topology::configuration{});
+        couchbase::core::topology::configuration empty{};
+        empty.rev = 2;
+        manager->update_config(std::move(empty));
       });
     });
 

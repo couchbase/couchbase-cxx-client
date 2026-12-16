@@ -55,6 +55,8 @@
 
 #include <couchbase/kv/v1/kv.pb.h>
 
+#include <tao/json/value.hpp>
+
 #include <cstddef>
 #include <cstdint>
 #include <optional>

@@ -21,6 +21,7 @@
 #include "core/cluster_options.hxx"
 #include "core/logger/logger.hxx"
 #include "core/logger/redaction.hxx"
+#include "core/topology/capabilities.hxx"
 #include "core/utils/json.hxx"
 
 #include <couchbase/error_codes.hxx>
@@ -151,7 +152,8 @@ query_request::encode_to(query_request::encoded_request_type& encoded, http_cont
   ctx_.emplace(context);
   // use_replica is only honored when the cluster advertises read-from-replica support; reject the
   // request up front otherwise. The field itself is encoded by encode_query_options below.
-  if (use_replica.has_value() && !context.config.capabilities.supports_read_from_replica()) {
+  if (use_replica.has_value() &&
+      !context.supports_cluster_capability(cluster_capability::n1ql_read_from_replica)) {
     return errc::common::feature_not_available;
   }
 
@@ -171,7 +173,8 @@ query_request::encode_to(query_request::encoded_request_type& encoded, http_cont
       }
     } else {
       body["statement"] = "PREPARE " + statement;
-      if (context.config.capabilities.supports_enhanced_prepared_statements()) {
+      if (context.supports_cluster_capability(
+            cluster_capability::n1ql_enhanced_prepared_statements)) {
         body["auto_execute"] = true;
       } else {
         extract_encoded_plan_ = true;

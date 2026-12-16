@@ -254,7 +254,7 @@ fail_at_wire_index(couchbase::mutate_in_specs specs, std::uint8_t wire_index, in
   req.specs = specs.specs();
   mutate_in_request::encoded_request_type encoded{};
   for (int i = 0; i < encodes; ++i) {
-    assert_success(req.encode_to(encoded, { std::nullopt, {} }), "the request is encoded");
+    assert_success(req.encode_to(encoded, {}), "the request is encoded");
   }
 
   couchbase::core::io::mcbp_message msg{};
@@ -386,8 +386,8 @@ void
 encode_twice(Request& req)
 {
   typename Request::encoded_request_type encoded{};
-  assert_success(req.encode_to(encoded, { std::nullopt, {} }), "the first dispatch");
-  assert_success(req.encode_to(encoded, { std::nullopt, {} }), "the retry");
+  assert_success(req.encode_to(encoded, {}), "the first dispatch");
+  assert_success(req.encode_to(encoded, {}), "the retry");
 }
 
 void
@@ -524,13 +524,13 @@ assert_binary_flag_follows_the_node(Request& req)
   typename Request::encoded_request_type encoded{};
   const auto binary_xattr = couchbase::core::feature_mask_bit(
     couchbase::core::protocol::hello_feature::subdoc_binary_xattr);
-  assert_success(req.encode_to(encoded, { std::nullopt, binary_xattr }), "the first dispatch");
+  assert_success(req.encode_to(encoded, { binary_xattr }), "the first dispatch");
   assert_true(couchbase::core::impl::subdoc::has_binary_value_path_flag(first_wire_flags(encoded)),
               "a node with binary XATTRs gets the flag");
-  assert_success(req.encode_to(encoded, { std::nullopt, 0 }), "the retry");
+  assert_success(req.encode_to(encoded, { 0 }), "the retry");
   assert_false(couchbase::core::impl::subdoc::has_binary_value_path_flag(first_wire_flags(encoded)),
                "a node without them does not");
-  assert_success(req.encode_to(encoded, { std::nullopt, binary_xattr }), "a second retry");
+  assert_success(req.encode_to(encoded, { binary_xattr }), "a second retry");
   assert_true(couchbase::core::impl::subdoc::has_binary_value_path_flag(first_wire_flags(encoded)),
               "a node with binary XATTRs gets the flag again");
 }
@@ -570,7 +570,7 @@ auto
 dispatch(Request& req, std::uint64_t features) -> std::vector<std::byte>
 {
   auto [ec, data] = couchbase::core::operations::encode_for_dispatch(
-    req, { std::nullopt, features }, std::chrono::milliseconds{ 2'500 });
+    req, { features }, std::chrono::milliseconds{ 2'500 });
   assert_success(ec, "the dispatch encodes");
   return data;
 }
@@ -601,7 +601,7 @@ the_encoded_bytes_are_moved_out_of_the_encoded_request([[maybe_unused]] context&
 {
   buffer_recording_request req{};
   const auto [ec, wire] = couchbase::core::operations::encode_for_dispatch(
-    req, { std::nullopt, 0 }, std::chrono::milliseconds{ 2'500 });
+    req, { 0 }, std::chrono::milliseconds{ 2'500 });
   assert_success(ec, "the dispatch encodes");
   assert_eq(wire.size(), std::size_t{ 4096 }, "the encoded bytes");
   assert_true(wire.data() == buffer_recording_request::returned, "the buffer is not copied");

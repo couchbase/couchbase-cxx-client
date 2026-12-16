@@ -319,6 +319,7 @@ set(couchbase_cxx_client_FILES
     core/io/deadline_queue.cxx
     core/io/dns_client.cxx
     core/io/dns_config.cxx
+    core/io/http_context.cxx
     core/io/http_parser.cxx
     core/io/http_session.cxx
     core/io/http_streaming_parser.cxx

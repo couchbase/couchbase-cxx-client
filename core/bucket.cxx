@@ -1692,6 +1692,13 @@ bucket_unit_test_api::add_session(std::size_t index, io::mcbp_session session)
 }
 
 auto
+bucket_unit_test_api::find_session_by_index(std::size_t index) const
+  -> std::optional<io::mcbp_session>
+{
+  return impl_->find_session_by_index(index);
+}
+
+auto
 bucket::unit_test_api() -> bucket_unit_test_api
 {
   return bucket_unit_test_api(impl_);
