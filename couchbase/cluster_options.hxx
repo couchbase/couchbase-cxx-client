@@ -29,6 +29,7 @@
 #include <couchbase/network_options.hxx>
 #include <couchbase/orphan_reporting_options.hxx>
 #include <couchbase/password_authenticator.hxx>
+#include <couchbase/periodic_stats_options.hxx>
 #include <couchbase/retry_strategy.hxx>
 #include <couchbase/security_options.hxx>
 #include <couchbase/timeout_options.hxx>
@@ -230,6 +231,19 @@ public:
   }
 
   /**
+   * Returns the options of the periodic statistics.
+   *
+   * @return periodic statistics options
+   *
+   * @since 1.6.0
+   * @uncommitted
+   */
+  [[nodiscard]] auto periodic_stats() -> periodic_stats_options&
+  {
+    return periodic_stats_;
+  }
+
+  /**
    * Returns misc options that affects cluster behavior.
    *
    * @return misc options.
@@ -309,6 +323,7 @@ public:
     metrics_options::built metrics;
     tracing_options::built tracing;
     orphan_reporting_options::built orphan_reporting;
+    periodic_stats_options::built periodic_stats;
     behavior_options::built behavior;
     transactions::transactions_config::built transactions;
     std::shared_ptr<retry_strategy> default_retry_strategy;
@@ -333,6 +348,7 @@ public:
       metrics_.build(),
       tracing_.build(),
       orphan_reporting_.build(),
+      periodic_stats_.build(),
       behavior_.build(),
       transactions_.build(),
       default_retry_strategy_,
@@ -357,6 +373,7 @@ private:
   metrics_options metrics_{};
   tracing_options tracing_{};
   orphan_reporting_options orphan_reporting_{};
+  periodic_stats_options periodic_stats_{};
   behavior_options behavior_{};
   transactions::transactions_config transactions_{};
   std::shared_ptr<retry_strategy> default_retry_strategy_{ nullptr };

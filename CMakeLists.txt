@@ -502,6 +502,8 @@ set(couchbase_cxx_client_FILES
     core/scan_result.cxx
     core/search_query_options.cxx
     core/seed_config.cxx
+    core/stats/periodic_stats_collector.cxx
+    core/stats/stats_formatter.cxx
     core/stats/stats_recorder.cxx
     core/tls_context_provider.cxx
     core/topology/capabilities.cxx

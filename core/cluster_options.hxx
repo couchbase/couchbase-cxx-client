@@ -30,6 +30,7 @@
 #include "core/protostellar/compression_settings.hxx"
 
 #include <couchbase/metrics/meter.hxx>
+#include <couchbase/periodic_stats_options.hxx>
 #include <couchbase/retry_strategy.hxx>
 #include <couchbase/tracing/request_tracer.hxx>
 #include <couchbase/transactions/transactions_config.hxx>
@@ -81,6 +82,7 @@ public:
   tracing::threshold_logging_options tracing_options{};
   metrics::logging_meter_options metrics_options{};
   orphan_reporter_options orphan_options{};
+  periodic_stats_options::built periodic_stats{};
   tls_verify_mode tls_verify{ tls_verify_mode::peer };
   std::shared_ptr<couchbase::tracing::request_tracer> tracer{ nullptr };
   std::shared_ptr<couchbase::metrics::meter> meter{ nullptr };
