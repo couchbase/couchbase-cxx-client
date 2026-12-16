@@ -31,9 +31,9 @@ namespace test::utils
  * Builds a minimal http_context for unit-testing request encoders that do not consult the cluster
  * configuration.
  *
- * http_context holds the configuration, options and query cache by reference, so those have to
- * outlive the returned object; the function-local statics give them static storage duration.
- * hostname and port are held by value, so plain locals are fine.
+ * http_context holds options and query cache by reference, so those have to outlive the returned
+ * object; the function-local statics give them static storage duration. hostname and port are held
+ * by value, so plain locals are fine.
  */
 inline auto
 make_http_context() -> couchbase::core::http_context

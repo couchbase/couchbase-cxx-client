@@ -181,8 +181,7 @@ durability_frame_timeout(std::chrono::milliseconds timeout) -> std::uint16_t
   couchbase::core::operations::upsert_request request{};
   request.id = couchbase::core::document_id{ "default", "_default", "_default", "key" };
   request.durability_level = couchbase::durability_level::majority;
-  auto [ec, wire] =
-    couchbase::core::operations::encode_for_dispatch(request, { std::nullopt, 0 }, timeout);
+  auto [ec, wire] = couchbase::core::operations::encode_for_dispatch(request, { 0 }, timeout);
   assert_success(ec, "the dispatch encodes");
   // The header, then the durability frame: its id and size, the level, the timeout in network
   // order.

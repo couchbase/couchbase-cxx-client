@@ -30,6 +30,9 @@ public:
   void update_config(topology::configuration config)
   {
     const std::scoped_lock lock(mutex_);
+    if (!revision_tracker_.accept(config)) {
+      return;
+    }
     if (config.cluster_name.has_value() && (cluster_name_ != config.cluster_name)) {
       cluster_name_ = std::move(config.cluster_name);
     }
@@ -51,6 +54,7 @@ private:
   std::shared_mutex mutex_{};
   std::optional<std::string> cluster_name_{};
   std::optional<std::string> cluster_uuid_{};
+  topology::configuration::revision_tracker revision_tracker_{};
 };
 
 cluster_label_listener::cluster_label_listener()

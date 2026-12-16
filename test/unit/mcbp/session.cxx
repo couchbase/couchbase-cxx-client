@@ -213,7 +213,6 @@ the_mcbp_context_reflects_the_known_features([[maybe_unused]] context& ctx)
   auto mcbp_ctx = session.context();
   assert_true(mcbp_ctx.supports_feature(hello_feature::collections), "a negotiated feature");
   assert_false(mcbp_ctx.supports_feature(hello_feature::json), "a feature that was not negotiated");
-  assert_false(mcbp_ctx.config.has_value(), "no configuration arrives before bootstrap");
 }
 
 void
@@ -300,8 +299,7 @@ feature_bitmask_supports_high_ordinal_features_including_subdoc_binary_xattr(
 void
 a_feature_ordinal_beyond_the_mask_width_is_never_supported([[maybe_unused]] context& ctx)
 {
-  const std::optional<couchbase::core::topology::configuration> config{};
-  const couchbase::core::mcbp_context all_bits{ config, ~std::uint64_t{ 0 } };
+  const couchbase::core::mcbp_context all_bits{ ~std::uint64_t{ 0 } };
   const auto beyond = static_cast<hello_feature>(couchbase::core::feature_mask_width);
 
   assert_eq(couchbase::core::feature_mask_bit(beyond),
@@ -1195,6 +1193,80 @@ a_close_error_after_refused_connect_to_last_endpoint_advances_bootstrap(
             "exhausting the single resolved endpoint reports no_endpoints_left");
   assert_eq(close_warnings.load(), 1, "exhausted-endpoint close error logs one warning");
 }
+
+void
+concurrent_config_updates_and_reads_are_race_free([[maybe_unused]] context& ctx)
+{
+  asio::io_context io{};
+  auto session = make_session(io, { hello_feature::collections });
+  const drain_on_exit drain{ session, io };
+
+  constexpr int reader_count = 4;
+  constexpr int total_threads = reader_count + 1;
+  std::atomic<int> arrived{ 0 };
+  std::atomic<bool> done{ false };
+
+  std::vector<std::thread> threads;
+  threads.reserve(total_threads);
+
+  threads.emplace_back([&]() {
+    arrived.fetch_add(1, std::memory_order_acq_rel);
+    while (arrived.load(std::memory_order_acquire) < total_threads) {
+      std::this_thread::yield();
+    }
+    for (std::int64_t rev = 1; rev <= 200; ++rev) {
+      couchbase::core::topology::configuration cfg{};
+      cfg.epoch = 1;
+      cfg.rev = rev;
+      couchbase::core::topology::configuration::node node{};
+      node.hostname = "127.0.0.1";
+      node.this_node = true;
+      node.services_plain.key_value = 11210;
+      cfg.nodes.push_back(std::move(node));
+      session.unit_test_api().update_configuration(std::move(cfg));
+    }
+    done.store(true, std::memory_order_release);
+  });
+
+  std::atomic<std::size_t> invalid_revisions{ 0 };
+  std::atomic<std::size_t> total_reads{ 0 };
+  constexpr std::size_t min_reads_per_reader = 50;
+  for (int r = 0; r < reader_count; ++r) {
+    threads.emplace_back([&]() {
+      arrived.fetch_add(1, std::memory_order_acq_rel);
+      while (arrived.load(std::memory_order_acquire) < total_threads) {
+        std::this_thread::yield();
+      }
+      std::size_t reads{ 0 };
+      while (!done.load(std::memory_order_acquire) || reads < min_reads_per_reader) {
+        if (auto cfg = session.config(); cfg.has_value() && cfg->rev.has_value()) {
+          if (cfg->rev.value() < 1 || cfg->rev.value() > 200) {
+            invalid_revisions.fetch_add(1, std::memory_order_acq_rel);
+          }
+        }
+        static_cast<void>(session.context());
+        ++reads;
+        std::this_thread::yield();
+      }
+      total_reads.fetch_add(reads, std::memory_order_acq_rel);
+    });
+  }
+
+  for (auto& t : threads) {
+    t.join();
+  }
+
+  assert_eq(invalid_revisions.load(std::memory_order_acquire),
+            std::size_t{ 0 },
+            "all concurrently observed revisions stayed within [1, 200]");
+  assert_true(total_reads.load(std::memory_order_acquire) >=
+                static_cast<std::size_t>(reader_count) * min_reads_per_reader,
+              "every reader executed its bounded config/context workload");
+
+  const auto final_cfg = session.config();
+  assert_true(final_cfg.has_value(), "session holds the final configuration");
+  assert_eq(final_cfg->rev.value_or(0), std::int64_t{ 200 }, "final revision reached 200");
+}
 } // namespace
 
 auto
@@ -1223,6 +1295,7 @@ tests() -> test_suite
       { CASE(a_collection_uid_read_while_it_is_cached_is_absent_or_the_stored_one) },
       { CASE(bootstrap_hello_updates_supported_features_bitmask) },
       { CASE(a_close_error_after_refused_connect_to_last_endpoint_advances_bootstrap) },
+      { CASE(concurrent_config_updates_and_reads_are_race_free) },
     },
   };
 }

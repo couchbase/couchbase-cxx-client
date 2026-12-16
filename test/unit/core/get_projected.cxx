@@ -86,7 +86,7 @@ project(std::vector<std::string> projections, const std::vector<std::string>& va
   req.id = { "default", "_default", "_default", "doc" };
   req.projections = std::move(projections);
   get_projected_request::encoded_request_type encoded_req{};
-  assert_success(req.encode_to(encoded_req, { std::nullopt, {} }), "the request is encoded");
+  assert_success(req.encode_to(encoded_req, {}), "the request is encoded");
   assert_eq(req.effective_projections.empty(),
             req.projections.size() > 15,
             "the whole document is fetched only for more than 15 projections");
@@ -217,7 +217,7 @@ an_enclosed_projection_still_reports_its_error([[maybe_unused]] context& ctx)
   req.id = { "default", "_default", "_default", "doc" };
   req.projections = { "items", "items[0].n" };
   get_projected_request::encoded_request_type encoded_req{};
-  assert_success(req.encode_to(encoded_req, { std::nullopt, {} }), "the request is encoded");
+  assert_success(req.encode_to(encoded_req, {}), "the request is encoded");
 
   const auto resp =
     req.make_response({},

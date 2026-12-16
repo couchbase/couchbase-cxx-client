@@ -771,14 +771,21 @@ public:
 
   void stop()
   {
-    websocket_state_ = connection_state::stopped;
+    std::shared_ptr<telemetry_dialer> dialer{};
+    std::shared_ptr<websocket_session> session{};
+    {
+      const std::scoped_lock lock(config_mutex_);
+      websocket_state_ = connection_state::stopped;
+      dialer = std::move(dialer_);
+      backoff_.reset();
+      session = std::move(websocket_session_);
+    }
 
     meter_->disable();
-    if (auto dialer = std::move(dialer_); dialer) {
+    if (dialer) {
       dialer->stop();
     }
-    backoff_.reset();
-    if (auto session = std::move(websocket_session_); session) {
+    if (session) {
       session->stop();
     }
   }
@@ -900,21 +907,47 @@ public:
       meter_->disable();
       return;
     }
-    meter_->update_config(config);
+    std::optional<app_telemetry_address> dial_target{};
+    {
+      const std::scoped_lock lock(config_mutex_);
+      if (websocket_state_ == connection_state::stopped) {
+        return;
+      }
+      if (!revision_tracker_.accept(config)) {
+        return;
+      }
+      meter_->update_config(config);
 
-    if (origin_.options().app_telemetry_endpoint.empty()) {
-      addresses_ = get_app_telemetry_addresses(
-        config, origin_.options().enable_tls, origin_.options().network);
-      next_address_index_ = 0;
+      if (origin_.options().app_telemetry_endpoint.empty()) {
+        addresses_ = get_app_telemetry_addresses(
+          config, origin_.options().enable_tls, origin_.options().network);
+        next_address_index_ = 0;
+      }
+
+      if (addresses_.empty()) {
+        meter_->disable();
+      } else {
+        meter_->enable();
+        if (websocket_state_ == connection_state::disconnected) {
+          websocket_state_ = connection_state::connecting;
+          dial_target = addresses_[next_address_index_];
+        }
+      }
     }
-
-    if (addresses_.empty()) {
-      meter_->disable();
-    } else {
-      meter_->enable();
-      if (websocket_state_ == connection_state::disconnected) {
-        dialer_ = telemetry_dialer::dial(
-          addresses_[next_address_index_], origin_.options(), ctx_, tls_, shared_from_this());
+    if (dial_target.has_value()) {
+      auto dialer =
+        telemetry_dialer::dial(*dial_target, origin_.options(), ctx_, tls_, shared_from_this());
+      std::shared_ptr<telemetry_dialer> dialer_to_stop{};
+      {
+        const std::scoped_lock lock(config_mutex_);
+        if (websocket_state_ == connection_state::stopped) {
+          dialer_to_stop = std::move(dialer);
+        } else if (websocket_state_ == connection_state::connecting) {
+          dialer_ = std::move(dialer);
+        }
+      }
+      if (dialer_to_stop) {
+        dialer_to_stop->stop();
       }
     }
   }
@@ -938,6 +971,8 @@ private:
   const no_backoff no_backoff_calculator_{};
   const backoff_calculator* retry_backoff_calculator_{ &no_backoff_calculator_ };
   std::size_t connection_attempt_{ 0 };
+  std::mutex config_mutex_{};
+  topology::configuration::revision_tracker revision_tracker_{};
 };
 
 app_telemetry_reporter::app_telemetry_reporter(std::shared_ptr<app_telemetry_meter> meter,
