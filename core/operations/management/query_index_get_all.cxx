@@ -29,6 +29,10 @@ query_index_get_all_request::encode_to(encoded_request_type& encoded,
                                        couchbase::core::http_context& /* context */) const
   -> std::error_code
 {
+  if (query_ctx.has_value() && !query_ctx.is_valid()) {
+    return errc::common::invalid_argument;
+  }
+
   const std::string bucket_cond = "bucket_id = $bucket_name";
   const std::string scope_cond = "(" + bucket_cond + " AND scope_id = $scope_name)";
   const std::string collection_cond = "(" + scope_cond + " AND keyspace_id = $collection_name)";

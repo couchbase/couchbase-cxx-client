@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include "core/utils/name_codec.hxx"
+
 #include <spdlog/fmt/bundled/core.h>
 
 #include <string>
@@ -24,22 +26,10 @@
 
 namespace couchbase::core::utils
 {
-// The query service lexer reads a doubled backtick as one backtick and processes backslash escapes
-// inside backtick-quoted identifiers, so both are doubled.
 inline auto
 escape_query_identifier(std::string_view identifier) -> std::string
 {
-  std::string out;
-  out.reserve(identifier.size() + 2);
-  out.push_back('`');
-  for (const char ch : identifier) {
-    if (ch == '`' || ch == '\\') {
-      out.push_back(ch);
-    }
-    out.push_back(ch);
-  }
-  out.push_back('`');
-  return out;
+  return query::quote_identifier(identifier);
 }
 
 template<typename Request>
@@ -48,7 +38,7 @@ check_query_management_request(const Request& req) -> bool
 {
   // if there is a query_context, then bucket and scope will be ignored
   if (req.query_ctx.has_value()) {
-    return true;
+    return req.query_ctx.is_valid();
   }
 
   // otherwise, both scope and collection must be specified, if one is

@@ -18,6 +18,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <initializer_list>
 #include <string>
 #include <string_view>
@@ -86,7 +87,7 @@ struct analytics {
    * Preconditions: all_quotable({ name }). Separators are not interpreted, so a '.' or '/' in the
    * name becomes part of the identifier rather than splitting it.
    */
-  [[nodiscard]] static auto quote_identifier(const std::string& name) -> std::string
+  [[nodiscard]] static auto quote_identifier(std::string_view name) -> std::string
   {
     std::string result;
     result.reserve(name.size() + 2);
@@ -105,7 +106,7 @@ struct analytics {
    *
    * Preconditions: all_quotable({ path }).
    */
-  [[nodiscard]] static auto quote_field_path(const std::string& path) -> std::string
+  [[nodiscard]] static auto quote_field_path(std::string_view path) -> std::string
   {
     return quote_parts(path, '.', '.');
   }
@@ -122,7 +123,7 @@ struct analytics {
    * required argument naming the object to create or drop, where silently retargeting an empty name
    * onto "Default" would be destructive.
    */
-  [[nodiscard]] static auto quote_dataverse_name(const std::string& name) -> std::string
+  [[nodiscard]] static auto quote_dataverse_name(std::string_view name) -> std::string
   {
     return quote_parts(name, '/', '.');
   }
@@ -133,7 +134,7 @@ private:
    * escaped, because it is consumed here rather than passed to quote_identifier(); an empty part
    * yields an empty identifier, which the server rejects rather than misinterprets.
    */
-  [[nodiscard]] static auto quote_parts(const std::string& name, char separator, char joiner)
+  [[nodiscard]] static auto quote_parts(std::string_view name, char separator, char joiner)
     -> std::string
   {
     std::string result;
@@ -148,8 +149,8 @@ private:
         result.push_back(joiner);
       }
       result.append(quote_identifier(
-        name.substr(start, pos == std::string::npos ? std::string::npos : pos - start)));
-      if (pos == std::string::npos) {
+        name.substr(start, pos == std::string_view::npos ? std::string_view::npos : pos - start)));
+      if (pos == std::string_view::npos) {
         return result;
       }
       start = pos + 1;
@@ -179,6 +180,207 @@ private:
         result.push_back(symbol);
         break;
     }
+  }
+};
+
+/**
+ * Renders names for the Query service's two distinct grammars:
+ *
+ *   1. Keyspace paths and `query_context` (`algebra/path.go`: `ParseAndValidatePathList`,
+ *      `ValidateQueryContext`, `ParseQueryContext`). Every backtick toggles the quote state and
+ *      nothing inside backticks is unescaped. Backticks have no representation and must be
+ *      rejected locally; backslashes are literal and must stay unescaped.
+ *
+ *   2. SQL++ delimited identifiers (`parser/n1ql/n1ql.nex`, `parser/n1ql/util.go`:
+ *      `ProcessEscapeSequences`). Inside backticks, doubled backticks (` `` `) unescape to one
+ *      backtick and backslashes introduce JSON escapes (including `\\` and `` \` ``). Doubling
+ *      every backtick and backslash round-trips any identifier losslessly.
+ */
+struct query {
+  /**
+   * True when `name` is non-empty and free of backticks, so it can be wrapped as a Query path or
+   * `query_context` element.
+   */
+  [[nodiscard]] static auto is_valid_path_component(std::string_view name) -> bool
+  {
+    return !name.empty() && name.find('`') == std::string_view::npos;
+  }
+
+  /**
+   * True when every component satisfies is_valid_path_component().
+   */
+  [[nodiscard]] static auto all_path_components_valid(std::initializer_list<std::string_view> names)
+    -> bool
+  {
+    return std::all_of(names.begin(), names.end(), is_valid_path_component);
+  }
+
+  /**
+   * True when `namespace_id` can precede `:` in a `query_context` string.
+   */
+  [[nodiscard]] static auto is_valid_namespace(std::string_view namespace_id) -> bool
+  {
+    return is_valid_path_component(namespace_id) &&
+           namespace_id.find(':') == std::string_view::npos &&
+           namespace_id.find('.') == std::string_view::npos;
+  }
+
+  /**
+   * Wraps a path component verbatim in backticks for Query path parsers.
+   *
+   * Preconditions: is_valid_path_component(name).
+   */
+  [[nodiscard]] static auto quote_path_component(std::string_view name) -> std::string
+  {
+    std::string result;
+    result.reserve(name.size() + 2);
+    result.push_back('`');
+    result.append(name);
+    result.push_back('`');
+    return result;
+  }
+
+  /**
+   * Formats `` `bucket`.`scope`.`collection` `` for Query path lists (such as conversational query
+   * `keyspaces`).
+   *
+   * Preconditions: all_path_components_valid({ bucket, scope, collection }).
+   */
+  [[nodiscard]] static auto quote_keyspace_path(std::string_view bucket,
+                                                std::string_view scope,
+                                                std::string_view collection) -> std::string
+  {
+    std::string result;
+    result.reserve(bucket.size() + scope.size() + collection.size() + 8);
+    result.push_back('`');
+    result.append(bucket);
+    result.append("`.`");
+    result.append(scope);
+    result.append("`.`");
+    result.append(collection);
+    result.push_back('`');
+    return result;
+  }
+
+  /**
+   * Formats `` namespace:`bucket`.`scope` `` for the Query `query_context` parameter.
+   *
+   * Preconditions: is_valid_namespace(namespace_id) &&
+   * all_path_components_valid({ bucket, scope }).
+   */
+  [[nodiscard]] static auto quote_query_context(std::string_view namespace_id,
+                                                std::string_view bucket,
+                                                std::string_view scope) -> std::string
+  {
+    std::string result;
+    result.reserve(namespace_id.size() + bucket.size() + scope.size() + 6);
+    result.append(namespace_id);
+    result.append(":`");
+    result.append(bucket);
+    result.append("`.`");
+    result.append(scope);
+    result.push_back('`');
+    return result;
+  }
+
+  /**
+   * Quotes `name` as a single Query SQL++ delimited identifier, doubling backticks and
+   * backslashes.
+   */
+  [[nodiscard]] static auto quote_identifier(std::string_view name) -> std::string
+  {
+    std::string result;
+    result.reserve(name.size() + 2);
+    result.push_back('`');
+    for (const char ch : name) {
+      if (ch == '`' || ch == '\\') {
+        result.push_back(ch);
+      }
+      result.push_back(ch);
+    }
+    result.push_back('`');
+    return result;
+  }
+
+  /**
+   * Scans one non-empty Query SQL++ delimited identifier starting at `pos` and returns the index
+   * just past its closing backtick, or `std::string_view::npos` if no valid identifier begins at
+   * `pos`.
+   */
+  [[nodiscard]] static auto scan_quoted_identifier(std::string_view text, std::size_t pos)
+    -> std::size_t
+  {
+    if (pos >= text.size() || text[pos] != '`') {
+      return std::string_view::npos;
+    }
+    for (std::size_t i = pos + 1; i < text.size();) {
+      if (text[i] == '\\') {
+        if (i + 1 >= text.size()) {
+          return std::string_view::npos;
+        }
+        i += 2;
+        continue;
+      }
+      if (text[i] == '`') {
+        if (i + 1 < text.size() && text[i + 1] == '`') {
+          i += 2;
+          continue;
+        }
+        if (i == pos + 1) {
+          return std::string_view::npos;
+        }
+        return i + 1;
+      }
+      i += 1;
+    }
+    return std::string_view::npos;
+  }
+
+  /**
+   * True when `text` is a single complete non-empty Query SQL++ delimited identifier: opening
+   * backtick, a non-empty body where every backslash escapes the next byte and every internal
+   * backtick is doubled, and the closing backtick at the end.
+   */
+  [[nodiscard]] static auto is_quoted_identifier(std::string_view text) -> bool
+  {
+    return scan_quoted_identifier(text, 0) == text.size();
+  }
+
+  /**
+   * True when `text` is one or more non-empty Query SQL++ delimited identifiers joined by `.`
+   * (such as `` `address`.`city` ``).
+   */
+  [[nodiscard]] static auto is_quoted_identifier_path(std::string_view text) -> bool
+  {
+    if (text.empty()) {
+      return false;
+    }
+    std::size_t pos = 0;
+    while (true) {
+      const auto end = scan_quoted_identifier(text, pos);
+      if (end == std::string_view::npos) {
+        return false;
+      }
+      if (end == text.size()) {
+        return true;
+      }
+      if (text[end] != '.' || end + 1 >= text.size()) {
+        return false;
+      }
+      pos = end + 1;
+    }
+  }
+
+  /**
+   * Encodes an index key into a Query SQL++ identifier or dotted identifier path, preserving keys
+   * that already satisfy is_quoted_identifier_path().
+   */
+  [[nodiscard]] static auto quote_index_key(std::string_view key) -> std::string
+  {
+    if (is_quoted_identifier_path(key)) {
+      return std::string{ key };
+    }
+    return quote_identifier(key);
   }
 };
 } // namespace couchbase::core::utils

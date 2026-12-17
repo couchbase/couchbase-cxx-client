@@ -23,6 +23,7 @@
 #include <string>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 namespace couchbase::core::conversational_query
 {
@@ -37,8 +38,17 @@ namespace couchbase::core::conversational_query
 validate(const model_inputs& inputs) -> std::error_code;
 
 /**
+ * Checks that the keyspace list is non-empty and that every bucket, scope, and collection name is
+ * non-empty and free of backticks.
+ *
+ * @return `errc::common::invalid_argument` or an empty code.
+ */
+[[nodiscard]] auto
+validate(const std::vector<keyspace>& keyspaces) -> std::error_code;
+
+/**
  * Each overload returns the complete `/query/service` request body, or `invalid_argument` when
- * the model inputs fail validate() or a required keyspace list is empty.
+ * the model inputs or required keyspaces fail validate().
  *
  * `timeout` is the whole-operation deadline. Above a threshold, the body carries a shorter one, so
  * the server reports its own timeout before the client gives up.

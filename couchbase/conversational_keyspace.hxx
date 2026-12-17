@@ -27,7 +27,8 @@ namespace couchbase
 /**
  * A collection the model may query, named by bucket, scope and collection. Sent as one SQL++
  * keyspace path with each name quoted separately, so a bucket name containing a dot stays one
- * name.
+ * name. Names must be non-empty and must not contain backticks; operations reject invalid
+ * keyspaces locally with errc::common::invalid_argument.
  *
  * @since 1.6.0
  * @committed

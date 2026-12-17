@@ -19,6 +19,7 @@
 
 #include "core/operations/document_query.hxx"
 #include "core/utils/json.hxx"
+#include "core/utils/name_codec.hxx"
 
 #include <couchbase/error_codes.hxx>
 
@@ -41,32 +42,12 @@ fail() -> encoded
 }
 
 auto
-quote(const std::string& name) -> std::string
-{
-  std::string out{ "`" };
-  for (const char c : name) {
-    if (c == '`') {
-      out += '`';
-    }
-    out += c;
-  }
-  out += '`';
-  return out;
-}
-
-auto
-keyspace_path(const keyspace& ks) -> std::string
-{
-  return fmt::format("{}.{}.{}", quote(ks.bucket), quote(ks.scope), quote(ks.collection));
-}
-
-auto
 keyspaces_json(const std::vector<keyspace>& keyspaces) -> tao::json::value
 {
   std::vector<tao::json::value> paths;
   paths.reserve(keyspaces.size());
   for (const auto& ks : keyspaces) {
-    paths.emplace_back(keyspace_path(ks));
+    paths.emplace_back(utils::query::quote_keyspace_path(ks.bucket, ks.scope, ks.collection));
   }
   return paths;
 }
@@ -255,11 +236,25 @@ validate(const model_inputs& inputs) -> std::error_code
 }
 
 auto
+validate(const std::vector<keyspace>& keyspaces) -> std::error_code
+{
+  if (keyspaces.empty()) {
+    return errc::common::invalid_argument;
+  }
+  for (const auto& ks : keyspaces) {
+    if (!utils::query::all_path_components_valid({ ks.bucket, ks.scope, ks.collection })) {
+      return errc::common::invalid_argument;
+    }
+  }
+  return {};
+}
+
+auto
 encode(const one_shot_request& request,
        const std::string& client_context_id,
        std::chrono::milliseconds timeout) -> encoded
 {
-  if (request.keyspaces.empty() || validate(request.model)) {
+  if (validate(request.keyspaces) || validate(request.model)) {
     return fail();
   }
   auto [ec, body] = query_body(request.controls);
@@ -283,7 +278,7 @@ encode(const begin_chat_request& request,
        const std::string& client_context_id,
        std::chrono::milliseconds timeout) -> encoded
 {
-  if (request.keyspaces.empty()) {
+  if (validate(request.keyspaces)) {
     return fail();
   }
   auto [ec, body] = lifecycle_body();

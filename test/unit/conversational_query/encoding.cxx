@@ -184,15 +184,66 @@ prompt_starting_with_brace_follows_the_with_object([[maybe_unused]] context& ctx
 }
 
 void
-keyspace_components_are_escaped([[maybe_unused]] context& ctx)
+keyspace_components_preserve_special_characters_verbatim([[maybe_unused]] context& ctx)
 {
   cq::begin_chat_request request;
-  request.keyspaces = { cq::keyspace{ "b`k", "s-1", "c.d" } };
+  request.keyspaces = { cq::keyspace{ R"(b\k)", "s-1", "c.d" } };
   auto body = body_of(cq::encode(request, ccid, 30s));
   auto with = split_with(statement_of(body), "BEGIN CHAT WITH ").with;
   assert_eq(with.at("keyspaces").get_array().front().get_string(),
-            std::string{ "`b``k`.`s-1`.`c.d`" },
-            "each component is quoted, embedded backticks doubled, no namespace prefix");
+            std::string{ R"(`b\k`.`s-1`.`c.d`)" },
+            "each component is quoted verbatim with no backslash escaping and no namespace prefix");
+}
+
+void
+keyspace_names_with_backticks_are_rejected([[maybe_unused]] context& ctx)
+{
+  const std::vector<std::vector<cq::keyspace>> cases{
+    { cq::keyspace{ "b`k", "s", "c" } },
+    { cq::keyspace{ "b", "s`1", "c" } },
+    { cq::keyspace{ "b", "s", "c`1" } },
+    { cq::keyspace{ "`travel-sample`", "inventory", "hotel" } },
+    { cq::keyspace{ "`", "s", "c" } },
+    { cq::keyspace{ "travel-sample", "inventory", "hotel" }, cq::keyspace{ "b", "s`2", "c" } },
+  };
+  for (const auto& keyspaces : cases) {
+    assert_error(cq::validate(keyspaces), couchbase::errc::common::invalid_argument, "validate");
+
+    cq::one_shot_request one_shot;
+    one_shot.prompt = "p";
+    one_shot.keyspaces = keyspaces;
+    assert_error(
+      cq::encode(one_shot, ccid, 30s).first, couchbase::errc::common::invalid_argument, "one-shot");
+
+    cq::begin_chat_request begin;
+    begin.keyspaces = keyspaces;
+    assert_error(
+      cq::encode(begin, ccid, 30s).first, couchbase::errc::common::invalid_argument, "begin");
+  }
+}
+
+void
+keyspace_with_empty_component_is_rejected([[maybe_unused]] context& ctx)
+{
+  const std::vector<cq::keyspace> cases{
+    cq::keyspace{ "", "s", "c" },
+    cq::keyspace{ "b", "", "c" },
+    cq::keyspace{ "b", "s", "" },
+  };
+  for (const auto& ks : cases) {
+    assert_error(cq::validate({ ks }), couchbase::errc::common::invalid_argument, "validate");
+
+    cq::one_shot_request one_shot;
+    one_shot.prompt = "p";
+    one_shot.keyspaces = { ks };
+    assert_error(
+      cq::encode(one_shot, ccid, 30s).first, couchbase::errc::common::invalid_argument, "one-shot");
+
+    cq::begin_chat_request begin;
+    begin.keyspaces = { ks };
+    assert_error(
+      cq::encode(begin, ccid, 30s).first, couchbase::errc::common::invalid_argument, "begin");
+  }
 }
 
 void
@@ -692,7 +743,9 @@ tests() -> test_suite
       { CASE(output_kinds_map_to_server_names) },
       { CASE(using_ai_without_options_sends_empty_with) },
       { CASE(prompt_starting_with_brace_follows_the_with_object) },
-      { CASE(keyspace_components_are_escaped) },
+      { CASE(keyspace_components_preserve_special_characters_verbatim) },
+      { CASE(keyspace_names_with_backticks_are_rejected) },
+      { CASE(keyspace_with_empty_component_is_rejected) },
       { CASE(dotted_bucket_name_stays_one_quoted_name) },
       { CASE(begin_chat_sends_keyspaces_knowledge_and_rounded_timeout) },
       { CASE(pause_with_summarize_false_omits_model_inputs) },

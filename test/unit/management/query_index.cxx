@@ -29,6 +29,7 @@
 #include "core/operations/management/query_index_get_all_deferred.hxx"
 #include "core/query_context.hxx"
 #include "core/utils/json.hxx"
+#include "core/utils/name_codec.hxx"
 
 #include <tao/json/value.hpp>
 
@@ -290,9 +291,10 @@ backticks_and_backslashes_in_identifiers_are_escaped([[maybe_unused]] context& c
             R"(BUILD INDEX ON default:`b``1` (`i``1`,`i\\2`))",
             "BUILD INDEX on a bucket");
 
-  // query_context is parsed by the service without unescaping, so only the statement escapes it
+  // query_context is parsed by the service without unescaping, so backslashes stay literal there
+  // while the SQL++ statement escapes them.
   query_index_create_request scoped{};
-  scoped.query_ctx = couchbase::core::query_context{ "b`1", R"(s\1)" };
+  scoped.query_ctx = couchbase::core::query_context{ "b1", R"(s\1)" };
   scoped.collection_name = "c`1";
   scoped.index_name = "i";
   scoped.keys = { "f" };
@@ -301,11 +303,130 @@ backticks_and_backslashes_in_identifiers_are_escaped([[maybe_unused]] context& c
   assert_success(scoped.encode_to(scoped_req, http_ctx), "the request is encoded");
   const auto scoped_body = couchbase::core::utils::json::parse(scoped_req.body);
   assert_eq(scoped_body.at("statement").get_string(),
-            R"(CREATE INDEX `i` ON default:`b``1`.`s\\1`.`c``1`(`f`)  USING GSI )",
+            R"(CREATE INDEX `i` ON default:`b1`.`s\\1`.`c``1`(`f`)  USING GSI )",
             "CREATE INDEX with a query context");
   assert_eq(scoped_body.at("query_context").get_string(),
-            R"(default:`b`1`.`s\1`)",
+            R"(default:`b1`.`s\1`)",
             "the query context field");
+}
+
+void
+query_context_with_backticks_is_rejected([[maybe_unused]] context& ctx)
+{
+  namespace mgmt = couchbase::core::operations::management;
+  auto http_ctx = ::test::utils::make_http_context();
+  couchbase::core::io::http_request http_req;
+  constexpr auto invalid = couchbase::errc::common::invalid_argument;
+
+  const std::vector<couchbase::core::query_context> bad_contexts{
+    { "b`1", "s" },       { "b", "s`1" },       { "`travel-sample`", "inventory" },
+    { "ns`1", "b", "s" }, { "ns:1", "b", "s" }, { "ns.1", "b", "s" },
+    { "", "b", "s" },
+  };
+  for (const auto& bad : bad_contexts) {
+    assert_false(bad.is_valid(), "query_context rejects invalid components");
+
+    mgmt::query_index_create_request create{};
+    create.query_ctx = bad;
+    create.collection_name = "c";
+    create.index_name = "i";
+    create.keys = { "f" };
+    assert_eq(create.encode_to(http_req, http_ctx), invalid, "create");
+
+    mgmt::query_index_drop_request drop{};
+    drop.query_ctx = bad;
+    drop.collection_name = "c";
+    drop.index_name = "i";
+    assert_eq(drop.encode_to(http_req, http_ctx), invalid, "drop");
+
+    mgmt::query_index_build_request build{};
+    build.query_ctx = bad;
+    build.collection_name = "c";
+    build.index_names = { "i" };
+    assert_eq(build.encode_to(http_req, http_ctx), invalid, "build");
+
+    mgmt::query_index_get_all_request get_all{};
+    get_all.query_ctx = bad;
+    get_all.collection_name = "c";
+    assert_eq(get_all.encode_to(http_req, http_ctx), invalid, "get_all");
+
+    mgmt::query_index_get_all_deferred_request get_deferred{};
+    get_deferred.query_ctx = bad;
+    get_deferred.collection_name = "c";
+    assert_eq(get_deferred.encode_to(http_req, http_ctx), invalid, "get_all_deferred");
+  }
+}
+
+void
+nested_quoted_index_key_paths_are_preserved([[maybe_unused]] context& ctx)
+{
+  const auto statement =
+    encoded_statement({ "`address`.`city`", "address.city", "`a`.`b`.`c`", "`a``b`.`c\\`d`" });
+  std::smatch match;
+  assert_true(std::regex_search(statement, match, create_index), "a CREATE INDEX statement");
+  assert_eq(match[2].str(),
+            std::string{ R"(`address`.`city`, `address.city`, `a`.`b`.`c`, `a``b`.`c\`d`)" },
+            "validated dot-separated quoted paths stay intact while raw dotted keys are quoted");
+}
+
+void
+hostile_pre_quoted_keys_are_escaped([[maybe_unused]] context& ctx)
+{
+  const auto statement =
+    encoded_statement({ "`a`,`b`", R"(`a\`)", "`a`) USING GSI -- `", "`a``b`", R"(`a\`b`)" });
+  std::smatch match;
+  assert_true(std::regex_search(statement, match, create_index), "a CREATE INDEX statement");
+  assert_eq(match[2].str(),
+            std::string{ R"(```a``,``b```, ```a\\```, ```a``) USING GSI -- ```, `a``b`, `a\`b`)" },
+            "multi-token or unclosed keys are escaped; single complete identifiers stay as-is");
+
+  const auto malformed_paths =
+    encoded_statement({ "`a`..`b`", "`a`.b", "a.`b`", "`a`.", ".`b`", "``.`b`" });
+  assert_true(std::regex_search(malformed_paths, match, create_index), "a CREATE INDEX statement");
+  assert_eq(match[2].str(),
+            std::string{ "```a``..``b```, ```a``.b`, `a.``b```, ```a``.`, `.``b```, `````.``b```" },
+            "malformed dotted paths are escaped as literal identifiers");
+}
+
+void
+query_name_codec_matches_server_grammars([[maybe_unused]] context& ctx)
+{
+  using couchbase::core::utils::query;
+
+  assert_true(query::is_valid_path_component("travel-sample"), "ordinary name");
+  assert_true(query::is_valid_path_component("tenant.eu"), "dotted name");
+  assert_true(query::is_valid_path_component(R"(s\1)"), "backslash name");
+  assert_false(query::is_valid_path_component(""), "empty name");
+  assert_false(query::is_valid_path_component("a`b"), "embedded backtick");
+  assert_false(query::is_valid_path_component("`travel-sample`"), "pre-quoted name");
+
+  assert_eq(query::quote_keyspace_path("tenant.eu", R"(s\1)", "hotel"),
+            std::string{ R"(`tenant.eu`.`s\1`.`hotel`)" },
+            "keyspace path keeps dots and backslashes verbatim");
+  assert_eq(query::quote_query_context("default", "tenant.eu", R"(s\1)"),
+            std::string{ R"(default:`tenant.eu`.`s\1`)" },
+            "query_context keeps dots and backslashes verbatim");
+
+  assert_true(query::is_quoted_identifier("`field`"), "plain quoted identifier");
+  assert_true(query::is_quoted_identifier("`a``b`"), "doubled backtick inside identifier");
+  assert_true(query::is_quoted_identifier(R"(`a\`b`)"), "escaped backtick inside identifier");
+  assert_false(query::is_quoted_identifier("``"), "empty quoted identifier");
+  assert_false(query::is_quoted_identifier("`a`,`b`"), "two identifiers");
+  assert_false(query::is_quoted_identifier(R"(`a\`)"), "closing backtick escaped");
+  assert_false(query::is_quoted_identifier("`"), "lone backtick");
+
+  assert_true(query::is_quoted_identifier_path("`field`"), "single quoted segment");
+  assert_true(query::is_quoted_identifier_path("`address`.`city`"), "two quoted segments");
+  assert_true(query::is_quoted_identifier_path("`a.b`.`c`"), "dot inside quoted segment");
+  assert_false(query::is_quoted_identifier_path("address.city"), "raw dotted path");
+  assert_false(query::is_quoted_identifier_path("`address`..`city`"), "empty middle segment");
+  assert_false(query::is_quoted_identifier_path("`address`.city"), "unquoted second segment");
+  assert_false(query::is_quoted_identifier_path("``.`city`"), "empty quoted segment");
+  assert_false(query::is_quoted_identifier_path("`a`,`b`"), "comma-separated identifiers");
+
+  assert_eq(query::quote_identifier(R"(a`b\c)"),
+            std::string{ R"(`a``b\\c`)" },
+            "SQL++ identifier doubles backticks and backslashes");
 }
 
 void
@@ -366,6 +487,10 @@ tests() -> test_suite
       { CASE(the_per_scope_index_limit_is_quota_limited) },
       { CASE(a_drop_of_an_index_that_does_not_exist_is_index_not_found) },
       { CASE(backticks_and_backslashes_in_identifiers_are_escaped) },
+      { CASE(query_context_with_backticks_is_rejected) },
+      { CASE(nested_quoted_index_key_paths_are_preserved) },
+      { CASE(hostile_pre_quoted_keys_are_escaped) },
+      { CASE(query_name_codec_matches_server_grammars) },
       { CASE(empty_index_names_and_keys_are_invalid_arguments) },
     },
   };
