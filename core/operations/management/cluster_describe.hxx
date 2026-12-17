@@ -26,6 +26,7 @@
 #include "core/timeout_defaults.hxx"
 
 #include <set>
+#include <vector>
 
 namespace couchbase::core::operations::management
 {

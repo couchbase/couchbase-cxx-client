@@ -25,6 +25,8 @@
 #include "core/public_fwd.hxx"
 #include "core/timeout_defaults.hxx"
 
+#include <vector>
+
 namespace couchbase::core::operations::management
 {
 struct view_index_get_all_response {

@@ -25,6 +25,8 @@
 #include "core/query_context.hxx"
 #include "core/timeout_defaults.hxx"
 
+#include <vector>
+
 namespace couchbase::core::operations::management
 {
 struct query_index_get_all_deferred_response {
