@@ -412,6 +412,111 @@ an_unrecognised_400_is_reported_as_invalid_argument([[maybe_unused]] context& ct
             "a body that is not JSON is still a parsing failure for another status");
 }
 
+void
+next_rows_yields_batches_then_exposes_late_metadata([[maybe_unused]] context& ctx)
+{
+  asio::io_context io;
+  std::string doc = R"({"requestID":"a-batch","signature":{"a":"number"},"results":[)";
+  for (int i = 0; i < 40; ++i) {
+    if (i != 0) {
+      doc += ',';
+    }
+    doc += R"({"a":)" + std::to_string(i) + "}";
+  }
+  doc += R"(],"status":"success"})";
+
+  auto body = utils::make_cached_response_body(io, doc);
+  couchbase::core::analytics_stream stream{ io, std::move(body) };
+
+  std::vector<std::string> rows;
+  std::size_t max_batch = 0;
+  std::error_code zero_ec{};
+  std::error_code overlap_ec{};
+  std::error_code end_ec{ make_error_code(std::errc::operation_in_progress) };
+  std::error_code sticky_ec{ make_error_code(std::errc::operation_in_progress) };
+
+  std::function<void()> pump = [&]() {
+    stream.next_rows(16, [&](std::vector<std::string> batch, std::error_code ec) {
+      if (batch.empty()) {
+        end_ec = ec;
+        stream.next_rows(16, [&](std::vector<std::string> b2, std::error_code ec2) {
+          assert_true(b2.empty(), "sticky next_rows yields no rows");
+          sticky_ec = ec2;
+        });
+        return;
+      }
+      assert_eq(ec, std::error_code{}, "data batch has falsy error");
+      if (batch.size() > max_batch) {
+        max_batch = batch.size();
+      }
+      for (auto& row : batch) {
+        rows.push_back(std::move(row));
+      }
+      pump();
+    });
+  };
+
+  stream.start([&](std::error_code e) {
+    assert_eq(e, std::error_code{}, "start succeeds");
+    stream.next_rows(0, [&](std::vector<std::string> batch, std::error_code ec) {
+      assert_true(batch.empty(), "zero max_rows yields no rows");
+      zero_ec = ec;
+    });
+    pump();
+    stream.next_rows(8, [&](std::vector<std::string> batch, std::error_code ec) {
+      assert_true(batch.empty(), "concurrent next_rows yields no rows");
+      overlap_ec = ec;
+    });
+  });
+  io.run();
+
+  assert_eq(zero_ec,
+            std::error_code{ couchbase::errc::common::invalid_argument },
+            "max_rows == 0 reports invalid_argument");
+  assert_eq(overlap_ec,
+            std::error_code{ couchbase::errc::common::invalid_argument },
+            "concurrent next_rows reports invalid_argument without poisoning the stream");
+  assert_eq(rows.size(), std::size_t{ 40 }, "every row is delivered once");
+  assert_true(max_batch > 1, "rows are coalesced into multi-row batches");
+  assert_eq(end_ec, std::error_code{}, "the stream ends cleanly");
+  assert_eq(sticky_ec, std::error_code{}, "subsequent next_rows re-delivers clean terminal");
+  assert_true(stream.meta_data().has_value(), "late metadata is populated");
+  assert_eq(stream.meta_data()->status, analytics_status::success, "status matches");
+}
+
+void
+next_rows_surfaces_a_trailing_analytics_error_after_rows([[maybe_unused]] context& ctx)
+{
+  asio::io_context io;
+  const std::string doc = R"({"requestID":"a-err","results":[{"a":1},{"a":2}],)"
+                          R"("status":"fatal","errors":[{"code":24000,"msg":"boom"}]})";
+  auto body = utils::make_cached_response_body(io, doc);
+  couchbase::core::analytics_stream stream{ io, std::move(body) };
+
+  std::vector<std::string> rows;
+  std::error_code end_ec{};
+  std::function<void()> pump = [&]() {
+    stream.next_rows(16, [&](std::vector<std::string> batch, std::error_code ec) {
+      if (batch.empty()) {
+        end_ec = ec;
+        return;
+      }
+      assert_eq(ec, std::error_code{}, "rows before trailing error carry falsy error");
+      for (auto& row : batch) {
+        rows.push_back(std::move(row));
+      }
+      pump();
+    });
+  };
+  stream.start([&](std::error_code) {
+    pump();
+  });
+  io.run();
+
+  assert_eq(rows.size(), std::size_t{ 2 }, "rows ahead of the trailer are still seen");
+  assert_ne(end_ec, std::error_code{}, "trailing error is reported at terminal");
+}
+
 } // namespace
 
 auto
@@ -430,6 +535,8 @@ tests() -> test_suite
       { CASE(reports_request_canceled_after_cancel) },
       { CASE(reports_no_signature_when_absent) },
       { CASE(a_mid_stream_analytics_terminal_error_is_reported_with_the_request_context) },
+      { CASE(next_rows_yields_batches_then_exposes_late_metadata) },
+      { CASE(next_rows_surfaces_a_trailing_analytics_error_after_rows) },
     },
   };
 }

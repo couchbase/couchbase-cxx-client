@@ -29,13 +29,16 @@
 
 #include <tao/json/value.hpp>
 
+#include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 namespace couchbase::core
 {
@@ -157,59 +160,49 @@ public:
     // subsequent pull instead of issuing another receive that would park forever on the
     // drained-but-open row channel. The public handle guards this too, but a core::-direct consumer
     // (e.g. a wrapper) relies on this being safe.
-    std::optional<std::error_code> sticky_terminal;
-    {
-      const std::scoped_lock lock{ mutex_ };
-      if (terminal_reached_) {
-        sticky_terminal = terminal_ec_;
-      }
-    }
-    if (sticky_terminal) {
+    if (auto sticky_terminal = read_sticky_terminal()) {
       // Deliver outside the lock: the handler typically issues the next pull, which re-enters
       // next_row and would re-lock the non-recursive mutex_ and deadlock if invoked while held.
       return handler(std::nullopt, *sticky_terminal);
     }
+    bool expected = false;
+    if (!pull_in_flight_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+      return handler(std::nullopt, errc::common::invalid_argument);
+    }
     streamer_.next_row([self = shared_from_this(),
                         handler = std::move(handler)](std::string row, std::error_code ec) mutable {
       if (!row.empty()) {
+        self->pull_in_flight_.store(false, std::memory_order_release);
         return handler(std::move(row), {});
       }
-      // Empty row marks the end of the stream. Classify the terminal, remember it (so later pulls
-      // are served the sticky terminal above), then deliver.
-      std::error_code terminal_ec{};
-      if (ec) {
-        // Normalize a mid-document lexer failure to parsing_failure, matching the buffered path.
-        terminal_ec = normalize_stream_error(
-          io::invalid_argument_for_undecodable_400(ec, self->http_status_, {}));
-      } else if (auto raw_meta = self->streamer_.metadata(); !raw_meta.has_value()) {
-        // A clean end without reconstructed metadata violates the row_streamer invariant; surface
-        // it rather than silently reporting success with no metadata.
-        CB_LOG_WARNING("analytics_stream: end reached but row_streamer returned no metadata");
-        terminal_ec = errc::common::internal_server_failure;
-      } else {
-        try {
-          auto meta = operations::parse_analytics_meta(utils::json::parse(raw_meta.value()));
-          terminal_ec = operations::map_analytics_error(meta, self->http_status_);
-          const std::scoped_lock lock{ self->mutex_ };
-          // The trailer is where a request that failed part-way reports itself, so its diagnostics
-          // supersede the preamble's for the terminal error.
-          self->error_details_ = extract_error_details(meta, std::move(raw_meta.value()));
-          self->meta_data_ = std::move(meta);
-        } catch (const std::exception&) {
-          terminal_ec = io::invalid_argument_for_undecodable_400(
-            errc::common::parsing_failure, self->http_status_, {});
-          const std::scoped_lock lock{ self->mutex_ };
-          self->error_details_.raw = std::move(raw_meta.value());
-        }
-      }
-      {
-        const std::scoped_lock lock{ self->mutex_ };
-        self->terminal_reached_ = true;
-        self->terminal_ec_ = terminal_ec;
-        self->document_completed_ = !ec;
-      }
+      const auto terminal_ec = self->classify_and_latch_terminal(ec);
       handler(std::nullopt, terminal_ec);
     });
+  }
+
+  void next_rows(std::size_t max_rows,
+                 utils::movable_function<void(std::vector<std::string>, std::error_code)>&& handler)
+  {
+    if (max_rows == 0) {
+      return handler({}, errc::common::invalid_argument);
+    }
+    if (auto sticky_terminal = read_sticky_terminal()) {
+      return handler({}, *sticky_terminal);
+    }
+    bool expected = false;
+    if (!pull_in_flight_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+      return handler({}, errc::common::invalid_argument);
+    }
+    streamer_.next_rows(max_rows,
+                        [self = shared_from_this(), handler = std::move(handler)](
+                          std::vector<std::string> rows, std::error_code ec) mutable {
+                          if (!rows.empty()) {
+                            self->pull_in_flight_.store(false, std::memory_order_release);
+                            return handler(std::move(rows), {});
+                          }
+                          const auto terminal_ec = self->classify_and_latch_terminal(ec);
+                          handler({}, terminal_ec);
+                        });
   }
 
   [[nodiscard]] auto signature() const -> std::optional<std::string>
@@ -243,9 +236,56 @@ public:
   }
 
 private:
+  [[nodiscard]] auto read_sticky_terminal() const -> std::optional<std::error_code>
+  {
+    const std::scoped_lock lock{ mutex_ };
+    if (terminal_reached_) {
+      return terminal_ec_;
+    }
+    return std::nullopt;
+  }
+
+  auto classify_and_latch_terminal(std::error_code ec) -> std::error_code
+  {
+    std::error_code terminal_ec{};
+    if (ec) {
+      // Normalize a mid-document lexer failure to parsing_failure, matching the buffered path.
+      terminal_ec =
+        normalize_stream_error(io::invalid_argument_for_undecodable_400(ec, http_status_, {}));
+    } else if (auto raw_meta = streamer_.metadata(); !raw_meta.has_value()) {
+      // A clean end without reconstructed metadata violates the row_streamer invariant; surface
+      // it rather than silently reporting success with no metadata.
+      CB_LOG_WARNING("analytics_stream: end reached but row_streamer returned no metadata");
+      terminal_ec = errc::common::internal_server_failure;
+    } else {
+      try {
+        auto meta = operations::parse_analytics_meta(utils::json::parse(raw_meta.value()));
+        terminal_ec = operations::map_analytics_error(meta, http_status_);
+        const std::scoped_lock lock{ mutex_ };
+        // The trailer is where a request that failed part-way reports itself, so its diagnostics
+        // supersede the preamble's for the terminal error.
+        error_details_ = extract_error_details(meta, std::move(raw_meta.value()));
+        meta_data_ = std::move(meta);
+      } catch (const std::exception&) {
+        terminal_ec =
+          io::invalid_argument_for_undecodable_400(errc::common::parsing_failure, http_status_, {});
+        const std::scoped_lock lock{ mutex_ };
+        error_details_.raw = std::move(raw_meta.value());
+      }
+    }
+    {
+      const std::scoped_lock lock{ mutex_ };
+      terminal_reached_ = true;
+      terminal_ec_ = terminal_ec;
+      document_completed_ = !ec;
+    }
+    return terminal_ec;
+  }
+
   row_streamer streamer_;
   std::uint32_t http_status_{};
   mutable std::mutex mutex_{};
+  std::atomic_bool pull_in_flight_{ false };
   std::optional<std::string> signature_{};
   std::optional<operations::analytics_response::analytics_meta_data> meta_data_{};
   stream_error_details error_details_{};
@@ -278,6 +318,14 @@ analytics_stream::next_row(
   utils::movable_function<void(std::optional<std::string>, std::error_code)>&& handler)
 {
   impl_->next_row(std::move(handler));
+}
+
+void
+analytics_stream::next_rows(
+  std::size_t max_rows,
+  utils::movable_function<void(std::vector<std::string>, std::error_code)>&& handler)
+{
+  impl_->next_rows(max_rows, std::move(handler));
 }
 
 auto

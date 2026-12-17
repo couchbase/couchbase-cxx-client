@@ -35,13 +35,17 @@
 #include <asio/steady_timer.hpp>
 #include <chrono>
 
+#include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <system_error>
 #include <utility>
 #include <variant>
+#include <vector>
 
 namespace couchbase::core
 {
@@ -143,34 +147,128 @@ public:
       handler({}, errc::common::request_canceled);
       return;
     }
+    bool expected = false;
+    if (!receive_in_flight_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+      handler({}, errc::common::invalid_argument);
+      return;
+    }
+    if (pending_end_.has_value()) {
+      auto signal = std::move(*pending_end_);
+      pending_end_.reset();
+      asio::post(io_,
+                 [self = shared_from_this(),
+                  signal = std::move(signal),
+                  handler = std::move(handler)]() mutable {
+                   if (!self->rows_.is_open()) {
+                     self->receive_in_flight_.store(false, std::memory_order_release);
+                     return handler({}, errc::common::request_canceled);
+                   }
+                   self->publish_metadata(std::move(signal.metadata));
+                   self->receive_in_flight_.store(false, std::memory_order_release);
+                   handler({}, signal.ec);
+                 });
+      return;
+    }
     rows_.async_receive(
       [self = shared_from_this(), handler = std::move(handler)](auto ec, auto row) mutable {
         if (ec) {
-          if (ec == asio::experimental::error::channel_closed ||
-              ec == asio::experimental::error::channel_cancelled) {
-            return handler({}, errc::common::request_canceled);
-          }
-          return handler({}, ec);
+          self->receive_in_flight_.store(false, std::memory_order_release);
+          return handler({}, map_channel_error(ec));
         }
         if (std::holds_alternative<row_stream_end_signal>(row)) {
           auto& signal = std::get<row_stream_end_signal>(row);
-          if (!signal.metadata.empty()) {
-            const std::scoped_lock<std::mutex> lock{ self->metadata_mutex_ };
-            self->metadata_ = std::move(signal.metadata);
-          }
+          self->publish_metadata(std::move(signal.metadata));
+          self->receive_in_flight_.store(false, std::memory_order_release);
           return handler({}, signal.ec);
         }
         auto row_content = std::move(std::get<std::string>(row));
         const auto row_bytes = row_content.size();
+        self->receive_in_flight_.store(false, std::memory_order_release);
         handler(std::move(row_content), {});
-
-        // Release the row's budget and resume feeding at or below the low-water mark.
-        self->release_buffered_bytes(row_bytes);
-        if (self->should_resume()) {
-          self->maybe_feed_lexer();
-        }
-        return;
+        self->release_and_maybe_resume(row_bytes);
       });
+  }
+
+  void next_rows(std::size_t max_rows,
+                 utils::movable_function<void(std::vector<std::string>, std::error_code)>&& handler)
+  {
+    if (max_rows == 0) {
+      handler({}, errc::common::invalid_argument);
+      return;
+    }
+    if (!rows_.is_open()) {
+      handler({}, errc::common::request_canceled);
+      return;
+    }
+    bool expected = false;
+    if (!receive_in_flight_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+      handler({}, errc::common::invalid_argument);
+      return;
+    }
+    if (pending_end_.has_value()) {
+      auto signal = std::move(*pending_end_);
+      pending_end_.reset();
+      asio::post(io_,
+                 [self = shared_from_this(),
+                  signal = std::move(signal),
+                  handler = std::move(handler)]() mutable {
+                   if (!self->rows_.is_open()) {
+                     self->receive_in_flight_.store(false, std::memory_order_release);
+                     return handler({}, errc::common::request_canceled);
+                   }
+                   self->publish_metadata(std::move(signal.metadata));
+                   self->receive_in_flight_.store(false, std::memory_order_release);
+                   handler({}, signal.ec);
+                 });
+      return;
+    }
+    rows_.async_receive([self = shared_from_this(), max_rows, handler = std::move(handler)](
+                          auto ec, auto row) mutable {
+      if (ec) {
+        self->receive_in_flight_.store(false, std::memory_order_release);
+        return handler({}, map_channel_error(ec));
+      }
+      if (std::holds_alternative<row_stream_end_signal>(row)) {
+        auto& signal = std::get<row_stream_end_signal>(row);
+        self->publish_metadata(std::move(signal.metadata));
+        self->receive_in_flight_.store(false, std::memory_order_release);
+        return handler({}, signal.ec);
+      }
+
+      constexpr std::size_t max_initial_reserve = 64;
+      std::vector<std::string> batch;
+      batch.reserve(std::min(max_rows, max_initial_reserve));
+
+      auto first_row = std::move(std::get<std::string>(row));
+      std::size_t batch_bytes = first_row.size();
+      batch.push_back(std::move(first_row));
+
+      while (batch.size() < max_rows && self->rows_.is_open()) {
+        bool stop = false;
+        const bool received = self->rows_.try_receive([&](auto try_ec, auto next_item) {
+          if (try_ec) {
+            self->pending_end_ = row_stream_end_signal{ map_channel_error(try_ec), {} };
+            stop = true;
+            return;
+          }
+          if (std::holds_alternative<row_stream_end_signal>(next_item)) {
+            self->pending_end_ = std::move(std::get<row_stream_end_signal>(next_item));
+            stop = true;
+            return;
+          }
+          auto next_row = std::move(std::get<std::string>(next_item));
+          batch_bytes += next_row.size();
+          batch.push_back(std::move(next_row));
+        });
+        if (!received || stop) {
+          break;
+        }
+      }
+
+      self->receive_in_flight_.store(false, std::memory_order_release);
+      handler(std::move(batch), {});
+      self->release_and_maybe_resume(batch_bytes);
+    });
   }
 
   auto set_deadline(std::chrono::time_point<std::chrono::steady_clock> deadline_tp)
@@ -246,6 +344,31 @@ public:
   }
 
 private:
+  static auto map_channel_error(std::error_code ec) -> std::error_code
+  {
+    if (ec == asio::experimental::error::channel_closed ||
+        ec == asio::experimental::error::channel_cancelled) {
+      return errc::common::request_canceled;
+    }
+    return ec;
+  }
+
+  void publish_metadata(std::string&& meta)
+  {
+    if (!meta.empty()) {
+      const std::scoped_lock<std::mutex> lock{ metadata_mutex_ };
+      metadata_ = std::move(meta);
+    }
+  }
+
+  void release_and_maybe_resume(std::size_t bytes)
+  {
+    release_buffered_bytes(bytes);
+    if (rows_.is_open() && should_resume()) {
+      maybe_feed_lexer();
+    }
+  }
+
   // Resolve start()'s preamble handler exactly once. The lexer delivers it on a well-formed
   // response (rows-array open or clean root pop); the terminal paths in maybe_feed_lexer call this
   // with an error so a response that never produces a metadata header (empty body, or a valid but
@@ -459,6 +582,12 @@ private:
   std::atomic_size_t buffered_bytes_{ 0 };
   std::atomic_bool received_all_data_{ false };
   std::atomic_bool feeding_{ false };
+  // Enforces single-consumer ordering across next_row() and next_rows(), and synchronises writes
+  // to pending_end_ before the release store with reads after the acquiring compare-exchange.
+  std::atomic_bool receive_in_flight_{ false };
+  // Terminal signal popped while draining a batch after at least one row; delivered on the next
+  // pull so data batches and terminals never share one callback.
+  std::optional<row_stream_end_signal> pending_end_{};
   std::atomic_bool lexer_completed_{ false };
   std::atomic_bool timed_out_{ false };
   // Guards the pair below against set_deadline(): the check and the arm, and the state change and
@@ -496,6 +625,14 @@ void
 row_streamer::next_row(utils::movable_function<void(std::string, std::error_code)>&& handler)
 {
   impl_->next_row(std::move(handler));
+}
+
+void
+row_streamer::next_rows(
+  std::size_t max_rows,
+  utils::movable_function<void(std::vector<std::string>, std::error_code)>&& handler)
+{
+  impl_->next_rows(max_rows, std::move(handler));
 }
 
 auto

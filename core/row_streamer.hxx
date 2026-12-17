@@ -24,10 +24,12 @@
 #include <asio/fwd.hpp>
 
 #include <chrono>
+#include <cstddef>
 #include <memory>
 #include <optional>
 #include <string>
 #include <system_error>
+#include <vector>
 
 namespace couchbase::core
 {
@@ -49,9 +51,27 @@ public:
   void start(utils::movable_function<void(std::string, std::error_code)>&& handler);
 
   /**
-   * Retrieves the next row
+   * Retrieves the next row. Only one receive (`next_row` or `next_rows`) may be outstanding at a
+   * time.
    */
   void next_row(utils::movable_function<void(std::string, std::error_code)>&& handler);
+
+  /**
+   * Retrieves up to `max_rows` rows in a single batch. Waits asynchronously for the first item,
+   * then drains up to `max_rows - 1` additional rows already available in the channel without
+   * waiting for the batch to fill.
+   *
+   * A non-empty vector delivers rows with a falsy error code. An empty vector signals the end of
+   * the stream: a falsy error code means a clean end, and a truthy error code means an error or
+   * cancellation.
+   *
+   * Only one receive (`next_row` or `next_rows`) may be outstanding at a time. Passing
+   * `max_rows == 0` or calling while another receive is in flight invokes the handler with
+   * `errc::common::invalid_argument` without changing the stream state.
+   */
+  void next_rows(
+    std::size_t max_rows,
+    utils::movable_function<void(std::vector<std::string>, std::error_code)>&& handler);
 
   /**
    * Closes the HTTP body at `deadline_tp`, whether or not a row is being pulled, releasing the

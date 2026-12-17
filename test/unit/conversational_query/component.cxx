@@ -811,6 +811,21 @@ empty_stream_members_are_safe([[maybe_unused]] context& ctx)
     completed = true;
   });
   assert_true(completed, "next_row completes at once");
+
+  bool batch_completed = false;
+  empty.next_rows(16, [&batch_completed](std::vector<std::string> rows, std::error_code ec) {
+    assert_true(rows.empty(), "no rows");
+    assert_success(ec, "end of rows");
+    batch_completed = true;
+  });
+  assert_true(batch_completed, "next_rows completes at once");
+
+  std::error_code zero_ec{};
+  empty.next_rows(0, [&zero_ec](std::vector<std::string> rows, std::error_code ec) {
+    assert_true(rows.empty(), "no rows");
+    zero_ec = ec;
+  });
+  assert_error(zero_ec, errc::common::invalid_argument, "max_rows == 0 is invalid_argument");
 }
 
 // The only node has no Query endpoint, so the unpinned check-out fails before anything is written.
@@ -1142,6 +1157,63 @@ protostellar_cluster_refuses_every_entry_point([[maybe_unused]] context& ctx)
   io.restart();
   io.run_for(scaled_budget(std::chrono::seconds(2)));
 }
+
+void
+pull_all_batches(cq::stream s,
+                 std::shared_ptr<pulled> into,
+                 std::function<void(cq::stream, std::shared_ptr<pulled>)> done)
+{
+  auto next = s;
+  next.next_rows(16,
+                 [s = std::move(s), into, done = std::move(done)](std::vector<std::string> batch,
+                                                                  std::error_code ec) mutable {
+                   if (batch.empty()) {
+                     into->ec = ec;
+                     return done(std::move(s), into);
+                   }
+                   for (auto& row : batch) {
+                     into->rows.push_back(std::move(row));
+                   }
+                   pull_all_batches(std::move(s), into, std::move(done));
+                 });
+}
+
+void
+next_rows_rejects_concurrent_pull_without_corrupting_context([[maybe_unused]] context& ctx)
+{
+  fixture f{};
+  f.configure();
+  f.a.response = fixture_response("oneshot_executed");
+  std::error_code overlap_ec{};
+  std::optional<pulled> result{};
+  std::optional<ctx_t> final_ctx{};
+
+  f.run([&]() {
+    auto done = f.countdown(1);
+    f.cluster.conversational_query(one_shot(f.timeout), [&, done](cq::stream s, ctx_t start_ctx) {
+      assert_success(start_ctx.base.ec, "one-shot starts cleanly");
+      pull_all_batches(s,
+                       std::make_shared<pulled>(),
+                       [&, done](cq::stream ended, std::shared_ptr<pulled> drained) {
+                         result = std::move(*drained);
+                         final_ctx = ended.context();
+                         done();
+                       });
+      s.next_rows(16, [&overlap_ec](std::vector<std::string> batch, std::error_code ec) {
+        assert_true(batch.empty(), "overlapping next_rows yields no rows");
+        overlap_ec = ec;
+      });
+    });
+  });
+
+  assert_false(f.timed_out, "the stream completes within the case bound");
+  assert_error(overlap_ec, errc::common::invalid_argument, "concurrent pull is invalid_argument");
+  assert_true(result.has_value(), "in-flight pull finishes");
+  assert_success(result->ec, "in-flight pull finishes cleanly");
+  assert_eq(result->rows.size(), std::size_t{ 2 }, "all rows are delivered");
+  assert_true(final_ctx.has_value(), "context is captured");
+  assert_success(final_ctx->base.ec, "rejected concurrent pull does not corrupt context().base.ec");
+}
 } // namespace
 
 auto
@@ -1178,6 +1250,7 @@ tests() -> test_suite
       { CASE(protostellar_cluster_refuses_every_entry_point), {}, timeout::network },
       // Two fixtures, each bounded at four scaled seconds.
       { CASE(no_results_response_drains_cleanly), {}, timeout::slow },
+      { CASE(next_rows_rejects_concurrent_pull_without_corrupting_context), {}, timeout::network },
     },
   };
 }

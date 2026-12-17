@@ -24,6 +24,7 @@
 #include "core/query_stream.hxx"
 #include "core/utils/movable_function.hxx"
 
+#include <cstddef>
 #include <memory>
 #include <optional>
 #include <string>
@@ -60,6 +61,11 @@ public:
   /** As core::query_stream::next_row(). */
   void next_row(
     utils::movable_function<void(std::optional<std::string>, std::error_code)>&& handler);
+
+  /** As core::query_stream::next_rows(). */
+  void next_rows(
+    std::size_t max_rows,
+    utils::movable_function<void(std::vector<std::string>, std::error_code)>&& handler);
 
   /** Valid once the stream has ended with a parsed trailer. */
   [[nodiscard]] auto meta_data() const

@@ -717,6 +717,468 @@ cancel_wins_over_an_idle_timer_completion_due_before_its_teardown([[maybe_unused
             std::error_code{ couchbase::errc::common::request_canceled },
             "a cancel the idle timer fires after is reported as a cancel");
 }
+
+void
+next_rows_yields_batches_up_to_max_rows_then_clean_end([[maybe_unused]] context& ctx)
+{
+  asio::io_context io;
+  constexpr int row_count = 50;
+  constexpr std::size_t batch_limit = 16;
+  const std::string doc = watermark_exercising_document(row_count);
+  auto body = utils::make_cached_response_body(io, doc);
+  couchbase::core::row_streamer streamer{ io, std::move(body), "/results/^" };
+
+  std::vector<std::string> rows;
+  std::size_t data_batches = 0;
+  std::size_t max_observed_batch = 0;
+  bool metadata_present_before_terminal = false;
+  bool ended = false;
+  std::error_code end_ec{ make_error_code(std::errc::operation_in_progress) };
+
+  std::function<void()> pump = [&]() {
+    streamer.next_rows(batch_limit, [&](std::vector<std::string> batch, std::error_code ec) {
+      if (batch.empty()) {
+        ended = true;
+        end_ec = ec;
+        return;
+      }
+      assert_eq(ec, std::error_code{}, "a data batch carries a falsy error code");
+      assert_true(batch.size() <= batch_limit, "a batch never exceeds max_rows");
+      if (streamer.metadata().has_value()) {
+        metadata_present_before_terminal = true;
+      }
+      ++data_batches;
+      if (batch.size() > max_observed_batch) {
+        max_observed_batch = batch.size();
+      }
+      for (auto& row : batch) {
+        rows.push_back(std::move(row));
+      }
+      pump();
+    });
+  };
+  streamer.start([&](std::string, std::error_code ec) {
+    assert_eq(ec, std::error_code{}, "starting the stream succeeds");
+    pump();
+  });
+  io.run();
+
+  assert_true(ended, "the stream reaches its terminal");
+  assert_eq(end_ec, std::error_code{}, "the stream ends cleanly");
+  assert_eq(rows.size(), std::size_t{ row_count }, "every row is delivered once");
+  for (int i = 0; i < row_count; ++i) {
+    assert_eq(rows[static_cast<std::size_t>(i)],
+              R"({"n":)" + std::to_string(i) + "}",
+              "rows remain in FIFO order across batches");
+  }
+  assert_true(max_observed_batch > 1, "available rows are coalesced into multi-row batches");
+  assert_true(data_batches < std::size_t{ row_count },
+              "batching reduces the number of receive callbacks");
+  assert_false(metadata_present_before_terminal,
+               "metadata is held until the terminal callback runs");
+  assert_true(streamer.metadata().has_value(), "metadata is available once the terminal arrives");
+  assert_eq(streamer.buffered_bytes(), std::size_t{ 0 }, "draining releases the whole budget");
+}
+
+void
+next_rows_delivers_available_rows_without_waiting_for_full_batch([[maybe_unused]] context& ctx)
+{
+  asio::io_context io;
+  const std::string prefix = R"({"results":[{"a":1},{"a":2},)";
+  auto body = couchbase::core::http_response_body::create_in_memory_faulty(
+    io, prefix, /*cached_chunk_size*/ 0, /*terminal_ec*/ {}, /*stall*/ true);
+  couchbase::core::row_streamer streamer{ io, std::move(body), "/results/^" };
+
+  std::vector<std::string> delivered;
+  std::error_code batch_ec{ make_error_code(std::errc::operation_in_progress) };
+  streamer.start([&](std::string, std::error_code ec) {
+    assert_eq(ec, std::error_code{}, "starting the stream succeeds");
+    streamer.next_rows(16, [&](std::vector<std::string> batch, std::error_code ec2) {
+      batch_ec = ec2;
+      delivered = std::move(batch);
+      streamer.cancel();
+    });
+  });
+  io.run();
+
+  assert_eq(batch_ec, std::error_code{}, "partial batch completes without error");
+  assert_eq(delivered.size(),
+            std::size_t{ 2 },
+            "available rows are delivered immediately without waiting for max_rows");
+  assert_eq(delivered[0], R"({"a":1})", "first row matches");
+  assert_eq(delivered[1], R"({"a":2})", "second row matches");
+}
+
+void
+next_rows_delivers_rows_before_trailing_error([[maybe_unused]] context& ctx)
+{
+  asio::io_context io;
+  const std::string data = R"({"results":[{"a":1},{"a":2},{"a":3})";
+  const auto injected = make_error_code(std::errc::connection_reset);
+  auto body = couchbase::core::http_response_body::create_in_memory_faulty(
+    io, data, /*cached_chunk_size*/ 0, injected, /*stall*/ false);
+  couchbase::core::row_streamer streamer{ io, std::move(body), "/results/^" };
+
+  std::vector<std::string> rows;
+  std::error_code end_ec{};
+  bool ended = false;
+  std::function<void()> pump = [&]() {
+    streamer.next_rows(16, [&](std::vector<std::string> batch, std::error_code ec) {
+      if (batch.empty()) {
+        end_ec = ec;
+        ended = true;
+        return;
+      }
+      assert_eq(ec, std::error_code{}, "error is deferred until after buffered rows");
+      for (auto& row : batch) {
+        rows.push_back(std::move(row));
+      }
+      pump();
+    });
+  };
+  streamer.start([&](std::string, std::error_code) {
+    pump();
+  });
+  io.run();
+
+  assert_true(ended, "the stream terminates");
+  assert_eq(rows.size(), std::size_t{ 3 }, "every row ahead of the failure is delivered");
+  assert_eq(end_ec, injected, "the trailing transport error arrives on the terminal batch");
+}
+
+void
+next_rows_handles_an_empty_result_set([[maybe_unused]] context& ctx)
+{
+  asio::io_context io;
+  const std::string doc = R"({"requestID":"x","results":[],"status":"success"})";
+  auto body = utils::make_cached_response_body(io, doc);
+  couchbase::core::row_streamer streamer{ io, std::move(body), "/results/^" };
+
+  std::size_t calls = 0;
+  std::error_code end_ec{ make_error_code(std::errc::operation_in_progress) };
+  std::vector<std::string> received;
+  streamer.start([&](std::string, std::error_code) {
+    streamer.next_rows(16, [&](std::vector<std::string> batch, std::error_code ec) {
+      ++calls;
+      received = std::move(batch);
+      end_ec = ec;
+    });
+  });
+  io.run();
+
+  assert_eq(calls, std::size_t{ 1 }, "handler runs once for an empty result set");
+  assert_true(received.empty(), "no rows are returned");
+  assert_eq(end_ec, std::error_code{}, "the stream ends cleanly");
+  assert_true(streamer.metadata().has_value(), "metadata is available at terminal");
+}
+
+void
+next_rows_preserves_stack_depth_when_chaining([[maybe_unused]] context& ctx)
+{
+  asio::io_context io;
+  constexpr int row_count = 400;
+  const std::string doc = watermark_exercising_document(row_count);
+  auto body = utils::make_cached_response_body(io, doc);
+  couchbase::core::row_streamer streamer{ io, std::move(body), "/results/^" };
+
+  int current_depth = 0;
+  int max_depth = 0;
+  int seen = 0;
+  bool ended = false;
+  std::function<void()> pump = [&]() {
+    streamer.next_rows(8, [&](std::vector<std::string> batch, std::error_code ec) {
+      ++current_depth;
+      if (current_depth > max_depth) {
+        max_depth = current_depth;
+      }
+      if (batch.empty()) {
+        assert_eq(ec, std::error_code{}, "the stream ends cleanly");
+        ended = true;
+      } else {
+        seen += static_cast<int>(batch.size());
+        pump();
+      }
+      --current_depth;
+    });
+  };
+  streamer.start([&](std::string, std::error_code) {
+    pump();
+  });
+  io.run();
+
+  assert_true(ended, "the stream reaches its terminal");
+  assert_eq(seen, row_count, "every row is delivered");
+  assert_eq(max_depth, 1, "chaining next_rows never invokes the next handler synchronously");
+}
+
+void
+next_rows_bounds_buffered_bytes_and_resumes_with_watermarks([[maybe_unused]] context& ctx)
+{
+  const std::vector<std::pair<std::size_t, std::size_t>> mark_pairs{
+    { std::size_t{ 4 } * 1024, std::size_t{ 1 } * 1024 },
+    { std::size_t{ 2 } * 1024, std::size_t{ 0 } },
+    { std::size_t{ 0 }, std::size_t{ 0 } },
+  };
+  for (const auto& [high_water, low_water] : mark_pairs) {
+    asio::io_context io;
+    constexpr int row_count = 600;
+    const std::string doc = watermark_exercising_document(row_count);
+    couchbase::core::row_streamer_options opts{};
+    opts.high_water_bytes = high_water;
+    opts.low_water_bytes = low_water;
+    auto body = utils::make_chunked_response_body(io, doc, 256);
+    couchbase::core::row_streamer streamer{ io, std::move(body), "/results/^", opts };
+
+    int seen = 0;
+    bool ended = false;
+    std::error_code end_ec{ make_error_code(std::errc::operation_in_progress) };
+    std::function<void()> pump = [&]() {
+      streamer.next_rows(16, [&](std::vector<std::string> batch, std::error_code ec) {
+        if (batch.empty()) {
+          ended = true;
+          end_ec = ec;
+          return;
+        }
+        seen += static_cast<int>(batch.size());
+        pump();
+      });
+    };
+    streamer.start([&](std::string, std::error_code) {
+      pump();
+    });
+    io.run();
+
+    assert_true(ended, "the stream terminates rather than stalling");
+    assert_eq(end_ec, std::error_code{}, "the stream ends cleanly");
+    assert_eq(seen, row_count, "every row is yielded once");
+    assert_eq(streamer.buffered_bytes(), std::size_t{ 0 }, "draining releases the whole budget");
+  }
+}
+
+void
+next_rows_resumes_reading_under_multi_threaded_io_context([[maybe_unused]] context& ctx)
+{
+  constexpr int row_count = 512;
+  constexpr int iterations = 4;
+  constexpr int io_threads = 4;
+  const std::string doc = watermark_exercising_document(row_count);
+
+  for (int iteration = 0; iteration < iterations; ++iteration) {
+    asio::io_context io;
+    couchbase::core::row_streamer_options opts{};
+    opts.high_water_bytes = std::size_t{ 2 } * 1024;
+    opts.low_water_bytes = std::size_t{ 512 };
+    auto body = utils::make_chunked_response_body(io, doc, 128);
+    couchbase::core::row_streamer streamer{ io, std::move(body), "/results/^", opts };
+
+    std::atomic_int seen{ 0 };
+    std::promise<std::error_code> terminal;
+    auto terminal_reached = terminal.get_future();
+    std::function<void()> pump = [&]() {
+      streamer.next_rows(16, [&](std::vector<std::string> batch, std::error_code ec) {
+        if (batch.empty()) {
+          terminal.set_value(ec);
+          return;
+        }
+        seen.fetch_add(static_cast<int>(batch.size()));
+        pump();
+      });
+    };
+    streamer.start([&](std::string, std::error_code) {
+      pump();
+    });
+
+    std::vector<std::thread> runners;
+    struct stop_and_join {
+      asio::io_context& io;
+      std::vector<std::thread>& threads;
+      ~stop_and_join()
+      {
+        io.stop();
+        for (auto& thread : threads) {
+          if (thread.joinable()) {
+            thread.join();
+          }
+        }
+      }
+    } const joiner{ io, runners };
+    runners.reserve(io_threads);
+    for (int i = 0; i < io_threads; ++i) {
+      runners.emplace_back([&io]() {
+        io.run();
+      });
+    }
+
+    const auto reached =
+      terminal_reached.wait_for(std::chrono::seconds{ 3 }) == std::future_status::ready;
+    assert_true(reached, "the stream reaches its terminal under multi-threaded io_context");
+    assert_eq(terminal_reached.get(), std::error_code{}, "the stream ends cleanly");
+    assert_eq(seen.load(), row_count, "every row is yielded once");
+  }
+}
+
+void
+next_rows_rejects_zero_max_rows_and_concurrent_receives([[maybe_unused]] context& ctx)
+{
+  asio::io_context io;
+  const std::string doc = R"({"results":[{"a":1},{"a":2},{"a":3}],"status":"success"})";
+  auto body = utils::make_cached_response_body(io, doc);
+  couchbase::core::row_streamer streamer{ io, std::move(body), "/results/^" };
+
+  std::error_code zero_ec{};
+  std::error_code overlap_batch_ec{};
+  std::error_code overlap_single_ec{};
+  std::vector<std::string> collected;
+  bool ended = false;
+  std::error_code end_ec{ make_error_code(std::errc::operation_in_progress) };
+
+  std::function<void()> pump = [&]() {
+    streamer.next_rows(16, [&](std::vector<std::string> batch, std::error_code ec) {
+      if (batch.empty()) {
+        ended = true;
+        end_ec = ec;
+        return;
+      }
+      for (auto& row : batch) {
+        collected.push_back(std::move(row));
+      }
+      pump();
+    });
+  };
+
+  streamer.start([&](std::string, std::error_code) {
+    streamer.next_rows(0, [&](std::vector<std::string> batch, std::error_code ec) {
+      assert_true(batch.empty(), "zero max_rows yields no rows");
+      zero_ec = ec;
+    });
+    // Start a real receive, then issue overlapping next_rows and next_row before it completes.
+    pump();
+    streamer.next_rows(4, [&](std::vector<std::string> batch, std::error_code ec) {
+      assert_true(batch.empty(), "overlapping next_rows yields no rows");
+      overlap_batch_ec = ec;
+    });
+    streamer.next_row([&](std::string row, std::error_code ec) {
+      assert_true(row.empty(), "overlapping next_row yields no row");
+      overlap_single_ec = ec;
+    });
+  });
+  io.run();
+
+  assert_eq(zero_ec,
+            std::error_code{ couchbase::errc::common::invalid_argument },
+            "max_rows == 0 is invalid_argument");
+  assert_eq(overlap_batch_ec,
+            std::error_code{ couchbase::errc::common::invalid_argument },
+            "concurrent next_rows is invalid_argument");
+  assert_eq(overlap_single_ec,
+            std::error_code{ couchbase::errc::common::invalid_argument },
+            "concurrent next_row during next_rows is invalid_argument");
+  assert_true(ended, "the in-flight stream finishes cleanly after rejected calls");
+  assert_eq(end_ec, std::error_code{}, "the stream ends cleanly");
+  assert_eq(collected.size(), std::size_t{ 3 }, "all three rows are still delivered");
+}
+
+void
+next_rows_after_cancel_reports_request_canceled([[maybe_unused]] context& ctx)
+{
+  // Case 1: cancel before any receive.
+  {
+    asio::io_context io;
+    const std::string doc = R"({"results":[{"a":1},{"a":2}],"status":"success"})";
+    auto body = utils::make_cached_response_body(io, doc);
+    couchbase::core::row_streamer streamer{ io, std::move(body), "/results/^" };
+    streamer.start([](std::string, std::error_code) {
+    });
+    streamer.cancel();
+
+    std::error_code seen{ make_error_code(std::errc::operation_in_progress) };
+    streamer.next_rows(16, [&](std::vector<std::string> batch, std::error_code ec) {
+      assert_true(batch.empty(), "no rows after cancel");
+      seen = ec;
+    });
+    io.run();
+    assert_eq(seen, couchbase::errc::common::request_canceled, "cancel before pull");
+  }
+
+  // Case 2: cancel after a batch that popped and stashed the end signal.
+  {
+    asio::io_context io;
+    const std::string doc = R"({"results":[{"a":1},{"a":2}],"status":"success"})";
+    auto body = utils::make_cached_response_body(io, doc);
+    couchbase::core::row_streamer streamer{ io, std::move(body), "/results/^" };
+
+    std::size_t first_batch = 0;
+    std::error_code after_cancel_ec{ make_error_code(std::errc::operation_in_progress) };
+    streamer.start([&](std::string, std::error_code) {
+      streamer.next_rows(16, [&](std::vector<std::string> batch, std::error_code ec) {
+        assert_eq(ec, std::error_code{}, "first batch succeeds");
+        first_batch = batch.size();
+        streamer.cancel();
+        streamer.next_rows(16, [&](std::vector<std::string> b2, std::error_code ec2) {
+          assert_true(b2.empty(), "no rows after cancel");
+          after_cancel_ec = ec2;
+        });
+      });
+    });
+    io.run();
+
+    assert_eq(first_batch, std::size_t{ 2 }, "both rows arrived in the first batch");
+    assert_eq(after_cancel_ec,
+              couchbase::errc::common::request_canceled,
+              "cancel supersedes a stashed terminal signal");
+  }
+}
+
+void
+next_rows_and_next_row_can_be_interleaved([[maybe_unused]] context& ctx)
+{
+  asio::io_context io;
+  constexpr int row_count = 10;
+  const std::string doc = watermark_exercising_document(row_count);
+  auto body = utils::make_cached_response_body(io, doc);
+  couchbase::core::row_streamer streamer{ io, std::move(body), "/results/^" };
+
+  std::vector<std::string> rows;
+  bool ended = false;
+  std::error_code end_ec{ make_error_code(std::errc::operation_in_progress) };
+
+  streamer.start([&](std::string, std::error_code) {
+    streamer.next_rows(4, [&](std::vector<std::string> b1, std::error_code ec1) {
+      assert_eq(ec1, std::error_code{}, "first batch succeeds");
+      for (auto& r : b1) {
+        rows.push_back(std::move(r));
+      }
+      streamer.next_row([&](std::string r5, std::error_code ec2) {
+        assert_eq(ec2, std::error_code{}, "interleaved next_row succeeds");
+        assert_false(r5.empty(), "interleaved next_row delivers a row");
+        rows.push_back(std::move(r5));
+        streamer.next_rows(16, [&](std::vector<std::string> b2, std::error_code ec3) {
+          assert_eq(ec3, std::error_code{}, "second batch succeeds");
+          for (auto& r : b2) {
+            rows.push_back(std::move(r));
+          }
+          // Terminal signal was stashed by the second batch; pull it through next_row().
+          streamer.next_row([&](std::string end_row, std::error_code ec4) {
+            assert_true(end_row.empty(), "terminal next_row delivers empty string");
+            ended = true;
+            end_ec = ec4;
+          });
+        });
+      });
+    });
+  });
+  io.run();
+
+  assert_true(ended, "stream reached terminal via interleaved next_row");
+  assert_eq(end_ec, std::error_code{}, "stream ended cleanly");
+  assert_eq(rows.size(), std::size_t{ row_count }, "every row delivered once");
+  for (int i = 0; i < row_count; ++i) {
+    assert_eq(rows[static_cast<std::size_t>(i)],
+              R"({"n":)" + std::to_string(i) + "}",
+              "interleaved calls preserve row order");
+  }
+  assert_true(streamer.metadata().has_value(), "metadata is populated at terminal");
+}
 } // namespace
 
 auto
@@ -746,6 +1208,16 @@ tests() -> test_suite
       { CASE(surfaces_a_mid_stream_transport_error_verbatim) },
       { CASE(cancel_wins_over_an_armed_idle_timer) },
       { CASE(cancel_wins_over_an_idle_timer_completion_due_before_its_teardown) },
+      { CASE(next_rows_yields_batches_up_to_max_rows_then_clean_end) },
+      { CASE(next_rows_delivers_available_rows_without_waiting_for_full_batch) },
+      { CASE(next_rows_delivers_rows_before_trailing_error) },
+      { CASE(next_rows_handles_an_empty_result_set) },
+      { CASE(next_rows_preserves_stack_depth_when_chaining) },
+      { CASE(next_rows_bounds_buffered_bytes_and_resumes_with_watermarks) },
+      { CASE(next_rows_resumes_reading_under_multi_threaded_io_context), {}, timeout::slow },
+      { CASE(next_rows_rejects_zero_max_rows_and_concurrent_receives) },
+      { CASE(next_rows_after_cancel_reports_request_canceled) },
+      { CASE(next_rows_and_next_row_can_be_interleaved) },
     },
   };
 }

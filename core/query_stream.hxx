@@ -26,6 +26,7 @@
 #include <asio/fwd.hpp>
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -115,9 +116,23 @@ public:
    * Retrieves the next row. A populated row is delivered with a falsy error_code. An empty row
    * (std::nullopt) signals the end: a falsy error_code means a clean success end, a truthy
    * error_code means a trailing query/transport error.
+   *
+   * Only one pull (next_row or next_rows) may be outstanding at a time.
    */
   void next_row(
     utils::movable_function<void(std::optional<std::string> row, std::error_code)>&& handler);
+
+  /**
+   * Retrieves up to max_rows rows in a single batch. A non-empty vector delivers rows with a falsy
+   * error_code. An empty vector signals the end: a falsy error_code means a clean success end, a
+   * truthy error_code means a trailing query/transport error.
+   *
+   * Only one pull (next_row or next_rows) may be outstanding at a time. Passing max_rows == 0 or
+   * issuing a concurrent pull reports errc::common::invalid_argument without ending the stream.
+   */
+  void next_rows(
+    std::size_t max_rows,
+    utils::movable_function<void(std::vector<std::string> rows, std::error_code)>&& handler);
 
   /**
    * Signature captured from the preamble (available after start resolves).

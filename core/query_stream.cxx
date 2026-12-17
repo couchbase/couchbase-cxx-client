@@ -31,6 +31,7 @@
 #include <asio/post.hpp>
 #include <tao/json/value.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <memory>
@@ -79,6 +80,9 @@ public:
   virtual void start(utils::movable_function<void(std::error_code)>&& on_ready) = 0;
   virtual void next_row(
     utils::movable_function<void(std::optional<std::string>, std::error_code)>&& handler) = 0;
+  virtual void next_rows(
+    std::size_t max_rows,
+    utils::movable_function<void(std::vector<std::string>, std::error_code)>&& handler) = 0;
   [[nodiscard]] virtual auto signature() const -> std::optional<std::string> = 0;
   [[nodiscard]] virtual auto raw_preamble() const -> std::string = 0;
   [[nodiscard]] virtual auto raw_metadata() const -> std::optional<std::string> = 0;
@@ -206,63 +210,50 @@ public:
     // subsequent pull instead of issuing another receive that would park forever on the
     // drained-but-open row channel. The public handle guards this too, but a core::-direct consumer
     // (e.g. a wrapper) relies on this being safe.
-    std::optional<std::error_code> sticky_terminal;
-    {
-      const std::scoped_lock lock{ mutex_ };
-      if (terminal_reached_) {
-        sticky_terminal = terminal_ec_;
-      }
-    }
-    if (sticky_terminal) {
+    if (auto sticky_terminal = read_sticky_terminal()) {
       // Deliver outside the lock: the handler typically issues the next pull, which re-enters
       // next_row and would re-lock the non-recursive mutex_ and deadlock if invoked while held.
       return handler(std::nullopt, *sticky_terminal);
     }
+    bool expected = false;
+    if (!pull_in_flight_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+      return handler(std::nullopt, errc::common::invalid_argument);
+    }
     streamer_.next_row([self = shared_from_this(),
                         handler = std::move(handler)](std::string row, std::error_code ec) mutable {
       if (!row.empty()) {
+        self->pull_in_flight_.store(false, std::memory_order_release);
         return handler(std::move(row), {});
       }
-      // Empty row marks the end of the stream. Classify the terminal, remember it (so later pulls
-      // are served the sticky terminal above), then deliver.
-      std::error_code terminal_ec{};
-      if (ec) {
-        // Normalize a mid-document lexer failure to parsing_failure, matching the buffered path.
-        terminal_ec = normalize_stream_error(
-          io::invalid_argument_for_undecodable_400(ec, self->http_status_, {}));
-      } else if (auto raw_meta = self->streamer_.metadata(); !raw_meta.has_value()) {
-        // A clean end without reconstructed metadata violates the row_streamer invariant; surface
-        // it rather than silently reporting success with no metadata.
-        CB_LOG_WARNING("query_stream: end reached but row_streamer returned no metadata");
-        terminal_ec = errc::common::internal_server_failure;
-      } else {
-        if (self->keep_raw_sections_) {
-          const std::scoped_lock lock{ self->mutex_ };
-          self->raw_metadata_ = raw_meta;
-        }
-        try {
-          auto meta = operations::parse_query_meta(utils::json::parse(raw_meta.value()));
-          terminal_ec = operations::map_query_error(meta, self->http_status_);
-          const std::scoped_lock lock{ self->mutex_ };
-          // The trailer is where a request that failed part-way reports itself, so its diagnostics
-          // supersede the preamble's for the terminal error.
-          self->error_details_ = extract_error_details(meta, std::move(raw_meta.value()));
-          self->meta_data_ = std::move(meta);
-        } catch (const std::exception&) {
-          terminal_ec = io::invalid_argument_for_undecodable_400(
-            errc::common::parsing_failure, self->http_status_, {});
-          const std::scoped_lock lock{ self->mutex_ };
-          self->error_details_.raw = std::move(raw_meta.value());
-        }
-      }
-      {
-        const std::scoped_lock lock{ self->mutex_ };
-        self->terminal_reached_ = true;
-        self->terminal_ec_ = terminal_ec;
-        self->document_completed_ = !ec;
-      }
+      const auto terminal_ec = self->classify_and_latch_terminal(ec);
       handler(std::nullopt, terminal_ec);
     });
+  }
+
+  void next_rows(
+    std::size_t max_rows,
+    utils::movable_function<void(std::vector<std::string>, std::error_code)>&& handler) override
+  {
+    if (max_rows == 0) {
+      return handler({}, errc::common::invalid_argument);
+    }
+    if (auto sticky_terminal = read_sticky_terminal()) {
+      return handler({}, *sticky_terminal);
+    }
+    bool expected = false;
+    if (!pull_in_flight_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+      return handler({}, errc::common::invalid_argument);
+    }
+    streamer_.next_rows(max_rows,
+                        [self = shared_from_this(), handler = std::move(handler)](
+                          std::vector<std::string> rows, std::error_code ec) mutable {
+                          if (!rows.empty()) {
+                            self->pull_in_flight_.store(false, std::memory_order_release);
+                            return handler(std::move(rows), {});
+                          }
+                          const auto terminal_ec = self->classify_and_latch_terminal(ec);
+                          handler({}, terminal_ec);
+                        });
   }
 
   [[nodiscard]] auto signature() const -> std::optional<std::string> override
@@ -308,10 +299,61 @@ public:
   }
 
 private:
+  [[nodiscard]] auto read_sticky_terminal() const -> std::optional<std::error_code>
+  {
+    const std::scoped_lock lock{ mutex_ };
+    if (terminal_reached_) {
+      return terminal_ec_;
+    }
+    return std::nullopt;
+  }
+
+  auto classify_and_latch_terminal(std::error_code ec) -> std::error_code
+  {
+    std::error_code terminal_ec{};
+    if (ec) {
+      // Normalize a mid-document lexer failure to parsing_failure, matching the buffered path.
+      terminal_ec =
+        normalize_stream_error(io::invalid_argument_for_undecodable_400(ec, http_status_, {}));
+    } else if (auto raw_meta = streamer_.metadata(); !raw_meta.has_value()) {
+      // A clean end without reconstructed metadata violates the row_streamer invariant; surface
+      // it rather than silently reporting success with no metadata.
+      CB_LOG_WARNING("query_stream: end reached but row_streamer returned no metadata");
+      terminal_ec = errc::common::internal_server_failure;
+    } else {
+      if (keep_raw_sections_) {
+        const std::scoped_lock lock{ mutex_ };
+        raw_metadata_ = raw_meta;
+      }
+      try {
+        auto meta = operations::parse_query_meta(utils::json::parse(raw_meta.value()));
+        terminal_ec = operations::map_query_error(meta, http_status_);
+        const std::scoped_lock lock{ mutex_ };
+        // The trailer is where a request that failed part-way reports itself, so its diagnostics
+        // supersede the preamble's for the terminal error.
+        error_details_ = extract_error_details(meta, std::move(raw_meta.value()));
+        meta_data_ = std::move(meta);
+      } catch (const std::exception&) {
+        terminal_ec =
+          io::invalid_argument_for_undecodable_400(errc::common::parsing_failure, http_status_, {});
+        const std::scoped_lock lock{ mutex_ };
+        error_details_.raw = std::move(raw_meta.value());
+      }
+    }
+    {
+      const std::scoped_lock lock{ mutex_ };
+      terminal_reached_ = true;
+      terminal_ec_ = terminal_ec;
+      document_completed_ = !ec;
+    }
+    return terminal_ec;
+  }
+
   row_streamer streamer_;
   std::uint32_t http_status_{};
   bool keep_raw_sections_{ false };
   mutable std::mutex mutex_{};
+  std::atomic_bool pull_in_flight_{ false };
   std::optional<std::string> signature_{};
   std::string raw_preamble_{};
   std::optional<std::string> raw_metadata_{};
@@ -356,18 +398,58 @@ public:
   void next_row(
     utils::movable_function<void(std::optional<std::string>, std::error_code)>&& handler) override
   {
+    bool expected = false;
+    if (!pull_in_flight_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+      return handler(std::nullopt, errc::common::invalid_argument);
+    }
     // Post the delivery so a consumer that pulls the next row from within its handler does not
     // recurse synchronously through a large buffered result and overflow the stack.
     asio::post(io_, [self = shared_from_this(), handler = std::move(handler)]() mutable {
       if (self->cancelled_) {
+        self->pull_in_flight_.store(false, std::memory_order_release);
         return handler(std::nullopt, errc::common::request_canceled);
       }
       if (self->index_ < self->rows_.size()) {
         // Each buffered row is consumed at most once, so hand it to the handler by move rather than
         // copying what can be a large prepared-statement result out of the vector.
-        return handler(std::move(self->rows_[self->index_++]), {});
+        auto row = std::move(self->rows_[self->index_++]);
+        self->pull_in_flight_.store(false, std::memory_order_release);
+        return handler(std::move(row), {});
       }
+      self->pull_in_flight_.store(false, std::memory_order_release);
       return handler(std::nullopt, operations::map_query_error(self->meta_));
+    });
+  }
+
+  void next_rows(
+    std::size_t max_rows,
+    utils::movable_function<void(std::vector<std::string>, std::error_code)>&& handler) override
+  {
+    if (max_rows == 0) {
+      return handler({}, errc::common::invalid_argument);
+    }
+    bool expected = false;
+    if (!pull_in_flight_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+      return handler({}, errc::common::invalid_argument);
+    }
+    asio::post(io_, [self = shared_from_this(), max_rows, handler = std::move(handler)]() mutable {
+      if (self->cancelled_) {
+        self->pull_in_flight_.store(false, std::memory_order_release);
+        return handler({}, errc::common::request_canceled);
+      }
+      if (self->index_ < self->rows_.size()) {
+        const auto remaining = self->rows_.size() - self->index_;
+        const auto count = std::min(max_rows, remaining);
+        std::vector<std::string> batch;
+        batch.reserve(count);
+        for (std::size_t i = 0; i < count; ++i) {
+          batch.push_back(std::move(self->rows_[self->index_++]));
+        }
+        self->pull_in_flight_.store(false, std::memory_order_release);
+        return handler(std::move(batch), {});
+      }
+      self->pull_in_flight_.store(false, std::memory_order_release);
+      return handler({}, operations::map_query_error(self->meta_));
     });
   }
 
@@ -420,6 +502,7 @@ private:
   // cancel() may be called from the consumer thread while the posted delivery reads it on the io
   // thread, so it must be atomic. index_/rows_ are only touched on the io thread (posted handlers).
   std::atomic_bool cancelled_{ false };
+  std::atomic_bool pull_in_flight_{ false };
 };
 } // namespace
 
@@ -460,6 +543,14 @@ query_stream::next_row(
   utils::movable_function<void(std::optional<std::string>, std::error_code)>&& handler)
 {
   impl_->next_row(std::move(handler));
+}
+
+void
+query_stream::next_rows(
+  std::size_t max_rows,
+  utils::movable_function<void(std::vector<std::string>, std::error_code)>&& handler)
+{
+  impl_->next_rows(max_rows, std::move(handler));
 }
 
 auto
