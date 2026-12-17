@@ -210,7 +210,7 @@ jobs:
           git -C site-ref fetch --quiet --depth 1 "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" refs/site/pages
           git -C site-ref checkout --quiet FETCH_HEAD
           bin/check-perf site site-ref site
-      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           # Re-running a failed job runs this one again in the same run, which still holds the
           # artifact of the earlier attempt, so each attempt uploads under its own name.
