@@ -176,6 +176,7 @@
 #include "core/tracing/threshold_logging_tracer.hxx"
 #include "core/tracing/tracer_wrapper.hxx"
 #include "core/utils/deadline.hxx"
+#include "core/utils/instance_id.hxx"
 #include "core/utils/movable_function.hxx"
 #include "crud_component.hxx"
 #include "dispatcher.hxx"
@@ -3041,7 +3042,7 @@ private:
     });
   }
 
-  std::string id_{ uuid::to_string(uuid::random()) };
+  std::string id_{ utils::random_hex_id() };
   asio::io_context& ctx_;
   asio::executor_work_guard<asio::io_context::executor_type> work_;
   tls_context_provider tls_{};

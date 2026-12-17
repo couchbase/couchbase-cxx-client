@@ -21,6 +21,7 @@
 #include "core/platform/base64.h"
 #include "core/utils/concurrent_fixed_priority_queue.hxx"
 #include "core/utils/duration_parser.hxx"
+#include "core/utils/instance_id.hxx"
 #include "core/utils/join_strings.hxx"
 #include "core/utils/json.hxx"
 #include "core/utils/movable_function.hxx"
@@ -307,6 +308,33 @@ the_user_agent_trims_and_escapes_the_extra_it_is_given([[maybe_unused]] context&
                         core_version_prefix,
                         couchbase::core::meta::os()),
             "the HTTP agent names the client and session, and folds the newline to a space");
+}
+
+void
+a_random_hex_id_is_16_upper_case_hexadecimal_digits([[maybe_unused]] context& ctx)
+{
+  auto first = couchbase::core::utils::random_hex_id();
+  auto second = couchbase::core::utils::random_hex_id();
+  assert_ne(first, second, "two IDs differ");
+  for (const auto& id : { first, second }) {
+    assert_eq(id.size(), std::size_t{ 16 }, "an ID is 16 characters");
+    assert_true(id.find_first_not_of("0123456789ABCDEF") == std::string::npos,
+                "an ID is upper-case hexadecimal");
+  }
+}
+
+void
+the_mcbp_agent_keeps_the_connection_id_whole_when_the_extra_is_trimmed(
+  [[maybe_unused]] context& ctx)
+{
+  auto client_id = couchbase::core::utils::random_hex_id();
+  auto session_id = couchbase::core::utils::random_hex_id();
+  auto agent = couchbase::core::utils::json::parse(
+    std::string_view{ couchbase::core::meta::user_agent_for_mcbp(
+      client_id, session_id, std::string(400, 'x'), 250) });
+  const auto& connection_id = agent.at("i").get_string();
+  assert_eq(connection_id, client_id + "/" + session_id, "both IDs are carried whole");
+  assert_eq(connection_id.size(), std::size_t{ 33 }, "the pair is 33 characters");
 }
 
 void
@@ -645,6 +673,10 @@ tests() -> test_suite
       { CASE(join_strings_separates_every_element), {}, timeout::instant },
       { CASE(join_strings_fmt_separates_every_element), {}, timeout::instant },
       { CASE(the_user_agent_trims_and_escapes_the_extra_it_is_given), {}, timeout::instant },
+      { CASE(a_random_hex_id_is_16_upper_case_hexadecimal_digits), {}, timeout::instant },
+      { CASE(the_mcbp_agent_keeps_the_connection_id_whole_when_the_extra_is_trimmed),
+        {},
+        timeout::instant },
       { CASE(build_info_reports_whether_couchbase2_is_supported), {}, timeout::instant },
       { CASE(a_moved_from_movable_function_is_empty), {}, timeout::instant },
       { CASE(base64_encodes_with_and_without_line_breaks), {}, timeout::instant },

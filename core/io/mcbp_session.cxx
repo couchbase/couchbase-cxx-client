@@ -54,6 +54,7 @@
 #include "core/topology/capabilities_fmt.hxx"
 #include "core/topology/configuration_fmt.hxx"
 #include "core/utils/byteswap.hxx"
+#include "core/utils/instance_id.hxx"
 #include "mcbp_buffer_pool.hxx"
 #include "mcbp_context.hxx"
 #include "mcbp_message.hxx"
@@ -2652,7 +2653,7 @@ private:
   const std::string client_id_;
   std::string node_uuid_;
   app_telemetry_recorder_cache app_telemetry_recorder_cache_{};
-  const std::string id_{ uuid::to_string(uuid::random()) };
+  const std::string id_{ utils::random_hex_id() };
   asio::io_context& ctx_;
   std::unique_ptr<stream_impl> stream_;
   asio::ip::tcp::resolver resolver_;

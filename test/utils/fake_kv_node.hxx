@@ -66,6 +66,7 @@ public:
   // it arrived.
   struct hello_event {
     std::string client_id;
+    std::string connection_id; // "<client id>/<session id>"
     clock::time_point time;
   };
 
@@ -178,6 +179,16 @@ public:
   {
     const std::scoped_lock lock(mutex_);
     return bootstrapped_;
+  }
+
+  [[nodiscard]] auto connection_ids() const -> std::vector<std::string>
+  {
+    const std::scoped_lock lock(mutex_);
+    std::vector<std::string> result;
+    for (const auto& event : hellos_) {
+      result.push_back(event.connection_id);
+    }
+    return result;
   }
 
   [[nodiscard]] auto hellos_by_client() const
@@ -322,11 +333,13 @@ private:
         // HELLO: the key is {"a":"<agent>","i":"<client id>/<session id>"}
         if (req.opcode == 0x1f) {
           std::string client_id;
+          std::string connection_id;
           if (const auto start = req.key.find(R"("i":")"); start != std::string::npos) {
             const auto end = req.key.find('/', start + 5);
             client_id = req.key.substr(start + 5, end == std::string::npos ? end : end - start - 5);
+            connection_id = req.key.substr(start + 5, req.key.find('"', start + 5) - start - 5);
           }
-          node_.hellos_.push_back({ client_id, clock::now() });
+          node_.hellos_.push_back({ client_id, connection_id, clock::now() });
         }
         if (node_.stalled_) {
           return;
