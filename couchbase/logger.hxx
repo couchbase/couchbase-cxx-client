@@ -17,9 +17,11 @@
 
 #pragma once
 
+#include <exception>
 #include <functional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace couchbase::logger
 {
@@ -37,6 +39,27 @@ struct log_location {
   std::string file;
   std::string function;
   int line;
+};
+
+/**
+ * Thrown when the file of a logger cannot be opened. what() names the file and the error of the
+ * operating system.
+ */
+class initialization_error : public std::exception
+{
+public:
+  explicit initialization_error(std::string message)
+    : message_{ std::move(message) }
+  {
+  }
+
+  [[nodiscard]] auto what() const noexcept -> const char* override
+  {
+    return message_.c_str();
+  }
+
+private:
+  std::string message_;
 };
 
 using log_callback = std::function<void(std::string_view, log_level, log_location)>;
@@ -60,6 +83,14 @@ set_level(log_level level);
 void
 initialize_console_logger();
 
+/**
+ * Logs to a file and to standard error, at @ref log_level::info and above.
+ *
+ * @param filename the path and the first part of the name of the file. When it is empty, the logger
+ * writes to standard error only.
+ * @throws initialization_error if the file cannot be opened. A logger installed before stays in
+ * place.
+ */
 void
 initialize_file_logger(std::string_view filename);
 
@@ -71,7 +102,9 @@ initialize_file_logger(std::string_view filename);
  * header) and request bodies, such as conversational query `natural_cred` and `natural_config`.
  * Treat the output as a credential store.
  *
- * @param filename the file to write
+ * @param filename the path and the first part of the name of the file
+ * @throws initialization_error if @p filename is empty or the file cannot be opened. A protocol
+ * logger installed before stays in place.
  */
 void
 initialize_protocol_logger(std::string_view filename);

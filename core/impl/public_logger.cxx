@@ -21,6 +21,8 @@
 #include "core/logger/level.hxx"
 #include "core/logger/logger.hxx"
 
+#include <utility>
+
 namespace couchbase::logger
 {
 namespace
@@ -117,7 +119,9 @@ initialize_file_logger(std::string_view filename)
 {
   couchbase::core::logger::configuration configuration{};
   configuration.filename = filename;
-  couchbase::core::logger::create_file_logger(configuration);
+  if (auto error = couchbase::core::logger::create_file_logger(configuration); error) {
+    throw initialization_error(std::move(*error));
+  }
 }
 
 void
@@ -125,7 +129,9 @@ initialize_protocol_logger(std::string_view filename)
 {
   couchbase::core::logger::configuration configuration{};
   configuration.filename = filename;
-  couchbase::core::logger::create_protocol_logger(configuration);
+  if (auto error = couchbase::core::logger::create_protocol_logger(configuration); error) {
+    throw initialization_error(std::move(*error));
+  }
 }
 
 void

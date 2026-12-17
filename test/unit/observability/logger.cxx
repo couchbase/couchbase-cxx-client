@@ -885,6 +885,64 @@ protocol_logging_does_not_race_reset([[maybe_unused]] context& ctx)
   assert_false(logs_protocol_after_reset, "reset() disables protocol logging");
 }
 
+template<typename Initialize>
+auto
+initialization_failure(Initialize initialize) -> std::string
+{
+  try {
+    initialize();
+  } catch (const couchbase::logger::initialization_error& e) {
+    return e.what();
+  }
+  return "nothing was thrown";
+}
+
+void
+a_logger_that_cannot_open_its_file_throws([[maybe_unused]] context& ctx)
+{
+  core_logger::reset();
+  const auto directory = make_log_directory("cxx-logger-open");
+  // A regular file in place of the directory fails on every platform and for every user.
+  const auto blocker = directory / "blocker";
+  std::ofstream{ blocker } << "x";
+  const auto open_file_logger = [&] {
+    couchbase::logger::initialize_file_logger((blocker / "sdk").string());
+  };
+  const auto open_protocol_logger = [&] {
+    couchbase::logger::initialize_protocol_logger((blocker / "protocol").string());
+  };
+
+  const auto file_failure = initialization_failure(open_file_logger);
+  const auto protocol_failure = initialization_failure(open_protocol_logger);
+  const auto empty_protocol_failure = initialization_failure([] {
+    couchbase::logger::initialize_protocol_logger("");
+  });
+  const bool initialized_after_failure = core_logger::is_initialized();
+
+  couchbase::logger::initialize_file_logger((directory / "sdk").string());
+  couchbase::logger::initialize_protocol_logger((directory / "protocol").string());
+  const auto second_file_failure = initialization_failure(open_file_logger);
+  const auto second_protocol_failure = initialization_failure(open_protocol_logger);
+  core_logger::detail::log(
+    __FILE__, __LINE__, __func__, core_logger::level::critical, "after the failure");
+  core_logger::detail::log_protocol(__FILE__, __LINE__, __func__, "after the failure");
+  core_logger::shutdown();
+  core_logger::reset();
+  const auto sdk_logs = read_logs(directory, "sdk");
+  const auto protocol_logs = read_logs(directory, "protocol");
+  std::error_code ignored;
+  std::filesystem::remove_all(directory, ignored);
+
+  assert_contains(file_failure, "blocker", "the error names the log file");
+  assert_contains(protocol_failure, "blocker", "the error names the protocol log file");
+  assert_contains(empty_protocol_failure, "File name is missing", "an empty name is an error");
+  assert_false(initialized_after_failure, "no logger is installed, so connect() still warns");
+  assert_contains(second_file_failure, "blocker", "the second file logger is not created");
+  assert_contains(second_protocol_failure, "blocker", "the second protocol logger is not created");
+  assert_contains(sdk_logs, "after the failure", "the earlier file logger still writes");
+  assert_contains(protocol_logs, "after the failure", "the earlier protocol logger still writes");
+}
+
 void
 the_file_logger_keeps_writing_after_a_protocol_logger_is_created([[maybe_unused]] context& ctx)
 {
@@ -1076,6 +1134,7 @@ tests() -> test_suite
     {
       { CASE(reset_stops_the_file_logger) },
       { CASE(an_idle_thread_does_not_keep_a_replaced_file_logger) },
+      { CASE(a_logger_that_cannot_open_its_file_throws) },
       { CASE(protocol_logging_does_not_race_reset) },
       { CASE(the_file_logger_keeps_writing_after_a_protocol_logger_is_created) },
       { CASE(the_sdk_loggers_keep_writing_after_the_application_replaces_the_spdlog_pool) },
