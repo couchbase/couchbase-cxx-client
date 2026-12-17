@@ -3836,7 +3836,7 @@ an_operation_cancelled_between_connect_and_send_leaves_no_session_busy(
     [reached, release, held](std::string_view msg,
                              couchbase::core::logger::level /* level */,
                              const couchbase::core::logger::log_location& /* location */) {
-      if (msg.find("connected to") == std::string_view::npos || held->exchange(true)) {
+      if (msg.find("Connected to") == std::string_view::npos || held->exchange(true)) {
         return;
       }
       reached->set(true);

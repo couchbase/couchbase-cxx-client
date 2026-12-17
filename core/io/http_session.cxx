@@ -43,6 +43,20 @@ namespace
 {
 // Between connection attempts, and before a resend after a refused client certificate.
 constexpr std::chrono::milliseconds reconnect_backoff{ 500 };
+
+auto
+describe_loss(std::error_code ec) -> std::string
+{
+  return ec == asio::error::eof || ec == asio::ssl::error::stream_truncated ? "closed by server"
+                                                                            : ec.message();
+}
+
+auto
+elapsed_since(std::chrono::steady_clock::time_point start) -> std::chrono::milliseconds
+{
+  return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
+                                                               start);
+}
 } // namespace
 
 http_session_info::http_session_info(const std::string& client_id, const std::string& session_id)
@@ -341,6 +355,7 @@ http_session::initiate_connect()
                  info_.log_prefix(),
                  logger::system_data(fmt::format("{}:{}", hostname_, service_)));
     state_ = diag::endpoint_state::connecting;
+    attempt_since_ = std::chrono::steady_clock::now();
     async_resolve(http_ctx_.options.use_ip_protocol,
                   resolver_,
                   hostname_,
@@ -467,15 +482,9 @@ http_session::resend_after_rejected_handshake(std::error_code ec) -> bool
       return false;
     }
   }
-  if (!refusal_logged_.exchange(true)) {
-    CB_LOG_WARNING("{} client certificate refused by the server ({}), reconnecting",
-                   info_.log_prefix(),
-                   ec.message());
-  } else {
-    CB_LOG_DEBUG("{} client certificate refused by the server ({}), reconnecting",
-                 info_.log_prefix(),
-                 ec.message());
-  }
+  log_connection_end(
+    refusal_logged_.exchange(true) ? connection_end::repeated_refusal : connection_end::unexpected,
+    fmt::format("client certificate refused by the server ({}), reconnecting", ec.message()));
   connected_ = false;
   reading_ = false;
   {
@@ -539,8 +548,84 @@ http_session::invoke_connect_callback()
   }
 }
 
+// The User-Agent header carries the same ID.
+auto
+http_session::describe_connection(const http_session_info& info, std::string_view tls)
+  -> std::string
+{
+  auto remote = info.remote_address();
+  if (info.remote_endpoint().port() == 0) {
+    remote = fmt::format("{}:{}", hostname_, service_);
+  } else if (info.remote_endpoint().address().to_string() != hostname_) {
+    remote = fmt::format("{}/{}", hostname_, remote);
+  }
+  auto text =
+    fmt::format("{} ({})", logger::system_data(remote), stream_->is_tls() ? tls : "no TLS");
+  if (info.local_endpoint().port() != 0) {
+    text += fmt::format(", local {}", logger::system_data(info.local_address()));
+  }
+  return text + fmt::format(", id {}/{}", client_id_, id_);
+}
+
+// Without a remote endpoint, the host name did not resolve.
 void
-http_session::stop()
+http_session::connect_failed(std::error_code ec, const asio::ip::tcp::endpoint& remote)
+{
+  const bool reached_tls = remote.port() != 0 && stream_->reached_tls();
+  const auto local = reached_tls ? stream_->local_endpoint() : asio::ip::tcp::endpoint{};
+  log_connection_event(
+    node_left_ && node_left_() ? logger::level::info : logger::level::warn,
+    fmt::format("Failed to connect to {} {}, attempt {} after {}, {} ({})",
+                type_,
+                describe_connection({ client_id_, id_, local, remote }),
+                connect_attempts_,
+                elapsed_since(attempt_since_),
+                describe_connect_failure(ec, reached_tls),
+                ec == errc::common::unambiguous_timeout ? "connect timed out" : ec.message()));
+}
+
+// Logs the end of a connection once: a later call for the same connection does nothing.
+void
+http_session::log_connection_end(connection_end end, std::string_view reason)
+{
+  std::optional<std::chrono::steady_clock::time_point> since{};
+  std::string connection;
+  {
+    const std::scoped_lock lock(info_mutex_);
+    since = std::exchange(connected_since_, std::nullopt);
+    if (!since) {
+      return;
+    }
+    connection = describe_connection(info_);
+  }
+  auto level = logger::level::debug;
+  std::string_view kind = "Closed";
+  std::string_view event = "after";
+  std::string_view in_flight;
+  if (end == connection_end::idle_lost) {
+    kind = "Idle";
+    event = "closed after";
+  } else if (end != connection_end::closed) {
+    kind = "HTTP";
+    event = "disconnected unexpectedly after";
+    in_flight = " with a request in flight";
+    if (end == connection_end::unexpected) {
+      level = node_left_ && node_left_() ? logger::level::info : logger::level::warn;
+    }
+  }
+  log_connection_event(level,
+                       fmt::format("{} {} connection to {}, {} {:.1f}s{}: {}",
+                                   kind,
+                                   type_,
+                                   connection,
+                                   event,
+                                   static_cast<double>(elapsed_since(*since).count()) / 1000,
+                                   in_flight,
+                                   reason));
+}
+
+void
+http_session::stop(std::string_view reason)
 {
   // One caller wins. A stop() from a response handler the teardown below runs returns here; a
   // second teardown would lock current_response_mutex_ again inside cancel_current_response().
@@ -549,6 +634,7 @@ http_session::stop()
   if (stopped_.exchange(true)) {
     return;
   }
+  log_connection_end(connection_end::closed, reason);
   // Every step runs although a callback throws, because a later stop() returns above and on_stop
   // is what removes the session from the manager's pools. The first exception is rethrown once the
   // teardown is complete; later ones are dropped. Not a scope guard: its destructor is noexcept.
@@ -722,10 +808,7 @@ http_session::set_idle(std::chrono::milliseconds timeout)
     if (ec == asio::error::operation_aborted) {
       return;
     }
-    CB_LOG_DEBUG("{} idle timeout expired, stopping session: \"{}\"",
-                 self->info_.log_prefix(),
-                 logger::system_data(fmt::format("{}:{}", self->hostname_, self->service_)));
-    self->stop();
+    self->stop("idle timeout");
   });
   // Keep a read armed while the connection is idle so that a peer-initiated
   // close (FIN/RST) is noticed promptly and the session removed from the pool,
@@ -826,8 +909,7 @@ http_session::do_read_some(read_callback&& callback)
 
       self->last_active_ = std::chrono::steady_clock::now();
       if (ec) {
-        CB_LOG_ERROR(
-          "{} IO error while reading from the socket: {}", self->info_.log_prefix(), ec.message());
+        self->log_connection_end(connection_end::unexpected, describe_loss(ec));
         // Stopped before the callback, as on a parse failure: a throwing callback must not leave
         // the failed connection running and listed as busy.
         self->stop();
@@ -859,6 +941,7 @@ http_session::do_read_some(read_callback&& callback)
         return callback({}, {}, queued_ec);
       }
       if (res.failure) {
+        self->log_connection_end(connection_end::unexpected, "malformed response");
         self->stop();
         queued_ec = errc::common::parsing_failure;
         return callback({}, {}, queued_ec);
@@ -975,10 +1058,8 @@ http_session::on_resolve(std::error_code ec, const asio::ip::tcp::resolver::resu
     return;
   }
   if (ec) {
-    CB_LOG_ERROR("{} error on resolve \"{}\": {}",
-                 info_.log_prefix(),
-                 logger::system_data(fmt::format("{}:{}", hostname_, service_)),
-                 ec.message());
+    ++connect_attempts_;
+    connect_failed(ec, {});
     return initiate_connect();
   }
   last_active_ = std::chrono::steady_clock::now();
@@ -997,36 +1078,34 @@ http_session::do_connect(asio::ip::tcp::resolver::results_type::iterator it)
     return;
   }
   if (it != endpoints_.end()) {
-    CB_LOG_DEBUG("{} connecting to {} (\"{}\"), timeout={}ms",
-                 info_.log_prefix(),
-                 logger::system_data(fmt::format(
-                   "{}:{}", it->endpoint().address().to_string(), it->endpoint().port())),
-                 logger::system_data(fmt::format("{}:{}", hostname_, service_)),
-                 http_ctx_.options.connect_timeout.count());
+    ++connect_attempts_;
+    attempt_since_ = std::chrono::steady_clock::now();
+    log_connection_event(logger::level::debug,
+                         fmt::format("Connecting to {} {}, attempt {}, timeout={}",
+                                     type_,
+                                     describe_connection({ client_id_, id_, {}, it->endpoint() }),
+                                     connect_attempts_,
+                                     http_ctx_.options.connect_timeout));
     {
       const std::scoped_lock lock(connect_deadline_timer_mutex_);
       // stop() can set stopped_ on another thread after the test at the top of this function.
-      // cppcheck-suppress knownConditionTrueFalse
       if (stopped_) {
         return;
       }
       connect_deadline_timer_.expires_after(http_ctx_.options.connect_timeout);
-      connect_deadline_timer_.async_wait(
-        [self = shared_from_this(), it](const auto timer_ec) {
-          if (timer_ec == asio::error::operation_aborted || self->stopped_) {
-            return;
-          }
-          CB_LOG_DEBUG("{} unable to connect to {} in time, reconnecting",
-                       self->info_.log_prefix(),
-                       logger::system_data(fmt::format("{}:{}", self->hostname_, self->service_)));
-          self->close_and_connect_next(it);
-        });
+      connect_deadline_timer_.async_wait([self = shared_from_this(), it](const auto timer_ec) {
+        if (timer_ec == asio::error::operation_aborted || self->stopped_) {
+          return;
+        }
+        self->connect_failed(errc::common::unambiguous_timeout, it->endpoint());
+        self->close_and_connect_next(it);
+      });
     }
     stream_->async_connect(it->endpoint(), hostname_, [self = shared_from_this(), it](auto&& ec) {
       self->on_connect(std::forward<decltype(ec)>(ec), it);
     });
   } else {
-    CB_LOG_ERROR("{} no more endpoints left to connect, \"{}\" is not reachable",
+    CB_LOG_DEBUG("{} no more endpoints left to connect, \"{}\" is not reachable",
                  info_.log_prefix(),
                  logger::system_data(fmt::format("{}:{}", hostname_, service_)));
     return initiate_connect();
@@ -1039,18 +1118,17 @@ http_session::close_and_connect_next(asio::ip::tcp::resolver::results_type::iter
   stream_->close([self = shared_from_this(), next_address = ++it](std::error_code ec) {
     if (ec) {
       if (next_address != self->endpoints_.end()) {
-        CB_LOG_WARNING(
-          "{} unable to close socket, but continue connecting attempt to {}: {}",
-          self->info_.log_prefix(),
-          logger::system_data(fmt::format("{}:{}",
-                                          next_address->endpoint().address().to_string(),
-                                          next_address->endpoint().port())),
-          ec.value());
+        CB_LOG_DEBUG("{} unable to close socket, but continue connecting attempt to {}: {}",
+                     self->info_.log_prefix(),
+                     logger::system_data(fmt::format("{}:{}",
+                                                     next_address->endpoint().address().to_string(),
+                                                     next_address->endpoint().port())),
+                     ec.value());
       } else {
-        CB_LOG_WARNING("{} unable to close socket after exhausting endpoints for \"{}\": {}",
-                       self->info_.log_prefix(),
-                       logger::system_data(fmt::format("{}:{}", self->hostname_, self->service_)),
-                       ec.value());
+        CB_LOG_DEBUG("{} unable to close socket after exhausting endpoints for \"{}\": {}",
+                     self->info_.log_prefix(),
+                     logger::system_data(fmt::format("{}:{}", self->hostname_, self->service_)),
+                     ec.value());
       }
     }
     self->do_connect(next_address);
@@ -1070,14 +1148,7 @@ http_session::on_connect(const std::error_code& ec,
   }
   last_active_ = std::chrono::steady_clock::now();
   if (!stream_->is_open() || ec) {
-    CB_LOG_WARNING("{} unable to connect to {}: {}{}",
-                   info_.log_prefix(),
-                   logger::system_data(fmt::format(
-                     "{}:{}", it->endpoint().address().to_string(), it->endpoint().port())),
-                   ec.message(),
-                   (ec == asio::error::connection_refused)
-                     ? ", check server ports and cluster encryption setting"
-                     : "");
+    connect_failed(ec, it->endpoint());
     if (stream_->is_open()) {
       close_and_connect_next(it);
     } else {
@@ -1086,14 +1157,21 @@ http_session::on_connect(const std::error_code& ec,
   } else {
     state_ = diag::endpoint_state::connected;
     connected_ = true;
-    CB_LOG_DEBUG("{} connected to {}",
-                 info_.log_prefix(),
-                 logger::system_data(fmt::format(
-                   "{}:{}", it->endpoint().address().to_string(), it->endpoint().port())));
     {
       const std::scoped_lock lock(info_mutex_);
       info_ = http_session_info(client_id_, id_, stream_->local_endpoint(), it->endpoint());
+      // stop() sets stopped_ before it takes this mutex, and then logs the end only if this is set.
+      if (!stopped_) {
+        connected_since_ = last_active_.load();
+      }
     }
+    log_connection_event(logger::level::debug,
+                         fmt::format("Connected to {} {}, attempt {} in {}",
+                                     type_,
+                                     describe_connection(info_, stream_->tls_session()),
+                                     connect_attempts_,
+                                     elapsed_since(attempt_since_)));
+    connect_attempts_ = 0;
     fresh_connection_ = true;
     invoke_connect_callback();
     flush();
@@ -1135,16 +1213,12 @@ http_session::do_read()
         if (self->idle_) {
           // Expected: the peer closed a pooled idle connection.  Tear it down
           // quietly so it is removed from the pool rather than reused dead.
-          CB_LOG_DEBUG("{} idle HTTP connection closed by peer ({}), stopping session",
-                       self->info_.log_prefix(),
-                       ec.message());
+          self->log_connection_end(connection_end::idle_lost, describe_loss(ec));
         } else {
           if (self->resend_after_rejected_handshake(ec)) {
             return;
           }
-          CB_LOG_ERROR("{} IO error while reading from the socket: {}",
-                       self->info_.log_prefix(),
-                       ec.message());
+          self->log_connection_end(connection_end::unexpected, describe_loss(ec));
         }
         return self->stop();
       }
@@ -1153,9 +1227,7 @@ http_session::do_read()
         // checked out for a request (which clears idle_ via reset_idle()).
         // Unsolicited bytes mean the connection is in an unexpected state, so
         // drop it rather than feed them into an empty response parser.
-        CB_LOG_DEBUG("{} unexpected data on idle HTTP connection, stopping session",
-                     self->info_.log_prefix());
-        return self->stop();
+        return self->stop("data received without a request");
       }
       if (self->fresh_connection_.exchange(false)) {
         const std::scoped_lock lock(self->output_buffer_mutex_);
@@ -1172,6 +1244,7 @@ http_session::do_read()
             reinterpret_cast<const char*>(self->input_buffer_.data()), bytes_transferred);
         }
         if (res.failure) {
+          self->log_connection_end(connection_end::unexpected, "malformed response");
           return self->stop();
         }
         if (res.complete || res.headers_complete) {
@@ -1237,6 +1310,7 @@ http_session::do_read()
         }
       }
       if (res.failure) {
+        self->log_connection_end(connection_end::unexpected, "malformed response");
         return self->stop();
       }
       if (res.complete) {
@@ -1289,48 +1363,46 @@ http_session::do_write()
     batch->buffers.emplace_back(asio::buffer(buf));
   }
   const const_buffer_span span{ batch->buffers.data(), batch->buffers.size() };
-  stream_->async_write(
-    span,
-    [self = shared_from_this(), batch = std::move(batch), write_gen](
-      std::error_code ec, std::size_t bytes_transferred) mutable {
-      CB_LOG_PROTOCOL("[HTTP, OUT] type={}, host=\"{}\", rc={}, bytes_sent={}",
-                      self->type_,
-                      self->info_.remote_address(),
-                      ec ? ec.message() : "ok",
-                      bytes_transferred);
-      if (ec == asio::error::operation_aborted || self->stopped_) {
-        batch.reset();
-        return;
-      }
-      {
-        const std::scoped_lock inner_lock(self->writing_buffer_mutex_);
-        if (write_gen != self->write_generation_) {
-          batch.reset();
-          return;
-        }
-        self->writing_in_flight_ = false;
-        batch->payloads.clear();
-        batch->buffers.clear();
-        self->cached_write_batch_ = std::move(batch);
-      }
-      self->last_active_ = std::chrono::steady_clock::now();
-      if (ec) {
-        if (self->resend_after_rejected_handshake(ec)) {
-          return;
-        }
-        CB_LOG_ERROR(
-          "{} IO error while writing to the socket: {}", self->info_.log_prefix(), ec.message());
-        return self->stop();
-      }
-      bool want_write = false;
-      {
-        const std::scoped_lock inner_lock(self->output_buffer_mutex_);
-        want_write = !self->output_buffer_.empty();
-      }
-      if (want_write) {
-        return self->do_write();
-      }
-      self->do_read();
-    });
+  stream_->async_write(span,
+                       [self = shared_from_this(), batch = std::move(batch), write_gen](
+                         std::error_code ec, std::size_t bytes_transferred) mutable {
+                         CB_LOG_PROTOCOL("[HTTP, OUT] type={}, host=\"{}\", rc={}, bytes_sent={}",
+                                         self->type_,
+                                         self->info_.remote_address(),
+                                         ec ? ec.message() : "ok",
+                                         bytes_transferred);
+                         if (ec == asio::error::operation_aborted || self->stopped_) {
+                           batch.reset();
+                           return;
+                         }
+                         {
+                           const std::scoped_lock inner_lock(self->writing_buffer_mutex_);
+                           if (write_gen != self->write_generation_) {
+                             batch.reset();
+                             return;
+                           }
+                           self->writing_in_flight_ = false;
+                           batch->payloads.clear();
+                           batch->buffers.clear();
+                           self->cached_write_batch_ = std::move(batch);
+                         }
+                         self->last_active_ = std::chrono::steady_clock::now();
+                         if (ec) {
+                           if (self->resend_after_rejected_handshake(ec)) {
+                             return;
+                           }
+                           self->log_connection_end(connection_end::unexpected, describe_loss(ec));
+                           return self->stop();
+                         }
+                         bool want_write = false;
+                         {
+                           const std::scoped_lock inner_lock(self->output_buffer_mutex_);
+                           want_write = !self->output_buffer_.empty();
+                         }
+                         if (want_write) {
+                           return self->do_write();
+                         }
+                         self->do_read();
+                       });
 }
 } // namespace couchbase::core::io

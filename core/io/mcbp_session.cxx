@@ -215,94 +215,6 @@ struct connection_endpoints {
 
 namespace
 {
-// How far a connection has come. The names of the stages from tcp to select_bucket are those of
-// RFC 0087.
-enum class connection_stage : std::uint8_t {
-  none, // no attempt is running, or its outcome is logged
-  tcp,
-  tls,
-  hello, // includes fetching the error map
-  auth,
-  select_bucket,
-  ready,
-};
-
-auto
-to_string(connection_stage stage) -> std::string_view
-{
-  switch (stage) {
-    case connection_stage::tcp:
-      return "tcp";
-    case connection_stage::tls:
-      return "tls";
-    case connection_stage::hello:
-      return "hello";
-    case connection_stage::auth:
-      return "auth";
-    case connection_stage::select_bucket:
-      return "select_bucket";
-    default:
-      return "none";
-  }
-}
-
-// The connection failure categories of RFC 0087.
-enum class connect_failure : std::uint8_t {
-  connect_timeout,
-  connection_refused,
-  tls_failure,
-  authentication_failure,
-  bucket_not_accessible,
-  bucket_not_on_node,
-  other,
-};
-
-auto
-to_string(connect_failure failure) -> std::string_view
-{
-  switch (failure) {
-    case connect_failure::connect_timeout:
-      return "ConnectTimeout";
-    case connect_failure::connection_refused:
-      return "ConnectionRefused";
-    case connect_failure::tls_failure:
-      return "TlsFailure";
-    case connect_failure::authentication_failure:
-      return "AuthenticationFailure";
-    case connect_failure::bucket_not_accessible:
-      return "BucketNotAccessible";
-    case connect_failure::bucket_not_on_node:
-      return "BucketNotOnNode";
-    default:
-      return "Other";
-  }
-}
-
-auto
-classify_connect_failure(std::error_code ec, connection_stage stage) -> connect_failure
-{
-  if (ec == errc::common::unambiguous_timeout || ec == asio::error::timed_out) {
-    return connect_failure::connect_timeout;
-  }
-  if (ec == asio::error::connection_refused) {
-    return connect_failure::connection_refused;
-  }
-  // With TLS 1.3 the server can reject the client certificate as late as the hello stage.
-  if (stage == connection_stage::tls || ec.category() == asio::error::get_ssl_category()) {
-    return connect_failure::tls_failure;
-  }
-  if (ec == errc::common::authentication_failure) {
-    return connect_failure::authentication_failure;
-  }
-  if (ec == errc::common::bucket_not_found) {
-    return connect_failure::bucket_not_accessible;
-  }
-  if (ec == errc::network::configuration_not_available) {
-    return connect_failure::bucket_not_on_node;
-  }
-  return connect_failure::other;
-}
-
 // The status of a failed response, with the reference and the context that the server attached.
 template<typename Response>
 auto
@@ -2336,17 +2248,6 @@ private:
       return "-";
     }
     return fmt::format("{}", logger::metadata(bucket_name_.value()));
-  }
-
-  // An exception from the application's log callback ends here, because RFC 0087 requires that
-  // logging an event of the connection does not affect the connection.
-  static void log_connection_event(logger::level level, const std::string& line)
-  {
-    try {
-      COUCHBASE_LOG(__FILE__, __LINE__, COUCHBASE_LOGGER_FUNCTION, level, "{}", line);
-    } catch (...) {
-      return;
-    }
   }
 
   [[nodiscard]] auto describe_identity() const -> std::string
