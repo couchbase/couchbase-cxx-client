@@ -2,7 +2,7 @@
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'">
-<title>Performance history</title>
+<title>Performance history (main)</title>
 <style>
   :root { --fg: #1f2328; --bg: #fff; --muted: #656d76; --grid: #e4e8ec; --edge: #d0d7de; --link: #0969da; --good: #1a7f37; --bad: #cf222e;
           --s0: #8c959f; --s1: #257de0; --s2: #f47230; --s3: #00b894; --s4: #f2a600; --s5: #ee7fac; --s6: #008a17; --s7: #6a4ce2; --s8: #ec4647; }
@@ -66,7 +66,8 @@
   #tip { position: fixed; z-index: 1; max-width: 24rem; padding: .375rem .5rem; border: 1px solid var(--edge); border-radius: 6px; background: var(--bg); font-size: 12px; white-space: pre-line; user-select: text; box-shadow: 0 2px 8px #0003; }
 </style><style id="focus"></style></head>
 <body>
-<h1>Performance history</h1>
+<h1>Performance history (main)</h1>
+<nav aria-label="Branches"><a href="../">All reports</a> <strong>main</strong></nav>
 <p class="intro muted">The main branch gets a run on every push and every night. CI runners have different CPU models, which can differ by a factor of two, so each model with at least 5 runs has a line of its own. A dot is one run, and a line is the median of 7 neighbouring runs on that model. The change above a chart compares the first quarter of the runs shown with the last quarter, at least 20 runs each, each run only with runs on the same model, and is named when it is at least 3% and clearer than chance. A change on one model alone shows on the line of that model, and may not be named. Point at a dot or tap it for its details, and click for its commit. Point at a CPU model below to bring it out in every chart, and click to hide it.</p>
 <nav id="jump" aria-label="Measures"></nav>
 <div id="controls" hidden>
@@ -79,6 +80,8 @@
 <script>
 "use strict";
 const REPO_URL = "https://github.com/couchbase/couchbase-cxx-client";
+const INDEX_URL = "data/index.json";
+const DATA_URL = "data/";
 const NS = "http://www.w3.org/2000/svg";
 const get = (url) => fetch(url).then((r) => { if (!r.ok) throw new Error(url + ": " + r.status); return r.json(); });
 const el = (name, attrs, parent) => {
@@ -368,12 +371,12 @@ async function main() {
   // Only entries with a commit id are fetched and linked. The commit id and the run id each
   // become part of a path or a URL, so each must match its pattern. An entry without an id names
   // its data file by its commit.
-  const index = (await get("data/index.json")).reverse()
+  const index = (await get(INDEX_URL)).reverse()
     .filter((e) => e && typeof e.sha === "string" && /^[0-9a-f]{7,40}$/.test(e.sha))
     .map((e) => ({sha: e.sha, date: String(typeof e.run === "string" ? e.run : e.date),
                   file: typeof e.id === "string" && /^[0-9a-f]{40}-\d{8}T\d{6}Z$/.test(e.id) ? e.id : e.sha}))
     .map((e) => ({...e, time: Date.parse(e.date)})).filter((e) => Number.isFinite(e.time)).sort((a, b) => a.time - b.time);
-  const docs = await Promise.all(index.map((e) => get("data/" + e.file + ".json").catch(() => null)));
+  const docs = await Promise.all(index.map((e) => get(DATA_URL + e.file + ".json").catch(() => null)));
   const series = new Map(MEASURES.map((m) => [m.id, new Map()]));
   // The description of each case, from the newest run that has one.
   const about = new Map();
