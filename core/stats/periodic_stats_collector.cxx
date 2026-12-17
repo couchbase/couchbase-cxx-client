@@ -55,6 +55,8 @@ is_expected_outcome(std::error_code ec) noexcept -> bool
     case errc::key_value::path_not_found:
     case errc::key_value::path_exists:
     case errc::key_value::path_mismatch:
+    // The normal end of a scan.
+    case errc::key_value::range_scan_completed:
       return true;
     default:
       return false;
@@ -209,7 +211,11 @@ periodic_stats_collector::stop()
     return;
   }
   timer_.reset();
-  collect(true, true, true);
+  collect(true, true);
+  // Also when the last harvest failed.
+  const std::scoped_lock recorders_lock(recorders_mutex_);
+  stopped_ = true;
+  recorders_.clear();
 }
 
 void
@@ -231,7 +237,7 @@ periodic_stats_collector::tick() -> std::chrono::milliseconds
   const auto steady = steady_now();
   const auto elapsed = std::chrono::floor<milliseconds>(steady - window_opened_);
   if (elapsed < window_length_) {
-    collect(false, false, false);
+    collect(false, false);
     return schedule(elapsed);
   }
 
@@ -248,7 +254,7 @@ periodic_stats_collector::tick() -> std::chrono::milliseconds
     open_interval(reached);
   }
   open_window(reached, now, steady);
-  collect(true, interval_over, false);
+  collect(true, interval_over);
   return schedule(milliseconds::zero());
 }
 
@@ -299,12 +305,14 @@ periodic_stats_collector::schedule(milliseconds elapsed) -> milliseconds
   return wait;
 }
 
-// A failure loses the affected sub-window or interval. The following ones are still reported.
+// A failed report loses its interval. A failed harvest loses at most the counter or recorder it was
+// reading: what it had read before stays in window_, what it had not reached stays where it is, and
+// the next successful collect() reports both. After the one in stop() there is no next one.
 void
-periodic_stats_collector::collect(bool window_over, bool interval_over, bool stopping) noexcept
+periodic_stats_collector::collect(bool window_over, bool interval_over) noexcept
 {
   try {
-    harvest(stopping);
+    harvest();
     if (window_over) {
       windows_.push_back(std::exchange(window_, {}));
     }
@@ -316,7 +324,7 @@ periodic_stats_collector::collect(bool window_over, bool interval_over, bool sto
 }
 
 void
-periodic_stats_collector::harvest(bool stopping)
+periodic_stats_collector::harvest()
 {
   for (std::size_t reason = 0; reason < retries_.size(); ++reason) {
     if (const auto count = retries_[reason].exchange(0, std::memory_order_relaxed); count != 0) {
@@ -325,20 +333,30 @@ periodic_stats_collector::harvest(bool stopping)
   }
   errors_.harvest(window_);
 
-  const std::scoped_lock lock(recorders_mutex_);
-  for (auto it = recorders_.begin(); it != recorders_.end();) {
-    auto& [service, recorder] = *it;
-    const bool released = recorder.use_count() == 1;
-    // use_count() is a relaxed read. The fence orders this harvest after everything that the last
-    // owner recorded, so nothing is left in a recorder that is dropped.
-    std::atomic_thread_fence(std::memory_order_acquire);
-    window_.services[service].attempts.merge(recorder->harvest());
-    it = released ? recorders_.erase(it) : std::next(it);
+  decltype(recorders_) recorders{};
+  {
+    const std::scoped_lock lock(recorders_mutex_);
+    recorders.swap(recorders_);
   }
-  if (stopping) {
-    stopped_ = true;
-    recorders_.clear();
+  const auto put_back = [&] {
+    const std::scoped_lock lock(recorders_mutex_);
+    recorders_.splice(recorders_.begin(), recorders);
+  };
+  try {
+    for (auto it = recorders.begin(); it != recorders.end();) {
+      auto& [service, recorder] = *it;
+      const bool released = recorder.use_count() == 1;
+      // use_count() is a relaxed read. The fence orders this harvest after everything that the last
+      // owner recorded, so nothing is left in a recorder that is dropped.
+      std::atomic_thread_fence(std::memory_order_acquire);
+      window_.services[service].attempts.merge(recorder->harvest());
+      it = released ? recorders.erase(it) : std::next(it);
+    }
+  } catch (...) {
+    put_back();
+    throw;
   }
+  put_back();
 }
 
 void

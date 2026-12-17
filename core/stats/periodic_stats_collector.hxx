@@ -32,6 +32,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -135,8 +136,8 @@ private:
   void open_interval(wall_time from);
   void open_window(wall_time from, wall_time now, std::chrono::steady_clock::time_point steady);
   [[nodiscard]] auto schedule(milliseconds elapsed) -> milliseconds;
-  void collect(bool window_over, bool interval_over, bool stopping) noexcept;
-  void harvest(bool stopping);
+  void collect(bool window_over, bool interval_over) noexcept;
+  void harvest();
   void report(const std::vector<stats_window>& windows) const;
 
   asio::io_context& ctx_;
@@ -151,9 +152,11 @@ private:
   std::array<std::atomic<std::uint64_t>, retry_reason_count> retries_{};
   error_counters errors_{};
 
-  // Guards the recorders and their harvest. Taken after tick_mutex_.
+  // Guards the two members below. Taken after tick_mutex_, and never held while a recorder is read,
+  // because a session is created under a lock that requests wait for. harvest() empties the list in
+  // the meantime. A list, so that nothing is allocated when it is put back.
   std::mutex recorders_mutex_{};
-  std::vector<std::pair<service_type, std::shared_ptr<stats_recorder>>> recorders_{};
+  std::list<std::pair<service_type, std::shared_ptr<stats_recorder>>> recorders_{};
   bool stopped_{ false };
 
   // Serialises start(), tick() and stop(), and guards the members below.

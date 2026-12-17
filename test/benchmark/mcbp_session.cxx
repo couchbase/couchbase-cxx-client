@@ -203,6 +203,10 @@ struct stub_command_manager {
   {
     not_started();
   }
+  [[nodiscard]] auto stats_collector() const -> core::stats::periodic_stats_collector*
+  {
+    return nullptr;
+  }
 };
 
 void

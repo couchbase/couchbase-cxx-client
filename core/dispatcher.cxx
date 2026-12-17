@@ -32,6 +32,12 @@ dispatcher::dispatcher(std::string bucket_name, core_sdk_shim shim)
 }
 
 auto
+dispatcher::stats_collector() const -> std::shared_ptr<stats::periodic_stats_collector>
+{
+  return shim_.cluster.stats_collector();
+}
+
+auto
 dispatcher::direct_dispatch(std::shared_ptr<mcbp::queue_request> req) const -> std::error_code
 {
   return shim_.cluster.direct_dispatch(bucket_name_, std::move(req));

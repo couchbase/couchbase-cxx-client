@@ -41,6 +41,12 @@ namespace couchbase::core
 class operation_map;
 } // namespace couchbase::core
 
+namespace couchbase::core::stats
+{
+class periodic_stats_collector;
+class stats_recorder;
+} // namespace couchbase::core::stats
+
 namespace couchbase::tracing
 {
 class request_span;
@@ -75,7 +81,8 @@ public:
   void cancel() override;
   void cancel(std::error_code error);
   void try_callback(std::shared_ptr<queue_response> response, std::error_code error);
-  auto internal_cancel() -> bool;
+  // Completes the request without calling its callback. `reason` is the error to count, if any.
+  auto internal_cancel(std::error_code reason = {}) -> bool;
 
   void set_deadline(std::shared_ptr<asio::steady_timer> timer);
   void set_retry_backoff(std::shared_ptr<asio::steady_timer> timer);
@@ -89,7 +96,16 @@ public:
                          std::uint16_t server_port);
   // A persistent request sums the server duration of every frame of the attempt, and its span ends
   // at the frame that ends the attempt: any status other than success.
-  void record_dispatch_response(std::chrono::microseconds server_duration, bool final_frame);
+  // The attempt is recorded at the same frame.
+  void record_dispatch_response(std::optional<std::chrono::microseconds> server_duration,
+                                bool final_frame);
+
+  // Begins an attempt in the statistics, just before the request is written to the session that has
+  // this recorder. Records the previous attempt if it got no answer. Takes no lock.
+  void begin_attempt(std::shared_ptr<stats::stats_recorder> recorder);
+  // Records the attempt that got no answer, and counts the error unless one was counted. Called
+  // where the request completes, and by a caller that reports the error itself. Takes no lock.
+  void count_failure(std::error_code ec);
 
   std::string collection_name_{};
   std::string scope_name_{};
@@ -107,6 +123,10 @@ public:
   // to try and meet timeout requirements.
   std::chrono::steady_clock::time_point dispatched_time_{};
   bool persistent_{ false };
+
+  // Set before the request is dispatched. Null when periodic statistics are disabled, and for
+  // requests that they do not count.
+  std::shared_ptr<stats::periodic_stats_collector> stats_collector_{};
 
   // This stores a pointer to the operation_map that currently is holding this request.  This allows
   // us to remove it form that list whenever the request is cancelled
@@ -130,12 +150,27 @@ private:
     std::optional<std::chrono::microseconds> server_duration{};
   };
 
-  static void end_dispatch_span(dispatch_attempt attempt);
   void end_dispatch_span();
+  static void end_dispatch_span(dispatch_attempt attempt);
 
   // The per-dispatch child span of parent_span_, representing a single attempt on a specific node.
   dispatch_attempt dispatch_attempt_{};
   std::mutex dispatch_mutex_{};
+
+  void record_answer(std::optional<std::chrono::microseconds> server_duration, bool final_frame);
+  void record_unanswered_attempt();
+
+  // The start of the attempt that was not recorded yet, or zero. Whoever exchanges it for zero owns
+  // attempt_recorder_ and records the attempt. begin_attempt() exchanges it before it reads
+  // is_completed_, and a completion sets is_completed_ before it exchanges. So a completion that
+  // still uses the recorder is seen, and the recorder is not overwritten. begin_attempt() reads
+  // is_completed_ again after the store, so one of the two records the new attempt. This needs the
+  // sequentially consistent default of both atomics.
+  std::atomic<std::chrono::steady_clock::rep> attempt_start_{ 0 };
+  std::shared_ptr<stats::stats_recorder> attempt_recorder_{};
+  // Not atomic: the answers of an attempt end before the next one begins.
+  std::optional<std::chrono::microseconds> attempt_server_duration_{};
+  std::atomic_bool error_counted_{ false };
 
   // Static routing properties
   queue_callback callback_;

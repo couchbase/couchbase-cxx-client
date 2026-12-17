@@ -924,7 +924,8 @@ public:
                                                bucket_name,
                                                std::move(bucket_origin),
                                                std::move(known_features),
-                                               dns_srv_tracker_);
+                                               dns_srv_tracker_,
+                                               stats_collector_);
     new_bucket->on_configuration_update(cluster_label_listener_);
     new_bucket->on_configuration_update(app_telemetry_reporter_);
     new_bucket->on_configuration_update(std::make_shared<cluster_config_tracker>(weak_from_this()));
@@ -1831,7 +1832,8 @@ public:
         const std::scoped_lock lock(update_credentials_mutex_);
         ec = configure_tls_context(ctx);
         if (!ec) {
-          session_ = io::mcbp_session(id_, {}, ctx_, tls_, origin_, dns_srv_tracker_);
+          session_ = io::mcbp_session(
+            id_, {}, ctx_, tls_, origin_, dns_srv_tracker_, {}, {}, stats_collector_);
           initial_session = session_;
         }
       }
@@ -1846,7 +1848,8 @@ public:
       }
     } else {
       const std::scoped_lock lock(update_credentials_mutex_);
-      session_ = io::mcbp_session(id_, {}, ctx_, origin_, dns_srv_tracker_);
+      session_ =
+        io::mcbp_session(id_, {}, ctx_, origin_, dns_srv_tracker_, {}, {}, stats_collector_);
       initial_session = session_;
     }
     initial_session->bootstrap(
@@ -1913,8 +1916,10 @@ public:
       seed_origin.set_nodes(nodes);
       new_session_opt.emplace(
         seed_origin.options().enable_tls
-          ? io::mcbp_session(id_, {}, ctx_, tls_, seed_origin, dns_srv_tracker_)
-          : io::mcbp_session(id_, {}, ctx_, seed_origin, dns_srv_tracker_));
+          ? io::mcbp_session(
+              id_, {}, ctx_, tls_, seed_origin, dns_srv_tracker_, {}, {}, stats_collector_)
+          : io::mcbp_session(
+              id_, {}, ctx_, seed_origin, dns_srv_tracker_, {}, {}, stats_collector_));
       generation = ++rebootstrap_generation_;
       prev_rebootstrap = std::exchange(rebootstrap_session_, *new_session_opt);
       prev_gcccp_connecting = std::exchange(gcccp_connecting_session_, std::nullopt);
@@ -2428,8 +2433,10 @@ public:
       generation = rebootstrap_generation_;
       replacement_opt.emplace(
         base_origin.options().enable_tls
-          ? io::mcbp_session(id_, {}, ctx_, tls_, base_origin, dns_srv_tracker_)
-          : io::mcbp_session(id_, {}, ctx_, base_origin, dns_srv_tracker_));
+          ? io::mcbp_session(
+              id_, {}, ctx_, tls_, base_origin, dns_srv_tracker_, {}, {}, stats_collector_)
+          : io::mcbp_session(
+              id_, {}, ctx_, base_origin, dns_srv_tracker_, {}, {}, stats_collector_));
       gcccp_connecting_session_ = replacement_opt;
     }
 
@@ -2797,6 +2804,11 @@ public:
       stats_collector_->stop();
     }
     handler();
+  }
+
+  [[nodiscard]] auto stats_collector() const -> std::shared_ptr<stats::periodic_stats_collector>
+  {
+    return stats_collector_;
   }
 
   void silence_periodic_stats()
@@ -3222,6 +3234,12 @@ cluster::close(utils::movable_function<void()>&& handler) const
   if (impl_) {
     impl_->close(std::move(handler));
   }
+}
+
+auto
+cluster::stats_collector() const -> std::shared_ptr<stats::periodic_stats_collector>
+{
+  return impl_ ? impl_->stats_collector() : nullptr;
 }
 
 void
