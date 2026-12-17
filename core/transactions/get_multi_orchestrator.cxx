@@ -710,14 +710,21 @@ public:
               ec = FAIL_TRANSIENT;
               cause.reset();
             }
-            const auto fetch_outcome =
-              classify_get_multi_fetch_error(ec, cause, self->read_skew_bound_exceeded());
+            // A timeout is transient only when read-skew detection has priority. The other modes
+            // end the fetch, also in the first round, which has no bound yet.
+            const bool bound_exceeded =
+              self->read_skew_bound_exceeded() ||
+              (timed_out && self->mode_ != get_multi_mode::prioritise_read_skew_detection);
+            const auto fetch_outcome = classify_get_multi_fetch_error(ec, cause, bound_exceeded);
             switch (fetch_outcome) {
               case get_multi_fetch_outcome::document_absent:
                 // Record the document as absent so the round completes.
                 self->handle_individual_document_absent(spec);
                 return self->advance_after_fetch();
               case get_multi_fetch_outcome::bound_exceeded:
+                if (self->check_expiry(STAGE_GET_MULTI_INDIVIDUAL_DOCUMENT, spec.id.key())) {
+                  return;
+                }
                 return self->fail_on_bound_exceeded(ec, cause, message);
               case get_multi_fetch_outcome::retry_after_backoff:
                 return self->retry_individual_document_after_backoff(
@@ -745,8 +752,8 @@ public:
   }
 
   // True once the read-skew resolution bound has elapsed. There is no bound during the first fetch
-  // round (it uses the SDK read timeout), so a transient error there always retries rather than
-  // being treated as bound-exceeded.
+  // round (it uses the SDK read timeout), so a transient error there other than a timeout always
+  // retries.
   [[nodiscard]] auto read_skew_bound_exceeded() const -> bool
   {
     return phase_ != get_multi_phase::first_doc_fetch &&
@@ -754,8 +761,9 @@ public:
   }
 
   // Every queued fetch starts with an unfetched slot (first_doc_fetch, retry, and reset_and_retry
-  // all clear affected slots before fetching), so hitting the read-skew bound on a fetch always
-  // fails retryably per spec ("Global signal handling").
+  // all clear affected slots before fetching), so a fetch that hits the read-skew bound, or times
+  // out outside prioritise_read_skew_detection, always fails retryably per spec ("Global signal
+  // handling").
   void fail_on_bound_exceeded(std::optional<error_class> ec,
                               std::optional<external_exception> cause,
                               const std::optional<std::string>& message)
