@@ -1,0 +1,53 @@
+name: deploy-pages
+description: Deploys a GitHub Pages artifact, retrying when the artifact listing lags behind the upload
+inputs:
+  artifact_name:
+    description: 'Name of the uploaded Pages artifact to deploy'
+    required: true
+outputs:
+  page_url:
+    description: 'URL to deployed GitHub Pages'
+    value: ${{ steps.attempt-1.outputs.page_url || steps.attempt-2.outputs.page_url || steps.attempt-3.outputs.page_url || steps.attempt-4.outputs.page_url }}
+runs:
+  using: composite
+  steps:
+    # actions/deploy-pages resolves artifact_name through the Actions Results service, whose listing
+    # can lag behind actions/upload-pages-artifact finalizing the upload. Wait briefly before the
+    # first attempt, then retry with stepped delays across the observed lag window.
+    - name: Wait for artifact visibility
+      shell: bash
+      run: sleep 5
+    - id: attempt-1
+      continue-on-error: true
+      uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+      with:
+        artifact_name: ${{ inputs.artifact_name }}
+    - name: Wait before retry 1
+      if: ${{ steps.attempt-1.outcome == 'failure' }}
+      shell: bash
+      run: sleep 10
+    - id: attempt-2
+      if: ${{ steps.attempt-1.outcome == 'failure' }}
+      continue-on-error: true
+      uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+      with:
+        artifact_name: ${{ inputs.artifact_name }}
+    - name: Wait before retry 2
+      if: ${{ steps.attempt-2.outcome == 'failure' }}
+      shell: bash
+      run: sleep 20
+    - id: attempt-3
+      if: ${{ steps.attempt-2.outcome == 'failure' }}
+      continue-on-error: true
+      uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+      with:
+        artifact_name: ${{ inputs.artifact_name }}
+    - name: Wait before final retry
+      if: ${{ steps.attempt-3.outcome == 'failure' }}
+      shell: bash
+      run: sleep 30
+    - id: attempt-4
+      if: ${{ steps.attempt-3.outcome == 'failure' }}
+      uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+      with:
+        artifact_name: ${{ inputs.artifact_name }}
