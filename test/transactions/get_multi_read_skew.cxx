@@ -16,7 +16,7 @@
  */
 
 // Regression coverage for get_multi read-skew resolution bounds, slot invalidation on reset and
-// victim retry, and client-side transaction expiry ordering.
+// victim retry, client-side transaction expiry ordering, and refetches for a missing ATR entry.
 
 #include "framework/errors.hxx"
 #include "framework/test_registry.hxx"
@@ -25,6 +25,8 @@
 #include "utils/test_data.hxx"
 
 #include "core/tracing/constants.hxx"
+#include "core/transactions/attempt_context_testing_hooks.hxx"
+#include "core/transactions/cleanup_testing_hooks.hxx"
 
 #include <couchbase/cluster.hxx>
 #include <couchbase/codec/tao_json_serializer.hxx>
@@ -39,6 +41,7 @@
 #include <chrono>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <utility>
@@ -134,6 +137,22 @@ plain_document(const couchbase::collection& collection) -> std::string
   return id;
 }
 
+auto
+staged_metadata(const couchbase::collection& collection,
+                const std::string& txn_id,
+                const std::string& atr_id) -> tao::json::value
+{
+  return {
+    { "id", { { "txn", txn_id }, { "atmpt", txn_id + "-attempt" }, { "op", txn_id + "-op" } } },
+    { "atr",
+      { { "id", atr_id },
+        { "bkt", collection.bucket_name() },
+        { "scp", "_default" },
+        { "coll", "_default" } } },
+    { "op", { { "type", "replace" }, { "stgd", { { "version", 2 } } }, { "crc32", "0x0" } } },
+  };
+}
+
 // Stores a document that the transaction `txn_id` has staged a replacement for.
 auto
 staged_document(const couchbase::collection& collection,
@@ -144,21 +163,15 @@ staged_document(const couchbase::collection& collection,
   if (atr_id.empty()) {
     atr_id = "no-such-atr-" + txn_id;
   }
-  const tao::json::value metadata{
-    { "id", { { "txn", txn_id }, { "atmpt", txn_id + "-attempt" }, { "op", txn_id + "-op" } } },
-    { "atr",
-      { { "id", atr_id },
-        { "bkt", collection.bucket_name() },
-        { "scp", "_default" },
-        { "coll", "_default" } } },
-    { "op", { { "type", "replace" }, { "stgd", { { "version", 2 } } }, { "crc32", "0x0" } } },
-  };
-  const auto staged = collection
-                        .mutate_in(id,
-                                   couchbase::mutate_in_specs{
-                                     couchbase::mutate_in_specs::upsert("txn", metadata).xattr(),
-                                   })
-                        .get();
+  const auto staged =
+    collection
+      .mutate_in(
+        id,
+        couchbase::mutate_in_specs{
+          couchbase::mutate_in_specs::upsert("txn", staged_metadata(collection, txn_id, atr_id))
+            .xattr(),
+        })
+      .get();
   assert_success(staged.first, "the transactional metadata is stored");
   return id;
 }
@@ -331,6 +344,103 @@ retry_invalidates_victim_slot_before_the_bound([[maybe_unused]] context& ctx)
   assert_success(err, "the transaction succeeds once the victim is refetched");
 }
 
+// Reads a plain document and one staged by t1, whose ATR entry is missing. t1 changed both, and its
+// commit becomes visible between the first round and the refetch of the staged document. The
+// committed document then carries the metadata of `next_txn`, if given. prioritise_latency can
+// reach its bound before the refetch, so it is not covered.
+void
+check_commit_before_the_refetch(const std::optional<std::string>& next_txn)
+{
+  using couchbase::core::transactions::attempt_context;
+  using couchbase::core::transactions::attempt_context_testing_hooks;
+  using couchbase::core::transactions::cleanup_testing_hooks;
+  using couchbase::core::transactions::STAGE_GET_MULTI_INDIVIDUAL_DOCUMENT;
+
+  const auto env = ::test::utils::test_context::load_from_environment();
+  // The hook holds the I/O thread of the cluster under test, so the commit needs its own.
+  auto [other_err, other] =
+    couchbase::cluster::connect(env.connection_string, env.build_options()).get();
+  assert_success(other_err, "connect to the cluster");
+  const auto writer = other.bucket(env.bucket).default_collection();
+  const auto plain = plain_document(writer);
+  const auto staged = staged_document(writer, "t1");
+
+  std::atomic_int fetches{ 0 };
+  couchbase::error plain_err{};
+  couchbase::error staged_err{};
+  auto hooks = std::make_shared<attempt_context_testing_hooks>();
+  hooks->has_expired_client_side = [&](const std::shared_ptr<attempt_context>&,
+                                       const std::string& stage,
+                                       const std::optional<const std::string>& id) {
+    if (stage == STAGE_GET_MULTI_INDIVIDUAL_DOCUMENT && id == staged && ++fetches == 2) {
+      couchbase::mutate_in_specs unstage{ couchbase::mutate_in_specs::upsert("version", 2) };
+      if (next_txn) {
+        unstage.push_back(couchbase::mutate_in_specs::upsert(
+                            "txn", staged_metadata(writer, *next_txn, "no-such-atr-" + *next_txn))
+                            .xattr());
+      } else {
+        unstage.push_back(couchbase::mutate_in_specs::remove("txn").xattr());
+      }
+      const auto write_options = couchbase::mutate_in_options{}.timeout(scaled_budget(10s));
+      plain_err =
+        writer
+          .mutate_in(plain,
+                     couchbase::mutate_in_specs{ couchbase::mutate_in_specs::upsert("version", 2) },
+                     write_options)
+          .get()
+          .first;
+      staged_err = writer.mutate_in(staged, unstage, write_options).get().first;
+    }
+    return false;
+  };
+
+  auto options = env.build_options();
+  options.transactions().cleanup_config().cleanup_lost_attempts(false);
+  options.transactions().test_factories(hooks, std::make_shared<cleanup_testing_hooks>());
+  auto [connect_err, cluster] = couchbase::cluster::connect(env.connection_string, options).get();
+  assert_success(connect_err, "connect to the cluster");
+  const auto collection = cluster.bucket(env.bucket).default_collection();
+
+  std::uint64_t plain_version{ 0 };
+  std::uint64_t staged_version{ 0 };
+  auto [err, txn] = cluster.transactions()->run(
+    [&](std::shared_ptr<couchbase::transactions::attempt_context> ctx) -> couchbase::error {
+      auto [get_err, docs] =
+        ctx->get_multi({ transaction_get_multi_spec{ collection, plain },
+                         transaction_get_multi_spec{ collection, staged } },
+                       transaction_get_multi_options{}.mode(
+                         transaction_get_multi_mode::prioritise_read_skew_detection));
+      if (!get_err.ec()) {
+        plain_version = docs->content_as<tao::json::value>(0).at("version").get_unsigned();
+        staged_version = docs->content_as<tao::json::value>(1).at("version").get_unsigned();
+      }
+      return get_err;
+    },
+    couchbase::transactions::transaction_options{}.timeout(scaled_budget(10s)));
+  cluster.close().get();
+  other.close().get();
+
+  assert_success(err, "the transaction completes");
+  assert_true(fetches >= 2, "the staged document is fetched again");
+  assert_success(plain_err, "t1's change to the plain document is stored");
+  assert_success(staged_err, "t1's change to the staged document is stored");
+  assert_eq(staged_version, std::uint64_t{ 2 }, "the staged document has t1's change");
+  assert_eq(plain_version, std::uint64_t{ 2 }, "the plain document has t1's change");
+}
+
+// The refetch does not show whether t1 was committed, so the other document can predate it.
+void
+a_refetch_without_transactional_metadata_is_not_returned([[maybe_unused]] context& ctx)
+{
+  check_commit_before_the_refetch({});
+}
+
+void
+a_refetch_with_metadata_of_another_transaction_is_not_returned([[maybe_unused]] context& ctx)
+{
+  check_commit_before_the_refetch("t2");
+}
+
 } // namespace
 
 auto
@@ -348,6 +458,12 @@ tests() -> test_suite
         cluster,
         timeout::integration },
       { CASE(retry_invalidates_victim_slot_before_the_bound), cluster, timeout::integration },
+      { CASE(a_refetch_without_transactional_metadata_is_not_returned),
+        cluster,
+        timeout::integration },
+      { CASE(a_refetch_with_metadata_of_another_transaction_is_not_returned),
+        cluster,
+        timeout::integration },
     },
   };
 }
