@@ -98,7 +98,6 @@ struct get_multi_spec {
 struct get_multi_result {
   get_multi_spec spec;
   std::optional<transaction_get_result> get_result{};
-  std::exception_ptr error{ nullptr };
   bool fetched{ false };
 
   [[nodiscard]] auto doc_exists() const -> bool
@@ -171,26 +170,6 @@ struct get_multi_result {
   }
 };
 
-struct classified_error {
-  core::transactions::error_class error_class;
-  core::transactions::external_exception cause;
-};
-
-auto
-classify_error(const std::exception_ptr& err) -> classified_error
-{
-  try {
-    std::rethrow_exception(err);
-  } catch (const op_exception& e) {
-    return classified_error{ error_class_from_external_exception(e.cause()), e.cause() };
-  } catch (const transaction_operation_failed& e) {
-    return classified_error{ e.ec(), e.cause() };
-  } catch (...) {
-    return classified_error{ error_class::FAIL_OTHER, external_exception::UNKNOWN };
-  }
-  return classified_error{ error_class::FAIL_OTHER, external_exception::UNKNOWN };
-}
-
 /**
  * Drives a single transactional get-multi operation: fetch N documents and, where there is
  * evidence of read skew, resolve it to return a consistent snapshot.
@@ -247,30 +226,16 @@ public:
     }
   }
 
-  void handle_individual_document_error(get_multi_spec spec, const std::exception_ptr& err)
+  void handle_individual_document_absent(get_multi_spec spec)
   {
-    auto index = spec.index;
-
-    if (err == nullptr) {
-      results_[index] = { std::move(spec), {}, {}, true };
-    } else {
-      auto [ec, cause] = classify_error(err);
-
-      if (cause == DOCUMENT_UNRETRIEVABLE_EXCEPTION || cause == DOCUMENT_NOT_FOUND_EXCEPTION) {
-        results_[index] = { std::move(spec), {}, {}, true };
-      } else {
-        results_[index] = { std::move(spec), {}, err, false };
-      }
-    }
-
-    --responses_left_;
+    handle_individual_document_success(std::move(spec), {});
   }
 
   void handle_individual_document_success(get_multi_spec spec,
                                           std::optional<transaction_get_result> res)
   {
     auto index = spec.index;
-    results_[index] = { std::move(spec), std::move(res), {}, true };
+    results_[index] = { std::move(spec), std::move(res), true };
     --responses_left_;
   }
 
@@ -338,11 +303,6 @@ public:
 
   void complete_on_bound_exceeded()
   {
-    for (const auto& result : results_) {
-      if (result.error) {
-        return invoke_callback(result.error);
-      }
-    }
     if (!all_slots_fetched()) {
       return invoke_callback(std::make_exception_ptr(
         transaction_operation_failed(
@@ -571,9 +531,6 @@ public:
                 // mutated.
                 std::vector<get_multi_result> were_in_t1;
                 for (auto& result : self->results_) {
-                  if (result.error) {
-                    continue;
-                  }
                   if (is_read_skew_victim(result.doc_exists(),
                                           result.extract_transaction_id(),
                                           other_attempt_id,
@@ -637,19 +594,14 @@ public:
 
   /**
    * Implements the spec's "Document disambiguation" section. Runs once a fetch round has completed.
-   * Propagates any recorded slot error first, then counts how many distinct other transactions the
-   * fetched documents are involved in: zero means no detectable read skew (done); exactly one
-   * proceeds to read-skew resolution; two or more is too complex to resolve and resets.
+   * Counts how many distinct other transactions the fetched documents are involved in: zero means
+   * no detectable read skew (done); exactly one proceeds to read-skew resolution; two or more is
+   * too complex to resolve and resets.
    */
   void disambiguate_results()
   {
     if (check_expiry(STAGE_GET_MULTI)) {
       return;
-    }
-    for (const auto& result : results_) {
-      if (result.error) {
-        return invoke_callback(result.error);
-      }
     }
 
     std::set<transaction_id> transaction_ids{};
@@ -739,7 +691,7 @@ public:
               if (!res->links().is_document_in_transaction() && res->links().is_deleted()) {
                 // Non-transactional tombstones returned by access_deleted lookups represent absent
                 // documents.
-                self->handle_individual_document_error(spec, nullptr);
+                self->handle_individual_document_absent(spec);
                 return self->advance_after_fetch();
               }
               self->handle_individual_document_success(spec, std::move(res));
@@ -753,11 +705,10 @@ public:
             switch (fetch_outcome) {
               case get_multi_fetch_outcome::document_absent:
                 // Record the document as absent so the round completes.
-                self->handle_individual_document_error(spec, nullptr);
+                self->handle_individual_document_absent(spec);
                 return self->advance_after_fetch();
               case get_multi_fetch_outcome::bound_exceeded:
-                self->handle_bound_exceeded_for_spec(spec, ec, cause, message);
-                return self->advance_after_fetch();
+                return self->fail_on_bound_exceeded(ec, cause, message);
               case get_multi_fetch_outcome::retry_after_backoff:
                 return self->retry_individual_document_after_backoff(
                   spec, std::move(backoff), ec, cause, message);
@@ -774,8 +725,9 @@ public:
                 } else if (fetch_outcome == get_multi_fetch_outcome::fail_without_rollback) {
                   err = err.no_rollback();
                 }
-                self->handle_individual_document_error(spec, std::make_exception_ptr(err));
-                return self->advance_after_fetch();
+                // Any individual failure fails the whole operation. Fetches still in flight are
+                // ignored when they complete.
+                return self->invoke_callback(std::make_exception_ptr(err));
               }
             }
           });
@@ -794,10 +746,9 @@ public:
   // Every queued fetch starts with an unfetched slot (first_doc_fetch, retry, and reset_and_retry
   // all clear affected slots before fetching), so hitting the read-skew bound on a fetch always
   // fails retryably per spec ("Global signal handling").
-  void handle_bound_exceeded_for_spec(const get_multi_spec& spec,
-                                      std::optional<error_class> ec,
-                                      std::optional<external_exception> cause,
-                                      const std::optional<std::string>& message)
+  void fail_on_bound_exceeded(std::optional<error_class> ec,
+                              std::optional<external_exception> cause,
+                              const std::optional<std::string>& message)
   {
     auto err =
       transaction_operation_failed(ec.value_or(FAIL_TRANSIENT),
@@ -807,7 +758,7 @@ public:
     if (cause) {
       err.cause(cause.value());
     }
-    handle_individual_document_error(spec, std::make_exception_ptr(err));
+    invoke_callback(std::make_exception_ptr(err));
   }
 
   // Spec "Fetching an individual document / Error handling": a transient failure retries this fetch
@@ -831,39 +782,36 @@ public:
     (*backoff)(
       [spec, backoff, last_ec, last_cause, last_message, self = shared_from_this()](
         std::exception_ptr err) mutable {
-        asio::post(
-          self->strand_,
-          [spec,
-           backoff = std::move(backoff),
-           last_ec,
-           last_cause,
-           last_message = std::move(last_message),
-           self,
-           err = std::move(err)]() mutable {
-            if (!self->callback_) {
-              return;
-            }
-            if (self->check_expiry(STAGE_GET_MULTI_INDIVIDUAL_DOCUMENT, spec.id.key())) {
-              return;
-            }
-            if (self->read_skew_bound_exceeded()) {
-              self->handle_bound_exceeded_for_spec(spec, last_ec, last_cause, last_message);
-              return self->advance_after_fetch();
-            }
-            if (err) {
-              auto tof =
-                transaction_operation_failed(
-                  last_ec.value_or(FAIL_TRANSIENT),
-                  last_message.value_or("get_multi document fetch kept failing transiently"))
-                  .retry();
-              if (last_cause) {
-                tof.cause(last_cause.value());
-              }
-              self->handle_individual_document_error(spec, std::make_exception_ptr(tof));
-              return self->advance_after_fetch();
-            }
-            self->fetch_individual_document(spec, std::move(backoff));
-          });
+        asio::post(self->strand_,
+                   [spec,
+                    backoff = std::move(backoff),
+                    last_ec,
+                    last_cause,
+                    last_message = std::move(last_message),
+                    self,
+                    err = std::move(err)]() mutable {
+                     if (!self->callback_) {
+                       return;
+                     }
+                     if (self->check_expiry(STAGE_GET_MULTI_INDIVIDUAL_DOCUMENT, spec.id.key())) {
+                       return;
+                     }
+                     if (self->read_skew_bound_exceeded()) {
+                       return self->fail_on_bound_exceeded(last_ec, last_cause, last_message);
+                     }
+                     if (err) {
+                       auto tof = transaction_operation_failed(
+                                    last_ec.value_or(FAIL_TRANSIENT),
+                                    last_message.value_or(
+                                      "get_multi document fetch kept failing transiently"))
+                                    .retry();
+                       if (last_cause) {
+                         tof.cause(last_cause.value());
+                       }
+                       return self->invoke_callback(std::make_exception_ptr(tof));
+                     }
+                     self->fetch_individual_document(spec, std::move(backoff));
+                   });
       },
       phase_ != get_multi_phase::first_doc_fetch ? std::optional{ deadline_ } : std::nullopt);
   }
@@ -974,17 +922,10 @@ get_multi_orchestrator::get_multi(
 
       std::vector<std::optional<codec::encoded_value>> content{};
       content.resize(results.size());
-      std::exception_ptr first_error{ nullptr };
       for (auto& result : results) {
         if (auto& get = result.get_result; get) {
           content[result.spec.index] = get->content();
         }
-        if (result.error && !first_error) {
-          first_error = std::move(result.error);
-        }
-      }
-      if (first_error) {
-        return cb(first_error, transaction_get_multi_result{ content });
       }
       return cb(nullptr, transaction_get_multi_result{ content });
     });
@@ -1012,21 +953,11 @@ get_multi_orchestrator::get_multi_replicas_from_preferred_server_group(
 
       std::vector<std::optional<codec::encoded_value>> content{};
       content.resize(results.size());
-      std::exception_ptr first_error{ nullptr };
       for (auto& result : results) {
         if (auto& get = result.get_result; get) {
           content[result.spec.index] = get->content();
         }
-        if (result.error && !first_error) {
-          first_error = std::move(result.error);
-        }
       }
-
-      if (first_error) {
-        return cb(first_error,
-                  transaction_get_multi_replicas_from_preferred_server_group_result{ content });
-      }
-
       return cb(nullptr,
                 transaction_get_multi_replicas_from_preferred_server_group_result{ content });
     });
