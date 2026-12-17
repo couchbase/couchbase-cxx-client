@@ -24,7 +24,8 @@ module PagesSite
 
   # Outside refs/heads, so clones and fetches do not download the site and GitHub lists no branch.
   REF = "refs/site/pages"
-  LABELS = {"abi" => "ABI history", "perf" => "Performance history"}.freeze
+  LABELS = {"abi" => "ABI history", "perf" => "Performance history (main)"}.freeze
+  RELEASE_BRANCH = /\Arelease-[0-9A-Za-z][0-9A-Za-z._-]*\z/
   # The site commits are authored as the github-actions[bot] account. BOT_ID is that account's user
   # id (GET /users/github-actions[bot]). GitHub attributes a commit to an account by its noreply
   # address, <id>+<login>@users.noreply.github.com.
@@ -32,10 +33,34 @@ module PagesSite
   BOT_ID = 41_898_282
   BOT_EMAIL = "#{BOT_ID}+#{BOT_NAME}@users.noreply.github.com"
 
-  # The root page: a link to every top-level directory that holds an index.html.
+  def self.release_branch?(name)
+    name.is_a?(String) && name.match?(RELEASE_BRANCH) && !name.include?("..")
+  end
+
+  def self.branch_sort_key(name)
+    ver = name.delete_prefix("release-")
+    parts = ver.scan(/\d+|[A-Za-z]+/).map { |p| p.match?(/\A\d+\z/) ? [1, p.to_i, ""] : [0, 0, p] }
+    [parts, name]
+  end
+
+  # The root page: a link to every top-level directory that holds an index.html, plus each release
+  # branch page under perf/.
   def self.render_index(dir)
-    sections = Dir.children(dir).sort.select { |d| File.file?(File.join(dir, d, "index.html")) }
-    items = sections.map { |d| "<li><a href=\"#{CGI.escapeHTML(d)}/\">#{CGI.escapeHTML(LABELS.fetch(d, d))}</a></li>" }
+    items = []
+    Dir.children(dir).sort.each do |d|
+      if d == "perf" && File.directory?(File.join(dir, d))
+        items << "<li><a href=\"perf/\">#{CGI.escapeHTML(LABELS['perf'])}</a></li>" if File.file?(File.join(dir, d, "index.html"))
+        branches = Dir.children(File.join(dir, d))
+                      .select { |b| release_branch?(b) && File.file?(File.join(dir, d, b, "index.html")) }
+                      .sort_by { |b| branch_sort_key(b) }.reverse
+        branches.each do |b|
+          esc = CGI.escapeHTML(b)
+          items << "<li><a href=\"perf/#{esc}/\">Performance history (#{esc})</a></li>"
+        end
+      elsif File.file?(File.join(dir, d, "index.html"))
+        items << "<li><a href=\"#{CGI.escapeHTML(d)}/\">#{CGI.escapeHTML(LABELS.fetch(d, d))}</a></li>"
+      end
+    end
     <<~HTML
       <!doctype html>
       <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
