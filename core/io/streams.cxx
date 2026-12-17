@@ -17,7 +17,7 @@
 
 #include "streams.hxx"
 
-#include "core/platform/uuid.h"
+#include "core/utils/instance_id.hxx"
 #include "core/utils/process_id.hxx"
 
 #include <asio/buffer.hpp>
@@ -524,7 +524,7 @@ stream_impl::stream_impl(asio::io_context& ctx, bool is_tls)
       asio::use_service<inherited_stream_registry>(static_cast<asio::execution_context&>(ctx)))
   , strand_(asio::make_strand(ctx))
   , tls_(is_tls)
-  , id_(uuid::to_string(uuid::random()))
+  , id_(utils::random_hex_id())
   , owner_pid_(utils::current_process_id())
 {
 }
@@ -576,7 +576,7 @@ plain_stream_impl::close(utils::movable_function<void(std::error_code)>&& handle
   slot_->closed_generation.store(target_gen, std::memory_order_release);
   slot_->open.store(false, std::memory_order_release);
   // A read pending on the closed socket captured the old id, so mcbp_session ignores its error.
-  id_ = uuid::to_string(uuid::random());
+  id_ = utils::random_hex_id();
   return asio::post(
     strand_,
     [slot = slot_, target_gen, owner_pid = owner_pid_, handler = std::move(handler)]() mutable {
@@ -789,7 +789,7 @@ tls_stream_impl::close(utils::movable_function<void(std::error_code)>&& handler)
   slot_->closed_generation.store(target_gen, std::memory_order_release);
   slot_->open.store(false, std::memory_order_release);
   // A read pending on the closed socket captured the old id, so mcbp_session ignores its error.
-  id_ = uuid::to_string(uuid::random());
+  id_ = utils::random_hex_id();
   return asio::post(
     strand_,
     [slot = slot_, target_gen, owner_pid = owner_pid_, handler = std::move(handler)]() mutable {

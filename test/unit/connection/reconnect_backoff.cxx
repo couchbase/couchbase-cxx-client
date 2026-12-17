@@ -290,6 +290,10 @@ attempts_within_one_session_back_off([[maybe_unused]] context& ctx)
 
   const auto hellos = node.hellos_by_client();
   assert_eq(hellos.size(), std::size_t{ 1 }, "clients that connected");
+  for (const auto& id : node.connection_ids()) {
+    assert_eq(id.size(), std::size_t{ 33 }, "the HELLO connection ID is two 16-digit IDs");
+    assert_eq(id.find('/'), std::size_t{ 16 }, "the slash follows the client ID");
+  }
   const auto& times = hellos.begin()->second;
   auto widest = fake_kv_node::clock::duration::zero();
   for (std::size_t i = 1; i < times.size(); ++i) {

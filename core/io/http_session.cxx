@@ -21,8 +21,8 @@
 #include "core/logger/redaction.hxx"
 #include "core/meta/version.hxx"
 #include "core/platform/base64.h"
-#include "core/platform/uuid.h"
 #include "core/service_type_fmt.hxx"
+#include "core/utils/instance_id.hxx"
 
 #include <couchbase/error_codes.hxx>
 
@@ -125,7 +125,7 @@ http_session::http_session(couchbase::core::service_type type,
   : type_(type)
   , client_id_(std::move(client_id))
   , node_uuid_(std::move(node_uuid))
-  , id_(uuid::to_string(uuid::random()))
+  , id_(utils::random_hex_id())
   , pool_generation_(pool_generation)
   , ctx_(ctx)
   , stream_(std::move(stream))
