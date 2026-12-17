@@ -62,6 +62,10 @@
 # spread of throughput. The change shown is head/base, so +% is more throughput. A batched key has
 # no throughput, and a key without it at either side, or failed at head, has no throughput verdict.
 #
+# result.json and report.txt list every failed round with its side, its round, its key and the error
+# text of the benchmark, whatever the verdict of the key. A comment lists the first FAILURE_LIMIT. A
+# round that failed at base counts as not measured for the verdict and leaves the exit status alone.
+#
 # A row is noted "suspect" when a round at either side reported the key suspect, a batched median
 # under 0.5 ns per iteration, which indicates that the compiler removed the work. The key has no
 # BMF entry.
@@ -90,6 +94,8 @@
 #   sha        7 to 40 hex digits, else rendered as ?
 #   verdict    one of VERDICTS; a base status one of BASE_STATUSES
 #   number     a finite Numeric
+#   failure    a key of at most TEXT_LIMIT characters, a side of SIDES and a round from 1 to 100, with
+#              the error as free text
 #   free text  letters, digits, space and ._-+()/,@ only, every @ and www. neutralised, at most
 #              TEXT_LIMIT characters
 #
@@ -225,6 +231,8 @@ module CheckPerf # rubocop:disable Metrics/ModuleLength
   # The sides in the order round runs them.
   def self.order(round) = round.even? ? [:base, :head] : [:head, :base]
 
+  # head first, so that a bounded list of failures keeps those that fail the job.
+  SIDES = [:head, :base].freeze
   MEASURED = %w[measured suspect].freeze
 
   # base and head hold one case of the result JSON, or nil, per round. Returns nil for a key that
@@ -285,6 +293,18 @@ module CheckPerf # rubocop:disable Metrics/ModuleLength
     end
     result[:reason] = reason if reason
     result
+  end
+
+  # The failed rounds by side, key and round, counted from 1. results maps :base and :head to the
+  # cases of each key per round. A case that failed outside a key is listed as SUITE/CASE.
+  def self.failures(results)
+    SIDES.flat_map do |side|
+      results[side].sort.flat_map do |key, cases|
+        cases.each_with_index.filter_map do |c, i|
+          {key: key, side: side, round: i + 1, detail: c["detail"].to_s.scrub.split.join(" ")} if c && c["status"] == "failed"
+        end
+      end
+    end
   end
 
   # listings maps a binary to the keys of its result JSON.
@@ -516,13 +536,14 @@ module CheckPerf # rubocop:disable Metrics/ModuleLength
       row(key, results[:base].fetch(key, Array.new(rounds)), results[:head].fetch(key, Array.new(rounds)),
           harness_changed: changed[suite_of[key]])
     end
-    skipped = keys - rows.map { |r| r[:key] }
+    failures = failures(results)
+    skipped = keys - rows.map { |r| r[:key] } - failures.map { |f| f[:key] }
 
     meta = metadata(head.sha ? File.join(work, "build-#{head.sha[0, 12]}") : head_arg)
     meta[:cluster] = {nodes: server["nodes"], version: server["version"]} if server
     result = {schema: 1, base: {sha: base.sha || base.label, status: base.status},
               head: {sha: head.sha || head.label}, suites: head.binaries.keys.sort, rounds: rounds, metadata: meta,
-              rows: rows, skipped: skipped}
+              rows: rows, skipped: skipped, failures: failures}
     result[:base][:reason] = base.reason if base.reason
     result[:descriptions] = descriptions.sort.to_h unless descriptions.empty?
     File.write(File.join(out, "result.json"), "#{JSON.pretty_generate(result)}\n")
@@ -623,6 +644,10 @@ module CheckPerf # rubocop:disable Metrics/ModuleLength
     [rate(ops.dig(:base, :median)), rate(ops.dig(:head, :median)), change(ops[:ratio]), ops[:verdict] || "-"]
   end
 
+  def self.failure_text(failure, key)
+    "#{failure[:side]} round #{failure[:round]}: #{key}: #{failure[:detail].to_s.empty? ? 'no error text' : failure[:detail]}"
+  end
+
   def self.report(result)
     rows = result[:rows].map do |r|
       [r[:key], duration(r.dig(:base, :median)), duration(r.dig(:head, :median)), change(r[:ratio]),
@@ -637,6 +662,7 @@ module CheckPerf # rubocop:disable Metrics/ModuleLength
       "rounds: #{result[:rounds]}",
       *machine(result[:metadata]),
       *base_note(result),
+      *(result[:failures].empty? ? [] : ["", "Failed rounds:", *result[:failures].map { |f| "  #{failure_text(f, f[:key])}" }]),
       "",
       *table,
       *(result[:skipped].empty? ? [] : ["", "Skipped at base and head: #{result[:skipped].join(', ')}"]),
@@ -656,6 +682,19 @@ module CheckPerf # rubocop:disable Metrics/ModuleLength
   # included, is returned as is.
   def self.marked(cell) = cell.sub(/\A(?:faster|slower)\b/, VERDICT_MARKUP)
 
+  # The failed rounds that a comment lists; result.json has every one.
+  FAILURE_LIMIT = 20
+
+  def self.comment_failures(failures)
+    return [] if failures.empty?
+
+    shown = failures.first(FAILURE_LIMIT).map do |f|
+      "- #{failure_text(f.merge(detail: f[:detail].to_s[0, TEXT_LIMIT]), "`#{f[:key]}`")}"
+    end
+    more = failures.size - shown.size
+    ["", "Failed rounds:", "", *shown, *(more.positive? ? ["", "#{more} more failed rounds are in result.json."] : [])]
+  end
+
   def self.comment(result)
     head = [
       "### Benchmarks of #{result[:suites].join(', ')}: base `#{short(result[:base][:sha])}`, " \
@@ -663,6 +702,7 @@ module CheckPerf # rubocop:disable Metrics/ModuleLength
       "",
       *machine(result[:metadata]).map { |l| "#{l}  " },
       *(base_note(result) ? ["", base_note(result)] : []),
+      *comment_failures(result[:failures]),
       "",
       "| key | base p50 | head p50 | change [95% CI] | verdict | #{(CPU_HEADER + THROUGHPUT_HEADER).join(' | ')} |",
       "|#{'---|' * (5 + CPU_HEADER.size + THROUGHPUT_HEADER.size)}",
@@ -801,6 +841,18 @@ module CheckPerf # rubocop:disable Metrics/ModuleLength
                   base: stat_of(ops["base"]), head: stat_of(ops["head"]), ratio: stat_of(ops["ratio"])}}
   end
 
+  def self.comment_failure(failure)
+    return nil unless failure.is_a?(Hash) && failure["key"].is_a?(String) && failure["key"].match?(KEY)
+
+    return nil if failure["key"].length > TEXT_LIMIT
+
+    side = SIDES.find { |s| s.to_s == failure["side"] }
+    round = failure["round"]
+    return nil unless side && round.is_a?(Integer) && round.between?(1, 100)
+
+    {key: failure["key"], side: side, round: round, detail: plain(failure["detail"])}
+  end
+
   # The result that comment() renders, built from a result.json of an artifact by the checks that the
   # header describes.
   def self.comment_result(raw)
@@ -828,7 +880,8 @@ module CheckPerf # rubocop:disable Metrics/ModuleLength
                 compiler: {version: plain(at.call("metadata", "compiler", "version"))},
                 build_type: plain(at.call("metadata", "build_type")),
                 cluster: cluster.is_a?(Hash) ? {nodes: integer.call(cluster["nodes"]), version: plain(cluster["version"])} : nil},
-     rows: raw["rows"].filter_map { |r| comment_row(r) }, skipped: keys.call(raw["skipped"])}
+     rows: raw["rows"].filter_map { |r| comment_row(r) }, skipped: keys.call(raw["skipped"]),
+     failures: raw["failures"].is_a?(Array) ? raw["failures"].filter_map { |f| comment_failure(f) } : []}
   end
 
   def self.read_result(path)
@@ -1355,6 +1408,15 @@ module CheckPerf # rubocop:disable Metrics/ModuleLength
     base_failed = row("a", Array.new(7) { kase.call("a", 0, "failed") }, rounds.call("a", 10.0))
     check.call("base failed", verdict_text(base_failed), "new (base failed)")
     check.call("new is not base failed", verdict_text(row("a", none, rounds.call("a", 10.0))), "new")
+    fail_with = lambda { |key, detail| kase.call(key, 0, "failed").merge("detail" => detail) }
+    one_base = [*rounds.call("a", 10.0)[0, 6], fail_with.call("a", "get failed:\n timeout")]
+    check.call("one failed base round keeps the verdict", row("a", one_base, rounds.call("a", 10.0))[:verdict], "no change")
+    check.call("failures",
+               failures(base: {"b/x" => [nil, fail_with.call("b/x", nil)], "a" => one_base},
+                        head: {"a" => [fail_with.call("a", "bad \xFF byte"), kase.call("a", 1.0), kase.call("a", 0, "skipped")]}),
+               [{key: "a", side: :head, round: 1, detail: "bad \uFFFD byte"},
+                {key: "a", side: :base, round: 7, detail: "get failed: timeout"},
+                {key: "b/x", side: :base, round: 2, detail: ""}])
     suspect = row("a", Array.new(7) { kase.call("a", 0.2, "suspect") }, Array.new(7) { kase.call("a", 0.2, "suspect") })
     cells = VERDICTS + ["slower (suspect)", "new (base failed)", "-"]
     check.call("marked verdicts", cells.to_h { |v| [v, marked(v)] }.reject { |k, v| k == v },
@@ -1435,6 +1497,34 @@ module CheckPerf # rubocop:disable Metrics/ModuleLength
       check.call("case_level_results_qualified",
                  run_compare.call(File.join(tmp, "a"), fake.call("kv_fake", "kv_get"), fake.call("kv_cluster", "kv_get")),
                  [1, [%w[kv_cluster/kv_get failed], %w[kv_fake/kv_get failed]]])
+      failed_round = {"key" => "kv_cluster/kv_get", "round" => 1, "detail" => "setup"}
+      check.call("case_level_failures_recorded",
+                 JSON.parse(File.read(File.join(tmp, "a", "out", "result.json")))["failures"].values_at(0, 2),
+                 [failed_round.merge("side" => "head"), failed_round.merge("side" => "base")])
+      # The case fails at base before it reaches a key and is skipped at head.
+      half = {"base" => %w[failed setup], "head" => %w[skipped none]}.to_h do |name, (state, detail)|
+        dir = File.join(tmp, "half-#{name}")
+        FileUtils.mkdir_p(dir)
+        binary = File.join(dir, "benchmark_kv_cluster")
+        json = JSON.generate("cases" => [{"key" => "kv_get", "status" => state, "detail" => detail}])
+        File.write(binary, "#!/bin/sh\nprintf '%s' '#{json}' > \"$2\"\n[ \"$3\" = --bmf ] && printf '{}' > \"$4\"\nexit 0\n")
+        File.chmod(0o755, binary)
+        File.write(File.join(dir, "benchmarks.txt"), binary)
+        [name, dir]
+      end
+      streams = [$stdout, $stderr]
+      begin
+        $stdout = $stderr = StringIO.new
+        code = compare(half["base"], half["head"], rounds: 1, suites: [], out: File.join(tmp, "half"), work: File.join(tmp, "work"))
+      ensure
+        $stdout, $stderr = streams
+      end
+      half_result = JSON.parse(File.read(File.join(tmp, "half", "result.json")))
+      check.call("failure outside a key is not a skip", [code, half_result["rows"], half_result["skipped"], half_result["failures"]],
+                 [0, [], [], [failed_round.merge("side" => "base")]])
+      check.call("failure outside a key reported",
+                 File.read(File.join(tmp, "half", "report.txt"))[/^Failed rounds:\n.*\n/],
+                 "Failed rounds:\n  base round 1: kv_cluster/kv_get: setup\n")
       begin
         run_compare.call(File.join(tmp, "b"), fake.call("x", "kv_get/fake/t1"), fake.call("y", "kv_get/fake/t1"))
         raise "duplicate_measured_key_across_binaries: no error raised"
@@ -1472,7 +1562,7 @@ module CheckPerf # rubocop:disable Metrics/ModuleLength
       check.call("unresolvable base", [missing.status, missing.binaries, missing.reason.include?("cannot be resolved")],
                  ["missing", {}, true])
       rendered = {base: {sha: missing.label, status: missing.status, reason: missing.reason}, head: {sha: "b" * 40},
-                  suites: %w[json kv_fake], rounds: 1, metadata: metadata, rows: [], skipped: []}
+                  suites: %w[json kv_fake], rounds: 1, metadata: metadata, rows: [], skipped: [], failures: []}
       check.call("comment heading names the suites", comment(rendered).lines.first.start_with?("### Benchmarks of json, kv_fake: "),
                  true)
       note = "Every case is new: check-perf-no-such-revision cannot be resolved: "
@@ -1549,6 +1639,16 @@ module CheckPerf # rubocop:disable Metrics/ModuleLength
         "suites" => ["x", "a`b"], "skipped" => ["s/t1", "[x](https://e.example)"],
         "metadata" => {"cpu" => {"model" => "Xeon &#64;team <img src=x onerror=alert(1)> @couchbase/team\nWWW.cpu.example"},
                        "compiler" => {"version" => "[cc](https://e.example) #42 owner/repo#7 &commat;x"}},
+        "failures" => [{"key" => "good/t1", "side" => "base", "round" => 3,
+                        "detail" => "get failed: <b> GH-9 [x](https://e.example) @couchbase/team"},
+                       {"key" => "good/t2", "side" => "head", "round" => 7, "detail" => {"a" => 1}},
+                       {"key" => "bogus`|", "side" => "base", "round" => 1, "detail" => "x"},
+                       {"key" => 5, "side" => "base", "round" => 1, "detail" => "x"},
+                       {"key" => "k" * (TEXT_LIMIT + 1), "side" => "base", "round" => 1, "detail" => "x"},
+                       {"key" => "bogus/round", "side" => "base", "round" => 0, "detail" => "x"},
+                       {"key" => "bogus/side", "side" => "<b>", "round" => 1, "detail" => "x"},
+                       {"key" => "bogus/round", "side" => "base", "round" => "1", "detail" => "x"},
+                       {"key" => "bogus/round", "side" => "base", "round" => 101, "detail" => "x"}, "bogus"],
         "rows" => [{"key" => "evil`|<img src=x>&#64;team", "verdict" => "no change"},
                    {"key" => "bogus/verdict", "verdict" => "<b>slower</b>"},
                    {"key" => "good/t1", "verdict" => "slower", "reason" => "see #12 &#x40;org <i>x</i> www.r.example",
@@ -1569,6 +1669,11 @@ module CheckPerf # rubocop:disable Metrics/ModuleLength
                                             "- | - | - | - | - | 2.00M | - | #{VERDICT_MARKUP['faster']} |\n"),
                   rendered_hostile.include?("`s/t1`"), rendered_hostile.include?("base `?`, head `?`")],
                  [true, true, true])
+      check.call("hostile result keeps the valid failures", rendered_hostile[/^Failed rounds:\n\n(?:- .*\n)+/],
+                 "Failed rounds:\n\n- base round 3: `good/t1`: get failed b GH​-9 x(https//e.example) @​couchbase/team\n" \
+                 "- head round 7: `good/t2`: no error text\n")
+      check.call("failures absent or not an array",
+                 [minimal, minimal.merge("failures" => "x")].map { |r| comment_result(r)[:failures] }, [[], []])
       check.call("cpu verdict outside the known set left out",
                  comment_row("key" => "c/t1", "verdict" => "no change",
                              "cpu" => {"verdict" => "<b>faster</b>", "ratio" => {"median" => 0.75}})[:cpu].values_at(:verdict, :ratio),
@@ -1614,7 +1719,7 @@ module CheckPerf # rubocop:disable Metrics/ModuleLength
     check.call("metadata_shape memory types", meta[:memory].values.all? { |v| v.nil? || v.is_a?(Integer) }, true)
 
     likely = {base: {sha: "a" * 40, status: "built"}, head: {sha: "b" * 40}, suites: ["x"], rounds: 7, metadata: meta,
-              skipped: [], rows: [integer_row]}
+              skipped: [], failures: [], rows: [integer_row]}
     unchanged = likely.merge(rows: [row("a", rounds.call("a", 10.0), rounds.call("a", 10.0))])
     hint = "A likely row is a hint to re-run: with 7 rounds an unchanged key reads likely with probability at most 2/128."
     check.call("likely noted", [report(likely).include?(hint), comment(likely).include?(hint)], [true, true])
@@ -1633,9 +1738,16 @@ module CheckPerf # rubocop:disable Metrics/ModuleLength
     check.call("throughput columns render",
                columns.map { |t| THROUGHPUT_HEADER.all? { |h| t.include?(h) } && t.include?("+25.0% [+25.0%, +25.0%]") }, [true, true])
 
-    sample = {base: {sha: "a" * 40, status: "built"}, head: {sha: "b" * 40}, suites: ["x"], rounds: 5, metadata: meta, skipped: [],
-              rows: Array.new(5000) { |i| row("case_#{i}/v", rounds.call("x", 10.0), rounds.call("x", 10.0)) }}
+    sample = {base: {sha: "a" * 40, status: "built"}, head: {sha: "b" * 40}, suites: ["x"], rounds: 5, metadata: meta,
+              skipped: [], failures: [], rows: Array.new(5000) { |i| row("case_#{i}/v", rounds.call("x", 10.0), rounds.call("x", 10.0)) }}
     raise "comment over the limit" unless comment(sample).length <= COMMENT_LIMIT + 100
+
+    failing = likely.merge(failures: Array.new(FAILURE_LIMIT + 2) { |i| {key: "a", side: :base, round: i + 1, detail: "x" * 300} })
+    check.call("report lists every failure", report(failing).scan(/^  base round \d+: a: x{300}$/).size, FAILURE_LIMIT + 2)
+    check.call("comment bounds the failures", [comment(failing).scan(/^- base round \d+: `a`: x{200}$/).size,
+                                               comment(failing).include?("\n2 more failed rounds are in result.json.\n")],
+               [FAILURE_LIMIT, true])
+    check.call("no failures section", [report(likely), comment(likely)].map { |t| t.include?("Failed rounds") }, [false, false])
 
     Dir.mktmpdir do |tmp| # rubocop:disable Metrics/BlockLength
       Dir.mkdir(File.join(tmp, "abi"))
