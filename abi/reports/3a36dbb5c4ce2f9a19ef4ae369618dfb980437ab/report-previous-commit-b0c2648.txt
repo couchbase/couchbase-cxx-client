@@ -1,0 +1,27 @@
+libcouchbase_cxx_client.so.1.6 against previous commit b0c2648: 1 functions and 0 variables added
+
+Leaf changes summary: 7 artifacts changed
+Changed leaf types summary: 0 leaf type changed
+Removed/Changed/Added functions summary: 0 Removed, 0 Changed, 1 Added function
+Removed/Changed/Added variables summary: 0 Removed, 0 Changed, 0 Added variable
+Unreachable types summary: 0 removed, 0 changed, 0 added type
+Function symbols changes summary: 0 Removed, 3 Added function symbols not referenced by debug info
+Variable symbols changes summary: 0 Removed, 3 Added variable symbols not referenced by debug info
+
+1 Added function:
+
+  [A] 'method virtual const char* couchbase::logger::initialization_error::what() const'    {_ZNK9couchbase6logger20initialization_error4whatEv}
+    note that this adds a new entry to the vtable of class couchbase::logger::initialization_error
+
+3 Added function symbols not referenced by debug info:
+
+  [A] _ZN9couchbase6logger20initialization_errorD0Ev
+  [A] _ZN9couchbase6logger20initialization_errorD1Ev, aliases _ZN9couchbase6logger20initialization_errorD2Ev
+  [A] _ZN9couchbase6logger20initialization_errorD2Ev
+
+3 Added variable symbols not referenced by debug info:
+
+  [A] _ZTIN9couchbase6logger20initialization_errorE
+  [A] _ZTSN9couchbase6logger20initialization_errorE
+  [A] _ZTVN9couchbase6logger20initialization_errorE
+
