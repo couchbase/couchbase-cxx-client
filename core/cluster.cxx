@@ -40,6 +40,7 @@
 #include "core/analytics_stream_component.hxx"
 #include "core/app_telemetry_meter.hxx"
 #include "core/app_telemetry_reporter.hxx"
+#include "core/config_listener.hxx"
 #include "core/conversational_query/component.hxx"
 #include "core/core_sdk_shim.hxx"
 #include "core/diagnostics.hxx"
@@ -52,6 +53,8 @@
 #include "core/io/http_session_manager.hxx"
 #include "core/io/mcbp_session.hxx"
 #include "core/io/mcbp_traits.hxx"
+#include "core/io/reconnect_backoff.hxx"
+#include "core/io/reconnect_schedule.hxx"
 #include "core/logger/logger.hxx"
 #include "core/logger/redaction.hxx"
 #include "core/management/analytics_link_azure_blob_external.hxx"
@@ -162,6 +165,8 @@
 #include "core/operations/management/view_index_upsert.hxx"
 #include "core/orphan_reporter.hxx"
 #include "core/platform/uuid.h"
+#include "core/protocol/client_request.hxx"
+#include "core/protocol/cmd_get_cluster_config.hxx"
 #include "core/protocol/hello_feature.hxx"
 #include "core/query_stream_component.hxx"
 #include "core/service_type.hxx"
@@ -844,11 +849,18 @@ public:
         })) {
       return;
     }
+    if (find_bucket_by_name(bucket_name) != nullptr) {
+      return handler({});
+    }
     std::vector<protocol::hello_feature> known_features;
     couchbase::core::origin bucket_origin{};
+    std::optional<topology::configuration> known_cluster_config{};
+    std::uint64_t creds_epoch{ 0 };
     {
       const std::scoped_lock origin_lock(origin_mutex_);
+      creds_epoch = credentials_epoch_.load(std::memory_order_acquire);
       bucket_origin = origin_;
+      known_cluster_config = cluster_config_;
     }
     std::optional<io::mcbp_session> cluster_session{};
     {
@@ -860,7 +872,48 @@ public:
       if (const auto config = cluster_session->config(); config.has_value()) {
         bucket_origin = { bucket_origin, config.value() };
       }
+    } else if (known_cluster_config.has_value()) {
+      origin::node_list candidates{};
+      std::set<std::string> seen_addrs{};
+      auto append_candidate = [&](const std::string& host, const std::string& port_str) {
+        if (seen_addrs.insert(fmt::format("{}:{}", host, port_str)).second) {
+          candidates.emplace_back(host, port_str);
+        }
+      };
+      const auto& network = bucket_origin.options().network;
+      const bool enable_tls = bucket_origin.options().enable_tls;
+      for (const auto& node : known_cluster_config->nodes) {
+        const auto kv_port = node.port_or(network, service_type::key_value, enable_tls, 0);
+        if (kv_port != 0) {
+          append_candidate(node.hostname_for(network), std::to_string(kv_port));
+        }
+      }
+      auto fallback = bucket_origin;
+      fallback.restart();
+      while (!fallback.exhausted()) {
+        const auto [host, port_str] = fallback.next_address();
+        append_candidate(host, port_str);
+      }
+      if (!candidates.empty()) {
+        bucket_origin.set_nodes(std::move(candidates));
+      }
     }
+
+    auto new_bucket = std::make_shared<bucket>(id_,
+                                               ctx_,
+                                               tls_,
+                                               tracer_,
+                                               meter_,
+                                               orphan_reporter_,
+                                               app_telemetry_meter_,
+                                               bucket_name,
+                                               std::move(bucket_origin),
+                                               std::move(known_features),
+                                               dns_srv_tracker_);
+    new_bucket->on_configuration_update(cluster_label_listener_);
+    new_bucket->on_configuration_update(app_telemetry_reporter_);
+    new_bucket->on_configuration_update(std::make_shared<cluster_config_tracker>(weak_from_this()));
+    new_bucket->on_configuration_update(session_manager_);
 
     std::shared_ptr<bucket> b{};
     bool cluster_stopped{ false };
@@ -868,26 +921,8 @@ public:
       const std::scoped_lock lock(buckets_mutex_);
       if (stopped_) {
         cluster_stopped = true;
-      } else {
-        auto ptr = buckets_.find(bucket_name);
-        if (ptr == buckets_.end()) {
-          b = std::make_shared<bucket>(id_,
-                                       ctx_,
-                                       tls_,
-                                       tracer_,
-                                       meter_,
-                                       orphan_reporter_,
-                                       app_telemetry_meter_,
-                                       bucket_name,
-                                       std::move(bucket_origin),
-                                       std::move(known_features),
-                                       dns_srv_tracker_);
-          buckets_.try_emplace(bucket_name, b);
-
-          // Register the tracer & the meter for config updates to track Cluster name & UUID
-          b->on_configuration_update(cluster_label_listener_);
-          b->on_configuration_update(app_telemetry_reporter_);
-        }
+      } else if (buckets_.try_emplace(bucket_name, new_bucket).second) {
+        b = std::move(new_bucket);
       }
     }
     if (cluster_stopped) {
@@ -897,25 +932,37 @@ public:
       return handler({});
     }
 
-    b->on_configuration_update(session_manager_);
+    // Sync credentials when a rotation overlapped the snapshot; release origin_mutex_ before
+    // updating the bucket.
+    while (credentials_epoch_.load(std::memory_order_acquire) != creds_epoch) {
+      cluster_credentials latest_creds{};
+      {
+        const std::scoped_lock origin_lock(origin_mutex_);
+        creds_epoch = credentials_epoch_.load(std::memory_order_acquire);
+        latest_creds = origin_.credentials();
+      }
+      b->update_credentials(std::move(latest_creds));
+    }
     b->bootstrap([self = shared_from_this(), b, bucket_name, handler = std::move(handler)](
                    std::error_code ec, const topology::configuration& config) mutable {
       if (ec) {
+        bool no_open_buckets{ false };
         {
           const std::scoped_lock lock(self->buckets_mutex_);
           if (auto it = self->buckets_.find(bucket_name);
               it != self->buckets_.end() && it->second == b) {
             self->buckets_.erase(it);
           }
+          no_open_buckets = self->buckets_.empty();
         }
         b->close();
-      } else {
-        std::optional<io::mcbp_session> current_session{};
-        {
-          const std::scoped_lock session_lock(self->update_credentials_mutex_);
-          current_session = self->session_;
+        if (no_open_buckets && !self->stopped_ &&
+            self->gcccp_enabled_.load(std::memory_order_acquire) &&
+            !self->current_session().has_value()) {
+          self->ensure_gcccp_session({});
         }
-        if (current_session && !current_session->supports_gcccp()) {
+      } else {
+        if (auto session = self->current_session(); session && !session->supports_gcccp()) {
           cluster_options opts{};
           {
             const std::scoped_lock origin_lock(self->origin_mutex_);
@@ -935,6 +982,7 @@ public:
       return handler(errc::network::cluster_closed);
     }
     std::shared_ptr<bucket> b{};
+    bool no_open_buckets{ false };
     {
       const std::scoped_lock lock(buckets_mutex_);
 
@@ -942,9 +990,14 @@ public:
         b = std::move(ptr->second);
         buckets_.erase(ptr);
       }
+      no_open_buckets = buckets_.empty();
     }
     if (b != nullptr) {
       b->close();
+    }
+    if (no_open_buckets && !stopped_ && gcccp_enabled_.load(std::memory_order_acquire) &&
+        !current_session().has_value()) {
+      ensure_gcccp_session({});
     }
     return handler({});
   }
@@ -981,6 +1034,7 @@ public:
 #endif
 
     origin_.update_credentials(auth);
+    credentials_epoch_.fetch_add(1, std::memory_order_acq_rel);
 
     // Separately update bucket and mcbp sessions as they have their own copies of the origin
     for_each_bucket([&auth](const std::shared_ptr<bucket>& bucket) {
@@ -997,6 +1051,7 @@ public:
       if (ec) {
         // Revert origin's credentials as these will not be synced to the active TLS context
         origin_.update_credentials(old_credentials);
+        credentials_epoch_.fetch_add(1, std::memory_order_acq_rel);
         return { ec, {} };
       }
       tls_.set_ctx(new_ctx);
@@ -1243,6 +1298,7 @@ public:
     return bucket->second;
   }
 
+  // Caller holds update_credentials_mutex_.
   void for_each_mcbp_session(utils::movable_function<void(io::mcbp_session&)> handler)
   {
     if (session_) {
@@ -1250,6 +1306,9 @@ public:
     }
     if (rebootstrap_session_) {
       handler(rebootstrap_session_.value());
+    }
+    if (gcccp_connecting_session_) {
+      handler(gcccp_connecting_session_.value());
     }
 
     for_each_bucket([&handler](const std::shared_ptr<bucket>& bucket) {
@@ -1747,6 +1806,7 @@ public:
       }
     }
 
+    std::optional<io::mcbp_session> initial_session{};
     if (origin_.options().enable_tls) {
       const auto ctx = tls_.get_ctx();
       std::error_code ec{};
@@ -1757,6 +1817,7 @@ public:
         ec = configure_tls_context(ctx);
         if (!ec) {
           session_ = io::mcbp_session(id_, {}, ctx_, tls_, origin_, dns_srv_tracker_);
+          initial_session = session_;
         }
       }
       if (ec) {
@@ -1771,63 +1832,52 @@ public:
     } else {
       const std::scoped_lock lock(update_credentials_mutex_);
       session_ = io::mcbp_session(id_, {}, ctx_, origin_, dns_srv_tracker_);
+      initial_session = session_;
     }
-    session_->bootstrap([self = shared_from_this(), handler = std::move(handler)](
-                          std::error_code ec, const topology::configuration& config) mutable {
-      if (!ec) {
-        std::unique_lock origin_lock(self->origin_mutex_);
-        if (self->origin_.options().network == "auto") {
-          self->origin_.options().network =
-            config.select_network(self->session_->bootstrap_hostname());
-          if (self->origin_.options().network == "default") {
-            CB_LOG_DEBUG(R"({} detected network is "{}")",
-                         self->session_->log_prefix(),
-                         self->origin_.options().network);
-          } else {
-            CB_LOG_INFO(R"({} detected network is "{}")",
-                        self->session_->log_prefix(),
-                        self->origin_.options().network);
+    initial_session->bootstrap(
+      [self = shared_from_this(), initial_session = *initial_session, handler = std::move(handler)](
+        std::error_code ec, const topology::configuration& config) mutable {
+        if (!ec) {
+          std::unique_lock origin_lock(self->origin_mutex_);
+          if (self->origin_.options().network == "auto") {
+            self->origin_.options().network =
+              config.select_network(initial_session.bootstrap_hostname());
+            if (self->origin_.options().network == "default") {
+              CB_LOG_DEBUG(R"({} detected network is "{}")",
+                           initial_session.log_prefix(),
+                           self->origin_.options().network);
+            } else {
+              CB_LOG_INFO(R"({} detected network is "{}")",
+                          initial_session.log_prefix(),
+                          self->origin_.options().network);
+            }
           }
-        }
-        if (self->origin_.options().network != "default") {
-          self->origin_.set_nodes_from_config(config);
-          CB_LOG_INFO(
-            "replace list of bootstrap nodes with addresses of alternative network \"{}\": [{}]",
-            self->origin_.options().network,
-            logger::system_data_list(
-              self->origin_.get_node_addresses(), logger::list_entries::quoted, ","));
-        }
-        origin_lock.unlock();
-        // FIXME(SA): fix the session manager to receive initial configuration and cluster-wide
-        // session to poll for updates like the bucket does. Or just subscribe before the bootstrap.
-        self->session_manager_->set_configuration(config, self->origin_.options());
-        self->session_->on_configuration_update(self->session_manager_);
-        self->session_->on_configuration_update(self->app_telemetry_reporter_);
-        self->session_->on_configuration_update(self->cluster_label_listener_);
-        self->app_telemetry_reporter_->update_config(config);
-        self->cluster_label_listener_->update_config(config);
-        self->session_->on_stop([self, session_id = self->session_->id()]() {
-          const std::scoped_lock lock(self->update_credentials_mutex_);
-          if (self->session_ && self->session_->id() == session_id) {
-            self->session_.reset();
+          if (self->origin_.options().network != "default") {
+            self->origin_.set_nodes_from_config(config);
+            CB_LOG_INFO(
+              "replace list of bootstrap nodes with addresses of alternative network \"{}\": [{}]",
+              self->origin_.options().network,
+              logger::system_data_list(
+                self->origin_.get_node_addresses(), logger::list_entries::quoted, ","));
           }
-        });
-        self->open_completed_.store(true, std::memory_order_release);
-      }
-      if (ec) {
+          origin_lock.unlock();
+          self->attach_gcccp_session(std::move(initial_session), config, /* is_initial */ true);
+          self->open_completed_.store(true, std::memory_order_release);
+        }
+        if (ec) {
 #ifdef __clang_analyzer__
-        // TODO(CXXCBC-549): clang-tidy-19 reports potential memory leak here
-        [[clang::suppress]]
+          // TODO(CXXCBC-549): clang-tidy-19 reports potential memory leak here
+          [[clang::suppress]]
 #endif
-        return self->close([ec, handler = std::move(handler)]() mutable {
-          handler(ec);
-        });
-      }
-      // After the open handler, so a held request sees what the handler set up inline, such as the
-      // transactions connect() creates when no metadata collection is configured.
-      handler(ec);
-      self->run_deferred_until_open();
-    });
+          return self->close([ec, handler = std::move(handler)]() mutable {
+            handler(ec);
+          });
+        }
+        // After the open handler, so a held request sees what the handler set up inline, such as
+        // the transactions connect() creates when no metadata collection is configured.
+        handler(ec);
+        self->run_deferred_until_open();
+      });
   }
 
   void rebootstrap_from_seeds(origin::node_list nodes)
@@ -1837,6 +1887,7 @@ public:
     }
     std::optional<io::mcbp_session> new_session_opt{};
     std::optional<io::mcbp_session> prev_rebootstrap{};
+    std::optional<io::mcbp_session> prev_gcccp_connecting{};
     std::uint64_t generation{ 0 };
     {
       const std::scoped_lock lock(update_credentials_mutex_, origin_mutex_);
@@ -1851,9 +1902,16 @@ public:
           : io::mcbp_session(id_, {}, ctx_, seed_origin, dns_srv_tracker_));
       generation = ++rebootstrap_generation_;
       prev_rebootstrap = std::exchange(rebootstrap_session_, *new_session_opt);
+      prev_gcccp_connecting = std::exchange(gcccp_connecting_session_, std::nullopt);
+      if (gcccp_reconnect_timer_.has_value()) {
+        gcccp_reconnect_timer_->cancel();
+      }
     }
     if (prev_rebootstrap) {
       prev_rebootstrap->stop(retry_reason::do_not_retry);
+    }
+    if (prev_gcccp_connecting) {
+      prev_gcccp_connecting->stop(retry_reason::do_not_retry);
     }
 
     auto new_session = std::move(*new_session_opt);
@@ -1874,8 +1932,6 @@ public:
         if (!ec) {
           const bool has_gcccp = new_session.supports_gcccp();
           config.force = true;
-          std::optional<io::mcbp_session> old_session{};
-          std::shared_ptr<io::http_session_manager> session_manager{};
           {
             const std::scoped_lock lock(self->update_credentials_mutex_, self->origin_mutex_);
             if (self->stopped_ || generation != self->rebootstrap_generation_) {
@@ -1902,28 +1958,9 @@ public:
             } else {
               self->origin_.set_nodes(seeds);
             }
-            old_session = std::exchange(self->session_, new_session);
-            session_manager = self->session_manager_;
           }
-          if (old_session) {
-            old_session->stop(retry_reason::do_not_retry);
-          }
-          if (has_gcccp) {
-            if (session_manager) {
-              new_session.on_configuration_update(session_manager);
-              session_manager->update_config(config);
-            }
-            new_session.on_configuration_update(self->app_telemetry_reporter_);
-            new_session.on_configuration_update(self->cluster_label_listener_);
-            self->app_telemetry_reporter_->update_config(config);
-            self->cluster_label_listener_->update_config(config);
-          }
-          new_session.on_stop([self, session_id = new_session.id()]() {
-            const std::scoped_lock lock(self->update_credentials_mutex_);
-            if (self->session_ && self->session_->id() == session_id) {
-              self->session_.reset();
-            }
-          });
+          self->attach_gcccp_session(
+            std::move(new_session), config, /* is_initial */ false, generation);
         } else {
           new_session.stop(retry_reason::do_not_retry);
           const std::scoped_lock lock(self->update_credentials_mutex_);
@@ -1946,6 +1983,480 @@ public:
           b->rebootstrap(bucket_seeds);
         }
       });
+  }
+
+  class cluster_config_tracker : public config_listener
+  {
+  public:
+    explicit cluster_config_tracker(std::weak_ptr<cluster_impl> owner)
+      : owner_{ std::move(owner) }
+    {
+    }
+
+    void update_config(topology::configuration cfg) override
+    {
+      if (auto self = owner_.lock(); self != nullptr) {
+        self->update_cluster_config(cfg);
+      }
+    }
+
+  private:
+    std::weak_ptr<cluster_impl> owner_;
+  };
+
+  [[nodiscard]] auto has_open_buckets() -> bool
+  {
+    const std::scoped_lock lock(buckets_mutex_);
+    return !buckets_.empty();
+  }
+
+  [[nodiscard]] auto current_session() -> std::optional<io::mcbp_session>
+  {
+    const std::scoped_lock lock(update_credentials_mutex_);
+    return session_;
+  }
+
+  void update_cluster_config(const topology::configuration& config)
+  {
+    const std::scoped_lock lock(origin_mutex_);
+    if (cluster_config_revision_tracker_.accept(config)) {
+      cluster_config_ = config;
+    }
+  }
+
+  void attach_gcccp_session(io::mcbp_session session,
+                            const topology::configuration& config,
+                            bool is_initial,
+                            std::optional<std::uint64_t> expected_generation = std::nullopt,
+                            bool replace_existing = true)
+  {
+    if (stopped_) {
+      session.stop(retry_reason::do_not_retry);
+      return;
+    }
+    const bool supports_gcccp = session.supports_gcccp();
+    std::optional<io::mcbp_session> old_session{};
+    std::optional<io::mcbp_session> superseded_connecting{};
+    std::shared_ptr<io::http_session_manager> session_manager{};
+    {
+      const std::scoped_lock lock(update_credentials_mutex_);
+      if (stopped_ ||
+          (expected_generation.has_value() && *expected_generation != rebootstrap_generation_) ||
+          (!replace_existing && (session_.has_value() || rebootstrap_session_.has_value()))) {
+        session.stop(retry_reason::do_not_retry);
+        return;
+      }
+      if (session_ && session_->id() != session.id()) {
+        old_session = std::exchange(session_, session);
+      } else {
+        session_ = session;
+      }
+      if (replace_existing && !is_initial) {
+        superseded_connecting = std::exchange(gcccp_connecting_session_, std::nullopt);
+      }
+      session_manager = session_manager_;
+      gcccp_reconnect_schedule_.session_bootstrapped(session.bootstrap_address(),
+                                                     std::chrono::steady_clock::now());
+      if (supports_gcccp) {
+        gcccp_enabled_.store(true, std::memory_order_release);
+      }
+    }
+    if (supports_gcccp || is_initial) {
+      update_cluster_config(config);
+    }
+    if (old_session) {
+      old_session->stop(retry_reason::do_not_retry);
+    }
+    if (superseded_connecting) {
+      superseded_connecting->stop(retry_reason::do_not_retry);
+    }
+
+    if (supports_gcccp || is_initial) {
+      session.on_configuration_update(std::make_shared<cluster_config_tracker>(weak_from_this()));
+      if (session_manager) {
+        if (is_initial) {
+          cluster_options opts{};
+          {
+            const std::scoped_lock origin_lock(origin_mutex_);
+            opts = origin_.options();
+          }
+          session_manager->set_configuration(config, opts);
+        } else {
+          session_manager->update_config(config);
+        }
+        session.on_configuration_update(session_manager);
+      }
+      session.on_configuration_update(app_telemetry_reporter_);
+      session.on_configuration_update(cluster_label_listener_);
+      app_telemetry_reporter_->update_config(config);
+      cluster_label_listener_->update_config(config);
+    }
+
+    const auto session_id = session.id();
+    const auto failed_addr = session.bootstrap_address();
+    auto handle_stop = [weak_self = weak_from_this(), session_id, failed_addr]() {
+      auto self = weak_self.lock();
+      if (!self || self->stopped_) {
+        return;
+      }
+      bool should_reconnect{ false };
+      {
+        const std::scoped_lock lock(self->update_credentials_mutex_);
+        if (self->session_ && self->session_->id() == session_id) {
+          self->session_.reset();
+          self->gcccp_reconnect_schedule_.session_lost(failed_addr,
+                                                       std::chrono::steady_clock::now());
+          should_reconnect = self->gcccp_enabled_.load(std::memory_order_acquire);
+        }
+      }
+      if (should_reconnect && !self->stopped_ && !self->has_open_buckets()) {
+        asio::post(self->ctx_, [weak = std::weak_ptr(self), failed_addr]() {
+          if (auto locked = weak.lock(); locked != nullptr) {
+            locked->ensure_gcccp_session(failed_addr);
+          }
+        });
+      }
+    };
+    session.on_stop(handle_stop);
+    // Cover the window where the session stopped before on_stop() was registered.
+    if (session.is_stopped()) {
+      handle_stop();
+      return;
+    }
+
+    if (supports_gcccp) {
+      start_gcccp_polling();
+    }
+  }
+
+  [[nodiscard]] auto gcccp_poll_interval() const -> std::chrono::milliseconds
+  {
+    const auto floor = origin_.options().config_poll_floor;
+    const auto interval = origin_.options().config_poll_interval;
+    return floor > interval ? floor : interval;
+  }
+
+  void start_gcccp_polling()
+  {
+    const std::scoped_lock lock(gcccp_poll_mutex_);
+    if (stopped_ || gcccp_poll_timer_armed_) {
+      return;
+    }
+    if (!gcccp_poll_timer_.has_value()) {
+      gcccp_poll_timer_.emplace(ctx_);
+    }
+    gcccp_poll_timer_armed_ = true;
+    gcccp_poll_timer_->expires_after(gcccp_poll_interval());
+    gcccp_poll_timer_->async_wait([weak_self = weak_from_this()](std::error_code ec) {
+      if (ec == asio::error::operation_aborted) {
+        return;
+      }
+      if (auto self = weak_self.lock(); self != nullptr) {
+        self->poll_gcccp_config();
+      }
+    });
+  }
+
+  void poll_gcccp_config()
+  {
+    if (stopped_) {
+      return;
+    }
+    const auto interval = gcccp_poll_interval();
+    {
+      const std::scoped_lock lock(gcccp_poll_mutex_);
+      if (stopped_) {
+        gcccp_poll_timer_armed_ = false;
+        return;
+      }
+      if (!gcccp_poll_timer_.has_value()) {
+        gcccp_poll_timer_.emplace(ctx_);
+      }
+      gcccp_poll_timer_armed_ = true;
+      gcccp_poll_timer_->expires_after(interval);
+      gcccp_poll_timer_->async_wait([weak_self = weak_from_this()](std::error_code ec) {
+        if (ec == asio::error::operation_aborted) {
+          return;
+        }
+        if (auto self = weak_self.lock(); self != nullptr) {
+          self->poll_gcccp_config();
+        }
+      });
+      if (gcccp_poll_in_flight_) {
+        return;
+      }
+    }
+
+    if (has_open_buckets()) {
+      return;
+    }
+
+    auto session = current_session();
+    if (!session || !session->is_bootstrapped() || session->is_stopped()) {
+      if (session && session->is_stopped()) {
+        const auto stopped_id = session->id();
+        const auto stopped_addr = session->bootstrap_address();
+        bool cleared = false;
+        {
+          const std::scoped_lock lock(update_credentials_mutex_);
+          if (session_ && session_->id() == stopped_id) {
+            session_.reset();
+            gcccp_reconnect_schedule_.session_lost(stopped_addr, std::chrono::steady_clock::now());
+            cleared = true;
+          }
+        }
+        if (cleared && gcccp_enabled_.load(std::memory_order_acquire)) {
+          ensure_gcccp_session(stopped_addr);
+        }
+      } else if (!session && gcccp_enabled_.load(std::memory_order_acquire)) {
+        ensure_gcccp_session({});
+      }
+      return;
+    }
+    if (!session->supports_gcccp()) {
+      return;
+    }
+
+    protocol::client_request<protocol::get_cluster_config_request_body> req;
+    const auto opaque = session->next_opaque();
+    req.opaque(opaque);
+
+    auto attempt_done = std::make_shared<std::atomic_bool>(false);
+    const auto fetch_timeout = std::min(interval, origin_.options().key_value_timeout);
+    {
+      const std::scoped_lock lock(gcccp_poll_mutex_);
+      if (stopped_ || gcccp_poll_in_flight_) {
+        return;
+      }
+      gcccp_poll_in_flight_ = true;
+    }
+
+    // Subscribe before arming gcccp_fetch_timer_ so timeout or close() cannot discard before
+    // the opaque is registered on the session.
+    session->write_and_subscribe(
+      opaque,
+      req.data(),
+      [weak_self = weak_from_this(), session = *session, opaque, attempt_done](
+        std::error_code ec,
+        retry_reason /* reason */,
+        io::mcbp_message&& /* msg */,
+        const std::optional<key_value_error_map_info>& /* error_info */) mutable {
+        if (attempt_done->exchange(true, std::memory_order_acq_rel)) {
+          return;
+        }
+        auto self = weak_self.lock();
+        if (!self) {
+          return;
+        }
+        {
+          const std::scoped_lock lock(self->gcccp_poll_mutex_);
+          if (self->gcccp_fetch_timer_.has_value()) {
+            self->gcccp_fetch_timer_->cancel();
+          }
+          self->gcccp_poll_in_flight_ = false;
+          self->gcccp_poll_session_.reset();
+          self->gcccp_poll_opaque_ = 0;
+        }
+        if (ec && !self->stopped_) {
+          CB_LOG_DEBUG(R"({} cluster GCCCP config poll failed (opaque={}, ec={}), failing over)",
+                       session.log_prefix(),
+                       opaque,
+                       ec.message());
+          session.stop(retry_reason::node_not_available);
+        }
+      });
+
+    bool discard_needed = false;
+    {
+      const std::scoped_lock lock(gcccp_poll_mutex_);
+      if (attempt_done->load(std::memory_order_acquire)) {
+        return;
+      }
+      if (stopped_) {
+        gcccp_poll_in_flight_ = false;
+        discard_needed = true;
+      } else {
+        gcccp_poll_session_ = session;
+        gcccp_poll_opaque_ = opaque;
+        if (!gcccp_fetch_timer_.has_value()) {
+          gcccp_fetch_timer_.emplace(ctx_);
+        }
+        gcccp_fetch_timer_->expires_after(fetch_timeout);
+        gcccp_fetch_timer_->async_wait(
+          [weak_self = weak_from_this(), session = *session, opaque, attempt_done](
+            std::error_code timer_ec) mutable {
+            if (timer_ec == asio::error::operation_aborted) {
+              return;
+            }
+            if (attempt_done->exchange(true, std::memory_order_acq_rel)) {
+              return;
+            }
+            auto self = weak_self.lock();
+            if (!self || self->stopped_) {
+              return;
+            }
+            {
+              const std::scoped_lock lock(self->gcccp_poll_mutex_);
+              self->gcccp_poll_in_flight_ = false;
+              self->gcccp_poll_session_.reset();
+              self->gcccp_poll_opaque_ = 0;
+            }
+            static_cast<void>(session.discard(opaque));
+            CB_LOG_DEBUG(R"({} cluster GCCCP config poll timed out (opaque={}), failing over)",
+                         session.log_prefix(),
+                         opaque);
+            session.stop(retry_reason::node_not_available);
+          });
+      }
+    }
+    if (discard_needed) {
+      static_cast<void>(session->discard(opaque));
+    }
+  }
+
+  void ensure_gcccp_session(const std::string& failed_addr)
+  {
+    if (stopped_ || has_open_buckets()) {
+      return;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    couchbase::core::origin base_origin{};
+    std::optional<topology::configuration> known_cluster_config{};
+    std::uint64_t creds_epoch{ 0 };
+    {
+      const std::scoped_lock origin_lock(origin_mutex_);
+      creds_epoch = credentials_epoch_.load(std::memory_order_acquire);
+      base_origin = origin_;
+      known_cluster_config = cluster_config_;
+    }
+
+    origin::node_list candidates{};
+    origin::node_list deferred_failed{};
+    std::set<std::string> seen_addrs{};
+    auto add_candidate = [&](const std::string& host, const std::string& port_str) {
+      const auto addr = fmt::format("{}:{}", host, port_str);
+      if (!seen_addrs.insert(addr).second) {
+        return;
+      }
+      if (!failed_addr.empty() && addr == failed_addr) {
+        deferred_failed.emplace_back(host, port_str);
+      } else {
+        candidates.emplace_back(host, port_str);
+      }
+    };
+    if (known_cluster_config.has_value()) {
+      const auto& network = base_origin.options().network;
+      const bool enable_tls = base_origin.options().enable_tls;
+      for (const auto& node : known_cluster_config->nodes) {
+        const auto kv_port = node.port_or(network, service_type::key_value, enable_tls, 0);
+        if (kv_port == 0) {
+          continue;
+        }
+        add_candidate(node.hostname_for(network), std::to_string(kv_port));
+      }
+    }
+    // Always append deduplicated origin seeds so non-SRV clusters can recover to surviving
+    // seeds even when the last topology listed only the now-unreachable node.
+    auto fallback = base_origin;
+    fallback.restart();
+    while (!fallback.exhausted()) {
+      const auto [host, port_str] = fallback.next_address();
+      add_candidate(host, port_str);
+    }
+    candidates.insert(candidates.end(), deferred_failed.begin(), deferred_failed.end());
+
+    std::optional<io::mcbp_session> replacement_opt{};
+    std::uint64_t generation{ 0 };
+    {
+      const std::scoped_lock lock(update_credentials_mutex_);
+      if (stopped_ || session_.has_value() || gcccp_connecting_session_.has_value() ||
+          rebootstrap_session_.has_value()) {
+        return;
+      }
+      if (credentials_epoch_.load(std::memory_order_acquire) != creds_epoch) {
+        base_origin.update_credentials(origin_.credentials());
+      }
+
+      origin::node_list ready_candidates{};
+      std::optional<std::chrono::steady_clock::time_point> earliest_retry{};
+      if (!candidates.empty()) {
+        for (const auto& [host, port] : candidates) {
+          const auto addr = fmt::format("{}:{}", host, port);
+          const auto nb = gcccp_reconnect_schedule_.not_before(addr);
+          if (nb <= now) {
+            ready_candidates.emplace_back(host, port);
+          } else if (!earliest_retry.has_value() || nb < *earliest_retry) {
+            earliest_retry = nb;
+          }
+        }
+        if (ready_candidates.empty()) {
+          if (earliest_retry.has_value()) {
+            if (!gcccp_reconnect_timer_.has_value()) {
+              gcccp_reconnect_timer_.emplace(ctx_);
+            }
+            gcccp_reconnect_timer_->expires_at(*earliest_retry);
+            gcccp_reconnect_timer_->async_wait([weak_self = weak_from_this()](std::error_code ec) {
+              if (ec == asio::error::operation_aborted) {
+                return;
+              }
+              if (auto self = weak_self.lock(); self != nullptr) {
+                self->ensure_gcccp_session({});
+              }
+            });
+          }
+          return;
+        }
+        base_origin.set_nodes(std::move(ready_candidates));
+      }
+
+      generation = rebootstrap_generation_;
+      replacement_opt.emplace(
+        base_origin.options().enable_tls
+          ? io::mcbp_session(id_, {}, ctx_, tls_, base_origin, dns_srv_tracker_)
+          : io::mcbp_session(id_, {}, ctx_, base_origin, dns_srv_tracker_));
+      gcccp_connecting_session_ = replacement_opt;
+    }
+
+    auto replacement = std::move(*replacement_opt);
+    replacement.bootstrap([weak_self = weak_from_this(), replacement, generation](
+                            std::error_code ec, topology::configuration config) mutable {
+      auto self = weak_self.lock();
+      if (!self) {
+        replacement.stop(retry_reason::do_not_retry);
+        return;
+      }
+      bool superseded{ false };
+      {
+        const std::scoped_lock inner_lock(self->update_credentials_mutex_);
+        if (self->gcccp_connecting_session_ &&
+            self->gcccp_connecting_session_->id() == replacement.id()) {
+          self->gcccp_connecting_session_.reset();
+        }
+        superseded = self->stopped_ || self->session_.has_value() ||
+                     self->rebootstrap_session_.has_value() ||
+                     generation != self->rebootstrap_generation_;
+      }
+      if (superseded) {
+        replacement.stop(retry_reason::do_not_retry);
+        return;
+      }
+      if (ec) {
+        const auto failed = replacement.bootstrap_address();
+        replacement.stop(retry_reason::do_not_retry);
+        {
+          const std::scoped_lock inner_lock(self->update_credentials_mutex_);
+          self->gcccp_reconnect_schedule_.session_lost(failed, std::chrono::steady_clock::now());
+        }
+        self->ensure_gcccp_session(failed);
+        return;
+      }
+      self->attach_gcccp_session(std::move(replacement),
+                                 config,
+                                 /* is_initial */ false,
+                                 generation,
+                                 /* replace_existing */ false);
+    });
   }
 
   void with_bucket_configuration(
@@ -2076,8 +2587,8 @@ public:
                    cluster->session_manager_->ping(services, timeout, collector);
                  } else {
                    if (services.find(service_type::key_value) != services.end()) {
-                     if (cluster->session_) {
-                       cluster->session_->ping(collector->build_reporter(), timeout);
+                     if (auto session = cluster->current_session(); session) {
+                       session->ping(collector->build_reporter(), timeout);
                      }
                      cluster->for_each_bucket([&collector, &timeout](const auto& bucket) {
                        bucket->ping(collector, timeout);
@@ -2100,8 +2611,8 @@ public:
     asio::post(ctx_,
                [self = shared_from_this(), report_id, handler = std::move(handler)]() mutable {
                  diag::diagnostics_result res{ report_id.value(), couchbase::core::meta::sdk_id() };
-                 if (self->session_) {
-                   res.services[service_type::key_value].emplace_back(self->session_->diag_info());
+                 if (auto session = self->current_session(); session) {
+                   res.services[service_type::key_value].emplace_back(session->diag_info());
                  }
                  self->for_each_bucket([&res](const auto& bucket) {
                    bucket->export_diag_info(res);
@@ -2150,14 +2661,43 @@ public:
       if (self->dns_srv_tracker_ != nullptr) {
         self->dns_srv_tracker_->clear_refresh_callback();
       }
+      std::optional<std::pair<io::mcbp_session, std::uint32_t>> poll_to_cancel{};
+      {
+        const std::scoped_lock lock(self->gcccp_poll_mutex_);
+        self->gcccp_poll_timer_armed_ = false;
+        if (self->gcccp_poll_timer_.has_value()) {
+          self->gcccp_poll_timer_->cancel();
+          self->gcccp_poll_timer_.reset();
+        }
+        if (self->gcccp_fetch_timer_.has_value()) {
+          self->gcccp_fetch_timer_->cancel();
+          self->gcccp_fetch_timer_.reset();
+        }
+        self->gcccp_poll_in_flight_ = false;
+        if (self->gcccp_poll_session_.has_value()) {
+          poll_to_cancel.emplace(*self->gcccp_poll_session_, self->gcccp_poll_opaque_);
+          self->gcccp_poll_session_.reset();
+          self->gcccp_poll_opaque_ = 0;
+        }
+      }
+      if (poll_to_cancel.has_value()) {
+        static_cast<void>(poll_to_cancel->first.discard(poll_to_cancel->second));
+      }
+
       std::optional<io::mcbp_session> session{};
       std::optional<io::mcbp_session> rebootstrap_session{};
+      std::optional<io::mcbp_session> gcccp_connecting_session{};
       std::shared_ptr<io::http_session_manager> session_manager{};
       {
         // update_credentials() uses both from the caller's thread.
         const std::scoped_lock lock(self->update_credentials_mutex_);
+        if (self->gcccp_reconnect_timer_.has_value()) {
+          self->gcccp_reconnect_timer_->cancel();
+          self->gcccp_reconnect_timer_.reset();
+        }
         session = std::exchange(self->session_, std::nullopt);
         rebootstrap_session = std::exchange(self->rebootstrap_session_, std::nullopt);
+        gcccp_connecting_session = std::exchange(self->gcccp_connecting_session_, std::nullopt);
         session_manager = std::move(self->session_manager_);
       }
       if (session) {
@@ -2165,6 +2705,9 @@ public:
       }
       if (rebootstrap_session) {
         rebootstrap_session->stop(retry_reason::do_not_retry);
+      }
+      if (gcccp_connecting_session) {
+        gcccp_connecting_session->stop(retry_reason::do_not_retry);
       }
 
       std::map<std::string, std::shared_ptr<bucket>> buckets{};
@@ -2508,10 +3051,25 @@ private:
   std::optional<io::mcbp_session> rebootstrap_session_{};
   std::uint64_t rebootstrap_generation_{ 0 };
   std::atomic_bool open_completed_{ false };
+  std::optional<io::mcbp_session> gcccp_connecting_session_{};
+  std::atomic_bool gcccp_enabled_{ false };
+  io::reconnect_schedule gcccp_reconnect_schedule_{ io::kv_reconnect_backoff,
+                                                    io::kv_stable_session_age };
+  std::optional<asio::steady_timer> gcccp_reconnect_timer_{};
+  std::optional<topology::configuration> cluster_config_{};
+  topology::configuration::revision_tracker cluster_config_revision_tracker_{};
+  std::mutex gcccp_poll_mutex_{};
+  std::optional<asio::steady_timer> gcccp_poll_timer_{};
+  std::optional<asio::steady_timer> gcccp_fetch_timer_{};
+  bool gcccp_poll_timer_armed_{ false };
+  bool gcccp_poll_in_flight_{ false };
+  std::optional<io::mcbp_session> gcccp_poll_session_{};
+  std::uint32_t gcccp_poll_opaque_{ 0 };
   std::shared_ptr<impl::dns_srv_tracker> dns_srv_tracker_{};
   std::mutex buckets_mutex_{};
   // Orders update_credentials() against do_open() constructing session_, and against close() moving
   // session_ and session_manager_ out.
+  std::atomic<std::uint64_t> credentials_epoch_{ 0 };
   std::mutex update_credentials_mutex_{};
   std::map<std::string, std::shared_ptr<bucket>> buckets_{};
   couchbase::core::origin origin_{};
