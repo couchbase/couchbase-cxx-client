@@ -28,8 +28,10 @@
 
 #include <asio/fwd.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <cinttypes>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -157,13 +159,19 @@ public:
   void write_and_subscribe(std::uint32_t opaque,
                            std::vector<std::byte>&& data,
                            command_handler&& handler);
-  void bootstrap(utils::movable_function<void(std::error_code, topology::configuration)>&& handler,
-                 bool retry_on_bucket_not_found = false);
+  // connect_attempts holds the attempt counter of each address, keyed by host:port. An address
+  // without one gets a fresh counter.
+  void bootstrap(
+    utils::movable_function<void(std::error_code, topology::configuration)>&& handler,
+    bool retry_on_bucket_not_found = false,
+    std::map<std::string, std::shared_ptr<std::atomic<std::size_t>>> connect_attempts = {});
   void reauthenticate();
   void update_credentials(cluster_credentials credentials);
   void set_network(std::string network);
   void on_stop(utils::movable_function<void()> handler);
-  void stop(retry_reason reason);
+  // A connection that is ready is logged as closed for close_reason when reason is do_not_retry,
+  // and as lost for close_reason otherwise.
+  void stop(retry_reason reason, std::string close_reason = "no longer needed");
   [[nodiscard]] auto index() const -> std::size_t;
   [[nodiscard]] auto has_config() const -> bool;
   [[nodiscard]] auto config() const -> std::optional<topology::configuration>;
