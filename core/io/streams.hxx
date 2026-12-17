@@ -31,6 +31,8 @@
 #include <asio/strand.hpp>
 
 #include <atomic>
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -129,9 +131,49 @@ struct const_buffer_span {
   }
 };
 
+struct staggered_connect_options {
+  static constexpr std::size_t default_max_attempts{ 5 };
+  static constexpr std::chrono::milliseconds default_interval{ std::chrono::seconds{ 1 } };
+
+  std::size_t max_attempts{ default_max_attempts };
+  std::chrono::milliseconds interval{ default_interval };
+  std::chrono::milliseconds timeout{ std::chrono::seconds{ 10 } };
+};
+
+[[nodiscard]] auto
+compute_staggered_attempt_limit(std::size_t max_attempts,
+                                std::chrono::milliseconds interval,
+                                std::chrono::milliseconds timeout) noexcept -> std::size_t;
+
+using tcp_connect_dialer =
+  utils::movable_function<void(std::shared_ptr<asio::ip::tcp::socket>,
+                               const asio::ip::tcp::endpoint&,
+                               std::size_t,
+                               utils::movable_function<void(std::error_code)>)>;
+
+class staggered_tcp_connect_handle
+{
+public:
+  virtual ~staggered_tcp_connect_handle() = default;
+  virtual void cancel() = 0;
+};
+
+// Starts one TCP connect immediately and one more each interval while none has connected, up to
+// the timeout-capped attempt limit. The first connected socket wins; all losing sockets are closed
+// and every provisional socket is registered with inherited_stream_registry.
+auto
+start_staggered_tcp_connect(
+  asio::io_context& ctx,
+  asio::strand<asio::io_context::executor_type> strand,
+  const asio::ip::tcp::endpoint& endpoint,
+  staggered_connect_options options,
+  utils::movable_function<void(std::error_code, std::shared_ptr<asio::ip::tcp::socket>)>&& handler,
+  tcp_connect_dialer dialer = {}) -> std::shared_ptr<staggered_tcp_connect_handle>;
+
 class stream_impl
 {
 protected:
+  asio::io_context& ctx_;
   inherited_stream_registry& inherited_;
   asio::strand<asio::io_context::executor_type> strand_;
   bool tls_;
@@ -176,6 +218,15 @@ public:
                              const std::string& hostname,
                              utils::movable_function<void(std::error_code)>&& handler) = 0;
 
+  virtual void async_connect_staggered(
+    const asio::ip::tcp::resolver::results_type::endpoint_type& endpoint,
+    const std::string& hostname,
+    staggered_connect_options /* options */,
+    utils::movable_function<void(std::error_code)>&& handler)
+  {
+    async_connect(endpoint, hostname, std::move(handler));
+  }
+
   virtual void async_write(
     const_buffer_span buffers,
     utils::movable_function<void(std::error_code, std::size_t)>&& handler) = 0;
@@ -190,6 +241,7 @@ class plain_stream_impl : public stream_impl
 private:
   struct slot {
     std::shared_ptr<asio::ip::tcp::socket> stream;
+    std::weak_ptr<staggered_tcp_connect_handle> active_connect;
     std::atomic<bool> open{ false };
     std::atomic<std::uint64_t> generation{ 1 };
     std::atomic<std::uint64_t> closed_generation{ 0 };
@@ -213,6 +265,11 @@ public:
                      const std::string& hostname,
                      utils::movable_function<void(std::error_code)>&& handler) override;
 
+  void async_connect_staggered(const asio::ip::tcp::resolver::results_type::endpoint_type& endpoint,
+                               const std::string& hostname,
+                               staggered_connect_options options,
+                               utils::movable_function<void(std::error_code)>&& handler) override;
+
   void async_write(const_buffer_span buffers,
                    utils::movable_function<void(std::error_code, std::size_t)>&& handler) override;
 
@@ -226,6 +283,7 @@ class tls_stream_impl : public stream_impl
 private:
   struct slot {
     std::shared_ptr<asio::ssl::stream<asio::ip::tcp::socket>> stream;
+    std::weak_ptr<staggered_tcp_connect_handle> active_connect;
     std::atomic<bool> open{ false };
     std::atomic<std::uint64_t> generation{ 1 };
     std::atomic<std::uint64_t> closed_generation{ 0 };
@@ -247,6 +305,11 @@ public:
   void async_connect(const asio::ip::tcp::resolver::results_type::endpoint_type& endpoint,
                      const std::string& hostname,
                      utils::movable_function<void(std::error_code)>&& handler) override;
+
+  void async_connect_staggered(const asio::ip::tcp::resolver::results_type::endpoint_type& endpoint,
+                               const std::string& hostname,
+                               staggered_connect_options options,
+                               utils::movable_function<void(std::error_code)>&& handler) override;
 
   void async_write(const_buffer_span buffers,
                    utils::movable_function<void(std::error_code, std::size_t)>&& handler) override;

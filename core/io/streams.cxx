@@ -21,12 +21,14 @@
 #include "core/utils/process_id.hxx"
 
 #include <asio/buffer.hpp>
+#include <asio/dispatch.hpp>
 #include <asio/error.hpp>
 #include <asio/execution_context.hpp>
 #include <asio/post.hpp>
 #include <asio/socket_base.hpp>
 #include <asio/ssl.hpp>
 #include <asio/ssl/host_name_verification.hpp>
+#include <asio/steady_timer.hpp>
 #include <asio/write.hpp>
 // ERR_get_error()/SSL_* come from the OpenSSL or BoringSSL headers pulled in by
 // <asio/ssl.hpp>; do not include <openssl/*.h> directly so the static BoringSSL
@@ -159,6 +161,14 @@ public:
   {
     const std::scoped_lock lock(mutex_);
     prune();
+    for (auto& existing : plain_) {
+      if (auto locked = existing.stream.lock(); locked && locked.get() == socket.get()) {
+        if (open_flag) {
+          existing.open_flag = open_flag;
+        }
+        return;
+      }
+    }
     plain_.push_back({ socket, open_flag, utils::current_process_id() });
   }
 
@@ -268,8 +278,249 @@ register_inherited_socket(asio::io_context& ctx,
     .add(socket);
 }
 
+auto
+compute_staggered_attempt_limit(std::size_t max_attempts,
+                                std::chrono::milliseconds interval,
+                                std::chrono::milliseconds timeout) noexcept -> std::size_t
+{
+  if (max_attempts <= 1 || interval <= std::chrono::milliseconds::zero() || timeout <= interval) {
+    return 1;
+  }
+  const auto max_intervals = (timeout.count() - 1) / interval.count();
+  const auto capped = static_cast<std::size_t>(max_intervals) + 1U;
+  return std::min(max_attempts, capped);
+}
+
+namespace
+{
+auto
+is_hard_connect_error(std::error_code ec) noexcept -> bool
+{
+  return ec == asio::error::connection_refused || ec == asio::error::network_unreachable ||
+         ec == asio::error::host_unreachable || ec == asio::error::network_down ||
+         ec == std::errc::address_not_available || ec == asio::error::access_denied ||
+         ec == asio::error::address_family_not_supported || ec == asio::error::operation_aborted;
+}
+
+class staggered_tcp_connect_op
+  : public staggered_tcp_connect_handle
+  , public std::enable_shared_from_this<staggered_tcp_connect_op>
+{
+public:
+  using completion_handler =
+    utils::movable_function<void(std::error_code, std::shared_ptr<asio::ip::tcp::socket>)>;
+
+  staggered_tcp_connect_op(asio::io_context& ctx,
+                           asio::strand<asio::io_context::executor_type> strand,
+                           asio::ip::tcp::endpoint endpoint,
+                           staggered_connect_options options,
+                           completion_handler&& handler,
+                           tcp_connect_dialer dialer)
+    : inherited_(
+        asio::use_service<inherited_stream_registry>(static_cast<asio::execution_context&>(ctx)))
+    , strand_(std::move(strand))
+    , endpoint_(std::move(endpoint))
+    , max_attempts_(
+        compute_staggered_attempt_limit(options.max_attempts, options.interval, options.timeout))
+    , interval_(options.interval)
+    , start_time_(std::chrono::steady_clock::now())
+    , deadline_(start_time_ + options.timeout)
+    , owner_pid_(utils::current_process_id())
+    , dialer_(std::move(dialer))
+    , handler_(std::move(handler))
+    , stagger_timer_(strand_)
+  {
+    sockets_.reserve(max_attempts_);
+  }
+
+  void start()
+  {
+    asio::dispatch(strand_, [self = shared_from_this()]() {
+      if (self->finished_) {
+        return;
+      }
+      self->start_attempt();
+      self->arm_stagger_timer();
+    });
+  }
+
+  void cancel() override
+  {
+    asio::dispatch(strand_, [self = shared_from_this()]() {
+      if (self->finished_) {
+        return;
+      }
+      self->finished_ = true;
+      self->stagger_timer_.cancel();
+      self->close_all_except(nullptr);
+      if (auto h = std::move(self->handler_); h) {
+        asio::post(self->strand_, [h = std::move(h)]() mutable {
+          h(asio::error::operation_aborted, nullptr);
+        });
+      }
+    });
+  }
+
+private:
+  void close_socket(const std::shared_ptr<asio::ip::tcp::socket>& sock) const
+  {
+    if (!sock || !sock->is_open()) {
+      return;
+    }
+    asio::error_code ec{};
+    if (owner_pid_ != utils::current_process_id()) {
+      detach_inherited_socket(*sock, ec);
+    } else {
+      sock->close(ec);
+    }
+  }
+
+  void close_all_except(const asio::ip::tcp::socket* winner)
+  {
+    for (const auto& sock : sockets_) {
+      if (sock.get() != winner) {
+        close_socket(sock);
+      }
+    }
+    sockets_.clear();
+  }
+
+  void arm_stagger_timer()
+  {
+    if (finished_ || attempts_started_ >= max_attempts_) {
+      return;
+    }
+    const auto next_fire = start_time_ + interval_ * attempts_started_;
+    if (next_fire >= deadline_) {
+      return;
+    }
+    stagger_timer_armed_ = true;
+    stagger_timer_.expires_at(next_fire);
+    stagger_timer_.async_wait([self = shared_from_this()](std::error_code ec) {
+      self->stagger_timer_armed_ = false;
+      if (ec == asio::error::operation_aborted || self->finished_) {
+        return;
+      }
+      if (std::chrono::steady_clock::now() >= self->deadline_ ||
+          self->attempts_started_ >= self->max_attempts_) {
+        if (self->sockets_.empty() && self->last_error_) {
+          self->finished_ = true;
+          if (auto h = std::move(self->handler_); h) {
+            h(self->last_error_, nullptr);
+          }
+        }
+        return;
+      }
+      self->start_attempt();
+      self->arm_stagger_timer();
+    });
+  }
+
+  void start_attempt()
+  {
+    const auto attempt_index = attempts_started_++;
+    auto sock = std::make_shared<asio::ip::tcp::socket>(strand_);
+    inherited_.add(sock);
+    sockets_.push_back(sock);
+
+    auto on_done = [self = shared_from_this(), sock](std::error_code ec) mutable {
+      auto strand = self->strand_;
+      asio::post(strand, [self = std::move(self), sock = std::move(sock), ec]() mutable {
+        self->on_attempt_done(std::move(sock), ec);
+      });
+    };
+
+    if (dialer_) {
+      dialer_(sock, endpoint_, attempt_index, std::move(on_done));
+      return;
+    }
+
+    std::error_code open_ec{};
+    sock->open(endpoint_.protocol(), open_ec);
+    if (open_ec) {
+      asio::post(strand_, [on_done = std::move(on_done), open_ec]() mutable {
+        on_done(open_ec);
+      });
+      return;
+    }
+    sock->async_connect(endpoint_, std::move(on_done));
+  }
+
+  void on_attempt_done(std::shared_ptr<asio::ip::tcp::socket> sock, std::error_code ec)
+  {
+    if (finished_) {
+      close_socket(sock);
+      return;
+    }
+    if (ec) {
+      if (is_hard_connect_error(ec)) {
+        finished_ = true;
+        stagger_timer_armed_ = false;
+        stagger_timer_.cancel();
+        close_all_except(nullptr);
+        close_socket(sock);
+        if (auto h = std::move(handler_); h) {
+          h(ec, nullptr);
+        }
+        return;
+      }
+      close_socket(sock);
+      sockets_.erase(std::remove(sockets_.begin(), sockets_.end(), sock), sockets_.end());
+      last_error_ = ec;
+      if (sockets_.empty() && !stagger_timer_armed_) {
+        finished_ = true;
+        if (auto h = std::move(handler_); h) {
+          h(last_error_, nullptr);
+        }
+      }
+      return;
+    }
+    finished_ = true;
+    stagger_timer_armed_ = false;
+    stagger_timer_.cancel();
+    close_all_except(sock.get());
+    if (auto h = std::move(handler_); h) {
+      h({}, std::move(sock));
+    }
+  }
+
+  inherited_stream_registry& inherited_;
+  asio::strand<asio::io_context::executor_type> strand_;
+  asio::ip::tcp::endpoint endpoint_;
+  std::size_t max_attempts_;
+  std::chrono::milliseconds interval_;
+  std::chrono::steady_clock::time_point start_time_;
+  std::chrono::steady_clock::time_point deadline_;
+  std::int64_t owner_pid_;
+  tcp_connect_dialer dialer_;
+  completion_handler handler_;
+  asio::steady_timer stagger_timer_;
+  std::vector<std::shared_ptr<asio::ip::tcp::socket>> sockets_{};
+  std::size_t attempts_started_{ 0 };
+  bool stagger_timer_armed_{ false };
+  std::error_code last_error_{};
+  bool finished_{ false };
+};
+} // namespace
+
+auto
+start_staggered_tcp_connect(
+  asio::io_context& ctx,
+  asio::strand<asio::io_context::executor_type> strand,
+  const asio::ip::tcp::endpoint& endpoint,
+  staggered_connect_options options,
+  utils::movable_function<void(std::error_code, std::shared_ptr<asio::ip::tcp::socket>)>&& handler,
+  tcp_connect_dialer dialer) -> std::shared_ptr<staggered_tcp_connect_handle>
+{
+  auto op = std::make_shared<staggered_tcp_connect_op>(
+    ctx, std::move(strand), endpoint, options, std::move(handler), std::move(dialer));
+  op->start();
+  return op;
+}
+
 stream_impl::stream_impl(asio::io_context& ctx, bool is_tls)
-  : inherited_(
+  : ctx_(ctx)
+  , inherited_(
       asio::use_service<inherited_stream_registry>(static_cast<asio::execution_context&>(ctx)))
   , strand_(asio::make_strand(ctx))
   , tls_(is_tls)
@@ -333,9 +584,14 @@ plain_stream_impl::close(utils::movable_function<void(std::error_code)>&& handle
         return handler(asio::error::bad_descriptor);
       }
       slot->open.store(false, std::memory_order_release);
+      auto active_connect = slot->active_connect.lock();
+      slot->active_connect.reset();
+      if (active_connect) {
+        active_connect->cancel();
+      }
       auto stream = std::move(slot->stream);
       if (!stream) {
-        return handler(asio::error::bad_descriptor);
+        return handler(active_connect ? std::error_code{} : asio::error::bad_descriptor);
       }
       asio::error_code ec{};
       // Decide here rather than when this was posted: io_.stop() at fork_prepare
@@ -392,6 +648,76 @@ plain_stream_impl::async_connect(
       slot->open.store(stream->is_open(), std::memory_order_release);
       return handler(ec);
     });
+}
+
+void
+plain_stream_impl::async_connect_staggered(
+  const asio::ip::tcp::resolver::results_type::endpoint_type& endpoint,
+  const std::string& /* hostname */,
+  staggered_connect_options options,
+  utils::movable_function<void(std::error_code)>&& handler)
+{
+  auto slot = slot_;
+  const auto gen = slot->generation.fetch_add(1, std::memory_order_acq_rel) + 1;
+  if (slot->closed_generation.load(std::memory_order_acquire) != gen) {
+    slot->open.store(true, std::memory_order_release);
+  }
+  auto& ctx = ctx_;
+  auto& inherited = inherited_;
+  auto strand = strand_;
+  const auto owner_pid = owner_pid_;
+  asio::dispatch(strand,
+                 [&ctx,
+                  &inherited,
+                  strand,
+                  owner_pid,
+                  slot = std::move(slot),
+                  gen,
+                  endpoint,
+                  options,
+                  handler = std::move(handler)]() mutable {
+                   if (slot->closed_generation.load(std::memory_order_acquire) == gen ||
+                       slot->generation.load(std::memory_order_acquire) != gen) {
+                     slot->open.store(false, std::memory_order_release);
+                     return handler(asio::error::operation_aborted);
+                   }
+                   if (auto prev = slot->active_connect.lock(); prev) {
+                     slot->active_connect.reset();
+                     prev->cancel();
+                   }
+                   slot->stream.reset();
+
+                   slot->active_connect = start_staggered_tcp_connect(
+                     ctx,
+                     strand,
+                     endpoint,
+                     options,
+                     [&inherited, owner_pid, slot, gen, handler = std::move(handler)](
+                       std::error_code ec, std::shared_ptr<asio::ip::tcp::socket> winner) mutable {
+                       if (slot->closed_generation.load(std::memory_order_acquire) == gen ||
+                           slot->generation.load(std::memory_order_acquire) != gen) {
+                         if (winner && winner->is_open()) {
+                           asio::error_code close_ec{};
+                           if (owner_pid != utils::current_process_id()) {
+                             detach_inherited_socket(*winner, close_ec);
+                           } else {
+                             winner->close(close_ec);
+                           }
+                         }
+                         return handler(asio::error::operation_aborted);
+                       }
+                       slot->active_connect.reset();
+                       if (ec || !winner) {
+                         slot->open.store(false, std::memory_order_release);
+                         return handler(ec ? ec : asio::error::operation_aborted);
+                       }
+                       slot->stream = std::move(winner);
+                       inherited.add(slot->stream,
+                                     std::shared_ptr<std::atomic<bool>>(slot, &slot->open));
+                       slot->open.store(slot->stream->is_open(), std::memory_order_release);
+                       return handler({});
+                     });
+                 });
 }
 
 void
@@ -471,9 +797,14 @@ tls_stream_impl::close(utils::movable_function<void(std::error_code)>&& handler)
         return handler(asio::error::bad_descriptor);
       }
       slot->open.store(false, std::memory_order_release);
+      auto active_connect = slot->active_connect.lock();
+      slot->active_connect.reset();
+      if (active_connect) {
+        active_connect->cancel();
+      }
       auto stream = std::move(slot->stream);
       if (!stream) {
-        return handler(asio::error::bad_descriptor);
+        return handler(active_connect ? std::error_code{} : asio::error::bad_descriptor);
       }
       asio::error_code ec{};
       // See plain_stream_impl::close(): the inheritance test belongs here, not at
@@ -549,6 +880,99 @@ tls_stream_impl::async_connect(const asio::ip::tcp::resolver::results_type::endp
                                 }
                                 return handler(ec_handshake);
                               });
+    });
+}
+
+void
+tls_stream_impl::async_connect_staggered(
+  const asio::ip::tcp::resolver::results_type::endpoint_type& endpoint,
+  const std::string& hostname,
+  staggered_connect_options options,
+  utils::movable_function<void(std::error_code)>&& handler)
+{
+  auto slot = slot_;
+  const auto gen = slot->generation.fetch_add(1, std::memory_order_acq_rel) + 1;
+  if (slot->closed_generation.load(std::memory_order_acquire) != gen) {
+    slot->open.store(true, std::memory_order_release);
+  }
+  auto& ctx = ctx_;
+  auto& inherited = inherited_;
+  auto ssl_ctx = tls_.get_ctx();
+  auto strand = strand_;
+  const auto owner_pid = owner_pid_;
+  asio::dispatch(
+    strand,
+    [&ctx,
+     &inherited,
+     ssl_ctx = std::move(ssl_ctx),
+     strand,
+     owner_pid,
+     slot = std::move(slot),
+     gen,
+     endpoint,
+     hostname = hostname,
+     options,
+     handler = std::move(handler)]() mutable {
+      if (slot->closed_generation.load(std::memory_order_acquire) == gen ||
+          slot->generation.load(std::memory_order_acquire) != gen) {
+        slot->open.store(false, std::memory_order_release);
+        return handler(asio::error::operation_aborted);
+      }
+      if (auto prev = slot->active_connect.lock(); prev) {
+        slot->active_connect.reset();
+        prev->cancel();
+      }
+      slot->stream.reset();
+
+      slot->active_connect = start_staggered_tcp_connect(
+        ctx,
+        strand,
+        endpoint,
+        options,
+        [&inherited,
+         ssl_ctx = std::move(ssl_ctx),
+         owner_pid,
+         slot,
+         gen,
+         hostname = std::move(hostname),
+         handler = std::move(handler)](std::error_code ec_connect,
+                                       std::shared_ptr<asio::ip::tcp::socket> winner) mutable {
+          if (slot->closed_generation.load(std::memory_order_acquire) == gen ||
+              slot->generation.load(std::memory_order_acquire) != gen) {
+            if (winner && winner->is_open()) {
+              asio::error_code close_ec{};
+              if (owner_pid != utils::current_process_id()) {
+                detach_inherited_socket(*winner, close_ec);
+              } else {
+                winner->close(close_ec);
+              }
+            }
+            return handler(asio::error::operation_aborted);
+          }
+          slot->active_connect.reset();
+          if (ec_connect || !winner) {
+            slot->open.store(false, std::memory_order_release);
+            return handler(ec_connect ? ec_connect : asio::error::operation_aborted);
+          }
+          auto ssl_stream = std::make_shared<asio::ssl::stream<asio::ip::tcp::socket>>(
+            std::move(*winner), *ssl_ctx);
+          slot->stream = ssl_stream;
+          inherited.add(ssl_stream, std::shared_ptr<std::atomic<bool>>(slot, &slot->open));
+          slot->open.store(ssl_stream->lowest_layer().is_open(), std::memory_order_release);
+          if (auto ec_identity = configure_tls_handshake(*ssl_stream, hostname); ec_identity) {
+            return handler(ec_identity);
+          }
+          ssl_stream->async_handshake(
+            asio::ssl::stream_base::client,
+            [slot = std::move(slot), ssl_stream, gen, handler = std::move(handler)](
+              std::error_code ec_handshake) mutable {
+              if (slot->closed_generation.load(std::memory_order_acquire) == gen ||
+                  slot->stream != ssl_stream) {
+                return handler(asio::error::operation_aborted);
+              }
+              return handler(ec_handshake);
+            });
+        });
     });
 }
 
