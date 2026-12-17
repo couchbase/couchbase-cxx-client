@@ -327,8 +327,8 @@ struct traits<couchbase::core::topology::configuration> {
       if (const auto f = o.find("numReplicas"); f != o.end() && !f->second.is_null()) {
         result.num_replicas = f->second.template as<std::uint32_t>();
       }
-      if (const auto f = o.find("vBucketMap"); f != o.end() && !f->second.is_null()) {
-        const auto& vb = f->second.get_array();
+      auto parse_vbucket_map = [](const auto& array_val) {
+        const auto& vb = array_val.get_array();
         couchbase::core::topology::configuration::vbucket_map vbmap;
         vbmap.resize(vb.size());
         for (size_t i = 0; i < vb.size(); i++) {
@@ -338,7 +338,13 @@ struct traits<couchbase::core::topology::configuration> {
             vbmap[i][n] = p[n].template as<std::int16_t>();
           }
         }
-        result.vbmap = std::move(vbmap);
+        return vbmap;
+      };
+      if (const auto f = o.find("vBucketMap"); f != o.end() && !f->second.is_null()) {
+        result.vbmap = parse_vbucket_map(f->second);
+      }
+      if (const auto f = o.find("vBucketMapForward"); f != o.end() && !f->second.is_null()) {
+        result.vbmap_forward = parse_vbucket_map(f->second);
       }
     }
     if (const auto m = v.find("bucketCapabilities"); m != nullptr && m->is_array()) {

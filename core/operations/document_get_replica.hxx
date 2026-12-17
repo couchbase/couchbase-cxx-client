@@ -68,7 +68,8 @@ struct get_replica_request {
    * the current attempt. Empty when the request wants the vbucket-map routing
    * the dispatch path applies to every other request.
    */
-  [[nodiscard]] auto resolve_route(const topology::configuration& config) const
+  [[nodiscard]] auto resolve_route(const topology::configuration& config,
+                                   bool use_forward_map = false) const
     -> std::optional<impl::replica_route_decision>;
 
   [[nodiscard]] auto encode_to(encoded_request_type& encoded, core::mcbp_context&& context) const

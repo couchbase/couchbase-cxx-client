@@ -297,6 +297,34 @@ configuration::index_for_this_node() const -> std::size_t
 }
 
 auto
+configuration::server_by_vbucket_forward(std::uint16_t vbucket, std::size_t index) const
+  -> std::optional<std::size_t>
+{
+  if (!vbmap_forward.has_value() || vbucket >= vbmap_forward->size()) {
+    return {};
+  }
+  const auto& chain = vbmap_forward->at(vbucket);
+  if (index >= chain.size()) {
+    return {};
+  }
+  if (const auto server_index = chain[index];
+      server_index >= 0 && static_cast<std::size_t>(server_index) < nodes.size()) {
+    return static_cast<std::size_t>(server_index);
+  }
+  return {};
+}
+
+auto
+configuration::server_by_vbucket_with_forward(std::uint16_t vbucket, std::size_t index) const
+  -> std::optional<std::size_t>
+{
+  if (const auto forward = server_by_vbucket_forward(vbucket, index); forward.has_value()) {
+    return forward;
+  }
+  return server_by_vbucket(vbucket, index);
+}
+
+auto
 configuration::server_by_vbucket(std::uint16_t vbucket, std::size_t index) const
   -> std::optional<std::size_t>
 {
@@ -332,6 +360,17 @@ configuration::map_key_by_hash(std::uint32_t crc, std::size_t index) const
 }
 
 auto
+configuration::map_key_by_hash_with_forward(std::uint32_t crc, std::size_t index) const
+  -> std::pair<std::uint16_t, std::optional<std::size_t>>
+{
+  if (!vbmap.has_value() || vbmap->empty()) {
+    return { 0, {} };
+  }
+  auto vbucket = static_cast<std::uint16_t>(crc % vbmap->size());
+  return { vbucket, server_by_vbucket_with_forward(vbucket, index) };
+}
+
+auto
 configuration::map_key(const std::string& key, std::size_t index) const
   -> std::pair<std::uint16_t, std::optional<std::size_t>>
 {
@@ -351,6 +390,28 @@ configuration::map_key(const std::vector<std::byte>& key, std::size_t index) con
   }
   const std::uint32_t crc = utils::hash_crc32(key.data(), key.size());
   return map_key_by_hash(crc, index);
+}
+
+auto
+configuration::map_key_with_forward(const std::string& key, std::size_t index) const
+  -> std::pair<std::uint16_t, std::optional<std::size_t>>
+{
+  if (!vbmap.has_value() || vbmap->empty()) {
+    return { 0, {} };
+  }
+  const std::uint32_t crc = utils::hash_crc32(key.data(), key.size());
+  return map_key_by_hash_with_forward(crc, index);
+}
+
+auto
+configuration::map_key_with_forward(const std::vector<std::byte>& key, std::size_t index) const
+  -> std::pair<std::uint16_t, std::optional<std::size_t>>
+{
+  if (!vbmap.has_value() || vbmap->empty()) {
+    return { 0, {} };
+  }
+  const std::uint32_t crc = utils::hash_crc32(key.data(), key.size());
+  return map_key_by_hash_with_forward(crc, index);
 }
 
 auto

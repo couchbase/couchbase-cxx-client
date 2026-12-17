@@ -154,6 +154,10 @@ public:
         // self->span_->add_tag(tracing::attributes::orphan, "canceled");
         return req->try_callback(resp, ec);
       }
+      if (reason == retry_reason::key_value_not_my_vbucket ||
+          (resp && resp->status_code_ == key_value_status_code::not_my_vbucket)) {
+        req->refused_config_generation_ = req->dispatched_config_generation_;
+      }
       if (!backoff_and_retry(req,
                              reason == retry_reason::do_not_retry ? retry_reason::node_not_available
                                                                   : reason)) {
@@ -168,6 +172,7 @@ public:
       status = resp->status_code_;
     }
     if (status == key_value_status_code::not_my_vbucket) {
+      req->refused_config_generation_ = req->dispatched_config_generation_;
       reason = retry_reason::key_value_not_my_vbucket;
     }
     if (status == key_value_status_code::unknown && error_info &&
@@ -485,12 +490,38 @@ public:
 
   auto route_request(const std::shared_ptr<mcbp::queue_request>& req) -> routed_session
   {
-    if (req->key_.empty()) {
-      if (auto server = server_by_vbucket(req->vbucket_, req->replica_index_); server) {
-        return find_or_connect_session_by_index(server.value());
+    const bool has_key = !req->key_.empty();
+    const std::uint32_t crc =
+      has_key ? utils::hash_crc32(req->key_.data(), req->key_.size()) : std::uint32_t{ 0 };
+    std::optional<std::size_t> server{};
+    {
+      const std::shared_lock lock(config_mutex_);
+      if (!config_) {
+        return {};
       }
-    } else if (auto [partition, server] = map_id(req->key_, req->replica_index_); server) {
-      req->vbucket_ = partition;
+      const auto gen = config_generation_;
+      const bool use_forward_map =
+        req->refused_config_generation_ != 0 && req->refused_config_generation_ == gen;
+      req->dispatched_config_generation_ = gen;
+      if (req->refused_config_generation_ != 0 && req->refused_config_generation_ != gen) {
+        req->refused_config_generation_ = 0;
+      }
+
+      if (!has_key) {
+        server = use_forward_map
+                   ? config_->server_by_vbucket_with_forward(req->vbucket_, req->replica_index_)
+                   : config_->server_by_vbucket(req->vbucket_, req->replica_index_);
+      } else {
+        auto [partition, mapped_server] =
+          use_forward_map ? config_->map_key_by_hash_with_forward(crc, req->replica_index_)
+                          : config_->map_key_by_hash(crc, req->replica_index_);
+        if (mapped_server) {
+          req->vbucket_ = partition;
+          server = mapped_server;
+        }
+      }
+    }
+    if (server) {
       return find_or_connect_session_by_index(server.value());
     }
     return {};
@@ -517,10 +548,37 @@ public:
     return { 0, std::nullopt };
   }
 
+  [[nodiscard]] auto map_id_for_dispatch(const document_id& id,
+                                         std::uint32_t& dispatched_generation,
+                                         std::uint32_t& refused_generation)
+    -> std::pair<std::uint16_t, std::optional<std::size_t>>
+  {
+    const std::uint32_t crc = utils::hash_crc32(id.key().data(), id.key().size());
+    const std::shared_lock lock(config_mutex_);
+    if (!config_) {
+      return { 0, std::nullopt };
+    }
+    const auto gen = config_generation_;
+    const bool use_forward_map = refused_generation != 0 && refused_generation == gen;
+    dispatched_generation = gen;
+    if (refused_generation != 0 && refused_generation != gen) {
+      refused_generation = 0;
+    }
+    return use_forward_map ? config_->map_key_by_hash_with_forward(crc, id.node_index())
+                           : config_->map_key_by_hash(crc, id.node_index());
+  }
+
   [[nodiscard]] auto config_snapshot() const -> std::shared_ptr<topology::configuration>
   {
     const std::shared_lock lock(config_mutex_);
     return config_;
+  }
+
+  [[nodiscard]] auto config_snapshot_with_generation() const
+    -> std::pair<std::shared_ptr<topology::configuration>, std::uint32_t>
+  {
+    const std::shared_lock lock(config_mutex_);
+    return { config_, config_generation_ };
   }
 
   auto config_rev() const -> std::string
@@ -1502,6 +1560,10 @@ public:
           }
           config_.reset();
           config_ = std::make_shared<topology::configuration>(config);
+          ++config_generation_;
+          if (config_generation_ == 0) {
+            config_generation_ = 1;
+          }
           published_config = config_;
           configured_ = true;
 
@@ -1900,6 +1962,7 @@ private:
   std::atomic_bool configured_{ false };
 
   std::shared_ptr<topology::configuration> config_{};
+  std::uint32_t config_generation_{ 0 };
   mutable std::shared_mutex config_mutex_{};
 
   std::vector<std::shared_ptr<config_listener>> config_listeners_{};
@@ -2121,6 +2184,15 @@ bucket::map_id(const document_id& id) -> std::pair<std::uint16_t, std::optional<
 }
 
 auto
+bucket::map_id_for_dispatch(const document_id& id,
+                            std::uint32_t& dispatched_generation,
+                            std::uint32_t& refused_generation)
+  -> std::pair<std::uint16_t, std::optional<std::size_t>>
+{
+  return impl_->map_id_for_dispatch(id, dispatched_generation, refused_generation);
+}
+
+auto
 bucket::config_rev() const -> std::string
 {
   return impl_->config_rev();
@@ -2130,6 +2202,13 @@ auto
 bucket::config_snapshot() const -> std::shared_ptr<topology::configuration>
 {
   return impl_->config_snapshot();
+}
+
+auto
+bucket::config_snapshot_with_generation() const
+  -> std::pair<std::shared_ptr<topology::configuration>, std::uint32_t>
+{
+  return impl_->config_snapshot_with_generation();
 }
 
 bucket_unit_test_api::bucket_unit_test_api(std::shared_ptr<bucket_impl> impl)

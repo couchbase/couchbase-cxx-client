@@ -94,6 +94,8 @@ public:
   std::string collection_name_{};
   std::string scope_name_{};
   std::size_t replica_index_{ 0 };
+  std::uint32_t dispatched_config_generation_{ 0 };
+  std::uint32_t refused_config_generation_{ 0 };
 
   // Set by collections_component when a request is dispatched through the collection-id cache.
   // Invoked by the KV response path on an unknown_collection status to invalidate the cached id,
