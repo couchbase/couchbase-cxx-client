@@ -57,6 +57,9 @@ struct lookup_in_any_replica_response {
   std::vector<entry> fields{};
   bool deleted{ false };
   bool is_replica{ true };
+  // Set with document_irretrievable when a copy timed out and the active copy did not report the
+  // document as missing, so the document may exist.
+  bool timed_out{ false };
 };
 
 struct lookup_in_any_replica_request {
@@ -149,8 +152,25 @@ struct lookup_in_any_replica_request {
             return tokens;
           }
 
+          // Both require mutex_.
+          void record_failure(std::error_code ec, bool is_active)
+          {
+            if (ec == errc::common::unambiguous_timeout || ec == errc::common::ambiguous_timeout) {
+              copy_timed_out_ = true;
+            } else if (is_active && ec == errc::key_value::document_not_found) {
+              missing_from_active_ = true;
+            }
+          }
+
+          [[nodiscard]] auto timed_out() const -> bool
+          {
+            return copy_timed_out_ && !missing_from_active_;
+          }
+
           handler_type handler_;
           std::size_t expected_responses_;
+          bool copy_timed_out_{ false };
+          bool missing_from_active_{ false };
           bool done_{ false };
           std::mutex mutex_{};
           std::vector<std::shared_ptr<impl::cancellation_token>> cancel_tokens_{};
@@ -197,6 +217,7 @@ struct lookup_in_any_replica_request {
               }
               handler_type local_handler;
               std::vector<std::shared_ptr<impl::cancellation_token>> cancel_tokens;
+              bool timed_out{ false };
               {
                 std::scoped_lock lock(ctx->mutex_);
                 if (ctx->done_) {
@@ -209,12 +230,14 @@ struct lookup_in_any_replica_request {
                   // is successfully fetched; ctx.ec() is used only for
                   // document-level errors, and per-path failures (such as
                   // subdoc_multi_path_failure) still produce non-empty fields
+                  ctx->record_failure(resp.ctx.ec(), /* is_active = */ false);
                   if (ctx->expected_responses_ > 0) {
                     // just ignore the response
                     return;
                   }
                   // consider document irretrievable and give up
                   resp.ctx.override_ec(errc::key_value::document_irretrievable);
+                  timed_out = ctx->timed_out();
                 }
                 ctx->done_ = true;
                 std::swap(local_handler, ctx->handler_);
@@ -229,6 +252,7 @@ struct lookup_in_any_replica_request {
                 res.cas = resp.cas;
                 res.deleted = resp.deleted;
                 res.is_replica = true;
+                res.timed_out = timed_out;
                 for (auto& field : resp.fields) {
                   auto lookup_in_entry = lookup_in_any_replica_response::entry{};
                   lookup_in_entry.path = field.path;
@@ -267,6 +291,7 @@ struct lookup_in_any_replica_request {
               }
               handler_type local_handler{};
               std::vector<std::shared_ptr<impl::cancellation_token>> cancel_tokens;
+              bool timed_out{ false };
               {
                 std::scoped_lock lock(ctx->mutex_);
                 if (ctx->done_) {
@@ -277,12 +302,14 @@ struct lookup_in_any_replica_request {
                   // document was not retrieved (e.g. not_found, access error) —
                   // use fields.empty() to distinguish this from successful multi-lookups
                   // (including those with per-path failures), which still return fields
+                  ctx->record_failure(resp.ctx.ec(), /* is_active = */ true);
                   if (ctx->expected_responses_ > 0) {
                     // just ignore the response
                     return;
                   }
                   // consider document irretrievable and give up
                   resp.ctx.override_ec(errc::key_value::document_irretrievable);
+                  timed_out = ctx->timed_out();
                 }
                 ctx->done_ = true;
                 std::swap(local_handler, ctx->handler_);
@@ -297,6 +324,7 @@ struct lookup_in_any_replica_request {
                 res.cas = resp.cas;
                 res.deleted = resp.deleted;
                 res.is_replica = false;
+                res.timed_out = timed_out;
                 for (auto& field : resp.fields) {
                   auto lookup_in_entry = lookup_in_any_replica_response::entry{};
                   lookup_in_entry.path = field.path;

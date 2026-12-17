@@ -656,11 +656,11 @@ public:
       spec.id,
       use_replicas_,
       timeout,
-      [spec, backoff, self = shared_from_this()](
-        std::optional<error_class> ec,
-        std::optional<external_exception> cause,
-        std::optional<std::string> message,
-        std::optional<transaction_get_result> res) mutable {
+      [spec, backoff, self = shared_from_this()](std::optional<error_class> ec,
+                                                 std::optional<external_exception> cause,
+                                                 std::optional<std::string> message,
+                                                 std::optional<transaction_get_result> res,
+                                                 bool timed_out) mutable {
         asio::post(
           self->strand_,
           [spec,
@@ -669,7 +669,8 @@ public:
            ec,
            cause,
            message = std::move(message),
-           res = std::move(res)]() mutable {
+           res = std::move(res),
+           timed_out]() mutable {
             if (!self->callback_) {
               // The operation already completed (e.g. a sibling fetch hit a forward-compat failure
               // or expiry and invoked the callback, moving results_ out). Ignore late completions.
@@ -700,6 +701,15 @@ public:
 
             // No document: classify the failure per the spec's "Fetching an individual document /
             // Error handling" section.
+            if (timed_out) {
+              // A replica read that timed out fails with document_irretrievable, which would read
+              // as an absent document.
+              if (cause == DOCUMENT_UNRETRIEVABLE_EXCEPTION) {
+                message = "replica read timed out";
+              }
+              ec = FAIL_TRANSIENT;
+              cause.reset();
+            }
             const auto fetch_outcome =
               classify_get_multi_fetch_error(ec, cause, self->read_skew_bound_exceeded());
             switch (fetch_outcome) {
