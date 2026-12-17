@@ -1014,13 +1014,17 @@ apply_logger_options(const logger_options& options)
       configuration.filename = options.output_path;
     }
     configuration.log_level = level;
-    couchbase::core::logger::create_file_logger(configuration);
+    if (const auto error = couchbase::core::logger::create_file_logger(configuration); error) {
+      fmt::println(stderr, "{}", *error);
+    }
   }
 
   if (!options.protocol_path.empty()) {
     couchbase::core::logger::configuration configuration{};
     configuration.filename = options.protocol_path;
-    couchbase::core::logger::create_protocol_logger(configuration);
+    if (const auto error = couchbase::core::logger::create_protocol_logger(configuration); error) {
+      fmt::println(stderr, "{}", *error);
+    }
   }
 
   spdlog::set_level(spdlog::level::from_str(options.level));
