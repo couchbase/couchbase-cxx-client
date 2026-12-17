@@ -3549,10 +3549,13 @@ namespace
 {
 template<typename LookupInRequest, typename Callback>
 void
-execute_lookup(attempt_context_impl* ctx, LookupInRequest& req, Callback&& cb)
+execute_lookup(const std::shared_ptr<attempt_context_impl>& ctx,
+               LookupInRequest& req,
+               Callback&& cb)
 {
-  ctx->overall()->cluster_ref().execute(
-    req, [ctx, cb = std::forward<Callback>(cb)](const auto& resp) {
+  auto overall = ctx->overall();
+  overall->cluster_ref().execute(
+    req, [ctx, overall, cb = std::forward<Callback>(cb)](const auto& resp) {
       auto ec = error_class_from_response(resp);
       if (ec) {
         CB_ATTEMPT_CTX_LOG_TRACE(ctx, "get_doc got error {} : {}", resp.ctx.ec().message(), *ec);
@@ -3610,13 +3613,13 @@ attempt_context_impl::get_doc(const core::document_id& id,
       req.specs = specs;
       req.access_deleted = false;
       req.timeout = timeout;
-      execute_lookup(this, req, cb);
+      execute_lookup(shared_from_this(), req, cb);
     } else {
       core::operations::lookup_in_request req{ id };
       req.access_deleted = true;
       req.specs = specs;
       req.timeout = timeout;
-      execute_lookup(this, req, cb);
+      execute_lookup(shared_from_this(), req, cb);
     }
   } catch (const std::exception& e) {
     return cb(FAIL_OTHER, std::nullopt, e.what(), std::nullopt);

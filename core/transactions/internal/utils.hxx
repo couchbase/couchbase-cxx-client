@@ -24,6 +24,7 @@
 #include "core/utils/movable_function.hxx"
 #include "exceptions_internal.hxx"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <functional>
@@ -385,21 +386,38 @@ struct async_exp_delay {
   {
   }
 
-  void operator()(utils::movable_function<void(std::exception_ptr)> callback) const
+  void operator()(
+    utils::movable_function<void(std::exception_ptr)> callback,
+    std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt) const
   {
-    // retries must be incremented exactly once per call: the guard reads it without mutating, and
-    // pow() does the single post-increment. Incrementing in both places double-counts -- halving
-    // the effective max_retries and doubling the exponent growth per attempt.
+    // retries must be incremented once per call after the limit check. Clamp the exponent and
+    // floating-point delay before converting to integral microseconds so high retry counts cannot
+    // overflow int64_t.
     if (retries >= max_retries) {
       callback(std::make_exception_ptr(retry_operation_retries_exhausted("retries exhausted")));
       return;
     }
-    auto delay = std::chrono::duration_cast<std::chrono::microseconds>(
-      initial_delay * (jitter() * pow(2, static_cast<double>(retries++))));
-    if (delay > max_delay) {
-      delay = max_delay;
+    const auto exp = static_cast<double>(std::min<std::size_t>(retries++, 62));
+    const auto raw_us =
+      static_cast<double>(initial_delay.count()) * (jitter() * std::pow(2.0, exp));
+    const auto capped_us = std::max(0.0, std::min(raw_us, static_cast<double>(max_delay.count())));
+    auto delay =
+      std::chrono::microseconds{ static_cast<std::chrono::microseconds::rep>(capped_us) };
+    if (deadline) {
+      const auto now = std::chrono::steady_clock::now();
+      const auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(*deadline - now);
+      if (remaining <= std::chrono::microseconds::zero()) {
+        callback({});
+        return;
+      }
+      if (delay >= remaining) {
+        timer->expires_at(*deadline);
+      } else {
+        timer->expires_after(delay);
+      }
+    } else {
+      timer->expires_after(delay);
     }
-    timer->expires_after(delay);
     timer->async_wait([callback = std::move(callback)](std::error_code ec) mutable {
       if (ec == asio::error::operation_aborted) {
         callback(std::make_exception_ptr(retry_operation_retries_exhausted("retry aborted")));

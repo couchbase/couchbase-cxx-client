@@ -524,6 +524,55 @@ parse_mutation_cas_decodes_the_kvengine_cas_macro([[maybe_unused]] context& ctx)
             "the macro's bytes are reversed and the result reported in milliseconds");
   assert_eq(parse_mutation_cas(""), 0U, "an absent macro decodes to zero rather than raising");
 }
+
+void
+async_exp_delay_clamps_high_retry_exponents_without_overflow([[maybe_unused]] context& ctx)
+{
+  asio::io_context io;
+  auto timer = std::make_shared<asio::steady_timer>(io);
+  async_exp_delay delay{ timer, one_ms, ten_ms, 100 };
+  delay.retries = 54;
+
+  const auto start = std::chrono::steady_clock::now();
+  std::exception_ptr err;
+  bool completed = false;
+  delay([&](std::exception_ptr e) {
+    err = std::move(e);
+    completed = true;
+  });
+
+  const auto after = std::chrono::steady_clock::now();
+  assert_true(timer->expiry() >= start + ten_ms,
+              "clamped delay at exponent 54 reaches max_delay without wrapping negative");
+  assert_true(timer->expiry() <= after + ten_ms, "clamped delay never exceeds max_delay");
+
+  io.run();
+  assert_true(completed, "the backoff callback fires");
+  assert_true(err == nullptr, "the clamped backoff completes without error");
+}
+
+void
+async_exp_delay_caps_wait_at_optional_deadline([[maybe_unused]] context& ctx)
+{
+  asio::io_context io;
+  auto timer = std::make_shared<asio::steady_timer>(io);
+  async_exp_delay delay{ timer, one_ms, hundred_ms, 100 };
+  delay.retries = 6;
+
+  const auto start = std::chrono::steady_clock::now();
+  const auto deadline = start + std::chrono::milliseconds{ 5 };
+  bool completed = false;
+  delay(
+    [&](std::exception_ptr e) {
+      assert_true(e == nullptr, "deadline-capped wait completes without error");
+      completed = true;
+    },
+    deadline);
+
+  assert_true(timer->expiry() <= deadline, "scheduled timer never extends past the deadline");
+  io.run();
+  assert_true(completed, "the deadline-capped callback fires");
+}
 } // namespace
 
 auto
@@ -556,6 +605,8 @@ tests() -> test_suite
         timeout::instant },
       { CASE(a_default_constructed_public_get_result_survives_a_round_trip), {}, timeout::instant },
       { CASE(parse_mutation_cas_decodes_the_kvengine_cas_macro), {}, timeout::instant },
+      { CASE(async_exp_delay_clamps_high_retry_exponents_without_overflow), {}, timeout::slow },
+      { CASE(async_exp_delay_caps_wait_at_optional_deadline), {}, timeout::slow },
     },
   };
 }
