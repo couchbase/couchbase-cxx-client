@@ -148,18 +148,20 @@ jobs:
         with:
           id: ${{ steps.cbdino.outputs.id }}
 
-  # Records the head rows of a push, nightly, or manual run on main in refs/site/pages, with the
-  # page bin/check-perf renders from them. It builds nothing, so no code under test runs with its
-  # write permissions.
+  # Records the head rows of a push, nightly, or manual run on main or a release branch in
+  # refs/site/pages, with the page bin/check-perf renders from them. It builds nothing, so no code
+  # under test runs with its write permissions.
   publish:
     needs: [sdk, cluster]
-    if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' }}
+    if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release-')) }}
     runs-on: ubuntu-26.04
     permissions:
       contents: write
     steps:
+      # Full history lets bin/check-perf publish seed a new release branch from its ancestor runs.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         continue-on-error: true
@@ -174,11 +176,11 @@ jobs:
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bin/check-perf publish "${GITHUB_SHA}" perf-report perf-report-cluster
+        run: bin/check-perf publish --branch "${GITHUB_REF_NAME}" "${GITHUB_SHA}" perf-report perf-report-cluster
 
   # Deploys the site that bin/check-perf site builds from the head of refs/site/pages; abi.yml
   # deploys it too, and both share one concurrency group. The github-pages environment deploys from
-  # main only.
+  # main only, so release branch results reach the site with the next deployment from main.
   deploy:
     needs: publish
     if: ${{ !cancelled() && needs.publish.result == 'success' && github.ref == 'refs/heads/main' }}

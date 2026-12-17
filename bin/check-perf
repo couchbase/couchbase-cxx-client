@@ -26,8 +26,10 @@
 #   bin/check-perf ci                    compare in a GitHub Actions run, as described below
 #   bin/check-perf comment DIR...        render the result.json of each DIR as the one comment of the
 #                                        pull request, as described below
-#   bin/check-perf publish COMMIT DIR... add the head rows of the result.json of each DIR as a run of
-#                                        COMMIT to refs/site/pages, and render perf/index.html there
+#   bin/check-perf publish [--branch NAME] COMMIT DIR...
+#                                        add the head rows of the result.json of each DIR as a run of
+#                                        COMMIT on NAME (default main) to refs/site/pages, and render
+#                                        its perf page there
 #   bin/check-perf site FROM TO          copy the perf data and the ABI reports of FROM, a checkout of
 #                                        refs/site/pages, to TO, and render perf/index.html,
 #                                        abi/index.html and the root index.html there
@@ -105,13 +107,15 @@
 # marker, else creates one. It needs GH_TOKEN and GITHUB_REPOSITORY, and does nothing when no DIR
 # has a result.json.
 #
-# site renders the pages from data only: perf/data/*.json and abi/reports/COMMIT/report-*.txt are
-# copied, and every other file of FROM, an index.html included, is left behind. abi/index.html is
-# rendered by bin/check-abi report, which needs GH_TOKEN and GITHUB_REPOSITORY.
+# site renders the pages from data only: perf/data/*.json, perf/data/branches/*.json and
+# abi/reports/COMMIT/report-*.txt are copied, and every other file of FROM, an index.html included,
+# is left behind. abi/index.html is rendered by bin/check-abi report, which needs GH_TOKEN and
+# GITHUB_REPOSITORY.
 #
 # Exit status: 0 done, 1 a case failed at head, 3 usage or environment error, 4 the revision has no
 # test/benchmark/, 5 the build failed.
 
+require "cgi"
 require "etc"
 require "fileutils"
 require "json"
@@ -1012,7 +1016,7 @@ module CheckPerf # rubocop:disable Metrics/ModuleLength
     <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="color-scheme" content="light dark">
     <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'">
-    <title>Performance history</title>
+    <title>Performance history (@BRANCH@)</title>
     <style>
       :root { --fg: #1f2328; --bg: #fff; --muted: #656d76; --grid: #e4e8ec; --edge: #d0d7de; --link: #0969da; --good: #1a7f37; --bad: #cf222e;
               --s0: #8c959f; --s1: #257de0; --s2: #f47230; --s3: #00b894; --s4: #f2a600; --s5: #ee7fac; --s6: #008a17; --s7: #6a4ce2; --s8: #ec4647; }
@@ -1076,8 +1080,9 @@ module CheckPerf # rubocop:disable Metrics/ModuleLength
       #tip { position: fixed; z-index: 1; max-width: 24rem; padding: .375rem .5rem; border: 1px solid var(--edge); border-radius: 6px; background: var(--bg); font-size: 12px; white-space: pre-line; user-select: text; box-shadow: 0 2px 8px #0003; }
     </style><style id="focus"></style></head>
     <body>
-    <h1>Performance history</h1>
-    <p class="intro muted">The main branch gets a run on every push and every night. CI runners have different CPU models, which can differ by a factor of two, so each model with at least 5 runs has a line of its own. A dot is one run, and a line is the median of 7 neighbouring runs on that model. The change above a chart compares the first quarter of the runs shown with the last quarter, at least 20 runs each, each run only with runs on the same model, and is named when it is at least 3% and clearer than chance. A change on one model alone shows on the line of that model, and may not be named. Point at a dot or tap it for its details, and click for its commit. Point at a CPU model below to bring it out in every chart, and click to hide it.</p>
+    <h1>Performance history (@BRANCH@)</h1>
+    <nav aria-label="Branches">@BRANCH_NAV@</nav>
+    <p class="intro muted">@BRANCH_INTRO@ CI runners have different CPU models, which can differ by a factor of two, so each model with at least 5 runs has a line of its own. A dot is one run, and a line is the median of 7 neighbouring runs on that model. The change above a chart compares the first quarter of the runs shown with the last quarter, at least 20 runs each, each run only with runs on the same model, and is named when it is at least 3% and clearer than chance. A change on one model alone shows on the line of that model, and may not be named. Point at a dot or tap it for its details, and click for its commit. Point at a CPU model below to bring it out in every chart, and click to hide it.</p>
     <nav id="jump" aria-label="Measures"></nav>
     <div id="controls" hidden>
       <div id="legend" role="group" aria-label="CPU models"></div>
@@ -1089,6 +1094,8 @@ module CheckPerf # rubocop:disable Metrics/ModuleLength
     <script>
     "use strict";
     const REPO_URL = "@REPO_URL@";
+    const INDEX_URL = "@INDEX_URL@";
+    const DATA_URL = "@DATA_URL@";
     const NS = "http://www.w3.org/2000/svg";
     const get = (url) => fetch(url).then((r) => { if (!r.ok) throw new Error(url + ": " + r.status); return r.json(); });
     const el = (name, attrs, parent) => {
@@ -1326,12 +1333,12 @@ module CheckPerf # rubocop:disable Metrics/ModuleLength
       // Only entries with a commit id are fetched and linked. The commit id and the run id each
       // become part of a path or a URL, so each must match its pattern. An entry without an id names
       // its data file by its commit.
-      const index = (await get("data/index.json")).reverse()
+      const index = (await get(INDEX_URL)).reverse()
         .filter((e) => e && typeof e.sha === "string" && /^[0-9a-f]{7,40}$/.test(e.sha))
         .map((e) => ({sha: e.sha, date: String(typeof e.run === "string" ? e.run : e.date),
                       file: typeof e.id === "string" && /^[0-9a-f]{40}-\d{8}T\d{6}Z$/.test(e.id) ? e.id : e.sha}))
         .map((e) => ({...e, time: Date.parse(e.date)})).filter((e) => Number.isFinite(e.time)).sort((a, b) => a.time - b.time);
-      const docs = await Promise.all(index.map((e) => get("data/" + e.file + ".json").catch(() => null)));
+      const docs = await Promise.all(index.map((e) => get(DATA_URL + e.file + ".json").catch(() => null)));
       const series = new Map(MEASURES.map((m) => [m.id, new Map()]));
       // The description of each case, from the newest run that has one.
       const about = new Map();
@@ -1421,9 +1428,63 @@ module CheckPerf # rubocop:disable Metrics/ModuleLength
     </body></html>
   HTML
 
+  MAIN_BRANCH = "main"
+
   def self.repository = ENV.fetch("GITHUB_REPOSITORY", "couchbase/couchbase-cxx-client")
 
-  def self.perf_page = PAGE.sub("@REPO_URL@", "https://github.com/#{repository}").sub("@STATS@") { PAGE_STATS }
+  def self.valid_branch?(branch)
+    branch == MAIN_BRANCH || PagesSite.release_branch?(branch)
+  end
+
+  def self.branch_index_path(root, branch)
+    if branch == MAIN_BRANCH
+      File.join(root, "perf", "data", "index.json")
+    else
+      File.join(root, "perf", "data", "branches", "#{branch}.json")
+    end
+  end
+
+  def self.branch_page_path(root, branch)
+    if branch == MAIN_BRANCH
+      File.join(root, "perf", "index.html")
+    else
+      File.join(root, "perf", branch, "index.html")
+    end
+  end
+
+  def self.perf_page(branch: MAIN_BRANCH, branches: nil)
+    raise Error, "invalid branch name: #{branch.inspect}" unless valid_branch?(branch)
+
+    branches = [branch] if branches.nil? || branches.empty?
+    is_main = branch == MAIN_BRANCH
+    index_url = is_main ? "data/index.json" : "../data/branches/#{branch}.json"
+    data_url = is_main ? "data/" : "../data/"
+    root_href = is_main ? "../" : "../../"
+    nav = ["<a href=\"#{root_href}\">All reports</a>"]
+    branches.each do |b|
+      esc = CGI.escapeHTML(b)
+      if b == branch
+        nav << "<strong>#{esc}</strong>"
+      elsif b == MAIN_BRANCH
+        nav << "<a href=\"../\">main</a>"
+      else
+        href = is_main ? "#{esc}/" : "../#{esc}/"
+        nav << "<a href=\"#{href}\">#{esc}</a>"
+      end
+    end
+    intro = if is_main
+              "The main branch gets a run on every push and every night."
+            else
+              "The #{CGI.escapeHTML(branch)} branch inherits ancestor runs up to its branch point and gets a run on every push."
+            end
+    PAGE.sub("@REPO_URL@", "https://github.com/#{repository}")
+        .gsub("@BRANCH@", CGI.escapeHTML(branch))
+        .sub("@BRANCH_NAV@", nav.join(" "))
+        .sub("@BRANCH_INTRO@", intro)
+        .sub("@INDEX_URL@", index_url)
+        .sub("@DATA_URL@", data_url)
+        .sub("@STATS@") { PAGE_STATS }
+  end
 
   # abi_page(file, reports_dir) writes abi/index.html; by default bin/check-abi report renders it
   # from the deployments API and the reports in reports_dir.
@@ -1450,12 +1511,38 @@ module CheckPerf # rubocop:disable Metrics/ModuleLength
       false
     end
     data_dir = File.join(from, "perf", "data")
-    [File.join(from, "perf"), data_dir].each(&no_link)
+    branches_dir = File.join(data_dir, "branches")
+    [File.join(from, "perf"), data_dir, branches_dir].each(&no_link)
     data = Dir.glob(File.join(data_dir, "*.json")).each(&no_link).select { |f| File.file?(f) }.select(&small)
+    branch_files = if File.directory?(branches_dir)
+                     Dir.children(branches_dir).filter_map do |name|
+                       path = File.join(branches_dir, name)
+                       no_link.call(path)
+                       next unless name.end_with?(".json")
+
+                       branch = name.delete_suffix(".json")
+                       next unless PagesSite.release_branch?(branch) && File.file?(path) && small.call(path)
+
+                       [branch, path]
+                     end
+                   else
+                     []
+                   end
+    release_branches = branch_files.map(&:first).sort_by { |b| PagesSite.branch_sort_key(b) }.reverse
     unless data.empty?
       FileUtils.mkdir_p(File.join(to, "perf", "data"))
       FileUtils.cp(data, File.join(to, "perf", "data"))
-      File.write(File.join(to, "perf", "index.html"), perf_page)
+    end
+    has_main = File.file?(File.join(to, "perf", "data", "index.json"))
+    all_branches = (has_main ? [MAIN_BRANCH] : []) + release_branches
+    File.write(File.join(to, "perf", "index.html"), perf_page(branch: MAIN_BRANCH, branches: all_branches)) if has_main
+    unless branch_files.empty?
+      FileUtils.mkdir_p(File.join(to, "perf", "data", "branches"))
+      branch_files.each do |branch, path|
+        FileUtils.cp(path, File.join(to, "perf", "data", "branches", "#{branch}.json"))
+        FileUtils.mkdir_p(File.join(to, "perf", branch))
+        File.write(File.join(to, "perf", branch, "index.html"), perf_page(branch: branch, branches: all_branches))
+      end
     end
     reports_dir = File.join(from, "abi", "reports")
     [File.join(from, "abi"), reports_dir].each(&no_link)
@@ -1535,12 +1622,63 @@ module CheckPerf # rubocop:disable Metrics/ModuleLength
     data
   end
 
-  # Adds the head rows of commit to perf/data/ in the site as one run, and renders perf/index.html.
-  # Each run is kept. A commit measured again gets another point, as on the nightly run of an
-  # unchanged main. The data of a run is perf/data/ID.json. ID is the commit, a dash and the UTC
-  # time of the run. index.json lists the runs newest first by the time of the run.
-  def self.publish(commit, dirs, url: "https://github.com/#{repository}.git", token: ENV["GH_TOKEN"] || ENV.fetch("GITHUB_TOKEN", nil),
-                   site: nil, attempts: 5, at: Time.now)
+  def self.read_index(path, strict: true)
+    return [] unless File.file?(path)
+
+    raw = JSON.parse(File.read(path))
+    # The ref is writable by more than this job, so an entry that cannot be sorted is dropped
+    # rather than failing every later publish.
+    (raw.is_a?(Array) ? raw : []).select do |e|
+      e.is_a?(Hash) && e["sha"].is_a?(String) && begin
+        Time.iso8601(e["run"] || e["date"])
+      rescue StandardError
+        false
+      end
+    end
+  rescue JSON::ParserError
+    raise Error, "#{path} is not JSON" if strict
+
+    []
+  end
+
+  # Seeds a new release branch's index from existing runs whose commit is an ancestor of commit and
+  # whose timestamp is at or before at. Post-fork commits on other branches are not ancestors, so
+  # they are excluded.
+  def self.seed_branch_index(root, ancestors, at)
+    sources = [branch_index_path(root, MAIN_BRANCH)]
+    branches_dir = File.join(root, "perf", "data", "branches")
+    if File.directory?(branches_dir) && !File.symlink?(branches_dir)
+      Dir.children(branches_dir).sort.each do |name|
+        next unless name.end_with?(".json") && PagesSite.release_branch?(name.delete_suffix(".json"))
+
+        sources << File.join(branches_dir, name)
+      end
+    end
+    seen = {}
+    entries = []
+    sources.each do |path|
+      read_index(path, strict: false).each do |e|
+        key = e["id"] || e["sha"]
+        next if seen.key?(key)
+        next unless ancestors.key?(e["sha"])
+        next if Time.iso8601(e["run"] || e["date"]) > at
+
+        seen[key] = true
+        entries << e
+      end
+    end
+    entries
+  end
+
+  # Adds the head rows of commit to perf/data/ in the site as one run, updates the branch's index,
+  # and renders every branch's perf page. Each run is kept. A commit measured again gets another
+  # point, as on the nightly run of an unchanged main. The data of a run is perf/data/ID.json. ID
+  # is the commit, a dash and the UTC time of the run. Each branch index lists its runs newest first
+  # by run time; main uses perf/data/index.json and release branches use perf/data/branches/NAME.json.
+  def self.publish(commit, dirs, branch: MAIN_BRANCH, url: "https://github.com/#{repository}.git",
+                   token: ENV["GH_TOKEN"] || ENV.fetch("GITHUB_TOKEN", nil), site: nil, attempts: 5, at: Time.now)
+    raise Error, "invalid branch name: #{branch.inspect}" unless valid_branch?(branch)
+
     commit = run("git", "rev-parse", "--verify", "#{commit}^{commit}", quiet: true).strip
     date = run("git", "show", "-s", "--format=%cI", commit, quiet: true).strip
     at = at.utc
@@ -1551,35 +1689,47 @@ module CheckPerf # rubocop:disable Metrics/ModuleLength
       return 0
     end
 
+    ancestors = nil
     Dir.mktmpdir do |tmp|
       pushed = PagesSite.publish(url: url, token: token, site: site || File.join(tmp, "site"), attempts: attempts,
-                                 message: "Performance history at #{commit[0, 12]}") do |root|
+                                 message: "Performance history at #{commit[0, 12]} (#{branch})") do |root|
         dir = File.join(root, "perf", "data")
         FileUtils.mkdir_p(dir)
         File.write(File.join(dir, "#{id}.json"), "#{JSON.pretty_generate(data)}\n")
-        index_file = File.join(dir, "index.json")
-        index = begin
-          File.file?(index_file) ? JSON.parse(File.read(index_file)) : []
-        rescue JSON::ParserError
-          raise Error, "#{PagesSite::REF}:perf/data/index.json is not JSON"
-        end
-        # The ref is writable by more than this job, so an entry that cannot be sorted is dropped
-        # rather than failing every later publish.
-        index = (index.is_a?(Array) ? index : []).select do |e|
-          e.is_a?(Hash) && e["sha"].is_a?(String) && begin
-            Time.iso8601(e["run"] || e["date"])
-          rescue StandardError
-            false
-          end
-        end
+        index_file = branch_index_path(root, branch)
+        FileUtils.mkdir_p(File.dirname(index_file))
+        index = if File.file?(index_file)
+                  read_index(index_file, strict: true)
+                elsif branch != MAIN_BRANCH
+                  ancestors ||= run("git", "rev-list", commit, quiet: true).each_line.with_object({}) { |l, h| h[l.strip] = true }
+                  seed_branch_index(root, ancestors, at)
+                else
+                  []
+                end
         # An entry written before runs were kept has no run; its commit date stands in for it.
         index = index.reject { |e| e["id"] == id }
                      .push({"id" => id, "sha" => commit, "date" => date, "run" => data["run"], "cpu_model" => data["cpu_model"]})
                      .sort_by { |e| [Time.iso8601(e["run"] || e["date"]), e["sha"]] }.reverse
         File.write(index_file, "#{JSON.pretty_generate(index)}\n")
-        File.write(File.join(root, "perf", "index.html"), perf_page)
+        branches_dir = File.join(dir, "branches")
+        release_branches = if File.directory?(branches_dir) && !File.symlink?(branches_dir)
+                             Dir.children(branches_dir)
+                                .select { |f| f.end_with?(".json") && PagesSite.release_branch?(f.delete_suffix(".json")) }
+                                .map { |f| f.delete_suffix(".json") }
+                                .sort_by { |b| PagesSite.branch_sort_key(b) }.reverse
+                           else
+                             []
+                           end
+        has_main = File.file?(branch_index_path(root, MAIN_BRANCH))
+        all_branches = (has_main ? [MAIN_BRANCH] : []) + release_branches
+        File.write(branch_page_path(root, MAIN_BRANCH), perf_page(branch: MAIN_BRANCH, branches: all_branches)) if has_main
+        release_branches.each do |b|
+          page = branch_page_path(root, b)
+          FileUtils.mkdir_p(File.dirname(page))
+          File.write(page, perf_page(branch: b, branches: all_branches))
+        end
       end
-      puts pushed ? "Published #{data['rows'].size} rows of #{commit[0, 12]} to #{PagesSite::REF}" : "#{PagesSite::REF} is up to date"
+      puts pushed ? "Published #{data['rows'].size} rows of #{commit[0, 12]} (#{branch}) to #{PagesSite::REF}" : "#{PagesSite::REF} is up to date"
     end
     0
   rescue PagesSite::Error => e
@@ -1994,9 +2144,11 @@ module CheckPerf # rubocop:disable Metrics/ModuleLength
                  page_stats.call("changeOf(series(60, step(-0.2), (i) => i < 30 || i === 59 ? 'a' : 'b'))"), nil)
       check.call("page needs two windows of runs", page_stats.call("changeOf(series(39, step(-0.2)))"), nil)
       Dir.mktmpdir do |tmp|
-        file = File.join(tmp, "page.js")
-        File.write(file, perf_page[/<script>\n(.*)<\/script>/m, 1])
-        check.call("page script parses", system("node", "--check", file), true)
+        ["main", "release-1.6"].each do |br|
+          file = File.join(tmp, "page-#{br}.js")
+          File.write(file, perf_page(branch: br, branches: ["main", "release-1.6"])[/<script>\n(.*)<\/script>/m, 1])
+          check.call("page script parses (#{br})", system("node", "--check", file), true)
+        end
       end
     elsif ENV["CI"]
       raise "node is missing: the history page cannot be checked"
@@ -2051,9 +2203,19 @@ module CheckPerf # rubocop:disable Metrics/ModuleLength
       Dir.mkdir(File.join(tmp, "empty"))
       File.write(File.join(tmp, "abi", "index.html"), "")
       File.write(File.join(tmp, "perf", "index.html"), "")
+      %w[release-1.5 release-1.10 release-1.6 data other].each do |sub|
+        Dir.mkdir(File.join(tmp, "perf", sub))
+        File.write(File.join(tmp, "perf", sub, "index.html"), "")
+      end
       html = PagesSite.render_index(tmp)
-      check.call("site_index_lists_dirs", [html.include?(%(href="abi/">ABI history)), html.include?(%(href="perf/">Performance history)),
-                                           html.include?("empty")], [true, true, false])
+      check.call("site_index_lists_dirs",
+                 [html.include?(%(href="abi/">ABI history)), html.include?(%(href="perf/">Performance history (main))),
+                  html.include?(%(href="perf/release-1.6/">Performance history (release-1.6))),
+                  html.include?("empty"), html.include?("perf/data"), html.include?("perf/other")],
+                 [true, true, true, false, false, false])
+      check.call("site_index_orders_releases",
+                 html.scan(/perf\/(release-[^\/]+)\//).flatten,
+                 %w[release-1.10 release-1.6 release-1.5])
 
       quiet = lambda do |&block|
         out = [$stdout, $stderr]
@@ -2188,9 +2350,62 @@ module CheckPerf # rubocop:disable Metrics/ModuleLength
       published = status.call { Dir.chdir(repo) { quiet.call { publish(newer, dirs_for.call(newer), url: remote, token: nil) } } }
       check.call("publish does not follow a symbolic link in the ref", [published, File.read(victim)], [3, "[]"])
 
+      # Forking a release branch from an ancestor commit inherits runs up to the branch point only,
+      # excluding commits pushed to main after the fork, and subsequent runs stay isolated per branch.
+      fork_remote = bare.call("fork-remote.git")
+      fork_repo = File.join(tmp, "fork-repo")
+      run("git", "init", "--quiet", fork_repo, quiet: true)
+      commit_in = lambda do |date|
+        ENV["GIT_COMMITTER_DATE"] = date
+        run("git", "-C", fork_repo, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "--quiet",
+            "--allow-empty", "-m", date, quiet: true)
+        run("git", "-C", fork_repo, "rev-parse", "HEAD", quiet: true).strip
+      ensure
+        ENV.delete("GIT_COMMITTER_DATE")
+      end
+      base_sha = commit_in.call("2026-01-01T00:00:00Z")
+      branch_pt = commit_in.call("2026-01-02T00:00:00Z")
+      main_after = commit_in.call("2026-01-03T00:00:00Z")
+      main_later = commit_in.call("2026-01-06T00:00:00Z")
+      run("git", "-C", fork_repo, "checkout", "--quiet", "-b", "release-1.6", branch_pt, quiet: true)
+      rel_1 = commit_in.call("2026-01-04T00:00:00Z")
+      rel_2 = commit_in.call("2026-01-07T00:00:00Z")
+      Dir.chdir(fork_repo) do
+        [[base_sha, "main", 1], [branch_pt, "main", 2], [main_after, "main", 3],
+         [rel_1, "release-1.6", 4], [main_later, "main", 5], [rel_2, "release-1.6", 6]].each do |sha, br, hour|
+          quiet.call do
+            check.call("fork publish #{br} #{hour}",
+                       publish(sha, dirs_for.call(sha), branch: br, url: fork_remote, token: nil, at: Time.utc(2026, 1, 10, hour)), 0)
+          end
+        end
+        ["feature/x", "release-../bad", "perf"].each do |bad_branch|
+          check.call("publish rejects branch #{bad_branch}",
+                     status.call { quiet.call { publish(rel_1, dirs_for.call(rel_1), branch: bad_branch, url: fork_remote, token: nil) } },
+                     3)
+        end
+      end
+      fork_show = lambda { |path| run("git", "-C", fork_remote, "show", "#{PagesSite::REF}:#{path}", quiet: true) }
+      check.call("main timeline excludes release commits",
+                 JSON.parse(fork_show.call("perf/data/index.json")).map { |e| e["sha"] },
+                 [main_later, main_after, branch_pt, base_sha])
+      check.call("release timeline inherits ancestors and excludes post-fork main",
+                 JSON.parse(fork_show.call("perf/data/branches/release-1.6.json")).map { |e| e["sha"] },
+                 [rel_2, rel_1, branch_pt, base_sha])
+      check.call("fork site links main and release branch",
+                 [fork_show.call("index.html").include?(%(href="perf/">Performance history (main))),
+                  fork_show.call("index.html").include?(%(href="perf/release-1.6/">Performance history (release-1.6))),
+                  fork_show.call("perf/release-1.6/index.html").include?(%(INDEX_URL = "../data/branches/release-1.6.json")),
+                  fork_show.call("perf/release-1.6/index.html").include?(%(DATA_URL = "../data/")),
+                  fork_show.call("perf/index.html").include?(%(href="release-1.6/">release-1.6))],
+                 [true, true, true, true, true])
+
       ref = File.join(tmp, "ref")
-      FileUtils.mkdir_p([File.join(ref, "perf", "data"), File.join(ref, "abi", "reports", "c"), File.join(ref, "other")])
+      FileUtils.mkdir_p([File.join(ref, "perf", "data", "branches"), File.join(ref, "perf", "release-1.6"),
+                         File.join(ref, "abi", "reports", "c"), File.join(ref, "other")])
       File.write(File.join(ref, "perf", "data", "index.json"), "[]")
+      File.write(File.join(ref, "perf", "data", "branches", "release-1.6.json"), "[]")
+      File.write(File.join(ref, "perf", "data", "branches", "other.json"), "[]")
+      File.write(File.join(ref, "perf", "release-1.6", "index.html"), "<script>pushed</script>")
       File.write(File.join(ref, "perf", "data", "notes.txt"), "x")
       File.write(File.join(ref, "perf", "index.html"), "<script>pushed</script>")
       File.write(File.join(ref, "index.html"), "<script>pushed</script>")
@@ -2213,8 +2428,8 @@ module CheckPerf # rubocop:disable Metrics/ModuleLength
       quiet.call { render_site(ref, out, abi_page: stub_abi) }
       deployed = Dir.glob("**/*", base: out).select { |f| File.file?(File.join(out, f)) }.sort
       check.call("render_site takes data only", deployed,
-                 %W[abi/index.html abi/reports/#{commit}/report-previous-commit-1234567.txt index.html perf/data/index.json
-                    perf/index.html])
+                 %W[abi/index.html abi/reports/#{commit}/report-previous-commit-1234567.txt index.html
+                    perf/data/branches/release-1.6.json perf/data/index.json perf/index.html perf/release-1.6/index.html])
       check.call("render_site renders the ABI page from the copied reports",
                  [abi_calls, File.read(File.join(out, "abi", "index.html"))],
                  [[[File.join(out, "abi", "index.html"), ["#{commit}/report-previous-commit-1234567.txt"]]], "rendered"])
@@ -2229,13 +2444,18 @@ module CheckPerf # rubocop:disable Metrics/ModuleLength
       end
       File.write(File.join(outside, "report-x.txt"), "r")
       [["perf", outside], ["perf/data", outside], ["perf/data/secret.json", File.join(outside, "secret.json")],
+       ["perf/data/branches", outside], ["perf/data/branches/release-1.6.json", File.join(outside, "secret.json")],
        ["abi", outside], ["abi/reports", outside], ["abi/reports/#{commit}", outside],
        ["abi/reports/#{commit}/report-x.txt", File.join(outside, "report-x.txt")]].each do |link, target|
         check.call("render_site refuses a symlinked #{link}",
                    status.call { render_site(linked.call(link, target), File.join(tmp, "linked-out"), abi_page: stub_abi) }, 3)
       end
-      check.call("render_site renders the pages", [File.read(File.join(out, "perf", "index.html")) == perf_page,
-                                                   File.read(File.join(out, "index.html")) == PagesSite.render_index(out)], [true, true])
+      check.call("render_site renders the pages",
+                 [File.read(File.join(out, "perf", "index.html")) == perf_page(branch: "main", branches: ["main", "release-1.6"]),
+                  File.read(File.join(out, "perf", "release-1.6", "index.html")) == perf_page(branch: "release-1.6",
+                                                                                              branches: ["main", "release-1.6"]),
+                  File.read(File.join(out, "index.html")) == PagesSite.render_index(out)],
+                 [true, true, true])
 
       message = lambda do |json|
         d = File.join(tmp, "bad#{rand(1 << 30)}")
@@ -2276,14 +2496,16 @@ module CheckPerf # rubocop:disable Metrics/ModuleLength
     out = "perf-report"
     cases = []
     cpus = nil
+    branch = MAIN_BRANCH
     parser = OptionParser.new do |o|
       o.banner = "usage: bin/check-perf {metadata [BUILD] | build REV DIR | compare BASE HEAD | ci | " \
-                 "comment DIR... | publish COMMIT DIR... | site FROM TO | --self-test}"
+                 "comment DIR... | publish [--branch NAME] COMMIT DIR... | site FROM TO | --self-test}"
       o.on("--rounds N", Integer, "rounds of compare (default #{ROUNDS})") { |n| rounds = n }
       o.on("--suite NAME", "a binary benchmark_NAME to compare; repeatable (default all)") { |s| suites << s }
       o.on("--out DIR", "where compare writes its reports (default #{out})") { |d| out = d }
       o.on("--case NAME", "a case or full key compare runs; repeatable (default all)") { |c| cases << c }
       o.on("--cpus LIST", "pin compare's benchmark runs to these CPUs (taskset -c LIST)") { |l| cpus = l }
+      o.on("--branch NAME", "branch name for publish (default #{MAIN_BRANCH})") { |b| branch = b }
     end
     return self_test if argv.delete("--self-test")
 
@@ -2310,7 +2532,7 @@ module CheckPerf # rubocop:disable Metrics/ModuleLength
     when "publish"
       raise Error, parser.banner if args.size < 2
 
-      publish(args[0], args[1..])
+      publish(args[0], args[1..], branch: branch)
     when "site"
       raise Error, parser.banner unless args.size == 2
 
