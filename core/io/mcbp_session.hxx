@@ -28,6 +28,7 @@
 
 #include <asio/fwd.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <cinttypes>
 #include <memory>
@@ -145,11 +146,14 @@ public:
                            std::vector<std::byte>&& data,
                            command_handler&& handler);
   void bootstrap(utils::movable_function<void(std::error_code, topology::configuration)>&& handler,
-                 bool retry_on_bucket_not_found = false);
+                 bool retry_on_bucket_not_found = false,
+                 std::shared_ptr<std::atomic<std::size_t>> connect_attempts = {});
   void reauthenticate();
   void update_credentials(cluster_credentials credentials);
   void on_stop(utils::movable_function<void()> handler);
-  void stop(retry_reason reason);
+  // A connection that is ready is logged as closed for close_reason when reason is do_not_retry,
+  // and as lost for close_reason otherwise.
+  void stop(retry_reason reason, std::string close_reason = "no longer needed");
   [[nodiscard]] auto index() const -> std::size_t;
   [[nodiscard]] auto has_config() const -> bool;
   [[nodiscard]] auto config() const -> std::optional<topology::configuration>;

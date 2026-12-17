@@ -2032,7 +2032,7 @@ public:
                             bool replace_existing = true)
   {
     if (stopped_) {
-      session.stop(retry_reason::do_not_retry);
+      session.stop(retry_reason::do_not_retry, "cluster closed");
       return;
     }
     const bool supports_gcccp = session.supports_gcccp();
@@ -2066,7 +2066,7 @@ public:
       update_cluster_config(config);
     }
     if (old_session) {
-      old_session->stop(retry_reason::do_not_retry);
+      old_session->stop(retry_reason::do_not_retry, "replaced by a new connection");
     }
     if (superseded_connecting) {
       superseded_connecting->stop(retry_reason::do_not_retry);
@@ -2263,7 +2263,8 @@ public:
                        session.log_prefix(),
                        opaque,
                        ec.message());
-          session.stop(retry_reason::node_not_available);
+          session.stop(retry_reason::node_not_available,
+                       fmt::format("config poll failed: {}", ec.message()));
         }
       });
 
@@ -2306,7 +2307,7 @@ public:
             CB_LOG_DEBUG(R"({} cluster GCCCP config poll timed out (opaque={}), failing over)",
                          session.log_prefix(),
                          opaque);
-            session.stop(retry_reason::node_not_available);
+            session.stop(retry_reason::node_not_available, "config poll timed out");
           });
       }
     }
@@ -2368,6 +2369,7 @@ public:
     candidates.insert(candidates.end(), deferred_failed.begin(), deferred_failed.end());
 
     std::optional<io::mcbp_session> replacement_opt{};
+    std::shared_ptr<std::atomic<std::size_t>> connect_attempts{};
     std::uint64_t generation{ 0 };
     {
       const std::scoped_lock lock(update_credentials_mutex_);
@@ -2417,11 +2419,13 @@ public:
           ? io::mcbp_session(id_, {}, ctx_, tls_, base_origin, dns_srv_tracker_)
           : io::mcbp_session(id_, {}, ctx_, base_origin, dns_srv_tracker_));
       gcccp_connecting_session_ = replacement_opt;
+      connect_attempts =
+        gcccp_reconnect_schedule_.connect_attempts(replacement_opt->bootstrap_address());
     }
 
     auto replacement = std::move(*replacement_opt);
-    replacement.bootstrap([weak_self = weak_from_this(), replacement, generation](
-                            std::error_code ec, topology::configuration config) mutable {
+    auto on_bootstrap = [weak_self = weak_from_this(), replacement, generation](
+                          std::error_code ec, topology::configuration config) mutable {
       auto self = weak_self.lock();
       if (!self) {
         replacement.stop(retry_reason::do_not_retry);
@@ -2457,7 +2461,8 @@ public:
                                  /* is_initial */ false,
                                  generation,
                                  /* replace_existing */ false);
-    });
+    };
+    replacement.bootstrap(std::move(on_bootstrap), false, std::move(connect_attempts));
   }
 
   void with_bucket_configuration(
@@ -2702,13 +2707,13 @@ public:
         session_manager = std::move(self->session_manager_);
       }
       if (session) {
-        session->stop(retry_reason::do_not_retry);
+        session->stop(retry_reason::do_not_retry, "cluster closed");
       }
       if (rebootstrap_session) {
-        rebootstrap_session->stop(retry_reason::do_not_retry);
+        rebootstrap_session->stop(retry_reason::do_not_retry, "cluster closed");
       }
       if (gcccp_connecting_session) {
-        gcccp_connecting_session->stop(retry_reason::do_not_retry);
+        gcccp_connecting_session->stop(retry_reason::do_not_retry, "cluster closed");
       }
 
       std::map<std::string, std::shared_ptr<bucket>> buckets{};

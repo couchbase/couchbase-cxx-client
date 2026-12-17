@@ -95,6 +95,7 @@ OZwqMcnMUzqGRQ1fyr7rWxnw1WkO7y0x8za2U8c9APB2CYM9g5ubDc203DzB1pwM
 struct handshake_outcome {
   std::error_code client; // client-side handshake result (the behaviour under test)
   std::error_code server; // server-side handshake result (for cross-checking)
+  std::string tls_session;
 };
 
 // Drives a real loopback TLS handshake through the production client stream,
@@ -154,7 +155,7 @@ handshake_with_hostname(const std::string& request_hostname,
                               });
 
   io.run();
-  return { client_ec, server_ec };
+  return { client_ec, server_ec, client_stream.tls_session() };
 }
 
 void
@@ -163,6 +164,11 @@ a_hostname_matching_the_certificate_san_is_accepted([[maybe_unused]] context& ct
   const auto outcome = handshake_with_hostname("correct.example");
   assert_success(outcome.client, "the client accepts a certificate naming the requested host");
   assert_success(outcome.server, "the server side of the handshake completes too");
+  assert_starts_with(outcome.tls_session, "TLSv1.", "the stream reports the protocol version");
+  const auto separator = outcome.tls_session.find(", ");
+  assert_true(separator != std::string::npos, "the stream reports a cipher suite");
+  const auto cipher = outcome.tls_session.substr(separator + 2);
+  assert_true(!cipher.empty() && cipher != "(NONE)", "the cipher suite has a name");
 }
 
 void

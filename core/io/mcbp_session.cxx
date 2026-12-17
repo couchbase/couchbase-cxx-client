@@ -213,6 +213,114 @@ struct connection_endpoints {
   std::string local_address_with_port{};
 };
 
+namespace
+{
+// How far a connection has come. The names of the stages from tcp to select_bucket are those of
+// RFC 0087.
+enum class connection_stage : std::uint8_t {
+  none, // no attempt is running, or its outcome is logged
+  tcp,
+  tls,
+  hello, // includes fetching the error map
+  auth,
+  select_bucket,
+  ready,
+};
+
+auto
+to_string(connection_stage stage) -> std::string_view
+{
+  switch (stage) {
+    case connection_stage::tcp:
+      return "tcp";
+    case connection_stage::tls:
+      return "tls";
+    case connection_stage::hello:
+      return "hello";
+    case connection_stage::auth:
+      return "auth";
+    case connection_stage::select_bucket:
+      return "select_bucket";
+    default:
+      return "none";
+  }
+}
+
+// The connection failure categories of RFC 0087.
+enum class connect_failure : std::uint8_t {
+  connect_timeout,
+  connection_refused,
+  tls_failure,
+  authentication_failure,
+  bucket_not_accessible,
+  bucket_not_on_node,
+  other,
+};
+
+auto
+to_string(connect_failure failure) -> std::string_view
+{
+  switch (failure) {
+    case connect_failure::connect_timeout:
+      return "ConnectTimeout";
+    case connect_failure::connection_refused:
+      return "ConnectionRefused";
+    case connect_failure::tls_failure:
+      return "TlsFailure";
+    case connect_failure::authentication_failure:
+      return "AuthenticationFailure";
+    case connect_failure::bucket_not_accessible:
+      return "BucketNotAccessible";
+    case connect_failure::bucket_not_on_node:
+      return "BucketNotOnNode";
+    default:
+      return "Other";
+  }
+}
+
+auto
+classify_connect_failure(std::error_code ec, connection_stage stage) -> connect_failure
+{
+  if (ec == errc::common::unambiguous_timeout || ec == asio::error::timed_out) {
+    return connect_failure::connect_timeout;
+  }
+  if (ec == asio::error::connection_refused) {
+    return connect_failure::connection_refused;
+  }
+  // With TLS 1.3 the server can reject the client certificate as late as the hello stage.
+  if (stage == connection_stage::tls || ec.category() == asio::error::get_ssl_category()) {
+    return connect_failure::tls_failure;
+  }
+  if (ec == errc::common::authentication_failure) {
+    return connect_failure::authentication_failure;
+  }
+  if (ec == errc::common::bucket_not_found) {
+    return connect_failure::bucket_not_accessible;
+  }
+  if (ec == errc::network::configuration_not_available) {
+    return connect_failure::bucket_not_on_node;
+  }
+  return connect_failure::other;
+}
+
+// The status of a failed response, with the reference and the context that the server attached.
+template<typename Response>
+auto
+describe_failed_response(const Response& resp) -> std::string
+{
+  auto text = fmt::format("{}", resp.status());
+  if (const auto info = resp.error_info(); info.has_value()) {
+    if (!info->reference().empty()) {
+      text += fmt::format(", server ref {}", info->reference());
+    }
+    if (!info->context().empty()) {
+      text += fmt::format(", context: {}", logger::user_data(info->context()));
+    }
+  }
+  return text;
+}
+} // namespace
+
 // Resolved collection IDs for this session. mcbp_command::send() reads cid_map_ on caller
 // threads while GET_COLLECTION_ID replies write it on the I/O thread. Every cid_map_ access
 // holds mutex_, and update() publishes each entry with its ID via insert_or_assign().
@@ -357,10 +465,26 @@ class mcbp_session_impl
       }
     }
 
+    void auth_failure(const std::string& reason)
+    {
+      session_->connection_lost(
+        errc::common::authentication_failure,
+        fmt::format("{} using {}: {}", session_->describe_identity(), sasl_.get_name(), reason));
+      complete(errc::common::authentication_failure);
+    }
+
     void auth_success()
     {
       session_->authenticated_ = true;
-      if (session_->supports_feature(protocol::hello_feature::xerror)) {
+      const bool needs_error_map = session_->supports_feature(protocol::hello_feature::xerror);
+      if (session_->bucket_name_) {
+        session_->stage_ = connection_stage::select_bucket;
+      } else if (needs_error_map) {
+        session_->stage_ = connection_stage::hello;
+      } else {
+        session_->connection_ready();
+      }
+      if (needs_error_map) {
         protocol::client_request<protocol::get_error_map_request_body> errmap_req;
         errmap_req.opaque(session_->next_opaque());
         session_->write(errmap_req.data());
@@ -402,7 +526,7 @@ class mcbp_session_impl
                                         std::move(error_msg),
                                         session_->bootstrap_hostname(),
                                         session_->bootstrap_port() };
-              CB_LOG_DEBUG("{} {}", session_->log_prefix_, last_bootstrap_error_.error_message);
+              session_->connection_lost(errc::common::rate_limited, fmt::format("{}", status));
               return complete(errc::common::rate_limited);
             }
             case key_value_status_code::scope_size_limit_exceeded: {
@@ -416,7 +540,7 @@ class mcbp_session_impl
                                         std::move(error_msg),
                                         session_->bootstrap_hostname(),
                                         session_->bootstrap_port() };
-              CB_LOG_DEBUG("{} {}", session_->log_prefix_, last_bootstrap_error_.error_message);
+              session_->connection_lost(errc::common::quota_limited, fmt::format("{}", status));
               return complete(errc::common::quota_limited);
             }
             default:
@@ -436,6 +560,7 @@ class mcbp_session_impl
                 CB_LOG_DEBUG("{} supported_features=[{}]",
                              session_->log_prefix_,
                              utils::join_strings_fmt(session_->supported_features_, ", "));
+                session_->stage_ = connection_stage::auth;
                 if (session_->origin_.credentials().uses_certificate()) {
                   CB_LOG_DEBUG("{} skip SASL authentication, because TLS certificate was specified",
                                session_->log_prefix_);
@@ -450,7 +575,8 @@ class mcbp_session_impl
                                           std::move(error_msg),
                                           session_->bootstrap_hostname(),
                                           session_->bootstrap_port() };
-                CB_LOG_WARNING("{} {}", session_->log_prefix_, last_bootstrap_error_.error_message);
+                session_->connection_lost(errc::network::handshake_failure,
+                                          describe_failed_response(resp));
                 return complete(errc::network::handshake_failure);
               }
             } break;
@@ -467,8 +593,7 @@ class mcbp_session_impl
                                           std::move(error_msg),
                                           session_->bootstrap_hostname(),
                                           session_->bootstrap_port() };
-                CB_LOG_WARNING("{} {}", session_->log_prefix_, last_bootstrap_error_.error_message);
-                return complete(errc::common::authentication_failure);
+                return auth_failure(describe_failed_response(resp));
               }
             } break;
             case protocol::client_opcode::sasl_auth: {
@@ -484,8 +609,7 @@ class mcbp_session_impl
                                             std::move(error_msg),
                                             session_->bootstrap_hostname(),
                                             session_->bootstrap_port() };
-                  CB_LOG_ERROR("{} {}", session_->log_prefix_, last_bootstrap_error_.error_message);
-                  return complete(errc::common::authentication_failure);
+                  return auth_failure("unexpected success status before SCRAM step");
                 }
                 return auth_success();
               }
@@ -510,8 +634,7 @@ class mcbp_session_impl
                                             std::move(error_msg),
                                             session_->bootstrap_hostname(),
                                             session_->bootstrap_port() };
-                  CB_LOG_ERROR("{} {}", session_->log_prefix_, last_bootstrap_error_.error_message);
-                  return complete(errc::common::authentication_failure);
+                  return auth_failure(fmt::format("sasl_code={}", sasl_code));
                 }
               } else {
                 auto error_msg = fmt::format(
@@ -524,8 +647,7 @@ class mcbp_session_impl
                                           std::move(error_msg),
                                           session_->bootstrap_hostname(),
                                           session_->bootstrap_port() };
-                CB_LOG_WARNING("{} {}", session_->log_prefix_, last_bootstrap_error_.error_message);
-                return complete(errc::common::authentication_failure);
+                return auth_failure(describe_failed_response(resp));
               }
             } break;
             case protocol::client_opcode::sasl_step: {
@@ -545,8 +667,7 @@ class mcbp_session_impl
                                           std::move(error_msg),
                                           session_->bootstrap_hostname(),
                                           session_->bootstrap_port() };
-                CB_LOG_ERROR("{} {}", session_->log_prefix_, last_bootstrap_error_.error_message);
-                return complete(errc::common::authentication_failure);
+                return auth_failure(fmt::format("sasl_code={}", sasl_code));
               }
               auto error_msg =
                 fmt::format("unable to authenticate (opcode={}, status={}, opaque={}, context={})",
@@ -558,13 +679,15 @@ class mcbp_session_impl
                                         std::move(error_msg),
                                         session_->bootstrap_hostname(),
                                         session_->bootstrap_port() };
-              CB_LOG_ERROR("{} {}", session_->log_prefix_, last_bootstrap_error_.error_message);
-              return complete(errc::common::authentication_failure);
+              return auth_failure(describe_failed_response(resp));
             }
             case protocol::client_opcode::get_error_map: {
               protocol::client_response<protocol::get_error_map_response_body> resp(std::move(msg));
               if (resp.status() == key_value_status_code::success) {
                 session_->error_map_.emplace(resp.body().errmap());
+                if (!session_->bucket_name_) {
+                  session_->connection_ready();
+                }
               } else {
                 auto error_msg =
                   fmt::format("unexpected message status during bootstrap: {} (opaque={}, {:n})",
@@ -575,7 +698,9 @@ class mcbp_session_impl
                                           std::move(error_msg),
                                           session_->bootstrap_hostname(),
                                           session_->bootstrap_port() };
-                CB_LOG_WARNING("{} {}", session_->log_prefix_, last_bootstrap_error_.error_message);
+                session_->stage_ = connection_stage::hello;
+                session_->connection_lost(errc::network::protocol_error,
+                                          describe_failed_response(resp));
                 return complete(errc::network::protocol_error);
               }
             } break;
@@ -586,6 +711,7 @@ class mcbp_session_impl
                              session_->log_prefix_,
                              logger::metadata(session_->bucket_name_.value_or("")));
                 session_->bucket_selected_ = true;
+                session_->connection_ready();
               } else if (resp.status() == key_value_status_code::not_found) {
                 auto error_msg =
                   fmt::format("kv_engine node does not have configuration propagated yet "
@@ -597,7 +723,8 @@ class mcbp_session_impl
                                           std::move(error_msg),
                                           session_->bootstrap_hostname(),
                                           session_->bootstrap_port() };
-                CB_LOG_DEBUG("{} {}", session_->log_prefix_, last_bootstrap_error_.error_message);
+                session_->connection_lost(errc::network::configuration_not_available,
+                                          describe_failed_response(resp));
                 return complete(errc::network::configuration_not_available);
               } else if (resp.status() == key_value_status_code::no_access) {
                 auto error_msg =
@@ -607,7 +734,8 @@ class mcbp_session_impl
                                           std::move(error_msg),
                                           session_->bootstrap_hostname(),
                                           session_->bootstrap_port() };
-                CB_LOG_DEBUG("{} {}", session_->log_prefix_, last_bootstrap_error_.error_message);
+                session_->connection_lost(errc::common::bucket_not_found,
+                                          describe_failed_response(resp));
                 session_->bucket_selected_ = false;
                 return complete(errc::common::bucket_not_found);
               } else {
@@ -620,7 +748,8 @@ class mcbp_session_impl
                                           std::move(error_msg),
                                           session_->bootstrap_hostname(),
                                           session_->bootstrap_port() };
-                CB_LOG_WARNING("{} {}", session_->log_prefix_, last_bootstrap_error_.error_message);
+                session_->connection_lost(errc::network::protocol_error,
+                                          describe_failed_response(resp));
                 return complete(errc::common::bucket_not_found);
               }
             } break;
@@ -644,6 +773,8 @@ class mcbp_session_impl
               }
               if (resp.status() == key_value_status_code::success) {
                 if (!resp.body().config_text().has_value()) {
+                  session_->connection_lost(errc::network::protocol_error,
+                                            "the server sent no cluster configuration");
                   return complete(errc::network::protocol_error);
                 }
                 // MB-60405 fixes this for 7.6.2, but for earlier versions we need to protect
@@ -653,8 +784,8 @@ class mcbp_session_impl
                 // and we cannot use a config w/ an empty vbucket map).
                 if (const auto vbmap = resp.body().config().vbmap;
                     vbmap.has_value() && vbmap->empty()) {
-                  CB_LOG_WARNING("{} received a configuration with an empty vbucket map, retrying",
-                                 session_->log_prefix_);
+                  session_->connection_lost(errc::network::configuration_not_available,
+                                            "the server sent an empty vbucket map");
                   return complete(errc::network::configuration_not_available);
                 }
                 session_->update_configuration(resp.body().config());
@@ -670,7 +801,9 @@ class mcbp_session_impl
                                           std::move(error_msg),
                                           session_->bootstrap_hostname(),
                                           session_->bootstrap_port() };
-                CB_LOG_DEBUG("{} {}", session_->log_prefix_, last_bootstrap_error_.error_message);
+                session_->connection_lost(
+                  errc::network::configuration_not_available,
+                  fmt::format("get_cluster_config: {}", describe_failed_response(resp)));
                 return complete(errc::network::configuration_not_available);
               } else if (resp.status() == key_value_status_code::no_bucket &&
                          !session_->bucket_name_) {
@@ -694,7 +827,9 @@ class mcbp_session_impl
                                           std::move(error_msg),
                                           session_->bootstrap_hostname(),
                                           session_->bootstrap_port() };
-                CB_LOG_WARNING("{} {}", session_->log_prefix_, last_bootstrap_error_.error_message);
+                session_->connection_lost(
+                  errc::network::protocol_error,
+                  fmt::format("get_cluster_config: {}", describe_failed_response(resp)));
                 return complete(errc::network::protocol_error);
               }
             } break;
@@ -704,7 +839,8 @@ class mcbp_session_impl
                                         std::move(error_msg),
                                         session_->bootstrap_hostname(),
                                         session_->bootstrap_port() };
-              CB_LOG_WARNING("{} {}", session_->log_prefix_, last_bootstrap_error_.error_message);
+              session_->connection_lost(errc::network::protocol_error,
+                                        last_bootstrap_error_.error_message);
               return complete(errc::network::protocol_error);
           }
           break;
@@ -839,21 +975,14 @@ class mcbp_session_impl
                   }
                 }
               } else if (resp.status() == key_value_status_code::auth_stale) {
-                CB_LOG_WARNING("{} received auth stale status for {}, opaque={}",
-                               session_->log_prefix_,
-                               resp.opcode(),
-                               resp.opaque());
+                session_->connection_lost(
+                  errc::common::authentication_failure,
+                  fmt::format("{} in response to {}", resp.status(), resp.opcode()));
                 session_->stop(retry_reason::do_not_retry);
                 return;
               } else if (session_->bucket_name_.has_value() &&
                          (resp.status() == key_value_status_code::no_bucket ||
                           session_->is_conn_state_invalidated(status))) {
-                CB_LOG_WARNING("{} received connection-invalidating status {} for {}, opaque={}; "
-                               "stopping session",
-                               session_->log_prefix_,
-                               protocol::status_to_string(status),
-                               resp.opcode(),
-                               opaque);
                 session_->invalidate_and_stop(opcode, status, opaque, std::move(reply_msg));
                 return;
               } else {
@@ -901,10 +1030,9 @@ class mcbp_session_impl
                 session_->handle_not_my_vbucket(msg);
               }
               if (status == static_cast<std::uint16_t>(key_value_status_code::auth_stale)) {
-                CB_LOG_WARNING("{} received auth stale status for {}, opaque={}",
-                               session_->log_prefix_,
-                               protocol::client_opcode(msg.header.opcode),
-                               utils::network_to_host(msg.header.opaque));
+                session_->connection_lost(
+                  errc::common::authentication_failure,
+                  fmt::format("{} in response to {}", key_value_status_code::auth_stale, opcode));
                 session_->stop(retry_reason::do_not_retry);
                 return;
               }
@@ -914,12 +1042,6 @@ class mcbp_session_impl
                   session_->bucket_name_.has_value() &&
                   (status == static_cast<std::uint16_t>(key_value_status_code::no_bucket) ||
                    session_->is_conn_state_invalidated(status))) {
-                CB_LOG_WARNING("{} received connection-invalidating status {} for {}, opaque={}; "
-                               "stopping session",
-                               session_->log_prefix_,
-                               protocol::status_to_string(status),
-                               protocol::client_opcode(msg.header.opcode),
-                               opaque);
                 session_->invalidate_and_stop(opcode, status, opaque, std::move(msg));
                 return;
               }
@@ -1348,13 +1470,16 @@ public:
         }
 
         if (reason == retry_reason::do_not_retry || reason == retry_reason::unknown) {
-          CB_LOG_WARNING("{} reauthentication failed (code={}, message={}, reason={}, opaque={}), "
-                         "closing connection",
-                         self->log_prefix_,
-                         ec.value(),
-                         ec.message(),
-                         reason,
-                         req.opaque());
+          self->connection_lost(
+            ec,
+            fmt::format(
+              "reauthentication failed for {} using {}: {}",
+              self->describe_identity(),
+              self->new_sasl_context().get_name(),
+              ec == errc::common::ambiguous_timeout
+                ? "timed out"
+                : describe_failed_response(
+                    protocol::client_response<protocol::sasl_auth_response_body>(std::move(msg)))));
           self->reauth_deadline_.cancel();
           self->reauth_in_progress_ = false;
           self->stop(retry_reason::do_not_retry);
@@ -1384,8 +1509,12 @@ public:
   }
 
   void bootstrap(utils::movable_function<void(std::error_code, topology::configuration)>&& callback,
-                 bool retry_on_bucket_not_found = false)
+                 bool retry_on_bucket_not_found = false,
+                 std::shared_ptr<std::atomic<std::size_t>> connect_attempts = {})
   {
+    if (connect_attempts) {
+      connect_attempts_ = std::move(connect_attempts);
+    }
     {
       std::unique_lock lock(bootstrap_callback_mutex_);
       if (stopped_) {
@@ -1397,17 +1526,15 @@ public:
       }
       bootstrap_callback_ = std::move(callback);
     }
-    const auto bootstrap_timeout = origin_.options().bootstrap_timeout;
-    const auto deadline = std::chrono::steady_clock::now() + bootstrap_timeout;
+    const auto deadline = std::chrono::steady_clock::now() + origin_.options().bootstrap_timeout;
     asio::dispatch(
-      stream_->get_executor(),
-      [self = shared_from_this(), retry_on_bucket_not_found, bootstrap_timeout, deadline]() {
+      stream_->get_executor(), [self = shared_from_this(), retry_on_bucket_not_found, deadline]() {
         if (self->stopped_) {
           return;
         }
         self->retry_bootstrap_on_bucket_not_found_ = retry_on_bucket_not_found;
         self->bootstrap_deadline_.expires_at(deadline);
-        self->bootstrap_deadline_.async_wait([self, bootstrap_timeout](std::error_code ec) {
+        self->bootstrap_deadline_.async_wait([self](std::error_code ec) {
           if (ec == asio::error::operation_aborted || self->stopped_) {
             return;
           }
@@ -1418,9 +1545,7 @@ public:
             self->state_listener_->report_bootstrap_error(
               fmt::format("{}:{}", self->bootstrap_hostname_, self->bootstrap_port_), ec);
           }
-          CB_LOG_WARNING("{} unable to bootstrap in time, bootstrap_timeout: {}",
-                         self->log_prefix_,
-                         bootstrap_timeout);
+          self->connection_lost(errc::common::unambiguous_timeout);
           if (auto h = self->take_bootstrap_callback(); h) {
             h(ec, {});
           }
@@ -1484,6 +1609,9 @@ public:
                                 logger::system_data(bootstrap_address_));
     }
     CB_LOG_DEBUG("{} attempt to establish MCBP connection", log_prefix_);
+    ++*connect_attempts_;
+    stage_ = connection_stage::tcp;
+    stage_since_ = std::chrono::steady_clock::now();
 
     resolve_deadline_.expires_after(origin_.options().resolve_timeout);
     resolve_deadline_.async_wait([self = shared_from_this()](const auto ec) {
@@ -1495,6 +1623,7 @@ public:
           fmt::format("{}:{}", self->bootstrap_hostname_, self->bootstrap_port_),
           errc::common::unambiguous_timeout);
       }
+      self->connection_lost(errc::common::unambiguous_timeout, "address resolution timed out");
       self->initiate_bootstrap();
     });
     async_resolve(origin_.options().use_ip_protocol,
@@ -1538,7 +1667,9 @@ public:
     on_stop_handler_ = std::move(handler);
   }
 
-  void stop(retry_reason reason)
+  // close_reason completes the log line of a connection that is ready. With do_not_retry the line
+  // says that the SDK closed it, with any other reason that it was lost.
+  void stop(retry_reason reason, std::string close_reason = "no longer needed")
   {
     if (stopped_) {
       return;
@@ -1576,6 +1707,13 @@ public:
     // Serialize timer cancellation, resolver cancellation, handler teardown, and stream close on
     // the stream strand.
     if (auto self = weak_from_this().lock(); self) {
+      asio::dispatch(stream_->get_executor(),
+                     [self, reason, why = std::move(close_reason)]() -> void {
+                       if (self->stage_ == connection_stage::ready) {
+                         self->log_connection_end(reason != retry_reason::do_not_retry, why);
+                       }
+                       self->stage_ = connection_stage::none;
+                     });
       asio::dispatch(stream_->get_executor(), [self = std::move(self)]() -> void {
         self->bootstrap_deadline_.cancel();
         self->resolve_deadline_.cancel();
@@ -2019,6 +2157,9 @@ public:
       }
     }
     const auto error_info = decode_error_code(status);
+    connection_lost(
+      errc::network::protocol_error,
+      fmt::format("{} in response to {}", protocol::status_to_string(status), opcode));
     stop(retry_reason::socket_closed_while_in_flight);
     const bool is_no_bucket =
       status == static_cast<std::uint16_t>(key_value_status_code::no_bucket);
@@ -2197,6 +2338,141 @@ private:
     return fmt::format("{}", logger::metadata(bucket_name_.value()));
   }
 
+  // An exception from the application's log callback ends here, because RFC 0087 requires that
+  // logging an event of the connection does not affect the connection.
+  static void log_connection_event(logger::level level, const std::string& line)
+  {
+    try {
+      COUCHBASE_LOG(__FILE__, __LINE__, COUCHBASE_LOGGER_FUNCTION, level, "{}", line);
+    } catch (...) {
+      return;
+    }
+  }
+
+  [[nodiscard]] auto describe_identity() const -> std::string
+  {
+    if (origin_.credentials().uses_jwt()) {
+      return "JWT";
+    }
+    return fmt::format("user [{}]", logger::user_data(origin_.username()));
+  }
+
+  // The addresses, the bucket and the connection ID that HELLO sends. The local address and the ID
+  // are absent until TCP has connected.
+  [[nodiscard]] auto describe_connection(std::string_view tls) const -> std::string
+  {
+    auto remote = bootstrap_address_;
+    auto local = connection_endpoints_.local_address_with_port;
+    if (stage_ >= connection_stage::hello) {
+      remote = connection_endpoints_.remote_address_with_port;
+      if (bootstrap_hostname_ != connection_endpoints_.remote_address) {
+        remote = fmt::format("{}/{}", bootstrap_hostname_, remote);
+      }
+    } else if (stage_ == connection_stage::tls) {
+      local = connection_endpoints{ {}, stream_->local_endpoint() }.local_address_with_port;
+    }
+    auto text = fmt::format("{} ({})", logger::system_data(remote), tls);
+    if (bucket_name_) {
+      text += fmt::format(" for bucket [{}]", logger::metadata(bucket_name_.value()));
+    }
+    if (stage_ > connection_stage::tcp) {
+      text += fmt::format(", local {}, id {}/{}", logger::system_data(local), client_id_, id_);
+    }
+    return text;
+  }
+
+  // RFC 0087 lowers the level for a node that has left the topology. this_node is set by the server
+  // for the node that sent the configuration, or else by update_configuration() for the node with
+  // the host name and port of this session. Without either, the node is not in the configuration.
+  [[nodiscard]] auto level_of_connection_loss() const -> logger::level
+  {
+    const std::scoped_lock lock(config_mutex_);
+    const bool node_left =
+      config_ && std::none_of(config_->nodes.begin(), config_->nodes.end(), [](const auto& node) {
+        return node.this_node;
+      });
+    return node_left ? logger::level::info : logger::level::warn;
+  }
+
+  [[nodiscard]] auto since_stage_start() const -> std::chrono::milliseconds
+  {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
+                                                                 stage_since_);
+  }
+
+  // TCP, TLS, HELLO, authentication and select bucket are complete, as applicable. RFC 0087 does
+  // not count fetching the configuration.
+  void connection_ready()
+  {
+    stage_ = connection_stage::ready;
+    log_connection_event(
+      logger::level::info,
+      fmt::format("Connected to KV {}, attempt {} in {}ms",
+                  describe_connection(is_tls_ ? stream_->tls_session() : "no TLS"),
+                  connect_attempts_->load(),
+                  since_stage_start().count()));
+    *connect_attempts_ = 0;
+    stage_since_ = std::chrono::steady_clock::now();
+  }
+
+  void log_connection_end(bool unexpected, const std::string& reason)
+  {
+    const auto connection = describe_connection(is_tls_ ? "TLS" : "no TLS");
+    const auto uptime = static_cast<double>(since_stage_start().count()) / 1000;
+    if (unexpected) {
+      return log_connection_event(
+        level_of_connection_loss(),
+        fmt::format("KV connection to {}, disconnected unexpectedly after {:.1f}s: {}",
+                    connection,
+                    uptime,
+                    reason));
+    }
+    log_connection_event(
+      logger::level::info,
+      fmt::format("Closed KV connection to {}, after {:.1f}s: {}", connection, uptime, reason));
+  }
+
+  // Logs that the running attempt failed, or that the ready connection was lost. Call it on the
+  // strand, before the stream is closed. After stop() the SDK has decided to close the connection,
+  // and stop() logs the outcome.
+  void connection_lost(std::error_code ec, std::string error = {})
+  {
+    if (stopped_ || stage_ == connection_stage::none) {
+      return;
+    }
+    if (error.empty()) {
+      if (ec == errc::common::unambiguous_timeout) {
+        error = stage_ == connection_stage::ready
+                  ? "timed out waiting for the cluster configuration"
+                  : "connect timed out";
+      } else if (ec == asio::error::eof || ec == asio::ssl::error::stream_truncated) {
+        error = "closed by server";
+      } else {
+        error = ec.message();
+      }
+    }
+    if (stage_ == connection_stage::ready) {
+      log_connection_end(true, error);
+    } else {
+      if (stage_ == connection_stage::tcp && is_tls_ && stream_->local_endpoint().port() != 0) {
+        stage_ = connection_stage::tls;
+      }
+      const auto failure = classify_connect_failure(ec, stage_);
+      log_connection_event(
+        failure == connect_failure::bucket_not_on_node ? logger::level::debug
+                                                       : level_of_connection_loss(),
+        fmt::format("Failed to connect to KV {}, attempt {} after {}ms, at stage "
+                    "{}: {} ({})",
+                    describe_connection(is_tls_ ? "TLS" : "no TLS"),
+                    connect_attempts_->load(),
+                    since_stage_start().count(),
+                    to_string(stage_),
+                    to_string(failure),
+                    error));
+    }
+    stage_ = connection_stage::none;
+  }
+
   void invoke_bootstrap_handler(std::error_code ec)
   {
     connection_deadline_.cancel();
@@ -2293,7 +2569,7 @@ private:
     resolve_deadline_.cancel();
     last_active_ = std::chrono::steady_clock::now();
     if (ec) {
-      CB_LOG_ERROR("{} error on resolve: {} ({})", log_prefix_, ec.value(), ec.message());
+      connection_lost(ec);
       last_bootstrap_error_ = { ec, ec.message(), bootstrap_hostname_, bootstrap_port_ };
       if (state_listener_) {
         state_listener_->report_bootstrap_error(
@@ -2338,6 +2614,7 @@ private:
               fmt::format("{}:{}", self->bootstrap_hostname_, self->bootstrap_port_),
               errc::common::unambiguous_timeout);
           }
+          self->connection_lost(errc::common::unambiguous_timeout);
           self->initiate_bootstrap();
         });
       stream_->async_connect_staggered(it->endpoint(),
@@ -2358,7 +2635,7 @@ private:
       last_bootstrap_error_ = {
         errc::network::no_endpoints_left, std::move(error_msg), bootstrap_hostname_, bootstrap_port_
       };
-      CB_LOG_ERROR("{} {}", log_prefix_, last_bootstrap_error_.value().error_message);
+      connection_lost(errc::network::no_endpoints_left);
       if (state_listener_) {
         state_listener_->report_bootstrap_error(
           fmt::format("{}:{}", bootstrap_hostname_, bootstrap_port_),
@@ -2385,16 +2662,20 @@ private:
                              ? ERR_error_string(static_cast<unsigned long>(ec.value()), nullptr)
                              : ec.message();
 #endif
-      CB_LOG_WARNING("{} unable to connect to {}: {} ({}){}. is_open={}",
-                     log_prefix_,
-                     logger::system_data(fmt::format(
-                       "{}:{}", it->endpoint().address().to_string(), it->endpoint().port())),
-                     ec.value(),
-                     error_message,
-                     (ec == asio::error::connection_refused)
-                       ? ", check server ports and cluster encryption setting"
-                       : "",
-                     stream_->is_open());
+      CB_LOG_DEBUG("{} unable to connect to {}: {} ({}){}. is_open={}",
+                   log_prefix_,
+                   logger::system_data(fmt::format(
+                     "{}:{}", it->endpoint().address().to_string(), it->endpoint().port())),
+                   ec.value(),
+                   error_message,
+                   (ec == asio::error::connection_refused)
+                     ? ", check server ports and cluster encryption setting"
+                     : "",
+                   stream_->is_open());
+      // The attempt covers every address of the host, so it fails with the last one.
+      if (std::next(it) == endpoints_.end()) {
+        connection_lost(ec, error_message);
+      }
       if (stream_->is_open()) {
         stream_->close([self = shared_from_this(), next_address = ++it](std::error_code ec) {
           if (ec) {
@@ -2448,6 +2729,7 @@ private:
       if (stopped_) {
         return;
       }
+      stage_ = connection_stage::hello;
       bootstrap_handler_ = std::make_shared<bootstrap_handler>(this);
 
       // Bound on HELLO to GET_CLUSTER_CONFIG. On the first pass it is key_value_timeout, so an
@@ -2478,6 +2760,7 @@ private:
                                                      self->connection_endpoints_.remote_address,
                                                      self->connection_endpoints_.remote.port())),
                      logger::system_data(self->bootstrap_address_));
+        self->connection_lost(errc::common::unambiguous_timeout);
         return self->initiate_bootstrap();
       });
     }
@@ -2518,7 +2801,7 @@ private:
         self->last_active_ = std::chrono::steady_clock::now();
         if (ec) {
           if (stream_id != self->stream_->id()) {
-            CB_LOG_ERROR(
+            CB_LOG_DEBUG(
               R"({} ignore IO error while reading from the socket: {} ({}), old_id="{}", new_id="{}")",
               self->log_prefix_,
               ec.value(),
@@ -2528,11 +2811,7 @@ private:
             return;
           }
           self->reading_ = false;
-          CB_LOG_ERROR(R"({} IO error while reading from the socket("{}"): {} ({}))",
-                       self->log_prefix_,
-                       self->stream_->id(),
-                       ec.value(),
-                       ec.message());
+          self->connection_lost(ec);
           return self->stop(retry_reason::socket_closed_while_in_flight);
         }
         self->parser_.feed(self->input_buffer_.data(),
@@ -2578,6 +2857,7 @@ private:
               }
               return;
             case mcbp_parser::result::failure:
+              self->connection_lost(errc::network::protocol_error, "malformed response");
               return self->stop(retry_reason::key_value_temporary_failure);
           }
         }
@@ -2626,11 +2906,7 @@ private:
         self->last_active_ = std::chrono::steady_clock::now();
 
         if (ec) {
-          CB_LOG_ERROR(R"({} IO error while writing to the socket("{}"): {} ({}))",
-                       self->log_prefix_,
-                       self->stream_->id(),
-                       ec.value(),
-                       ec.message());
+          self->connection_lost(ec);
           return self->stop(retry_reason::socket_closed_while_in_flight);
         }
         if (!self->reading_) {
@@ -2733,6 +3009,15 @@ private:
   std::chrono::time_point<std::chrono::steady_clock> last_active_{};
   std::atomic<diag::endpoint_state> state_{ diag::endpoint_state::disconnected };
   std::function<void(std::uint32_t)> before_subscribe_{};
+
+  // State of the connection for its log lines, used on the strand only.
+  connection_stage stage_{ connection_stage::none };
+  // Start of the attempt, and once the connection is ready, the time it became so.
+  std::chrono::steady_clock::time_point stage_since_{};
+  // Attempts since the connection was last ready. The owner can share the count between sessions.
+  std::shared_ptr<std::atomic<std::size_t>> connect_attempts_{
+    std::make_shared<std::atomic<std::size_t>>(0)
+  };
 };
 
 mcbp_session::mcbp_session(const std::string& client_id,
@@ -2921,9 +3206,11 @@ mcbp_session::write_and_subscribe(std::uint32_t opaque,
 void
 mcbp_session::bootstrap(
   utils::movable_function<void(std::error_code, topology::configuration)>&& handler,
-  bool retry_on_bucket_not_found)
+  bool retry_on_bucket_not_found,
+  std::shared_ptr<std::atomic<std::size_t>> connect_attempts)
 {
-  return impl_->bootstrap(std::move(handler), retry_on_bucket_not_found);
+  return impl_->bootstrap(
+    std::move(handler), retry_on_bucket_not_found, std::move(connect_attempts));
 }
 
 void
@@ -2945,9 +3232,9 @@ mcbp_session::on_stop(utils::movable_function<void()> handler)
 }
 
 void
-mcbp_session::stop(retry_reason reason)
+mcbp_session::stop(retry_reason reason, std::string close_reason)
 {
-  return impl_->stop(reason);
+  return impl_->stop(reason, std::move(close_reason));
 }
 
 auto
