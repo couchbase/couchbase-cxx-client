@@ -116,7 +116,7 @@ public:
       session = session_.lock();
     }
     if (session) {
-      session->stop();
+      session->stop("request_canceled");
     }
     invoke_response_handler(errc::common::request_canceled, {});
   }
@@ -153,7 +153,7 @@ public:
       if (!callback_) {
         // The session is listed busy and nothing checks it in; on_stop removes it.
         lock.unlock();
-        return session->stop();
+        return session->stop("request already completed");
       }
       session_ = session;
       dispatched_to_ = session->remote_address();
@@ -250,7 +250,7 @@ private:
     refresh_dispatched();
     // TODO(JC):  if triggered from the dispatch timeout, should only be
     // errc::common::unambiguous_timeout?
-    auto ec =
+    const std::error_code ec =
       request_.is_read_only ? errc::common::unambiguous_timeout : errc::common::ambiguous_timeout;
     free_form_http_request_callback callback{};
     std::shared_ptr<couchbase::tracing::request_span> dispatch_span{};
@@ -271,7 +271,7 @@ private:
       return false;
     }
     if (session) {
-      session->stop();
+      session->stop(ec.message());
     }
     callback(http_response{ io::http_streaming_response{} }, ec);
     return true;
@@ -386,7 +386,7 @@ public:
     }
     deadline_.cancel();
     if (session) {
-      session->stop();
+      session->stop("request_canceled");
     }
     callback(buffered_http_response{ io::http_response{} }, errc::common::request_canceled);
   }
@@ -418,7 +418,7 @@ public:
         // The completion checks in only a session stored here, so this one stays listed busy
         // until on_stop removes it.
         lock.unlock();
-        return session->stop();
+        return session->stop("request already completed");
       }
       session_ = session;
       dispatched_to_ = session->remote_address();
@@ -495,7 +495,7 @@ private:
     refresh_dispatched();
     // TODO(JC):  if triggered from the dispatch timeout, should only be
     // errc::common::unambiguous_timeout?
-    auto ec =
+    const std::error_code ec =
       request_.is_read_only ? errc::common::unambiguous_timeout : errc::common::ambiguous_timeout;
     buffered_free_form_http_request_callback callback{};
     std::shared_ptr<io::http_session> session;
@@ -508,7 +508,7 @@ private:
       return false;
     }
     if (session) {
-      session->stop();
+      session->stop(ec.message());
     }
     callback(buffered_http_response{ io::http_response{} }, ec);
     return true;

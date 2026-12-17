@@ -161,7 +161,7 @@ run_http_connect_close_error_case(connect_mode mode)
                                          std::string_view msg,
                                          couchbase::core::logger::level lvl,
                                          couchbase::core::logger::log_location /* loc */) {
-    if (lvl == couchbase::core::logger::level::warn &&
+    if (lvl == couchbase::core::logger::level::debug &&
         msg.find("unable to close socket after exhausting endpoints") != std::string_view::npos) {
       close_warnings.fetch_add(1, std::memory_order_relaxed);
     }
@@ -222,7 +222,7 @@ run_http_connect_close_error_case(connect_mode mode)
   assert_false(timed_out, "reconnect backoff completes before the test deadline");
   assert_eq(stream_state->connect_attempts.load(), 1, "single resolved endpoint attempted once");
   assert_eq(closes_before_stop, 1, "failed connect closes the stream once before reconnect");
-  assert_eq(close_warnings.load(), 1, "exhausted-endpoint close error logs one warning");
+  assert_eq(close_warnings.load(), 1, "exhausted-endpoint close error logs one line");
   assert_true(callback_invoked, "session completes reconnect backoff and invokes connect callback");
 }
 

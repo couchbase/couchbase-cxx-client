@@ -45,6 +45,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -147,11 +148,21 @@ public:
 
   void connect(utils::movable_function<void()>&& callback);
   void on_stop(std::function<void()> handler);
+  // Tells whether the node has left the configuration. Called without a lock of the session held.
+  void on_node_left_check(std::function<bool()> check)
+  {
+    node_left_ = std::move(check);
+  }
+  // Continues the attempt number of the session that this one replaces. Call before connect().
+  void continue_attempts_of(const http_session& failed)
+  {
+    connect_attempts_ = failed.connect_attempts_;
+  }
   // Marks the session stopped and tears it down on the calling thread: releases the stream and
   // posts its close to the strand, runs the connect callback, cancels the timers and the current
   // response, and runs on_stop. Only the first call does anything; a later one returns at once,
-  // possibly before that teardown is done.
-  void stop();
+  // possibly before that teardown is done. The reason is for the log line of an open connection.
+  void stop(std::string_view reason = "no longer needed");
 
   auto keep_alive() const -> bool;
   auto is_stopped() const -> bool;
@@ -286,6 +297,17 @@ private:
   auto resend_after_rejected_handshake(std::error_code ec) -> bool;
   void reconnect_to_resend();
   void invoke_connect_callback();
+  // repeated_refusal is unexpected too, but not the first one of this session.
+  enum class connection_end : std::uint8_t {
+    closed,
+    idle_lost,
+    unexpected,
+    repeated_refusal
+  };
+  auto describe_connection(const http_session_info& info, std::string_view tls = "TLS")
+    -> std::string;
+  void connect_failed(std::error_code ec, const asio::ip::tcp::endpoint& remote);
+  void log_connection_end(connection_end end, std::string_view reason);
 
   service_type type_{};
   std::string client_id_;
@@ -314,6 +336,10 @@ private:
   // Only the first certificate refusal logs at warning: the resend repeats every reconnect_backoff
   // until the deadline.
   std::atomic_bool refusal_logged_{ false };
+  std::function<bool()> node_left_{};
+  // Attempts since the request asked for a connection, or since the last one was established.
+  std::size_t connect_attempts_{ 0 };
+  std::chrono::steady_clock::time_point attempt_since_{};
 
   core::origin& origin_;
   std::string hostname_;
@@ -374,7 +400,9 @@ private:
   std::mutex writing_buffer_mutex_{};
   asio::ip::tcp::resolver::results_type endpoints_{};
   http_session_info info_;
-  // Guards info_, dispatched_from_ and dispatched_to_.
+  // Set while a connection is up whose end is not logged. Guarded by info_mutex_.
+  std::optional<std::chrono::steady_clock::time_point> connected_since_{};
+  // Guards info_, connected_since_, dispatched_from_ and dispatched_to_.
   std::mutex info_mutex_{};
   std::string dispatched_from_{};
   std::string dispatched_to_{};

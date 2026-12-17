@@ -153,7 +153,7 @@ struct http_command : public std::enable_shared_from_this<http_command<Request>>
       return false;
     }
     if (session) {
-      session->stop();
+      session->stop(ec.message());
     }
     complete(std::move(handler), ec, {});
     return true;
@@ -288,7 +288,7 @@ struct http_command : public std::enable_shared_from_this<http_command<Request>>
       // The completion ran with sent_ false, so session_for_check_in() gave it no session. Stopped
       // here unless cancel() already stopped it; on_stop takes it off the busy list.
       if (const auto session = session_.lock(); session) {
-        session->stop();
+        session->stop("request already completed");
       }
       return;
     }
@@ -338,7 +338,7 @@ private:
       return false;
     }
     if (cancel_session) {
-      cancel_session->stop();
+      cancel_session->stop(cancel_ec.message());
     }
     complete(std::move(handler), cancel_ec, {});
     return true;
@@ -413,7 +413,7 @@ private:
       if (cancel_ec) {
         dispatch_span->end();
         if (cancel_session) {
-          cancel_session->stop();
+          cancel_session->stop(cancel_ec.message());
         }
         return complete(std::move(handler), cancel_ec, {});
       }
