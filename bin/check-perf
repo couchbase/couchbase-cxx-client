@@ -895,9 +895,65 @@ module CheckPerf # rubocop:disable Metrics/ModuleLength
     0
   end
 
+  # The statistics of the page, apart from it so that the self-test can run them.
+  PAGE_STATS = <<~JS
+    // Fewer runs of a key on one CPU model give no trend line.
+    const MIN_RUNS = 5;
+    // The line of a CPU model is, at each run, the median of this many of its runs around it.
+    const LINE_WINDOW = 7;
+    // The change of a key compares its first with its last quarter of the runs, each of at least this many.
+    const MIN_WINDOW = 20;
+    // The least change that is named, as a share.
+    const MIN_CHANGE = 0.03;
+    // The least distance from chance of a change that is named, in standard errors.
+    const MIN_SCORE = 3;
+
+    const median = (values) => {
+      const s = [...values].sort((a, b) => a - b), n = s.length;
+      return (s[(n - 1) >> 1] + s[n >> 1]) / 2;
+    };
+    const rolling = (ys, window) => ys.map((_, i) => median(ys.slice(Math.max(0, i - (window >> 1)), i + (window >> 1) + 1)));
+    const byCpu = (points) => {
+      const groups = new Map();
+      for (const p of points) groups.has(p.cpu) ? groups.get(p.cpu).push(p) : groups.set(p.cpu, [p]);
+      return groups;
+    };
+
+    // The change of a key between its first and its last quarter of the runs, as a share: 0 when it is
+    // under MIN_CHANGE or no clearer than chance, null when the runs cannot tell. points are {v, cpu}
+    // in order of time.
+    //
+    // CI runners have several CPU models, which differ by far more than most changes of the code do, so
+    // only runs on the same model are compared: the change is the median ratio over all pairs of a late
+    // and an early run on one model. Whether it is chance is the rank-sum test, stratified by model.
+    // It makes no assumption on the distribution of the noise, but takes the runs as independent.
+    function changeOf(points) {
+      const window = Math.max(MIN_WINDOW, points.length >> 2);
+      if (points.length < 2 * window) return null;
+      const first = byCpu(points.slice(0, window)), last = byCpu(points.slice(-window));
+      const ratios = [];
+      let wins = 0, variance = 0;
+      for (const [cpu, late] of last) {
+        const early = first.get(cpu) || [];
+        for (const p of early) {
+          for (const q of late) {
+            ratios.push(q.v / p.v);
+            wins += Math.sign(q.v - p.v);
+          }
+        }
+        variance += early.length * late.length * (early.length + late.length + 1) / 3;
+      }
+      const least = MIN_SCORE * Math.sqrt(variance);
+      // Even if every late run were slower, it could be chance.
+      if (ratios.length <= least) return null;
+      const change = median(ratios) - 1;
+      return Math.abs(change) < MIN_CHANGE || Math.abs(wins) < least ? 0 : change;
+    }
+  JS
+
   # Written to perf/index.html in refs/site/pages. Static: it fetches data/index.json and the
-  # data/ID.json of each run it lists, and draws with inline SVG. REPO_URL is replaced when
-  # the page is written.
+  # data/ID.json of each run it lists, and draws with inline SVG. @REPO_URL@ and
+  # @STATS@ are replaced when the page is written.
   PAGE = <<~'HTML'
     <!doctype html>
     <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -905,40 +961,75 @@ module CheckPerf # rubocop:disable Metrics/ModuleLength
     <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'">
     <title>Performance history</title>
     <style>
-      :root { --fg: #1f2328; --bg: #fff; --muted: #656d76; --grid: #d0d7de; --latency: #0969da; --cpu: #bc4c00; --rss: #1a7f37; --throughput: #8250df; }
+      :root { --fg: #1f2328; --bg: #fff; --muted: #656d76; --grid: #e4e8ec; --edge: #d0d7de; --link: #0969da; --good: #1a7f37; --bad: #cf222e;
+              --s0: #8c959f; --s1: #257de0; --s2: #f47230; --s3: #00b894; --s4: #f2a600; --s5: #ee7fac; --s6: #008a17; --s7: #6a4ce2; --s8: #ec4647; }
       @media (prefers-color-scheme: dark) {
-        :root { --fg: #e6edf3; --bg: #0d1117; --muted: #8b949e; --grid: #30363d; --latency: #58a6ff; --cpu: #f0883e; --rss: #3fb950; --throughput: #bc8cff; }
+        :root { --fg: #e6edf3; --bg: #0d1117; --muted: #8b949e; --grid: #21262d; --edge: #30363d; --link: #58a6ff; --good: #3fb950; --bad: #f85149;
+                --s0: #6e7681; --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #d28e05; --s5: #e24d8b; --s6: #0aac23; --s7: #9887ef; --s8: #eb6263; }
       }
-      body { font: 14px/1.4 system-ui, sans-serif; color: var(--fg); background: var(--bg); max-width: 72rem; margin: 0 auto; padding: 1rem; }
-      nav { display: flex; flex-wrap: wrap; gap: .5rem 1.25rem; margin: 1rem 0; }
-      nav a { color: var(--fg); display: inline-flex; align-items: center; gap: .4rem; }
-      section { margin-top: 2rem; }
-      h2 { display: flex; align-items: center; gap: .5rem; font-size: 18px; margin: 0; padding-bottom: .25rem; border-bottom: 2px solid var(--c); }
-      .swatch { flex: none; width: .75rem; height: .75rem; border-radius: 2px; background: var(--c); }
-      h3 { font: 600 13px ui-monospace, monospace; margin: 1.25rem 0 .5rem; }
-      .family { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: .75rem; }
-      .chart { border: 1px solid var(--grid); border-radius: 6px; padding: .5rem; min-width: 0; }
-      h4 { font: 12px ui-monospace, monospace; margin: 0; word-break: break-all; }
-      .latest { display: flex; flex-wrap: wrap; column-gap: .75em; font-size: 12px; font-variant-numeric: tabular-nums; }
-      .latest span { white-space: nowrap; }
-      .delta { color: var(--muted); }
-      .better { color: var(--c); }
-      .plot { display: grid; grid-template-columns: auto 1fr; gap: .375rem; margin-top: .25rem; }
-      .axis { display: flex; flex-direction: column; justify-content: space-between; color: var(--muted); font: 10px/1 system-ui, sans-serif; text-align: right; font-variant-numeric: tabular-nums; }
-      .axis.flat { justify-content: center; }
-      svg { width: 100%; height: 5rem; display: block; }
-      .grid { stroke: var(--grid); }
-      .series { fill: none; stroke: var(--c); stroke-width: 1.5; }
-      .pt { fill: var(--c); }
-      .pt.ring { fill: var(--bg); stroke: var(--c); stroke-width: 1.5; }
-      .muted { color: var(--muted); }
+      body { font: 14px/1.4 system-ui, sans-serif; color: var(--fg); background: var(--bg); max-width: 80rem; margin: 0 auto; padding: 1rem; }
+      a { color: var(--link); }
+      nav, #controls, #legend { display: flex; flex-wrap: wrap; gap: .5rem 1.25rem; margin: 1rem 0; }
+      @media (min-width: 48rem) { #controls { position: sticky; top: 0; z-index: 1; } }
+      #controls { align-items: center; margin: 0 -1rem; padding: .5rem 1rem; background: var(--bg); border-bottom: 1px solid var(--edge); }
+      #controls[hidden] { display: none; }
+      #legend { gap: .25rem; margin: 0; }
+      button { display: inline-flex; align-items: center; gap: .375rem; font: inherit; font-size: 13px; color: inherit; background: none; border: 1px solid transparent; border-radius: 6px; padding: .25rem .5rem; cursor: pointer; }
+      button:hover, button:focus-visible { border-color: var(--edge); }
+      button[aria-pressed="false"] { color: var(--muted); text-decoration: line-through; }
+      button[aria-pressed="false"] path { stroke: var(--edge); }
+      button .dots { stroke-width: 5; opacity: 1; }
+      button svg { position: static; width: 24px; height: 8px; }
+      select { font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--edge); border-radius: 6px; padding: .25rem .5rem; max-width: 100%; }
+      section { margin-top: 2.5rem; }
+      h2 { font-size: 20px; margin: 0; padding-bottom: .25rem; border-bottom: 1px solid var(--edge); }
+      h3 { font: 600 14px ui-monospace, monospace; margin: 1.75rem 0 .5rem; }
+      .intro { max-width: 60rem; }
+      .muted, .delta { color: var(--muted); }
       .about { margin: -.25rem 0 .5rem; font-size: 13px; }
-      #tip { position: fixed; z-index: 1; max-width: 22rem; padding: .375rem .5rem; border: 1px solid var(--grid); border-radius: 6px; background: var(--bg); font: 12px/1.4 ui-monospace, monospace; white-space: pre-line; user-select: text; box-shadow: 0 2px 8px #0003; }
-    </style></head>
+      .better { color: var(--good); }
+      .worse { color: var(--bad); }
+      summary { cursor: pointer; }
+      .summary ul { margin: .25rem 0 .75rem; padding-left: 1.25rem; columns: 24rem; font-size: 13px; }
+      .family { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 290px), 1fr)); gap: .75rem; align-items: start; }
+      .chart { border: 1px solid var(--edge); border-radius: 6px; padding: .625rem .75rem; min-width: 0; }
+      .chart:target { border-color: var(--link); }
+      section, .chart { scroll-margin-top: calc(var(--controls, 0px) + .5rem); }
+      .chart details { margin-top: .375rem; color: var(--muted); font-size: 12px; }
+      h4 { font: 12px ui-monospace, monospace; margin: 0; overflow-wrap: anywhere; }
+      .delta { margin: .125rem 0 0; font-size: 13px; }
+      .delta strong { color: var(--fg); font-weight: 600; }
+      .plot { position: relative; height: 8rem; margin: 1.125rem .25rem 1.25rem 3.75rem; }
+      .area { position: absolute; inset: 0; }
+      svg { position: absolute; width: 100%; height: 100%; overflow: visible; }
+      .tick, .from, .to, .event-name { position: absolute; color: var(--muted); font-size: 10px; line-height: 1; white-space: nowrap; font-variant-numeric: tabular-nums; }
+      .tick { right: calc(100% + .5rem); transform: translateY(-50%); }
+      .from, .to { top: calc(100% + .375rem); }
+      .from { left: 0; }
+      .to { right: 0; }
+      .event-name { bottom: calc(100% + .125rem); transform: translateX(50%); }
+      path { fill: none; stroke: var(--s0); stroke-linecap: round; stroke-linejoin: round; }
+      .grid { stroke: var(--grid); }
+      .event { stroke: var(--muted); }
+      .s1 { stroke: var(--s1); } .s2 { stroke: var(--s2); } .s3 { stroke: var(--s3); } .s4 { stroke: var(--s4); } .s5 { stroke: var(--s5); } .s6 { stroke: var(--s6); } .s7 { stroke: var(--s7); } .s8 { stroke: var(--s8); }
+      .dots { stroke-width: 3; opacity: .35; }
+      .trend { stroke-width: 2; }
+      /* Only the first three colours stay apart for every reader, so the later lines are dashed too. */
+      .trend:is(.s4, .s5, .s6, .s7, .s8) { stroke-dasharray: 5 4; }
+      .mark { stroke: var(--fg); stroke-width: 7; }
+      .runs { max-height: 14rem; overflow: auto; margin-top: .25rem; }
+      table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+      th, td { text-align: left; padding: .125rem .5rem .125rem 0; font-weight: normal; white-space: nowrap; }
+      #tip { position: fixed; z-index: 1; max-width: 24rem; padding: .375rem .5rem; border: 1px solid var(--edge); border-radius: 6px; background: var(--bg); font-size: 12px; white-space: pre-line; user-select: text; box-shadow: 0 2px 8px #0003; }
+    </style><style id="focus"></style></head>
     <body>
     <h1>Performance history</h1>
-    <p class="muted">Each chart plots one benchmark key, oldest run first. The main branch gets a run on every push and every night. Each point links to the commit it measured. A hollow ring marks a change from the previous point: a new CPU model, or a new server version.</p>
+    <p class="intro muted">The main branch gets a run on every push and every night. CI runners have different CPU models, which can differ by a factor of two, so each model with at least 5 runs has a line of its own. A dot is one run, and a line is the median of 7 neighbouring runs on that model. The change above a chart compares the first quarter of the runs shown with the last quarter, at least 20 runs each, each run only with runs on the same model, and is named when it is at least 3% and clearer than chance. A change on one model alone shows on the line of that model, and may not be named. Point at a dot or tap it for its details, and click for its commit. Point at a CPU model below to bring it out in every chart, and click to hide it.</p>
     <nav id="jump" aria-label="Measures"></nav>
+    <div id="controls" hidden>
+      <div id="legend" role="group" aria-label="CPU models"></div>
+      <label>Show <select id="range"><option value="">all runs</option><option value="30">the last 30 days</option><option value="14">the last 14 days</option></select></label>
+    </div>
     <p id="status" class="muted">Loading.</p>
     <main id="charts"></main>
     <div id="tip" role="tooltip" hidden></div>
@@ -968,72 +1059,214 @@ module CheckPerf # rubocop:disable Metrics/ModuleLength
     const rate = (v) => (v >= 1_000_000 ? (v / 1_000_000).toPrecision(3) + "M" : v >= 1_000 ? (v / 1_000).toPrecision(3) + "k"
       : v.toPrecision(3)) + " ops/s";
 
-    // One section per measure, in this order. colour names a custom property of the stylesheet;
-    // better is "lower" or "higher".
+    @STATS@
+
+    const day = (time) => new Date(time).toLocaleDateString("en-GB", {day: "numeric", month: "short", timeZone: "UTC"});
+    const minute = (p) => new Date(p.time).toISOString().slice(0, 16).replace("T", " ");
+    const percent = (share) => (Math.abs(share) * 100).toPrecision(Math.abs(share) < 0.1 ? 2 : 3).replace(/\.0$/, "") + "%";
+    // "AMD EPYC 7763 64-Core Processor" is EPYC 7763, "INTEL(R) XEON(R) PLATINUM 8573C" is Xeon Platinum 8573C.
+    const cpuName = (cpu) => cpu.replace(/\((R|TM)\)/gi, "").replace(/ (CPU @.*|\d+-Core Processor)$/i, "").replace(/^(AMD|Intel) /i, "")
+      .replace(/xeon/i, "Xeon").replace(/platinum/i, "Platinum").replace(/\s+/g, " ").trim();
+
+    // One section per measure, in this order. more and less name a change; better is "less" or "more".
+    // unit is the step that the axis counts in.
     const MEASURES = [
-      {id: "latency", title: "Latency", colour: "--latency", fmt: duration, better: "lower", value: (row) => row.median,
-       about: "Median time per operation of each key, per iteration for batched keys."},
-      {id: "throughput", title: "Throughput", colour: "--throughput", fmt: rate, better: "higher", value: (row) => row.ops_per_second,
-       about: "Operations per second across all threads of the key, for per-operation keys."},
-      {id: "cpu", title: "CPU time per operation", colour: "--cpu", fmt: duration, better: "lower", value: (row) => row.cpu_ns_per_op,
-       about: "CPU time of the whole benchmark process per operation, per iteration for batched keys. Every thread counts."},
-      {id: "rss", title: "Peak RSS", colour: "--rss", fmt: bytes, better: "lower", value: (row) => row.max_rss_bytes,
-       about: "Peak resident set size of the process when the key finished. It is a high-water mark, so it covers every key the binary measured before."},
+      {id: "latency", title: "Latency", fmt: duration, unit: 1, better: "less", more: "slower", less: "faster", value: (row) => row.median,
+       about: "Median time per operation of each key, per iteration for batched keys. Lower is better."},
+      {id: "throughput", title: "Throughput", fmt: rate, unit: 1, better: "more", more: "higher", less: "lower", value: (row) => row.ops_per_second,
+       about: "Operations per second across all threads of the key, for per-operation keys. Higher is better."},
+      {id: "cpu", title: "CPU time per operation", fmt: duration, unit: 1, better: "less", more: "more", less: "less", value: (row) => row.cpu_ns_per_op,
+       about: "CPU time of the whole benchmark process per operation, per iteration for batched keys. Every thread counts. Lower is better."},
+      {id: "rss", title: "Peak RSS", fmt: bytes, unit: 1_048_576, better: "less", more: "more", less: "less", value: (row) => row.max_rss_bytes,
+       about: "Peak resident set size of the process when the key finished. It is a high-water mark, so it covers every key the binary measured before. Lower is better."},
     ];
+    // The y axis spans at least this share above and below its middle, so that noise looks like noise.
+    const MIN_SPAN = 0.1;
+    // The colours that the style sheet has for CPU models, s1 and up.
+    const COLOURS = 8;
 
-    // The details of a point stay open until another point is shown, Escape is pressed, or a
-    // click lands outside them, so their text can be read and selected.
+    // The details of a run do not close when the pointer leaves the plot, so their text can be read and
+    // selected.
     const tip = document.getElementById("tip");
-    const showTip = (target, text) => {
-      tip.textContent = text;
-      tip.hidden = false;
-      const r = target.getBoundingClientRect(), t = tip.getBoundingClientRect();
-      tip.style.left = Math.max(4, Math.min(r.left + r.width / 2 - t.width / 2, innerWidth - t.width - 4)) + "px";
-      tip.style.top = (r.top - t.height - 8 >= 4 ? r.top - t.height - 8 : r.bottom + 8) + "px";
-    };
-    document.addEventListener("keydown", (e) => { if (e.key === "Escape") tip.hidden = true; });
-    document.addEventListener("pointerdown", (e) => { if (!tip.contains(e.target)) tip.hidden = true; });
-    addEventListener("scroll", () => { tip.hidden = true; }, {passive: true});
+    let hideMark = () => {};
+    const hideTip = () => { tip.hidden = true; hideMark(); };
+    document.addEventListener("keydown", (e) => { if (e.key === "Escape") hideTip(); });
+    document.addEventListener("pointerdown", (e) => { if (!tip.contains(e.target)) hideTip(); });
+    addEventListener("scroll", hideTip, {passive: true});
 
-    function chart(m, key, name, points) {
-      const box = h("div", {class: "chart"});
-      const last = points[points.length - 1].v, prev = points.length > 1 ? points[points.length - 2].v : 0;
-      const latest = h("div", {class: "latest"});
-      latest.append(h("span", {}, m.fmt(last)));
-      if (prev) {
-        const pct = (last - prev) / prev * 100;
-        latest.append(h("span", {class: "delta"}, (pct < 0 ? "−" : "+") + Math.abs(pct).toFixed(1) + "% vs previous"));
+    const moved = (m, change) => {
+      const worse = (change > 0) !== (m.better === "more");
+      const text = h("span", {class: worse ? "worse" : "better"}, change > 0 ? "▲" : "▼");
+      return [text, " " + percent(change) + " " + (change > 0 ? m.more : m.less)];
+    };
+
+    // Round values of the axis between lo and hi, a few of them.
+    const ticks = (lo, hi, unit) => {
+      const raw = (hi - lo) / unit / 3, power = 10 ** Math.floor(Math.log10(raw));
+      const step = [1, 2, 5, 10].find((s) => s * power >= raw * 0.8) * power * unit;
+      const out = [];
+      for (let i = Math.ceil(lo / step); i * step <= hi; i++) out.push(i * step);
+      return out;
+    };
+
+    // runs are the runs of the key to draw, in order of time, each with the trend of its CPU model.
+    function chart(m, name, id, runs, change, domain, styles) {
+      const box = h("div", {class: "chart", id});
+      const delta = h("p", {class: "delta"}), since = day(runs[0].time);
+      if (change) {
+        const text = h("strong");
+        text.append(...moved(m, change));
+        delta.append(text, " since " + since);
+      } else {
+        delta.append(change === 0 ? "No clear change since " + since : "Too few runs to compare");
       }
-      latest.append(h("span", {class: "better"}, m.better === "higher" ? "▲ higher is better" : "▼ lower is better"));
-      const vs = points.map((p) => p.v);
-      const lo = Math.min(...vs), hi = Math.max(...vs);
-      // The plot is scaled to its own range, so the axis prints that range.
-      const plot = h("div", {class: "plot"});
-      const axis = h("div", {class: hi === lo ? "axis flat" : "axis", "aria-hidden": "true"});
-      axis.append(...(hi === lo ? [h("span", {}, m.fmt(hi))] : [h("span", {}, m.fmt(hi)), h("span", {}, m.fmt(lo))]));
-      plot.append(axis);
-      box.append(h("h4", {}, name), latest, plot);
-      const W = 320, H = 80, P = 6;
-      const svg = el("svg", {viewBox: "0 0 " + W + " " + H, preserveAspectRatio: "none"}, plot);
-      const x = (i) => points.length === 1 ? W / 2 : P + i * (W - 2 * P) / (points.length - 1);
-      // A series without spread is drawn at mid-height, apart from the baseline.
-      const y = (v) => hi === lo ? H / 2 : H - P - (v - lo) * (H - 2 * P) / (hi - lo);
-      el("line", {class: "grid", x1: 0, x2: W, y1: H - 1, y2: H - 1}, svg);
-      el("polyline", {class: "series", "vector-effect": "non-scaling-stroke",
-                      points: points.map((p, i) => x(i) + "," + y(p.v)).join(" ")}, svg);
-      points.forEach((p, i) => {
-        const a = el("a", {href: REPO_URL + "/commit/" + p.sha}, svg);
-        const ring = p.cpuChanged || p.serverChanged;
-        const c = el("circle", {class: ring ? "pt ring" : "pt", cx: x(i), cy: y(p.v), r: ring ? 4.5 : 3,
-                                "vector-effect": "non-scaling-stroke"}, a);
-        const text = p.sha.slice(0, 12) + "  " + m.fmt(p.v) + "  " + p.date +
-          (p.cpuChanged ? "\nCPU: " + p.cpu + " (changed)" : "") +
-          (p.server !== null ? "\nServer: " + p.server + (p.serverChanged ? " (changed)" : "") : "");
-        a.setAttribute("aria-label", text);
-        a.addEventListener("pointerenter", () => showTip(c, text));
-        a.addEventListener("focus", () => showTip(c, text));
+      box.append(h("h4", {}, name), delta, plot(m, runs, domain, styles));
+      // Built when it is opened: a page of charts has tens of thousands of runs.
+      const table = h("details", {"data-id": id});
+      table.append(h("summary", {}, runs.length + (runs.length === 1 ? " run" : " runs")));
+      table.addEventListener("toggle", () => {
+        if (!table.open || table.childElementCount > 1) return;
+        const body = h("table"), head = h("tr");
+        head.append(...["Run (UTC)", "Commit", "Measured", "CPU", "Server"].map((t) => h("th", {scope: "col"}, t)));
+        body.append(head);
+        for (const p of [...runs].reverse()) {
+          const row = h("tr"), commit = h("td");
+          commit.append(h("a", {href: REPO_URL + "/commit/" + p.sha}, p.sha.slice(0, 7)));
+          row.append(h("td", {}, minute(p)), commit, h("td", {}, m.fmt(p.v)), h("td", {}, cpuName(p.cpu)), h("td", {}, p.server ?? "-"));
+          body.append(row);
+        }
+        const scroll = h("div", {class: "runs", tabindex: 0, role: "region", "aria-label": "Runs of " + name});
+        scroll.append(body);
+        table.append(scroll);
       });
+      box.append(table);
       return box;
+    }
+
+    function plot(m, runs, [from, to], styles) {
+      // The scale follows the lines and all but the most extreme runs, which are drawn at its edge.
+      const sorted = runs.map((p) => p.v).sort((a, b) => a - b), lines = runs.filter((p) => p.trend).map((p) => p.trend);
+      const cut = Math.floor(sorted.length * 0.02);
+      let lo = Math.min(sorted[cut], ...lines), hi = Math.max(sorted[sorted.length - 1 - cut], ...lines);
+      const middle = (lo + hi) / 2, half = Math.max((hi - lo) / 2 * 1.08, middle * MIN_SPAN);
+      lo = Math.max(0, middle - half);
+      hi = middle + half;
+      const W = 1000, H = 100;
+      const x = (p) => to === from ? W / 2 : (p.time - from) / (to - from) * W;
+      const y = (v) => H - (Math.min(hi, Math.max(lo, v)) - lo) / (hi - lo) * H;
+      const box = h("div", {class: "plot"});
+      const label = (v) => m.fmt(v).replace(/^\d+\.\d+/, (n) => String(Number(n)));
+      const marks = ticks(lo, hi, m.unit);
+      for (const v of marks) box.append(h("span", {class: "tick", style: "top:" + y(v) + "%", "aria-hidden": "true"}, label(v)));
+      const area = h("a", {class: "area", tabindex: -1, "aria-hidden": "true"});
+      const svg = el("svg", {viewBox: "0 0 " + W + " " + H, preserveAspectRatio: "none"}, area);
+      const path = (cls, d) => el("path", {class: cls, d, "vector-effect": "non-scaling-stroke"}, svg);
+      path("grid", marks.map((v) => "M0 " + y(v) + "H" + W).join(""));
+      // A new server version can move the cluster keys without a change of the SDK.
+      let server = null;
+      for (const p of runs) {
+        if (server !== null && p.server !== null && p.server !== server) {
+          path("event", "M" + x(p) + " 0V" + H);
+          area.append(h("span", {class: "event-name", style: "right:" + (100 - x(p) / W * 100) + "%"}, "server " + p.server));
+        }
+        server = p.server === null ? server : p.server;
+      }
+      // A zero-length segment with a round cap is a dot that keeps its shape when the plot is stretched.
+      const dot = (p) => "M" + x(p) + " " + y(p.v) + "h0";
+      const groups = [...byCpu(runs)].map(([cpu, ps]) => [styles.get(cpu), ps]);
+      for (const [style, ps] of groups) path("series dots " + style, ps.map(dot).join(""));
+      for (const [style, ps] of groups) {
+        if (ps.length > 1 && ps[0].trend) path("series trend " + style, "M" + ps.map((p) => x(p) + " " + y(p.trend)).join("L"));
+      }
+      const mark = path("mark", "");
+      const show = (e) => {
+        const r = area.getBoundingClientRect();
+        const far = (p) => Math.hypot(x(p) / W * r.width - (e.clientX - r.left), y(p.v) / H * r.height - (e.clientY - r.top));
+        const p = runs.reduce((a, b) => far(b) < far(a) ? b : a);
+        hideMark();
+        mark.setAttribute("d", dot(p));
+        hideMark = () => mark.setAttribute("d", "");
+        area.href = REPO_URL + "/commit/" + p.sha;
+        tip.replaceChildren(h("strong", {}, m.fmt(p.v)), " on " + cpuName(p.cpu) +
+          (p.trend ? "\n" + m.fmt(p.trend) + " median of the runs around it" : "") +
+          "\n", h("a", {href: area.href}, p.sha.slice(0, 12)), "  " + minute(p) + " UTC" +
+          (p.server === null ? "" : "\nServer " + p.server));
+        tip.hidden = false;
+        const t = tip.getBoundingClientRect();
+        tip.style.left = Math.max(4, Math.min(r.left + x(p) / W * r.width - t.width / 2, innerWidth - t.width - 4)) + "px";
+        tip.style.top = (r.top - t.height - 4 >= 4 ? r.top - t.height - 4 : r.bottom + 4) + "px";
+      };
+      area.addEventListener("pointermove", show);
+      // A finger cannot point without a click, so a tap shows the details, which link to the commit.
+      area.addEventListener("click", (e) => {
+        if (e.pointerType === "mouse") return;
+        e.preventDefault();
+        show(e);
+      });
+      box.append(area, h("span", {class: "from"}, day(from)), h("span", {class: "to"}, day(to)));
+      return box;
+    }
+
+    // The lists and tables that the reader has open, which stay open when the charts are drawn again.
+    const open = new Set();
+    document.getElementById("charts").addEventListener("toggle", (e) => {
+      open[e.target.open ? "add" : "delete"](e.target.dataset.id);
+    }, true);
+
+    // Draws every section for the runs since `from`, without those on the CPU models in `hidden`.
+    function render(series, about, times, from, styles, hidden) {
+      hideTip();
+      const root = document.getElementById("charts");
+      root.style.minHeight = root.offsetHeight + "px";
+      root.replaceChildren();
+      const domain = [Math.max(from, times[0]), times[times.length - 1]];
+      for (const m of MEASURES) {
+        const charts = series.get(m.id);
+        if (!charts.size) continue;
+        const section = h("section", {id: m.id});
+        const summary = h("div", {class: "summary"});
+        section.append(h("h2", {}, m.title), h("p", {class: "muted"}, m.about), summary);
+        // A key's family is its first "/" segment; the chart is titled with the rest.
+        const families = new Map(), changes = [];
+        let charted = 0;
+        for (const key of [...charts.keys()].sort()) {
+          const cut = key.indexOf("/"), family = cut < 0 ? key : key.slice(0, cut);
+          if (!families.has(family)) families.set(family, h("div", {class: "family"}));
+          const runs = charts.get(key).filter((p) => p.time >= from && !hidden.has(p.cpu));
+          if (!runs.length) continue;
+          const change = changeOf(runs), id = m.id + "/" + key;
+          if (change) changes.push({key, id, change});
+          if (change !== null) charted++;
+          families.get(family).append(chart(m, cut < 0 ? key : key.slice(cut + 1), id, runs, change, domain, styles));
+        }
+        const list = (title, part) => {
+          if (!part.length) return;
+          const line = h("details", {"data-id": m.id + "/" + title}), items = h("ul");
+          line.append(h("summary", {}, title + ": " + part.length + " of " + charted + " keys"));
+          for (const c of part.sort((a, b) => Math.abs(b.change) - Math.abs(a.change))) {
+            const item = h("li");
+            item.append(h("a", {href: "#" + c.id}, c.key), " ", ...moved(m, c.change));
+            items.append(item);
+          }
+          line.append(items);
+          summary.append(line);
+        };
+        const worse = (c) => (c.change > 0) !== (m.better === "more");
+        list("Worse", changes.filter(worse));
+        list("Better", changes.filter((c) => !worse(c)));
+        if (!changes.length) summary.append(charted ? "No clear change." : "Too few runs to compare.");
+        for (const [family, grid] of families) {
+          if (!grid.childElementCount) continue;
+          section.append(h("h3", {}, family));
+          if (about.has(family)) section.append(h("p", {class: "muted about"}, about.get(family)));
+          section.append(grid);
+        }
+        root.append(section);
+      }
+      for (const d of root.querySelectorAll("details")) d.open = open.has(d.dataset.id);
+      // Without any chart the page keeps its height, and so the reader's place in it.
+      if (root.querySelector(".chart")) root.style.minHeight = "";
+      else root.replaceChildren(h("p", {class: "muted"}, "No runs to show. Select another CPU model or period above."));
     }
 
     async function main() {
@@ -1042,12 +1275,14 @@ module CheckPerf # rubocop:disable Metrics/ModuleLength
       // its data file by its commit.
       const index = (await get("data/index.json")).reverse()
         .filter((e) => e && typeof e.sha === "string" && /^[0-9a-f]{7,40}$/.test(e.sha))
-        .map((e) => ({sha: e.sha, date: typeof e.run === "string" ? e.run : e.date,
-                      file: typeof e.id === "string" && /^[0-9a-f]{40}-\d{8}T\d{6}Z$/.test(e.id) ? e.id : e.sha}));
+        .map((e) => ({sha: e.sha, date: String(typeof e.run === "string" ? e.run : e.date),
+                      file: typeof e.id === "string" && /^[0-9a-f]{40}-\d{8}T\d{6}Z$/.test(e.id) ? e.id : e.sha}))
+        .map((e) => ({...e, time: Date.parse(e.date)})).filter((e) => Number.isFinite(e.time)).sort((a, b) => a.time - b.time);
       const docs = await Promise.all(index.map((e) => get("data/" + e.file + ".json").catch(() => null)));
       const series = new Map(MEASURES.map((m) => [m.id, new Map()]));
       // The description of each case, from the newest run that has one.
       const about = new Map();
+      const runsOn = new Map(), times = [];
       docs.forEach((d, i) => {
         if (!d || typeof d !== "object") return;
         if (d.descriptions && typeof d.descriptions === "object") {
@@ -1055,57 +1290,78 @@ module CheckPerf # rubocop:disable Metrics/ModuleLength
             if (typeof d.descriptions[name] === "string") about.set(name, d.descriptions[name]);
           }
         }
+        times.push(index[i].time);
+        const models = new Set();
         for (const key in d.rows) {
           const row = d.rows[key];
           if (!row || typeof row !== "object") continue;
-          const cpu = row.cpu_model || "unknown";
+          const cpu = typeof row.cpu_model === "string" ? row.cpu_model : "unknown";
+          const server = typeof row.server_version === "string" ? row.server_version : null;
+          models.add(cpu);
           for (const m of MEASURES) {
             const v = m.value(row);
-            if (typeof v !== "number" || !Number.isFinite(v)) continue;
+            // The change is a ratio, and no measure is zero.
+            if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) continue;
             const charts = series.get(m.id);
             if (!charts.has(key)) charts.set(key, []);
-            const points = charts.get(key);
-            const prev = points[points.length - 1];
-            const cpuChanged = prev !== undefined && cpu !== prev.cpu;
-            // A change counts only between two points that both record a version.
-            const server = typeof row.server_version === "string" ? row.server_version : null;
-            const serverChanged = prev !== undefined && server !== null && prev.server !== null && server !== prev.server;
-            points.push({sha: index[i].sha, date: index[i].date, v, cpu, cpuChanged, server, serverChanged});
+            charts.get(key).push({sha: index[i].sha, time: index[i].time, v, cpu, server});
           }
         }
+        for (const cpu of models) runsOn.set(cpu, (runsOn.get(cpu) || 0) + 1);
       });
-      const nav = document.getElementById("jump"), root = document.getElementById("charts");
-      for (const m of MEASURES) {
-        const charts = series.get(m.id);
-        if (!charts.size) continue;
-        const colour = "--c: var(" + m.colour + ")";
-        const section = h("section", {id: m.id, style: colour});
-        const heading = h("h2");
-        heading.append(h("span", {class: "swatch"}), m.title);
-        section.append(heading, h("p", {class: "muted"}, m.about));
-        // A key's family is its first "/" segment; the chart is titled with the rest.
-        const families = new Map();
-        for (const key of charts.keys()) {
-          const cut = key.indexOf("/");
-          const family = cut < 0 ? key : key.slice(0, cut);
-          if (!families.has(family)) families.set(family, []);
-          families.get(family).push({key, name: cut < 0 ? key : key.slice(cut + 1)});
-        }
-        for (const family of [...families.keys()].sort()) {
-          const grid = h("div", {class: "family"});
-          for (const {key, name} of families.get(family).sort((a, b) => a.name < b.name ? -1 : 1)) {
-            grid.append(chart(m, key, name, charts.get(key)));
-          }
-          section.append(h("h3", {}, family));
-          if (about.has(family)) section.append(h("p", {class: "muted about"}, about.get(family)));
-          section.append(grid);
-        }
-        root.append(section);
-        const link = h("a", {href: "#" + m.id, style: colour});
-        link.append(h("span", {class: "swatch"}), m.title);
-        nav.append(link);
+      const status = document.getElementById("status");
+      if (!runsOn.size) {
+        status.textContent = "No results recorded yet.";
+        return;
       }
-      document.getElementById("status").textContent = nav.childElementCount ? "" : "No results recorded yet.";
+      const nav = document.getElementById("jump");
+      for (const m of MEASURES) if (series.get(m.id).size) nav.append(h("a", {href: "#" + m.id}, m.title));
+      for (const charts of series.values()) {
+        for (const runs of charts.values()) {
+          for (const ps of byCpu(runs).values()) {
+            if (ps.length >= MIN_RUNS) rolling(ps.map((p) => p.v), LINE_WINDOW).forEach((v, i) => { ps[i].trend = v; });
+          }
+        }
+      }
+      // The CPU models with the most runs take the first colours. Slot 0, grey, is for models with few
+      // runs and for those past the last colour.
+      const ranked = [...runsOn].sort(([, a], [, b]) => b - a);
+      // Class m tells every model apart, also the grey ones.
+      const styles = new Map(ranked.map(([cpu, n], i) => [cpu, "m" + i + " s" + (n >= MIN_RUNS && i < COLOURS ? i + 1 : 0)]));
+      const range = document.getElementById("range"), legend = document.getElementById("legend"), hidden = new Set();
+      const draw = () => render(series, about, times, range.value ? times[times.length - 1] - range.value * 86_400_000 : 0, styles, hidden);
+      range.addEventListener("change", draw);
+      const focus = document.getElementById("focus");
+      for (const [cpu, n] of ranked) {
+        const few = n < MIN_RUNS, style = styles.get(cpu);
+        const item = h("button", {type: "button", "aria-pressed": "true"});
+        const key = el("svg", {viewBox: "0 0 24 8", "aria-hidden": "true"}, item);
+        el("path", {class: (few ? "dots " : "trend ") + style, d: few ? "M12 4h0" : "M1 4H23"}, key);
+        item.append(cpuName(cpu) + (few ? " (few runs)" : ""));
+        item.addEventListener("click", (e) => {
+          hidden.delete(cpu) || hidden.add(cpu);
+          item.setAttribute("aria-pressed", String(!hidden.has(cpu)));
+          draw();
+          // A finger does not leave the button, so nothing would end the fading.
+          if (e.pointerType !== "touch") show();
+        });
+        // Pointing at a model fades the others in every chart.
+        const show = () => { focus.textContent = hidden.has(cpu) ? "" : "#charts .series:not(." + style.split(" ")[0] + ") { opacity: .08; }"; };
+        item.addEventListener("pointerenter", show);
+        item.addEventListener("focus", () => { if (item.matches(":focus-visible")) show(); });
+        for (const name of ["pointerleave", "blur"]) item.addEventListener(name, () => { focus.textContent = ""; });
+        legend.append(item);
+      }
+      draw();
+      const controls = document.getElementById("controls");
+      controls.hidden = false;
+      // A link to a chart must not put it under the controls, which wrap on a narrow window.
+      const place = () => document.documentElement.style.setProperty("--controls", controls.offsetHeight + "px");
+      new ResizeObserver(place).observe(controls);
+      place();
+      status.hidden = true;
+      // The charts did not exist when the browser looked for the fragment.
+      if (location.hash) document.getElementById(decodeURIComponent(location.hash.slice(1)))?.scrollIntoView();
     }
     main().catch((e) => { document.getElementById("status").textContent = "Could not load the results: " + e.message; });
     </script>
@@ -1114,7 +1370,7 @@ module CheckPerf # rubocop:disable Metrics/ModuleLength
 
   def self.repository = ENV.fetch("GITHUB_REPOSITORY", "couchbase/couchbase-cxx-client")
 
-  def self.perf_page = PAGE.sub("@REPO_URL@", "https://github.com/#{repository}")
+  def self.perf_page = PAGE.sub("@REPO_URL@", "https://github.com/#{repository}").sub("@STATS@") { PAGE_STATS }
 
   # abi_page(file, reports_dir) writes abi/index.html; by default bin/check-abi report renders it
   # from the deployments API and the reports in reports_dir.
@@ -1601,6 +1857,46 @@ module CheckPerf # rubocop:disable Metrics/ModuleLength
       check.call("no result.json", [quietly_in.call(empty), calls], [0, []])
       File.symlink("/etc/hostname", File.join(empty, "result.json"))
       check.call("symlink ignored", artifact_file(empty, "result.json"), nil)
+    end
+
+    # Runs alternate between CPU models a factor of 2 apart, as on CI. The step, the factor and the
+    # noise are known, so the statistics of the page must find the step and nothing else.
+    page_stats = lambda do |expression|
+      script = <<~JS
+        #{PAGE_STATS}
+        const series = (n, level, cpu = (i) => "ab"[i * 7 % 5 % 2]) => Array.from({length: n}, (_, i) =>
+          ({time: i, cpu: cpu(i), v: level(i) * (cpu(i) === "b" ? 200 : 100) * (1 + (i * 13 % 7 - 3) / 300)}));
+        const step = (share) => (i) => i < 30 ? 1 : 1 + share;
+        // One run in five is on the other model, and the common model changes with the step.
+        const shift = (i) => (i % 5 === 0) === (i < 30) ? "b" : "a";
+        console.log(JSON.stringify(#{expression}));
+      JS
+      JSON.parse(run("node", "-e", script, quiet: true))
+    end
+    if system("node", "--version", out: File::NULL, err: File::NULL)
+      near = lambda { |value, share| value.is_a?(Float) && (value - share).abs < 0.02 }
+      check.call("page names a step of -20%", near.call(page_stats.call("changeOf(series(60, step(-0.2)))"), -0.2), true)
+      check.call("page names no change under MIN_CHANGE", page_stats.call("changeOf(series(60, step(0.02)))"), 0)
+      check.call("page tells a step from a shift of CPU models",
+                 near.call(page_stats.call("changeOf(series(60, step(-0.2), shift))"), -0.2), true)
+      check.call("page takes no shift of CPU models for a change", page_stats.call("changeOf(series(60, step(0), shift))"), 0)
+      # The key is slow in 7 of the first 20 runs and in 16 of the last 20.
+      check.call("page names no change that can be chance",
+                 page_stats.call("changeOf(series(40, (i) => (i * 7 % 20 < (i < 20 ? 7 : 16)) ? 1.5 : 1, () => 'a'))"), 0)
+      check.call("page names the same change over more runs",
+                 page_stats.call("changeOf(series(160, (i) => (i * 7 % 20 < (i < 80 ? 7 : 16)) ? 1.5 : 1, () => 'a')) > 0"), true)
+      check.call("page cannot tell from one run in common",
+                 page_stats.call("changeOf(series(60, step(-0.2), (i) => i < 30 || i === 59 ? 'a' : 'b'))"), nil)
+      check.call("page needs two windows of runs", page_stats.call("changeOf(series(39, step(-0.2)))"), nil)
+      Dir.mktmpdir do |tmp|
+        file = File.join(tmp, "page.js")
+        File.write(file, perf_page[/<script>\n(.*)<\/script>/m, 1])
+        check.call("page script parses", system("node", "--check", file), true)
+      end
+    elsif ENV["CI"]
+      raise "node is missing: the history page cannot be checked"
+    else
+      warn "node is missing: the history page was not checked"
     end
 
     meta = metadata
