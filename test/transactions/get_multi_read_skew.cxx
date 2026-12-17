@@ -39,6 +39,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -441,6 +442,151 @@ a_refetch_with_metadata_of_another_transaction_is_not_returned([[maybe_unused]] 
   check_commit_before_the_refetch("t2");
 }
 
+// Reads one document staged by t1, whose ATR entry is missing. `on_second_fetch` runs before the
+// document is fetched again, `after_second_fetch` before that response is examined.
+auto
+read_document_of_lost_transaction(const std::string& id,
+                                  transaction_get_multi_mode mode,
+                                  const std::function<void()>& on_second_fetch = {},
+                                  const std::function<void()>& after_second_fetch = {})
+  -> std::uint64_t
+{
+  using couchbase::core::transactions::attempt_context;
+  using couchbase::core::transactions::attempt_context_testing_hooks;
+  using couchbase::core::transactions::cleanup_testing_hooks;
+  using couchbase::core::transactions::STAGE_GET_MULTI;
+  using couchbase::core::transactions::STAGE_GET_MULTI_INDIVIDUAL_DOCUMENT;
+
+  std::atomic_int fetches{ 0 };
+  std::atomic_bool examined{ false };
+  auto hooks = std::make_shared<attempt_context_testing_hooks>();
+  hooks->has_expired_client_side = [&](const std::shared_ptr<attempt_context>&,
+                                       const std::string& stage,
+                                       const std::optional<const std::string>&) {
+    if (stage == STAGE_GET_MULTI_INDIVIDUAL_DOCUMENT && ++fetches == 2 && on_second_fetch) {
+      on_second_fetch();
+    }
+    if (stage == STAGE_GET_MULTI && fetches >= 2 && !examined.exchange(true) &&
+        after_second_fetch) {
+      after_second_fetch();
+    }
+    return false;
+  };
+
+  const auto env = ::test::utils::test_context::load_from_environment();
+  auto options = env.build_options();
+  options.transactions().cleanup_config().cleanup_lost_attempts(false);
+  options.transactions().test_factories(hooks, std::make_shared<cleanup_testing_hooks>());
+  auto [connect_err, cluster] = couchbase::cluster::connect(env.connection_string, options).get();
+  assert_success(connect_err, "connect to the cluster");
+  const auto collection = cluster.bucket(env.bucket).default_collection();
+
+  std::uint64_t version{ 0 };
+  auto [err, txn] = cluster.transactions()->run(
+    [&](std::shared_ptr<couchbase::transactions::attempt_context> ctx) -> couchbase::error {
+      auto [get_err, docs] = ctx->get_multi({ transaction_get_multi_spec{ collection, id } },
+                                            transaction_get_multi_options{}.mode(mode));
+      if (!get_err.ec()) {
+        version = docs->content_as<tao::json::value>(0).at("version").get_unsigned();
+      }
+      return get_err;
+    },
+    couchbase::transactions::transaction_options{}.timeout(scaled_budget(10s)));
+  cluster.close().get();
+
+  assert_success(err, "the transaction completes");
+  assert_true(fetches >= 2, "the document is fetched again");
+  return version;
+}
+
+// t2 commits before the document is fetched again, and its ATR entry is removed before get_multi
+// looks it up. The missing entry is t2's, not t1's, so it does not show that t2 was lost.
+void
+check_second_transaction_on_a_single_document(transaction_get_multi_mode mode)
+{
+  const auto env = ::test::utils::test_context::load_from_environment();
+  // The hooks hold the I/O thread of the cluster under test, so the writes need their own.
+  auto [connect_err, other] =
+    couchbase::cluster::connect(env.connection_string, env.build_options()).get();
+  assert_success(connect_err, "connect to the cluster");
+  const auto writer = other.bucket(env.bucket).default_collection();
+  const auto id = staged_document(writer, "t1");
+  const auto atr_id = committed_atr(writer, "t2", id);
+  const auto write_options = couchbase::mutate_in_options{}.timeout(scaled_budget(10s));
+
+  couchbase::error stage_err{};
+  couchbase::error unstage_err{};
+  couchbase::error atr_err{};
+  const auto version = read_document_of_lost_transaction(
+    id,
+    mode,
+    [&] {
+      stage_err =
+        writer
+          .mutate_in(
+            id,
+            couchbase::mutate_in_specs{
+              couchbase::mutate_in_specs::upsert("txn", staged_metadata(writer, "t2", atr_id))
+                .xattr(),
+            },
+            write_options)
+          .get()
+          .first;
+    },
+    [&] {
+      unstage_err = writer
+                      .mutate_in(id,
+                                 couchbase::mutate_in_specs{
+                                   couchbase::mutate_in_specs::remove("txn").xattr(),
+                                   couchbase::mutate_in_specs::upsert("version", 2),
+                                 },
+                                 write_options)
+                      .get()
+                      .first;
+      atr_err = writer
+                  .mutate_in(atr_id,
+                             couchbase::mutate_in_specs{
+                               couchbase::mutate_in_specs::remove("attempts.t2-attempt").xattr(),
+                             },
+                             write_options)
+                  .get()
+                  .first;
+    });
+  other.close().get();
+
+  assert_success(stage_err, "t2's metadata is stored");
+  assert_success(unstage_err, "t2's change is stored");
+  assert_success(atr_err, "t2's ATR entry is removed");
+  assert_eq(version, std::uint64_t{ 2 }, "the document has t2's change");
+}
+
+void
+a_single_document_is_resolved_for_the_transaction_that_staged_it([[maybe_unused]] context& ctx)
+{
+  check_second_transaction_on_a_single_document(transaction_get_multi_mode::prioritise_latency);
+  check_second_transaction_on_a_single_document(
+    transaction_get_multi_mode::prioritise_read_skew_detection);
+}
+
+// The second fetch still finds t1's metadata, so t1 was lost before it committed.
+void
+a_single_document_of_a_lost_transaction_keeps_its_content([[maybe_unused]] context& ctx)
+{
+  const auto env = ::test::utils::test_context::load_from_environment();
+  auto [connect_err, other] =
+    couchbase::cluster::connect(env.connection_string, env.build_options()).get();
+  assert_success(connect_err, "connect to the cluster");
+  const auto id = staged_document(other.bucket(env.bucket).default_collection(), "t1");
+  other.close().get();
+
+  for (const auto mode : { transaction_get_multi_mode::prioritise_latency,
+                           transaction_get_multi_mode::prioritise_read_skew_detection }) {
+    assert_eq(read_document_of_lost_transaction(id, mode),
+              std::uint64_t{ 1 },
+              "the document has the content from before t1");
+  }
+}
+
 } // namespace
 
 auto
@@ -462,6 +608,12 @@ tests() -> test_suite
         cluster,
         timeout::integration },
       { CASE(a_refetch_with_metadata_of_another_transaction_is_not_returned),
+        cluster,
+        timeout::integration },
+      { CASE(a_single_document_is_resolved_for_the_transaction_that_staged_it),
+        cluster,
+        timeout::integration },
+      { CASE(a_single_document_of_a_lost_transaction_keeps_its_content),
         cluster,
         timeout::integration },
     },

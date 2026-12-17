@@ -571,8 +571,10 @@ public:
 
           // No ATR record for T1: either the ATR document holds no entry for T1, or the
           // ATR document itself is absent (get_atr yields an empty record on
-          // document-not-found). Both follow the spec's "ATR entry missing" branch.
-          if (self->phase_ == get_multi_phase::resolving_t1_atr_entry_missing) {
+          // document-not-found). Both follow the spec's "ATR entry missing" branch. A refetched
+          // document can belong to another attempt by now, whose state is not known yet.
+          if (self->phase_ == get_multi_phase::resolving_t1_atr_entry_missing &&
+              self->missing_attempt_id_ == other_attempt_id) {
             if (fetched_in_t1.empty()) {
               return self->reset_and_retry();
             }
