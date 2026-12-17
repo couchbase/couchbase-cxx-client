@@ -63,12 +63,7 @@ query_index_create_request::encode_to(encoded_request_type& encoded,
       return errc::common::invalid_argument;
     }
 
-    // Add backticks around the key unless they are already present
-    if (key.size() >= 2 && key.front() == '`' && key.back() == '`') {
-      encoded_keys += key;
-    } else {
-      encoded_keys += utils::escape_query_identifier(key);
-    }
+    encoded_keys += utils::query::quote_index_key(key);
   }
   std::string keyspace = utils::build_keyspace(*this);
   tao::json::value body{

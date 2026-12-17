@@ -99,15 +99,15 @@ count_identifiers(const std::string& field_list) -> std::size_t
   return count;
 }
 
-// The name an escaped identifier denotes, by the rule the parser applies to it
-// (parser/n1ql/util.go): a backslash escapes the character after it. Only the two escapes the
-// converter emits are handled -- everything else is copied, which is what the parser does too.
+// The name an escaped identifier denotes, by the rules the parser applies to it
+// (parser/n1ql/util.go): doubled backticks decode to one backtick and a backslash escapes the byte
+// after it.
 [[nodiscard]] auto
 identifier_name(const std::string& token) -> std::string
 {
   std::string name;
   for (std::size_t i = 1; i + 1 < token.size(); ++i) {
-    if (token[i] == '\\' && i + 2 < token.size()) {
+    if ((token[i] == '\\' || (token[i] == '`' && token[i + 1] == '`')) && i + 2 < token.size()) {
       ++i;
     }
     name.push_back(token[i]);
@@ -202,11 +202,18 @@ a_hostile_key_cannot_add_terms_to_the_field_list([[maybe_unused]] context& ctx)
 void
 an_ordinary_key_is_quoted_and_a_quoted_key_is_left_alone([[maybe_unused]] context& ctx)
 {
-  const auto proto = qi::encode_create(create_request({ "field", "two words", "`already`" }));
-  assert_eq(static_cast<std::size_t>(proto.fields_size()), std::size_t{ 3 }, "three keys");
+  const auto proto = qi::encode_create(
+    create_request({ "field", "two words", "`already`", "`address`.`city`", "address.city" }));
+  assert_eq(static_cast<std::size_t>(proto.fields_size()), std::size_t{ 5 }, "five keys");
   assert_eq(proto.fields(0), std::string{ "`field`" }, "a bare key is quoted");
   assert_eq(proto.fields(1), std::string{ "`two words`" }, "a key with a space is quoted");
   assert_eq(proto.fields(2), std::string{ "`already`" }, "a quoted key is not quoted twice");
+  assert_eq(proto.fields(3),
+            std::string{ "`address`.`city`" },
+            "a validated dotted quoted path is left alone");
+  assert_eq(proto.fields(4),
+            std::string{ "`address.city`" },
+            "a raw dotted key stays one quoted literal identifier");
 }
 
 void
@@ -410,6 +417,7 @@ a_decoded_key_re_encodes_to_itself([[maybe_unused]] context& ctx)
   proto.set_bucket_name("travel");
   proto.add_fields("`field`");
   proto.add_fields("`two words`");
+  proto.add_fields("`address`.`city`");
 
   const auto index = qi::decode_index(proto);
   for (const auto& key : index.index_key) {

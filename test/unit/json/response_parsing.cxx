@@ -491,19 +491,38 @@ void
 encode_analytics_options_escapes_a_backslash_in_the_query_context([[maybe_unused]] context& ctx)
 {
   // The query context is lexed as SQL++, and a backslash followed by u0060 is expanded into a
-  // backtick before lexing unless the backslash run preceding the 'u' is of even length. Left raw,
-  // this value would close the scope identifier and have its tail parsed as SQL++ instead.
+  // backtick before lexing unless the backslash run preceding the 'u' is of even length.
   ops::analytics_request req{};
   req.statement = "SELECT 1";
   req.bucket_name = "bkt";
-  req.scope_name = "\\u0060.`Metadata`.`Dataverse";
+  req.scope_name = "\\u0060.Metadata.Dataverse";
 
   tao::json::value body{};
   assert_success(ops::encode_analytics_options(body, req), "escaped query_context names encode");
 
   assert_eq(body.at("query_context").get_string(),
-            std::string{ "default:`bkt`.`\\\\u0060.``Metadata``.``Dataverse`" },
+            std::string{ "default:`bkt`.`\\\\u0060.Metadata.Dataverse`" },
             "the backslash cannot introduce a unicode escape");
+}
+
+void
+encode_analytics_options_rejects_backticks_in_the_query_context([[maybe_unused]] context& ctx)
+{
+  for (const auto& [bucket, scope] : std::vector<std::pair<std::string, std::string>>{
+         { "b`1", "scp" },
+         { "bkt", "s`1" },
+         { "`bkt`", "scp" },
+       }) {
+    ops::analytics_request req{};
+    req.statement = "SELECT 1";
+    req.bucket_name = bucket;
+    req.scope_name = scope;
+
+    tao::json::value body{};
+    assert_error(ops::encode_analytics_options(body, req),
+                 couchbase::errc::common::invalid_argument,
+                 "backtick in analytics query_context");
+  }
 }
 
 void
@@ -881,6 +900,7 @@ tests() -> test_suite
       { CASE(encode_analytics_options_emits_the_shared_request_body_fields) },
       { CASE(encode_analytics_options_quotes_both_halves_of_the_query_context) },
       { CASE(encode_analytics_options_escapes_a_backslash_in_the_query_context) },
+      { CASE(encode_analytics_options_rejects_backticks_in_the_query_context) },
       { CASE(encode_analytics_options_passes_a_caller_supplied_scope_qualifier_through) },
       { CASE(search_response_parses_negative_numeric_range_facet_bounds) },
       { CASE(search_response_reports_parsing_failure_on_missing_or_mistyped_fields) },

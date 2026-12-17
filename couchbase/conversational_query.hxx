@@ -69,8 +69,8 @@ public:
    * Runs a one-shot, read-only conversational query and buffers the rows.
    *
    * @param prompt the question, sent verbatim
-   * @param keyspaces the keyspaces the model may query; an empty list fails with
-   *   errc::common::invalid_argument
+   * @param keyspaces the keyspaces the model may query; an empty list or a keyspace with an empty
+   *   name or backtick fails with errc::common::invalid_argument
    *
    * @since 1.6.0
    * @committed
@@ -84,8 +84,8 @@ public:
    * Runs a one-shot, read-only conversational query and buffers the rows.
    *
    * @param prompt the question, sent verbatim
-   * @param keyspaces the keyspaces the model may query; an empty list fails with
-   *   errc::common::invalid_argument
+   * @param keyspaces the keyspaces the model may query; an empty list or a keyspace with an empty
+   *   name or backtick fails with errc::common::invalid_argument
    *
    * @since 1.6.0
    * @committed
@@ -99,8 +99,8 @@ public:
    * Runs a one-shot, read-only conversational query and streams the rows.
    *
    * @param prompt the question, sent verbatim
-   * @param keyspaces the keyspaces the model may query; an empty list fails with
-   *   errc::common::invalid_argument
+   * @param keyspaces the keyspaces the model may query; an empty list or a keyspace with an empty
+   *   name or backtick fails with errc::common::invalid_argument
    *
    * @since 1.6.0
    * @committed
@@ -114,8 +114,8 @@ public:
    * Runs a one-shot, read-only conversational query and streams the rows.
    *
    * @param prompt the question, sent verbatim
-   * @param keyspaces the keyspaces the model may query; an empty list fails with
-   *   errc::common::invalid_argument
+   * @param keyspaces the keyspaces the model may query; an empty list or a keyspace with an empty
+   *   name or backtick fails with errc::common::invalid_argument
    *
    * @since 1.6.0
    * @committed
@@ -129,8 +129,8 @@ public:
    * Begins a chat over the keyspaces. The model and credential in the options are checked before
    * anything is sent, and an invalid combination fails with errc::common::invalid_argument.
    *
-   * @param keyspaces the keyspaces the model may query; an empty list fails with
-   *   errc::common::invalid_argument
+   * @param keyspaces the keyspaces the model may query; an empty list or a keyspace with an empty
+   *   name or backtick fails with errc::common::invalid_argument
    *
    * @since 1.6.0
    * @committed
@@ -143,8 +143,8 @@ public:
    * Begins a chat over the keyspaces. The model and credential in the options are checked before
    * anything is sent, and an invalid combination fails with errc::common::invalid_argument.
    *
-   * @param keyspaces the keyspaces the model may query; an empty list fails with
-   *   errc::common::invalid_argument
+   * @param keyspaces the keyspaces the model may query; an empty list or a keyspace with an empty
+   *   name or backtick fails with errc::common::invalid_argument
    *
    * @since 1.6.0
    * @committed
