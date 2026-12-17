@@ -1318,7 +1318,8 @@ public:
           error_code = self->decode_error_code(msg.header.status());
         }
 
-        if (status == key_value_status_code::success) {
+        // A timeout completes the request with an empty message, whose status reads as success.
+        if (!ec && status == key_value_status_code::success) {
           self->reauth_deadline_.cancel();
           self->reauth_in_progress_ = false;
           CB_LOG_DEBUG(
