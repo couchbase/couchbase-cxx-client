@@ -20,6 +20,7 @@
 #include "core/logger/logger.hxx"
 #include "core/logger/redaction.hxx"
 #include "core/protocol/client_opcode_fmt.hxx"
+#include "core/stats/periodic_stats_collector.hxx"
 
 #include <couchbase/best_effort_retry_strategy.hxx>
 #include <couchbase/fmt/retry_reason.hxx>
@@ -83,6 +84,9 @@ retry_with_duration(std::shared_ptr<Manager> manager,
     }
   }
   command->request.retries.record_retry_attempt(reason);
+  if (auto* collector = manager->stats_collector(); collector != nullptr) {
+    collector->count_retry(reason);
+  }
   CB_LOG_TRACE(
     R"({} retrying operation {} (duration={}ms, id="{}", vbucket_id={}, reason={}, attempts={}, last_dispatched_to="{}"))",
     manager->log_prefix(),
