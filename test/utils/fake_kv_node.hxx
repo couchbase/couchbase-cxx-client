@@ -71,14 +71,23 @@ public:
     clock::time_point time;
   };
 
-  explicit fake_kv_node(std::optional<std::uint16_t> query_port = std::nullopt)
+  // With a query port, the node also advertises the query service on that port. With an alternate
+  // network name, the node's entry in both configurations carries an alternate address of that
+  // name, with the given hostname and the node's own ports.
+  explicit fake_kv_node(std::optional<std::uint16_t> query_port = std::nullopt,
+                        const std::string& alternate_network = {},
+                        const std::string& alternate_hostname = {})
   {
     std::string services = R"("kv":)" + std::to_string(port_);
     if (query_port.has_value()) {
       services += R"(,"n1ql":)" + std::to_string(*query_port);
     }
-    const auto nodes_ext =
-      R"("nodesExt":[{"thisNode":true,"hostname":"127.0.0.1","services":{)" + services + "}}]";
+    const auto alternate = alternate_network.empty()
+                             ? std::string{}
+                             : R"(,"alternateAddresses":{")" + alternate_network +
+                                 R"(":{"hostname":")" + alternate_hostname + R"("}})";
+    const auto nodes_ext = R"("nodesExt":[{"thisNode":true,"hostname":"127.0.0.1","services":{)" +
+                           services + "}" + alternate + "}]";
     cluster_config_ = R"({"rev":1,)" + nodes_ext + "}";
     std::string vbucket_map;
     for (std::uint16_t i = 0; i < 1024; ++i) {

@@ -2054,10 +2054,31 @@ public:
         if (!ec) {
           bool is_non_config_seed{ false };
           std::string resolved_network{};
+          initial_bootstrap_lines lines{};
           {
             const std::scoped_lock origin_lock(self->origin_mutex_);
-            is_non_config_seed = self->apply_initial_bootstrap_origin(initial_session, config);
+            is_non_config_seed =
+              self->apply_initial_bootstrap_origin(initial_session, config, lines);
             resolved_network = self->origin_.options().network;
+          }
+          // These lines are formatted and written after the unlock, and a logging failure does not
+          // fail the open.
+          try {
+            if (lines.selection.has_value()) {
+              topology::log_network_selection(initial_session.log_prefix(), *lines.selection);
+            }
+            if (lines.replaced_network == "default") {
+              CB_LOG_DEBUG(
+                "replace list of bootstrap nodes with addresses from cluster configuration: [{}]",
+                logger::system_data_list(lines.replaced_nodes, logger::list_entries::quoted, ","));
+            } else if (!lines.replaced_network.empty()) {
+              CB_LOG_DEBUG(
+                "replace list of bootstrap nodes with addresses of alternative network "
+                "\"{}\": [{}]",
+                logger::system_data(lines.replaced_network),
+                logger::system_data_list(lines.replaced_nodes, logger::list_entries::quoted, ","));
+            }
+          } catch (...) { // NOLINT(bugprone-empty-catch)
           }
           initial_session.set_network(resolved_network);
           self->attach_gcccp_session(std::move(initial_session),
@@ -2216,32 +2237,35 @@ public:
     std::weak_ptr<cluster_impl> owner_;
   };
 
+  // What apply_initial_bootstrap_origin() decided, for the caller to log after the origin mutex is
+  // released.
+  struct initial_bootstrap_lines {
+    // Empty without a cluster configuration: the names would come from a placeholder.
+    std::optional<topology::network_selection> selection{};
+    std::string replaced_network{}; // empty: the bootstrap nodes were kept
+    std::vector<std::string> replaced_nodes{};
+  };
+
   // Detects the active network, replaces origin_ with config KV nodes when present, and returns
-  // true when initial_session connected through a seed absent from config. Caller holds
-  // origin_mutex_.
+  // true when initial_session connected through a seed absent from config. Fills lines with the
+  // selection and any node replacement, and hands replaced nodes to the DNS SRV tracker. Caller
+  // holds origin_mutex_.
   [[nodiscard]] auto apply_initial_bootstrap_origin(const io::mcbp_session& initial_session,
-                                                    const topology::configuration& config) -> bool
+                                                    const topology::configuration& config,
+                                                    initial_bootstrap_lines& lines) -> bool
   {
-    if (origin_.options().network.empty() || origin_.options().network == "auto") {
-      std::vector<topology::endpoint> seeds{};
-      const auto& configured_seeds = origin_.endpoints();
-      seeds.reserve(configured_seeds.size() + 1);
-      seeds.emplace_back(initial_session.bootstrap_hostname(), initial_session.bootstrap_port());
-      seeds.insert(seeds.end(), configured_seeds.begin(), configured_seeds.end());
-      origin_.options().network = config.select_network(seeds, origin_.options().enable_tls);
-      if (origin_.options().network == "default") {
-        CB_LOG_DEBUG(R"({} detected network is "{}")",
-                     initial_session.log_prefix(),
-                     origin_.options().network);
-      } else {
-        CB_LOG_INFO(R"({} detected network is "{}")",
-                    initial_session.log_prefix(),
-                    origin_.options().network);
-      }
-    }
+    std::vector<topology::endpoint> seeds{};
+    const auto& configured_seeds = origin_.endpoints();
+    seeds.reserve(configured_seeds.size() + 1);
+    seeds.emplace_back(initial_session.bootstrap_hostname(), initial_session.bootstrap_port());
+    seeds.insert(seeds.end(), configured_seeds.begin(), configured_seeds.end());
+    auto selection =
+      config.select_network(origin_.options().network, seeds, origin_.options().enable_tls);
+    origin_.options().network = selection.network;
     if (!initial_session.supports_gcccp()) {
       return false;
     }
+    lines.selection = std::move(selection);
     const auto& network = origin_.options().network;
     if (network != "default" && !config.has_address_for(network)) {
       CB_LOG_ERROR(R"({} no node in initial configuration rev={} has an address on network "{}")",
@@ -2256,16 +2280,11 @@ public:
       return false;
     }
     origin_.set_nodes(std::move(config_nodes));
-    if (network == "default") {
-      CB_LOG_DEBUG(
-        "replace list of bootstrap nodes with addresses from cluster configuration: [{}]",
-        logger::system_data_list(origin_.get_node_addresses(), logger::list_entries::quoted, ","));
-    } else {
-      CB_LOG_INFO(
-        "replace list of bootstrap nodes with addresses of alternative network \"{}\": [{}]",
-        network,
-        logger::system_data_list(origin_.get_node_addresses(), logger::list_entries::quoted, ","));
+    if (dns_srv_tracker_ != nullptr) {
+      dns_srv_tracker_->set_current_seeds(origin_.get_node_addresses());
     }
+    lines.replaced_network = network;
+    lines.replaced_nodes = origin_.get_node_addresses();
     return !config.has_node(network,
                             service_type::key_value,
                             enable_tls,

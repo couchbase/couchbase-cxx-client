@@ -27,6 +27,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace couchbase::core::topology
@@ -47,6 +48,33 @@ enum class transport {
 };
 
 using endpoint = std::pair<std::string, std::string>;
+
+enum class network_selection_reason {
+  /** "auto": a seed node matched an address of the selected network. */
+  matched,
+  /** "auto": no seed node matched, the fallback rule chose. */
+  fallback,
+  /** The user gave a network name, and the config has it. */
+  explicit_name,
+  /** The user gave a network name that the config has no addresses for. */
+  not_in_config,
+};
+
+struct network_selection {
+  std::string network;
+  std::string setting; // never empty: an empty option reads as "auto"
+  network_selection_reason reason{};
+  std::vector<std::string> available;
+
+  [[nodiscard]] auto is_warning() const -> bool
+  {
+    return reason == network_selection_reason::not_in_config;
+  }
+};
+
+/** Logs the network, the setting, the reason and the available networks, each name tagged. */
+void
+log_network_selection(std::string_view log_prefix, const network_selection& selection);
 
 struct configuration {
   enum class node_locator_type {
@@ -154,6 +182,15 @@ struct configuration {
 
   [[nodiscard]] auto select_network(const std::vector<endpoint>& seeds, bool is_tls) const
     -> std::string;
+
+  /**
+   * Selects the network for @p setting, which is "auto" or a network name given by the user.
+   * "auto" picks the network from the first of @p seeds that matches a node address; a name is
+   * taken as given, even when no node carries addresses for it.
+   */
+  [[nodiscard]] auto select_network(const std::string& setting,
+                                    const std::vector<endpoint>& seeds,
+                                    bool is_tls) const -> network_selection;
 
   [[nodiscard]] auto has_address_for(const std::string& network) const -> bool;
 
