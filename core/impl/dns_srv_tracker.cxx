@@ -17,6 +17,7 @@
 
 #include "dns_srv_tracker.hxx"
 
+#include "core/capella.hxx"
 #include "core/config_listener.hxx"
 #include "core/io/dns_client.hxx"
 #include "core/io/dns_config.hxx"
@@ -24,6 +25,7 @@
 #include "core/logger/redaction.hxx"
 #include "core/origin.hxx"
 #include "core/topology/configuration.hxx"
+#include "core/utils/join_strings.hxx"
 #include "core/utils/movable_function.hxx"
 
 #include <couchbase/error_codes.hxx>
@@ -32,11 +34,15 @@
 #include <asio/post.hpp>
 #include <spdlog/fmt/bundled/core.h>
 
+#include <algorithm>
+#include <cctype>
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <set>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -62,6 +68,45 @@ node_addresses(const origin::node_list& nodes) -> std::vector<std::string>
   }
   return addresses;
 }
+
+auto
+lowercase(std::string value) -> std::string
+{
+  std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) {
+    return static_cast<char>(std::tolower(c));
+  });
+  return value;
+}
+
+// DNS names ignore case, and records that differ only in priority or weight name one node.
+auto
+comparable(std::vector<std::string> addresses) -> std::vector<std::string>
+{
+  std::transform(addresses.begin(), addresses.end(), addresses.begin(), lowercase);
+  std::sort(addresses.begin(), addresses.end());
+  addresses.erase(std::unique(addresses.begin(), addresses.end()), addresses.end());
+  return addresses;
+}
+
+auto
+rcode_name(io::dns::response_code rcode) -> std::string
+{
+  switch (rcode) {
+    case io::dns::response_code::no_error:
+      return "NOERROR";
+    case io::dns::response_code::format_error:
+      return "FORMERR";
+    case io::dns::response_code::server_failure:
+      return "SERVFAIL";
+    case io::dns::response_code::name_error:
+      return "NXDOMAIN";
+    case io::dns::response_code::not_implemented:
+      return "NOTIMP";
+    case io::dns::response_code::refused:
+      return "REFUSED";
+  }
+  return fmt::format("RCODE {}", static_cast<int>(rcode));
+}
 } // namespace
 
 dns_srv_tracker::dns_srv_tracker(asio::io_context& ctx,
@@ -83,6 +128,13 @@ void
 dns_srv_tracker::get_srv_nodes(
   utils::movable_function<void(origin::node_list, std::error_code)> callback)
 {
+  query(false, std::move(callback));
+}
+
+void
+dns_srv_tracker::query(bool re_resolution,
+                       utils::movable_function<void(origin::node_list, std::error_code)> callback)
+{
   CB_LOG_DEBUG("Query DNS-SRV: name=\"{}._tcp.{}\", nameserver=\"{}\"",
                service_,
                logger::system_data(address_),
@@ -90,53 +142,172 @@ dns_srv_tracker::get_srv_nodes(
   dns_client_.query_srv(address_,
                         service_,
                         config_,
-                        [self = shared_from_this(), callback = std::move(callback)](
+                        [self = shared_from_this(), re_resolution, callback = std::move(callback)](
                           couchbase::core::io::dns::dns_srv_response&& resp) mutable -> void {
                           origin::node_list nodes;
-                          if (resp.ec) {
-                            CB_LOG_WARNING("failed to fetch DNS SRV records for \"{}\" ({}), "
-                                           "assuming that cluster is listening this address",
-                                           logger::system_data(self->address_),
-                                           resp.ec.message());
-                          } else if (resp.targets.empty() && self->address_ != "localhost") {
-                            if (self->config_.nameserver().empty()) {
-                              CB_LOG_DEBUG("DNS SRV query returned 0 records for \"{}\", assuming "
-                                           "that cluster is listening this address",
-                                           logger::system_data(self->address_));
-                            } else {
-                              CB_LOG_WARNING(
-                                "DNS SRV query for \"{}._tcp.{}\" returned 0 records from "
-                                "nameserver \"{}\". The DNS server may not have SRV records "
-                                "for this hostname, or may not support SRV lookups. "
-                                "Falling back to direct connection to \"{}\".",
-                                self->service_,
-                                logger::system_data(self->address_),
-                                logger::system_data(nameserver_address(self->config_)),
-                                logger::system_data(self->address_));
-                            }
-                          } else {
-                            nodes.reserve(resp.targets.size());
-                            for (const auto& address : resp.targets) {
-                              origin::node_entry node;
-                              node.first = address.hostname;
-                              node.second = std::to_string(address.port);
-                              nodes.emplace_back(node);
-                            }
+                          nodes.reserve(resp.targets.size());
+                          for (const auto& address : resp.targets) {
+                            origin::node_entry node;
+                            node.first = address.hostname;
+                            node.second = std::to_string(address.port);
+                            nodes.emplace_back(node);
                           }
+                          self->log_lookup(re_resolution, resp, nodes);
                           return callback(nodes, resp.ec);
                         });
 }
 
 void
+dns_srv_tracker::set_current_seeds(std::vector<std::string> addresses)
+{
+  addresses = comparable(std::move(addresses));
+  const std::scoped_lock lock(lookup_state_mutex_);
+  current_seeds_ = std::move(addresses);
+}
+
+void
+dns_srv_tracker::log_lookup(bool re_resolution,
+                            const io::dns::dns_srv_response& resp,
+                            const origin::node_list& nodes)
+{
+  // A failure to log must not affect the lookup or the open.
+  try {
+    bool found_before{};
+    bool seeds_differ{};
+    {
+      const std::scoped_lock lock(lookup_state_mutex_);
+      found_before = found_before_;
+      if (resp.outcome == io::dns::dns_srv_outcome::found) {
+        seeds_differ = current_seeds_ != comparable(node_addresses(nodes));
+        found_before_ = true;
+      }
+    }
+
+    std::vector<std::string> evidence;
+    if (is_capella_host(address_)) {
+      evidence.emplace_back("This is a Capella hostname, which requires DNS SRV, so bootstrap "
+                            "will likely fail. Check DNS resolution from this machine.");
+    }
+    if (const auto name = lowercase(address_);
+        name.rfind("_couchbase._tcp.", 0) == 0 || name.rfind("_couchbases._tcp.", 0) == 0) {
+      evidence.emplace_back("The hostname is a DNS SRV record name.");
+    }
+    if (re_resolution && found_before) {
+      evidence.emplace_back("An earlier lookup found records, so DNS SRV is in use.");
+    }
+
+    const auto host = fmt::format("{}", logger::system_data(address_));
+    const auto record_name = fmt::format("{}._tcp.{}", service_, address_);
+    const auto record = fmt::format("{}", logger::system_data(record_name));
+    const auto ms = fmt::format("{}ms", resp.duration.count());
+    const std::string_view lookup = re_resolution ? "re-resolution" : "lookup";
+    const std::string_view next =
+      re_resolution ? "keeping the current seed nodes" : "treating it as a regular hostname";
+    std::string_view comparison;
+    if (re_resolution) {
+      comparison = seeds_differ ? ", which differ from the current seed nodes"
+                                : ", which match the current seed nodes";
+    }
+
+    using outcome = io::dns::dns_srv_outcome;
+    std::string reason;
+    if (resp.outcome == outcome::no_record && resp.rcode == io::dns::response_code::no_error) {
+      reason = "no SRV records";
+    } else if (resp.rcode.has_value()) {
+      reason = rcode_name(*resp.rcode);
+    } else if (resp.ec) {
+      reason = resp.ec.message();
+    } else {
+      reason = "no usable nameserver";
+    }
+
+    // Without evidence the line reads as normal operation, so it leads with what the SDK does and
+    // avoids words that suggest a fault.
+    const bool warn = resp.outcome != outcome::found && !evidence.empty();
+    std::string message;
+    if (resp.outcome == outcome::found) {
+      message = fmt::format(
+        "DNS SRV {} for {} ({}) found {} {} in {}{}: {}",
+        lookup,
+        host,
+        record,
+        nodes.size(),
+        nodes.size() == 1 ? "record" : "records",
+        ms,
+        comparison,
+        fmt::format("{}",
+                    logger::system_data_list(node_addresses(nodes), logger::list_entries::bare)));
+    } else if (warn) {
+      std::string label;
+      switch (resp.outcome) {
+        case outcome::no_record:
+          label = fmt::format("NO_RECORD ({})", reason);
+          break;
+        case outcome::timeout:
+          label = "TIMEOUT";
+          break;
+        case outcome::found:
+        case outcome::error:
+          label = fmt::format("ERROR ({})", reason);
+          break;
+      }
+      message = fmt::format("DNS SRV {} for {} ({}): {} after {}, {}{}. {}",
+                            lookup,
+                            host,
+                            record,
+                            label,
+                            ms,
+                            re_resolution ? "" : "so ",
+                            next,
+                            utils::join_strings(evidence, " "));
+    } else {
+      const auto action = re_resolution ? fmt::format("Keeping the current seed nodes for {}", host)
+                                        : fmt::format("Treating {} as a regular hostname", host);
+      switch (resp.outcome) {
+        case outcome::no_record:
+          message = fmt::format("No DNS SRV record for {}{} ({}, NO_RECORD: {}, {}), so {}",
+                                host,
+                                re_resolution ? " on re-resolution" : "",
+                                record,
+                                reason,
+                                ms,
+                                next);
+          break;
+        case outcome::timeout:
+          message = fmt::format("{}, as its DNS SRV {} did not complete in time ({}, TIMEOUT, {})",
+                                action,
+                                lookup,
+                                record,
+                                ms);
+          break;
+        case outcome::found:
+        case outcome::error:
+          message = fmt::format("{}, as its DNS SRV {} could not be completed ({}, {}, {})",
+                                action,
+                                lookup,
+                                record,
+                                reason,
+                                ms);
+          break;
+      }
+    }
+    if (warn) {
+      CB_LOG_WARNING("{}", message);
+    } else {
+      CB_LOG_INFO("{}", message);
+    }
+  } catch (...) { // NOLINT(bugprone-empty-catch)
+  }
+}
+
+void
 dns_srv_tracker::do_dns_refresh()
 {
-  get_srv_nodes(
+  query(
+    true,
     [self = shared_from_this()](const origin::node_list& nodes, std::error_code dns_ec) mutable {
       bool expected_state{ true };
       if (dns_ec || nodes.empty()) {
-        if (dns_ec) {
-          CB_LOG_WARNING("unable to perform DNS-SRV refresh: {}", dns_ec.message());
-        }
         self->refresh_in_progress_.compare_exchange_strong(expected_state, false);
         return;
       }

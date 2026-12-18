@@ -63,6 +63,51 @@ rcode_description(response_code rcode) -> const char*
   }
   return "UNKNOWN";
 }
+
+auto
+classify(const dns_srv_response& resp) -> dns_srv_outcome
+{
+  if (resp.ec == errc::common::unambiguous_timeout) {
+    return dns_srv_outcome::timeout;
+  }
+  if (resp.ec) {
+    return dns_srv_outcome::error;
+  }
+  if (!resp.targets.empty()) {
+    return dns_srv_outcome::found;
+  }
+  if (!resp.rcode.has_value()) {
+    return dns_srv_outcome::error;
+  }
+  switch (*resp.rcode) {
+    case response_code::no_error:
+    case response_code::name_error:
+      return dns_srv_outcome::no_record;
+    case response_code::format_error:
+    case response_code::server_failure:
+    case response_code::not_implemented:
+    case response_code::refused:
+      break;
+  }
+  return dns_srv_outcome::error;
+}
+
+// The caller installs the targets as seed nodes, so the records of a reply with an error RCODE are
+// left out.
+auto
+make_response(const dns_message& message) -> dns_srv_response
+{
+  dns_srv_response resp{};
+  resp.rcode = message.header.flags.rcode;
+  if (resp.rcode == response_code::no_error) {
+    resp.targets.reserve(message.answers.size());
+    for (const auto& answer : message.answers) {
+      resp.targets.emplace_back(
+        dns_srv_response::address{ utils::join_strings(answer.target.labels, "."), answer.port });
+    }
+  }
+  return resp;
+}
 } // namespace
 
 class dns_srv_command : public std::enable_shared_from_this<dns_srv_command>
@@ -213,17 +258,12 @@ private:
             }
             self->deadline_.cancel();
             if (message.header.flags.rcode != response_code::no_error) {
-              CB_LOG_WARNING("DNS UDP response for \"{}\" returned non-zero RCODE: {} ({})",
-                             logger::system_data(self->nameserver_address()),
-                             static_cast<int>(message.header.flags.rcode),
-                             rcode_description(message.header.flags.rcode));
+              CB_LOG_DEBUG("DNS UDP response for \"{}\" returned non-zero RCODE: {} ({})",
+                           logger::system_data(self->nameserver_address()),
+                           static_cast<int>(message.header.flags.rcode),
+                           rcode_description(message.header.flags.rcode));
             }
-            dns_srv_response resp{ ec2 };
-            resp.targets.reserve(message.answers.size());
-            for (const auto& answer : message.answers) {
-              resp.targets.emplace_back(dns_srv_response::address{
-                utils::join_strings(answer.target.labels, "."), answer.port });
-            }
+            auto resp = make_response(message);
             CB_LOG_DEBUG("DNS UDP returned {} records", resp.targets.size());
             return self->complete(std::move(resp));
           });
@@ -384,17 +424,12 @@ private:
                   self->recv_buf_.resize(bytes_transferred4);
                   const dns_message message = dns_codec::decode(self->recv_buf_);
                   if (message.header.flags.rcode != response_code::no_error) {
-                    CB_LOG_WARNING("DNS TCP response for \"{}\" returned non-zero RCODE: {} ({})",
-                                   logger::system_data(self->nameserver_address()),
-                                   static_cast<int>(message.header.flags.rcode),
-                                   rcode_description(message.header.flags.rcode));
+                    CB_LOG_DEBUG("DNS TCP response for \"{}\" returned non-zero RCODE: {} ({})",
+                                 logger::system_data(self->nameserver_address()),
+                                 static_cast<int>(message.header.flags.rcode),
+                                 rcode_description(message.header.flags.rcode));
                   }
-                  dns_srv_response resp{ ec4 };
-                  resp.targets.reserve(message.answers.size());
-                  for (const auto& answer : message.answers) {
-                    resp.targets.emplace_back(dns_srv_response::address{
-                      utils::join_strings(answer.target.labels, "."), answer.port });
-                  }
+                  auto resp = make_response(message);
                   CB_LOG_DEBUG("DNS TCP returned {} records", resp.targets.size());
                   return self->complete(std::move(resp));
                 });
@@ -429,8 +464,16 @@ dns_client::query_srv(const std::string& name,
                       const dns_config& config,
                       utils::movable_function<void(dns_srv_response&&)>&& handler)
 {
+  handler = [started = std::chrono::steady_clock::now(),
+             handler = std::move(handler)](dns_srv_response&& resp) mutable {
+    resp.duration = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - started);
+    resp.outcome = classify(resp);
+    handler(std::move(resp));
+  };
+
   if (config.nameserver().empty()) {
-    CB_LOG_WARNING(
+    CB_LOG_DEBUG(
       "DNS-SRV query for \"{}/{}\" skipped: no nameserver configured (DNS-SRV bootstrap is "
       "disabled). Check that /etc/resolv.conf contains a valid IP address on a \"nameserver\" "
       "line, or set the nameserver explicitly in the cluster options.",
@@ -442,7 +485,7 @@ dns_client::query_srv(const std::string& name,
   std::error_code ec;
   auto address = asio::ip::make_address(config.nameserver(), ec);
   if (ec) {
-    CB_LOG_WARNING(
+    CB_LOG_DEBUG(
       "DNS-SRV query for \"{}/{}\" skipped: configured nameserver \"{}\" could not be parsed as "
       "an IP address ({}). Only numeric IP addresses are supported as nameserver values.",
       logger::system_data(name),

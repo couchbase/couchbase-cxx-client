@@ -56,11 +56,20 @@ public:
   void register_config_listener(std::shared_ptr<config_listener> listener) override;
   void unregister_config_listener(std::shared_ptr<config_listener> listener) override;
 
+  // The addresses the cluster bootstraps from, as host:port. A re-resolution line compares its
+  // answer with these.
+  void set_current_seeds(std::vector<std::string> addresses);
+
   void on_refresh(refresh_callback callback);
   void clear_refresh_callback();
   [[nodiscard]] auto listener_count() -> std::size_t;
 
 private:
+  void query(bool re_resolution,
+             utils::movable_function<void(origin::node_list nodes, std::error_code ec)> callback);
+  void log_lookup(bool re_resolution,
+                  const io::dns::dns_srv_response& resp,
+                  const origin::node_list& nodes);
   void do_dns_refresh();
 
   asio::io_context& ctx_;
@@ -82,5 +91,11 @@ private:
   std::mutex refresh_callback_mutex_;
 
   std::atomic_bool refresh_in_progress_{ false };
+
+  // found_before_ is the evidence that DNS SRV is in use for this cluster. current_seeds_ is
+  // lower-case, sorted and free of duplicates.
+  std::mutex lookup_state_mutex_;
+  bool found_before_{ false };
+  std::vector<std::string> current_seeds_{};
 };
 } // namespace couchbase::core::impl
