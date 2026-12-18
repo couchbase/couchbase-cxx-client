@@ -171,6 +171,9 @@ private:
   // The process that registered client_uuid_. A forked child inherits the uuid but not the record.
   const std::int64_t client_record_owner_pid_;
   std::list<couchbase::transactions::transaction_keyspace> collections_;
+  // close() stops cleanup workers and removes the client record once; idempotence keeps a later
+  // ~transactions_cleanup() call from re-entering blocking cleanup on an I/O thread.
+  std::atomic<bool> closed_{ false };
 
   void attempts_loop();
 
