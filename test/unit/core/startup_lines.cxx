@@ -20,6 +20,8 @@
 #include "framework/test_registry.hxx"
 
 #include "utils/fake_kv_node.hxx"
+#include "utils/loopback_dns_srv_server.hxx"
+#include "utils/tls_relay.hxx"
 
 #include "core/cluster.hxx"
 #include "core/cluster_credentials.hxx"
@@ -29,6 +31,7 @@
 #include "core/origin.hxx"
 #include "core/utils/connection_string.hxx"
 
+#include <couchbase/build_config.hxx>
 #include <couchbase/cluster_options.hxx>
 #include <couchbase/error_codes.hxx>
 #include <couchbase/logger.hxx>
@@ -38,10 +41,12 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <future>
 #include <limits>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -55,6 +60,8 @@ namespace
 {
 using namespace std::chrono_literals;
 using utils::fake_kv_node;
+using utils::loopback_dns_srv_server;
+using utils::tls_relay;
 
 constexpr std::string_view password{ "startup-line-password" };
 
@@ -496,6 +503,280 @@ the_startup_line_tags_the_connection_string_and_options_as_user_data([[maybe_unu
   assert_eq(occurrences, std::size_t{ 2 }, "in the connection string and in the options");
 }
 
+auto
+warnings_containing(const captured_log& log, std::string_view text) -> std::vector<std::string>
+{
+  return log.lines(couchbase::logger::log_level::warn, text);
+}
+
+void
+disabled_verification_warns_once_per_open_and_not_on_a_credential_update(
+  [[maybe_unused]] context& ctx)
+{
+  fake_kv_node node;
+  const captured_log log;
+
+  // A JWT requires TLS, so updating it rebuilds the TLS context. The node speaks no TLS, and the
+  // bootstrap keeps retrying until the close.
+  core::cluster_credentials credentials;
+  credentials.jwt_token = "first.startup-lines.jwt";
+  core_cluster cluster;
+  cluster.open("couchbases://" + node.address() + "?tls_verify=none&bootstrap_timeout=60000",
+               credentials);
+
+  const auto lines = warnings_containing(log, "verification is disabled");
+  assert_eq(lines.size(), std::size_t{ 1 }, "one warning at WARN for the open");
+  assert_contains(lines.front(), "tls_verify=none", "the setting that disables verification");
+
+  credentials.jwt_token = "second.startup-lines.jwt";
+  assert_success(cluster.core().update_credentials(credentials).ec, "credential update");
+  assert_eq(warnings_containing(log, "verification is disabled").size(),
+            std::size_t{ 1 },
+            "no warning for the credential update");
+}
+
+void
+a_capella_hostname_without_tls_warns_once_per_open_and_not_on_a_credential_update(
+  [[maybe_unused]] context& ctx)
+{
+  fake_kv_node node;
+  const captured_log log;
+
+  // The open bootstraps from the fake node, so the Capella hostname is never resolved.
+  core_cluster cluster;
+  open_and_wait(cluster,
+                "couchbase://" + node.address() +
+                  ",cb.startup-lines.cloud.couchbase.com?preserve_bootstrap_nodes_order=true");
+
+  const auto lines = warnings_containing(log, "Capella hostname");
+  assert_eq(lines.size(), std::size_t{ 1 }, "one warning at WARN for the open");
+  assert_contains(lines.front(), "enable_tls=false", "the setting that leaves TLS off");
+  assert_contains(lines.front(), "couchbases://", "how to enable TLS");
+
+  assert_success(
+    cluster.core().update_credentials(credentials_for("startup-line-updated-password")).ec,
+    "credential update");
+  assert_eq(warnings_containing(log, "Capella hostname").size(),
+            std::size_t{ 1 },
+            "no warning for the credential update");
+}
+
+// Opens `connection_string`, whose DNS SRV records are those of `dns`, and returns once a line
+// containing `text` is logged or the budget runs out.
+void
+open_through_dns_srv(core_cluster& cluster,
+                     const captured_log& log,
+                     const loopback_dns_srv_server& dns,
+                     const std::string& connection_string,
+                     std::string_view text)
+{
+  auto parsed = core::utils::parse_connection_string(connection_string);
+  parsed.options.dns_config = { "127.0.0.1", dns.port(), scaled_budget(5s) };
+  parsed.options.preserve_bootstrap_nodes_order = true;
+  cluster.open(core::origin{ credentials_for(password), parsed });
+  const auto deadline = std::chrono::steady_clock::now() + scaled_budget(10s);
+  while (warnings_containing(log, text).empty() && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(5ms);
+  }
+}
+
+// Regression: the open looked for a Capella host in the connection string, and the TLS context in
+// the DNS SRV targets, so verification was off with no warning.
+void
+disabled_verification_warns_when_dns_srv_replaces_a_capella_hostname([[maybe_unused]] context& ctx)
+{
+  fake_kv_node node;
+  loopback_dns_srv_server dns{ "127.0.0.1", node.port() };
+  dns.start();
+  const captured_log log;
+  core_cluster cluster;
+  open_through_dns_srv(cluster,
+                       log,
+                       dns,
+                       "couchbases://cb.startup-lines.cloud.couchbase.com?tls_verify=none",
+                       "verification is disabled");
+  assert_eq(warnings_containing(log, "verification is disabled").size(),
+            std::size_t{ 1 },
+            "one warning at WARN for the open");
+}
+
+void
+verification_enforced_for_a_dns_srv_target_on_capella_is_not_reported_as_disabled(
+  [[maybe_unused]] context& ctx)
+{
+  // The first target completes the TCP connection and never answers, so the bootstrap does not move
+  // on and resolve the Capella hostname.
+  asio::io_context io{};
+  const asio::ip::tcp::acceptor silent{ io, { asio::ip::make_address("127.0.0.1"), 0 } };
+  loopback_dns_srv_server dns{ "127.0.0.1", silent.local_endpoint().port() };
+  dns.add_target("node.startup-lines.cloud.couchbase.com", 11207);
+  dns.start();
+  const captured_log log;
+  core_cluster cluster;
+  open_through_dns_srv(cluster,
+                       log,
+                       dns,
+                       "couchbases://startup-lines.invalid?tls_verify=none",
+                       "enforcing peer verification");
+  assert_eq(warnings_containing(log, "enforcing peer verification").size(),
+            std::size_t{ 1 },
+            "one warning that the setting is overridden");
+  assert_true(warnings_containing(log, "verification is disabled").empty(),
+              "no warning that verification is disabled");
+}
+
+void
+a_dns_srv_target_on_capella_without_tls_warns_once([[maybe_unused]] context& ctx)
+{
+  fake_kv_node node;
+  // The first target takes the connection, so the Capella hostname is never resolved.
+  loopback_dns_srv_server dns{ "127.0.0.1", node.port() };
+  dns.add_target("node.startup-lines.cloud.couchbase.com", 11210);
+  dns.start();
+  const captured_log log;
+  core_cluster cluster;
+  open_through_dns_srv(cluster, log, dns, "couchbase://startup-lines.invalid", "Capella hostname");
+  assert_eq(warnings_containing(log, "Capella hostname").size(),
+            std::size_t{ 1 },
+            "one warning at WARN for the open");
+}
+
+// Opens over TLS with a JWT and tls_verify=none. The connection string names a Capella host, and
+// the cluster configuration that the node serves replaces it.
+void
+open_with_jwt_and_leave_capella(core_cluster& cluster, fake_kv_node& node, const tls_relay& relay)
+{
+  constexpr std::uint8_t get_cluster_config{ 0xb5 };
+  const auto address = "127.0.0.1:" + std::to_string(relay.port());
+  node.answer(
+    get_cluster_config,
+    0x00,
+    R"({"rev":1,"nodesExt":[{"thisNode":true,"hostname":"127.0.0.1","services":{"kvSSL":)" +
+      std::to_string(relay.port()) + "}}]}");
+  auto parsed = core::utils::parse_connection_string(
+    "couchbases://" + address +
+    ",cb.startup-lines.cloud.couchbase.com?tls_verify=none&preserve_bootstrap_nodes_order=true");
+  parsed.options.trust_certificate_value = std::string{ tls_relay::certificate };
+  core::cluster_credentials credentials;
+  credentials.jwt_token = "first.startup-lines.jwt";
+  wait_for_success(cluster.open(core::origin{ credentials, parsed }));
+}
+
+// Regression: the open reported verification as enforced, and a later credential update turned it
+// off with no warning.
+void
+a_credential_update_that_turns_verification_off_warns_once([[maybe_unused]] context& ctx)
+{
+  fake_kv_node node;
+  const tls_relay relay{ node.port() };
+  const captured_log log;
+  core_cluster cluster;
+  open_with_jwt_and_leave_capella(cluster, node, relay);
+  assert_eq(warnings_containing(log, "enforcing peer verification").size(),
+            std::size_t{ 1 },
+            "the open reports the setting as overridden");
+  assert_true(warnings_containing(log, "verification is disabled").empty(),
+              "the open does not report verification as disabled");
+
+  for (const auto* token : { "second.startup-lines.jwt", "third.startup-lines.jwt" }) {
+    core::cluster_credentials credentials;
+    credentials.jwt_token = token;
+    assert_success(cluster.core().update_credentials(credentials).ec, "credential update");
+    assert_eq(warnings_containing(log, "verification is disabled").size(),
+              std::size_t{ 1 },
+              "only the first update warns that verification is disabled");
+  }
+}
+
+// The update has been applied when the log callback throws.
+void
+a_log_callback_that_throws_on_the_warning_does_not_stop_the_reauthentication(
+  [[maybe_unused]] context& ctx)
+{
+  fake_kv_node node;
+  const tls_relay relay{ node.port() };
+  const captured_log log{ [](std::string_view msg) {
+    if (msg.find("verification is disabled") != std::string_view::npos) {
+      throw std::runtime_error("from the log callback");
+    }
+  } };
+  core_cluster cluster;
+  open_with_jwt_and_leave_capella(cluster, node, relay);
+
+  core::cluster_credentials credentials;
+  credentials.jwt_token = "second.startup-lines.jwt";
+  assert_success(cluster.core().update_credentials(credentials).ec, "credential update");
+  assert_eq(warnings_containing(log, "verification is disabled").size(),
+            std::size_t{ 1 },
+            "the callback received the warning");
+
+  const auto deadline = std::chrono::steady_clock::now() + scaled_budget(1s);
+  while (log.lines(couchbase::logger::log_level::trace, "starting reauthentication").empty() &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(5ms);
+  }
+  assert_eq(log.lines(couchbase::logger::log_level::trace, "starting reauthentication").size(),
+            std::size_t{ 1 },
+            "the session reauthenticates");
+}
+
+// Regression: the update logged the warning before it was known to be applied. The log callback
+// closes the cluster while the update builds its TLS context.
+void
+a_credential_update_rejected_by_a_close_does_not_warn([[maybe_unused]] context& ctx)
+{
+  fake_kv_node node;
+  const tls_relay relay{ node.port() };
+  // Declared before the cluster: its IO thread uses them until the cluster is destroyed.
+  std::atomic_bool updating{ false };
+  const core_cluster* target{ nullptr };
+  const captured_log log{ [&](std::string_view msg) {
+    if (msg.find("use TLS certificate passed through") != std::string_view::npos &&
+        updating.exchange(false)) {
+      target->core().close([]() {
+      });
+    }
+  } };
+  core_cluster cluster;
+  target = &cluster;
+  open_with_jwt_and_leave_capella(cluster, node, relay);
+
+  updating = true;
+  core::cluster_credentials credentials;
+  credentials.jwt_token = "second.startup-lines.jwt";
+  assert_error(cluster.core().update_credentials(credentials).ec,
+               errc::network::cluster_closed,
+               "the close rejects the update");
+  assert_true(warnings_containing(log, "verification is disabled").empty(),
+              "no warning for an update that was not applied");
+}
+
+#ifdef COUCHBASE_CXX_CLIENT_BUILD_COUCHBASE2
+// Regression: a Capella host among the nodes suppressed the warning, although couchbase2 connects
+// to the first node only.
+void
+couchbase2_warns_about_the_endpoint_it_connects_to([[maybe_unused]] context& ctx)
+{
+  const captured_log log;
+  core_cluster unverified;
+  wait_for_success(unverified.open("couchbase2://127.0.0.1,cb.startup-lines.cloud.couchbase.com"
+                                   "?tls_verify=none&preserve_bootstrap_nodes_order=true"));
+  assert_eq(warnings_containing(log, "verification is disabled").size(),
+            std::size_t{ 1 },
+            "one warning at WARN for the open");
+
+  core_cluster enforced;
+  wait_for_success(
+    enforced.open("couchbase2://cb.startup-lines.cloud.couchbase.com?tls_verify=none"));
+  assert_eq(warnings_containing(log, "enforcing peer verification").size(),
+            std::size_t{ 1 },
+            "one warning that the setting is overridden");
+  assert_eq(warnings_containing(log, "verification is disabled").size(),
+            std::size_t{ 1 },
+            "no warning that verification is disabled for Capella");
+}
+#endif
+
 void
 no_line_holds_the_password([[maybe_unused]] context& ctx)
 {
@@ -542,6 +823,27 @@ tests() -> test_suite
       { CASE(the_startup_line_tags_the_connection_string_and_options_as_user_data),
         {},
         timeout::fast },
+      { CASE(disabled_verification_warns_once_per_open_and_not_on_a_credential_update),
+        {},
+        timeout::fast },
+      { CASE(a_capella_hostname_without_tls_warns_once_per_open_and_not_on_a_credential_update),
+        {},
+        timeout::fast },
+      { CASE(disabled_verification_warns_when_dns_srv_replaces_a_capella_hostname),
+        {},
+        timeout::fast },
+      { CASE(verification_enforced_for_a_dns_srv_target_on_capella_is_not_reported_as_disabled),
+        {},
+        timeout::fast },
+      { CASE(a_dns_srv_target_on_capella_without_tls_warns_once), {}, timeout::fast },
+      { CASE(a_credential_update_that_turns_verification_off_warns_once), {}, timeout::fast },
+      { CASE(a_log_callback_that_throws_on_the_warning_does_not_stop_the_reauthentication),
+        {},
+        timeout::fast },
+      { CASE(a_credential_update_rejected_by_a_close_does_not_warn), {}, timeout::fast },
+#ifdef COUCHBASE_CXX_CLIENT_BUILD_COUCHBASE2
+      { CASE(couchbase2_warns_about_the_endpoint_it_connects_to), {}, timeout::fast },
+#endif
       { CASE(no_line_holds_the_password), {}, timeout::fast },
     },
   };
