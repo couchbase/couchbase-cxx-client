@@ -71,15 +71,19 @@ constexpr std::uint8_t opcode_select_bucket{ 0x89 };
 constexpr std::uint8_t opcode_get_cluster_config{ 0xb5 };
 constexpr std::uint8_t opcode_get_error_map{ 0xfe };
 
-// Collects the lines that a user sees by default, and the connection lines of every level.
+// Collects the lines of the KV session that a user sees by default, and its connection lines of
+// every level; streams.cxx logs the connection lines. Lines of other components, such as those of
+// cluster.open(), do not count.
 class log_lines
 {
 public:
   log_lines()
   {
     core::logger::register_log_callback(
-      [this](std::string_view message, level severity, const core::logger::log_location&) {
-        if (severity >= level::info || message.find(" to KV ") != std::string_view::npos) {
+      [this](std::string_view message, level severity, const core::logger::log_location& location) {
+        if ((location.file.find("mcbp_session") != std::string::npos ||
+             location.file.find("streams.cxx") != std::string::npos) &&
+            (severity >= level::info || message.find(" to KV ") != std::string_view::npos)) {
           const std::scoped_lock lock(mutex_);
           lines_.emplace_back(severity, message);
         }

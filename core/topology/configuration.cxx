@@ -18,6 +18,8 @@
 #include "configuration.hxx"
 
 #include "core/impl/node_id.hxx"
+#include "core/logger/logger.hxx"
+#include "core/logger/redaction.hxx"
 #include "core/utils/crc32.hxx"
 
 #include <spdlog/fmt/bundled/core.h>
@@ -271,6 +273,27 @@ configuration::has_node(const std::string& network,
 auto
 configuration::select_network(const std::vector<endpoint>& seeds, bool is_tls) const -> std::string
 {
+  return select_network("auto", seeds, is_tls).network;
+}
+
+auto
+configuration::select_network(const std::string& setting,
+                              const std::vector<endpoint>& seeds,
+                              bool is_tls) const -> network_selection
+{
+  const auto names = network_names();
+  const auto choose = [&](std::string network, network_selection_reason reason) {
+    return network_selection{
+      std::move(network), setting.empty() ? "auto" : setting, reason, { names.begin(), names.end() }
+    };
+  };
+
+  if (!setting.empty() && setting != "auto") {
+    return choose(setting,
+                  has_address_for(setting) ? network_selection_reason::explicit_name
+                                           : network_selection_reason::not_in_config);
+  }
+
   std::vector<parsed_seed> parsed_seeds;
   parsed_seeds.reserve(seeds.size());
   for (const auto& [host, port_str] : seeds) {
@@ -282,14 +305,14 @@ configuration::select_network(const std::vector<endpoint>& seeds, bool is_tls) c
   for (const auto& seed : parsed_seeds) {
     for (const auto& n : nodes) {
       if (seed_matches(seed, n.hostname, is_tls ? n.services_tls : n.services_plain)) {
-        return "default";
+        return choose("default", network_selection_reason::matched);
       }
       for (const auto& [name, addr] : n.alt) {
         if (addr.hostname.empty()) {
           continue;
         }
         if (seed_matches(seed, addr.hostname, is_tls ? addr.services_tls : addr.services_plain)) {
-          return name;
+          return choose(name, network_selection_reason::matched);
         }
       }
     }
@@ -297,10 +320,50 @@ configuration::select_network(const std::vector<endpoint>& seeds, bool is_tls) c
 
   // Select "external" when any node advertises it and no seed matched.
   if (has_address_for("external")) {
-    return "external";
+    return choose("external", network_selection_reason::fallback);
   }
 
-  return "default";
+  return choose("default", network_selection_reason::fallback);
+}
+
+void
+log_network_selection(std::string_view log_prefix, const network_selection& selection)
+{
+  // "auto" is a constant, so it stays readable in a redacted log.
+  const auto setting = selection.setting == "auto"
+                         ? selection.setting
+                         : fmt::format("{}", logger::system_data(selection.setting));
+  if (selection.is_warning()) {
+    CB_LOG_WARNING("{} Using the cluster's \"{}\" addresses to connect (network={}): no addresses "
+                   "named \"{}\" are in the config.  Available: {}",
+                   log_prefix,
+                   logger::system_data(selection.network),
+                   setting,
+                   logger::system_data(selection.network),
+                   logger::system_data_list(selection.available, logger::list_entries::quoted));
+    return;
+  }
+  std::string_view reason;
+  switch (selection.reason) {
+    case network_selection_reason::matched:
+      reason = "a seed node matched one of them";
+      break;
+    case network_selection_reason::fallback:
+      reason = selection.network == "default"
+                 ? "no seed node matched any address, so using the default"
+                 : "no seed node matched any address, so using the alternate addresses";
+      break;
+    case network_selection_reason::explicit_name:
+    case network_selection_reason::not_in_config:
+      reason = "the network was named in the cluster options";
+      break;
+  }
+  CB_LOG_INFO("{} Using the cluster's \"{}\" addresses to connect (network={}): {}.  Available: {}",
+              log_prefix,
+              logger::system_data(selection.network),
+              setting,
+              reason,
+              logger::system_data_list(selection.available, logger::list_entries::quoted));
 }
 
 auto
