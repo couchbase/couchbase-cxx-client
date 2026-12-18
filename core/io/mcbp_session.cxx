@@ -53,6 +53,7 @@
 #include "core/sasl/error_fmt.h"
 #include "core/topology/capabilities_fmt.hxx"
 #include "core/topology/configuration_fmt.hxx"
+#include "core/topology/configuration_log.hxx"
 #include "core/utils/byteswap.hxx"
 #include "core/utils/instance_id.hxx"
 #include "mcbp_buffer_pool.hxx"
@@ -188,6 +189,26 @@ struct fmt::formatter<mcbp_header_view<Container>> {
 
 namespace couchbase::core::io
 {
+namespace
+{
+// The source only feeds a log line, so a failure to build it leaves the config without one.
+auto
+with_source(topology::configuration config,
+            const protocol::cmd_info& info,
+            bool pushed,
+            std::string_view raw) -> topology::configuration
+{
+  try {
+    config.source = std::make_shared<const topology::config_source>(
+      topology::config_source{ fmt::format("{}:{}", info.endpoint_address, info.endpoint_port),
+                               pushed,
+                               std::string{ raw } });
+  } catch (...) { // NOLINT(bugprone-empty-catch)
+  }
+  return config;
+}
+} // namespace
+
 struct connection_endpoints {
   connection_endpoints(asio::ip::tcp::endpoint remote_endpoint,
                        asio::ip::tcp::endpoint local_endpoint)
@@ -643,6 +664,16 @@ class mcbp_session_impl
                 }
               }
               if (resp.status() == key_value_status_code::success) {
+                if (const auto& error = resp.body().parse_error(); error.has_value()) {
+                  topology::log_unparsable_config(
+                    session_->bucket_name_,
+                    info.endpoint_address,
+                    info.endpoint_port,
+                    false,
+                    error.value(),
+                    resp.body().config_text().value_or(std::string_view{}));
+                  return complete(errc::network::protocol_error);
+                }
                 if (!resp.body().config_text().has_value()) {
                   return complete(errc::network::protocol_error);
                 }
@@ -657,7 +688,11 @@ class mcbp_session_impl
                                  session_->log_prefix_);
                   return complete(errc::network::configuration_not_available);
                 }
-                session_->update_configuration(resp.body().config());
+                session_->update_configuration(
+                  with_source(resp.body().config(),
+                              info,
+                              false,
+                              resp.body().config_text().value_or(std::string_view{})));
                 complete({});
               } else if (resp.status() == key_value_status_code::not_found) {
                 auto error_msg =
@@ -732,7 +767,20 @@ class mcbp_session_impl
               std::optional<topology::configuration> config = req.body().config();
               if (session_ != nullptr && config.has_value() &&
                   configuration_belongs_to_session(config->bucket, session_->bucket_name_)) {
-                session_->update_configuration(std::move(config.value()));
+                session_->update_configuration(
+                  with_source(std::move(config.value()),
+                              info,
+                              true,
+                              req.body().config_text().value_or(std::string_view{})));
+              } else if (const auto& error = req.body().parse_error();
+                         session_ != nullptr && error.has_value()) {
+                topology::log_unparsable_config(
+                  session_->bucket_name_,
+                  info.endpoint_address,
+                  info.endpoint_port,
+                  true,
+                  error.value(),
+                  req.body().config_text().value_or(std::string_view{}));
               }
             } break;
             default:
@@ -826,7 +874,16 @@ class mcbp_session_impl
               }
               bool valid_config{ false };
               if (resp.status() == key_value_status_code::success) {
-                if (session_ != nullptr && resp.body().config_text().has_value()) {
+                if (const auto& error = resp.body().parse_error();
+                    session_ != nullptr && error.has_value()) {
+                  topology::log_unparsable_config(
+                    session_->bucket_name_,
+                    info.endpoint_address,
+                    info.endpoint_port,
+                    false,
+                    error.value(),
+                    resp.body().config_text().value_or(std::string_view{}));
+                } else if (session_ != nullptr && resp.body().config_text().has_value()) {
                   const auto& cfg = resp.body().config();
                   const bool missing_bucket_vbmap =
                     session_->bucket_name_.has_value() &&
@@ -835,7 +892,8 @@ class mcbp_session_impl
                   const bool empty_vbmap = cfg.vbmap && cfg.vbmap->empty();
                   if (!missing_bucket_vbmap && !empty_vbmap) {
                     valid_config = true;
-                    session_->update_configuration(cfg);
+                    session_->update_configuration(with_source(
+                      cfg, info, false, resp.body().config_text().value_or(std::string_view{})));
                   }
                 }
               } else if (resp.status() == key_value_status_code::auth_stale) {
@@ -971,7 +1029,20 @@ class mcbp_session_impl
               std::optional<topology::configuration> config = req.body().config();
               if (session_ != nullptr && config.has_value() &&
                   configuration_belongs_to_session(config->bucket, session_->bucket_name_)) {
-                session_->update_configuration(std::move(config.value()));
+                session_->update_configuration(
+                  with_source(std::move(config.value()),
+                              info,
+                              true,
+                              req.body().config_text().value_or(std::string_view{})));
+              } else if (const auto& error = req.body().parse_error();
+                         session_ != nullptr && error.has_value()) {
+                topology::log_unparsable_config(
+                  session_->bucket_name_,
+                  info.endpoint_address,
+                  info.endpoint_port,
+                  true,
+                  error.value(),
+                  req.body().config_text().value_or(std::string_view{}));
               }
             } break;
             default:
@@ -2151,20 +2222,29 @@ public:
             // "none at all" case of the rule in redaction.hxx.
             logger::not_redacted(config_text));
         }
+        std::optional<topology::configuration> config{};
         try {
-          auto config =
-            protocol::parse_config(config_text, bootstrap_hostname_, bootstrap_port_number_);
+          config = with_source(
+            protocol::parse_config(config_text, bootstrap_hostname_, bootstrap_port_number_),
+            protocol::cmd_info{ bootstrap_hostname_, bootstrap_port_number_ },
+            false,
+            config_text);
           CB_LOG_DEBUG(
             "{} received not_my_vbucket status for {}, opaque={} with config rev={} in the payload",
             log_prefix_,
             protocol::client_opcode(msg.header.opcode),
             utils::network_to_host(msg.header.opaque),
-            config.rev_str());
-          update_configuration(std::move(config));
+            config->rev_str());
         } catch (const std::exception& e) {
-          CB_LOG_DEBUG("{} unable to parse cluster configuration from not_my_vbucket response: {}",
-                       log_prefix_,
-                       e.what());
+          topology::log_unparsable_config(bucket_name_,
+                                          bootstrap_hostname_,
+                                          bootstrap_port_number_,
+                                          false,
+                                          e.what(),
+                                          config_text);
+        }
+        if (config) {
+          update_configuration(std::move(*config));
         }
       }
     }

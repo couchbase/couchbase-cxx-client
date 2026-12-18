@@ -24,6 +24,7 @@
 #include <couchbase/node_id.hxx>
 
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
@@ -44,6 +45,16 @@ namespace couchbase::core::topology
 enum class transport {
   plain,
   tls,
+};
+
+/** Where a received config came from, kept for the line that logs its acceptance. */
+struct config_source {
+  /** address and port of the node that sent the config */
+  std::string node{};
+  /** true for a cluster_map_change_notification, false for a response */
+  bool pushed{ false };
+  /** the config as received */
+  std::string raw{};
 };
 
 struct configuration {
@@ -187,6 +198,8 @@ struct configuration {
   std::optional<std::string> cluster_uuid{};
   std::optional<std::string> prod{};
   bool force{ false };
+  /** null for a config built in code */
+  std::shared_ptr<const config_source> source{};
 
   struct revision_id {
     std::optional<std::int64_t> epoch{};

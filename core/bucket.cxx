@@ -38,6 +38,7 @@
 #include "core/protocol/hello_feature.hxx"
 #include "core/response_handler.hxx"
 #include "core/service_type.hxx"
+#include "core/topology/configuration_log.hxx"
 #include "core/tracing/constants.hxx"
 #include "core/tracing/tracer_wrapper.hxx"
 #include "core/utils/crc32.hxx"
@@ -1493,6 +1494,8 @@ public:
     bool sequence_changed = false;
     bool missing_vbmap = false;
     bool superseded = false;
+    std::shared_ptr<topology::configuration> previous_config{};
+    std::optional<topology::configuration::revision_id> current_revision{};
     std::shared_ptr<topology::configuration> published_config{};
     std::vector<io::mcbp_session> dropped_sessions{};
     {
@@ -1523,16 +1526,10 @@ public:
         missing_vbmap = true;
       }
       if (!superseded && !missing_vbmap) {
-        if (!config_) {
-          CB_LOG_DEBUG("{} initialize configuration rev={}", log_prefix_, config.rev_str());
-        } else if (config.force) {
+        if (config_ && config.force) {
           CB_LOG_DEBUG("{} forced to accept configuration rev={}", log_prefix_, config.rev_str());
-        } else if (*config_ < config) {
-          CB_LOG_DEBUG("{} will update the configuration old={} -> new={}",
-                       log_prefix_,
-                       config_->rev_str(),
-                       config.rev_str());
-        } else {
+        } else if (config_ && !(*config_ < config)) {
+          current_revision = config_->revision();
           if (recovered_session) {
             dropped_sessions.push_back(std::move(*recovered_session));
             recovered_session.reset();
@@ -1558,7 +1555,7 @@ public:
             sequence_changed = true;
             added = config.nodes;
           }
-          config_.reset();
+          previous_config = std::move(config_);
           config_ = std::make_shared<topology::configuration>(config);
           ++config_generation_;
           if (config_generation_ == 0) {
@@ -1704,6 +1701,11 @@ public:
           }
         }
       }
+    }
+    if (published_config) {
+      topology::log_accepted_config(name_, previous_config.get(), config);
+    } else if (current_revision && config.revision() < *current_revision) {
+      topology::log_older_config(name_, *current_revision, config);
     }
     // Stop dropped sessions synchronously after releasing sessions_mutex_ (stop() fires on_stop ->
     // remove_session(), which re-acquires the mutex) so bucket-capturing handlers are cleared
