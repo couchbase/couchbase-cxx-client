@@ -21,6 +21,7 @@
 #include "cluster_options.hxx"
 #include "io/streams.hxx"
 #include "logger/logger.hxx"
+#include "logger/redaction.hxx"
 #include "platform/base64.h"
 #include "utils/url_codec.hxx"
 #include "websocket_codec.hxx"
@@ -38,6 +39,7 @@
 #include <tao/json/to_string.hpp>
 #include <tao/json/value.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <memory>
@@ -45,6 +47,8 @@
 #include <optional>
 #include <queue>
 #include <random>
+#include <string>
+#include <string_view>
 #include <utility>
 
 namespace couchbase::core
@@ -72,7 +76,7 @@ public:
   virtual void on_connection_pending(const app_telemetry_address& address) = 0;
   virtual void on_connected(const app_telemetry_address& address,
                             std::unique_ptr<io::stream_impl>&& stream) = 0;
-  virtual void on_websocket_ready() = 0;
+  virtual void on_websocket_ready(const app_telemetry_address& address) = 0;
   virtual void on_error(const app_telemetry_address& address,
                         std::error_code ec,
                         const std::string& message) = 0;
@@ -189,7 +193,7 @@ private:
       if (ec == asio::error::operation_aborted || !self->is_current(step)) {
         return;
       }
-      return self->reconnect_socket(ec, "connect deadline");
+      return self->reconnect_socket(errc::common::unambiguous_timeout, "connect deadline");
     });
 
     const auto sock_opts = io::make_tcp_socket_options(options_);
@@ -334,6 +338,11 @@ public:
     });
   }
 
+  [[nodiscard]] auto address() const -> const app_telemetry_address&
+  {
+    return address_;
+  }
+
   void stop_and_error(std::error_code ec, const std::string& message)
   {
     stop();
@@ -372,36 +381,36 @@ public:
 
   void on_ready(const websocket_codec& ws) override
   {
-    reporter_->on_websocket_ready();
+    reporter_->on_websocket_ready(address_);
     send_ping(ws);
   }
 
   void on_text(const websocket_codec& /* ws */, gsl::span<std::byte> payload) override
   {
-    CB_LOG_WARNING("text messages are not supported.  {}",
-                   tao::json::to_string(tao::json::value{
-                     { "payload", base64::encode(payload) },
-                     { "hostname", address_.hostname },
-                   }));
+    CB_LOG_DEBUG("text messages are not supported.  {}",
+                 tao::json::to_string(tao::json::value{
+                   { "payload", base64::encode(payload) },
+                   { "hostname", address_.hostname },
+                 }));
     return stop_and_error(errc::network::protocol_error, "unsupported frame: text");
   }
 
   void on_binary(const websocket_codec& ws, gsl::span<std::byte> payload) override
   {
     if (payload.empty()) {
-      CB_LOG_WARNING("binary message have to be at least a byte.  {}",
-                     tao::json::to_string(tao::json::value{
-                       { "payload", base64::encode(payload) },
-                       { "hostname", address_.hostname },
-                     }));
+      CB_LOG_DEBUG("binary message have to be at least a byte.  {}",
+                   tao::json::to_string(tao::json::value{
+                     { "payload", base64::encode(payload) },
+                     { "hostname", address_.hostname },
+                   }));
       return stop_and_error(errc::network::protocol_error, "the paload is too small");
     }
     if (!is_valid_app_telemetry_opcode(payload[0])) {
-      CB_LOG_WARNING("binary message has unknown opcode.  {}",
-                     tao::json::to_string(tao::json::value{
-                       { "payload", base64::encode(payload) },
-                       { "hostname", address_.hostname },
-                     }));
+      CB_LOG_DEBUG("binary message has unknown opcode.  {}",
+                   tao::json::to_string(tao::json::value{
+                     { "payload", base64::encode(payload) },
+                     { "hostname", address_.hostname },
+                   }));
       return stop_and_error(errc::network::protocol_error,
                             fmt::format("invalid opcode: {}", payload[0]));
     }
@@ -441,11 +450,11 @@ public:
 
   void on_error(const websocket_codec& /* ws */, const std::string& message) override
   {
-    CB_LOG_WARNING("error from WebSocket codec.  {}",
-                   tao::json::to_string(tao::json::value{
-                     { "message", message },
-                     { "hostname", address_.hostname },
-                   }));
+    CB_LOG_DEBUG("error from WebSocket codec.  {}",
+                 tao::json::to_string(tao::json::value{
+                   { "message", message },
+                   { "hostname", address_.hostname },
+                 }));
 
     return stop_and_error(errc::network::protocol_error,
                           fmt::format("websocket error: {}", message));
@@ -725,6 +734,17 @@ private:
   double jitter_factor_;
 };
 
+// A logging failure must not reach the connection or the reporter.
+template<typename Log>
+void
+log_quietly(const Log& log) noexcept
+{
+  try {
+    log();
+  } catch (...) { // NOLINT(bugprone-empty-catch)
+  }
+}
+
 } // namespace
 
 class app_telemetry_reporter_impl
@@ -748,6 +768,9 @@ public:
       0.5 /* jitter factor */,
     }
   {
+    if (!origin_.options().enable_app_telemetry) {
+      log_off("disabled by the user");
+    }
     if (origin_.options().enable_app_telemetry) {
       if (!origin_.options().app_telemetry_endpoint.empty()) {
         auto url =
@@ -788,22 +811,26 @@ public:
     }
     if (session) {
       session->stop();
+      if (const auto uptime = take_uptime(); uptime.has_value()) {
+        log_disconnected(session->address(), *uptime, {}, "reporter stopped", std::nullopt);
+      }
     }
   }
 
   void on_connection_pending(const app_telemetry_address& address) override
   {
     websocket_state_ = connection_state::connecting;
-    CB_LOG_WARNING("connecting app telemetry WebSocket.  {}",
-                   tao::json::to_string(tao::json::value{
-                     { "hostname", address.hostname },
-                   }));
+    CB_LOG_DEBUG("connecting app telemetry WebSocket.  {}",
+                 tao::json::to_string(tao::json::value{
+                   { "hostname", address.hostname },
+                 }));
   }
 
   void on_connected(const app_telemetry_address& address,
                     std::unique_ptr<io::stream_impl>&& stream) override
   {
     dialer_ = nullptr;
+    ready_since_.store(0);
     if (backoff_) {
       backoff_->cancel();
     }
@@ -836,9 +863,17 @@ public:
     ++next_address_index_;
   }
 
-  void on_websocket_ready() override
+  void on_websocket_ready(const app_telemetry_address& address) override
   {
     connection_attempt_ = 0;
+    ready_since_.store(std::chrono::steady_clock::now().time_since_epoch().count());
+    log_quietly([&] {
+      CB_LOG_INFO("Connected to app telemetry endpoint {} (from {})",
+                  logger::system_data(endpoint_url(address)),
+                  origin_.options().app_telemetry_endpoint.empty()
+                    ? "cluster config"
+                    : "app_telemetry_endpoint setting");
+    });
   }
 
   void on_error(const app_telemetry_address& address,
@@ -851,15 +886,17 @@ public:
 
     websocket_state_ = connection_state::disconnected;
     websocket_session_ = nullptr;
+    const auto uptime = take_uptime();
 
     if (addresses_.empty()) {
-      CB_LOG_WARNING("do not reconnect WebSocket for Application Telemetry, none of the nodes "
-                     "exposes the collector endpoint. {}",
-                     tao::json::to_string(tao::json::value{
-                       { "message", ec.message() },
-                       { "ec", ec.value() },
-                       { "hostname", address.hostname },
-                     }));
+      log_end(address, uptime, ec, message, std::nullopt);
+      CB_LOG_DEBUG("do not reconnect WebSocket for Application Telemetry, none of the nodes "
+                   "exposes the collector endpoint. {}",
+                   tao::json::to_string(tao::json::value{
+                     { "message", ec.message() },
+                     { "ec", ec.value() },
+                     { "hostname", address.hostname },
+                   }));
       return;
     }
 
@@ -873,15 +910,16 @@ public:
     }
     auto next_address = addresses_[next_address_index_];
     auto backoff = retry_backoff_calculator_->retry_after(connection_attempt_);
-    CB_LOG_WARNING("error from app telemetry endpoint, reconnecting in {}.  {}",
-                   backoff,
-                   tao::json::to_string(tao::json::value{
-                     { "message", message },
-                     { "ec", fmt::format("{}, {}", ec.value(), ec.message()) },
-                     { "connection_attempt", connection_attempt_ },
-                     { "hostname", address.hostname },
-                     { "next_hostname", next_address.hostname },
-                   }));
+    log_end(address, uptime, ec, message, backoff);
+    CB_LOG_DEBUG("error from app telemetry endpoint, reconnecting in {}.  {}",
+                 backoff,
+                 tao::json::to_string(tao::json::value{
+                   { "message", message },
+                   { "ec", fmt::format("{}, {}", ec.value(), ec.message()) },
+                   { "connection_attempt", connection_attempt_ },
+                   { "hostname", address.hostname },
+                   { "next_hostname", next_address.hostname },
+                 }));
     if (backoff > std::chrono::milliseconds::zero()) {
       if (!backoff_) {
         return;
@@ -909,6 +947,7 @@ public:
       return;
     }
     std::optional<app_telemetry_address> dial_target{};
+    std::string_view log_off_reason{};
     {
       const std::scoped_lock lock(config_mutex_);
       if (websocket_state_ == connection_state::stopped) {
@@ -934,6 +973,9 @@ public:
 
       if (addresses_.empty()) {
         meter_->disable();
+        log_off_reason = origin_.options().app_telemetry_endpoint.empty()
+                           ? "the cluster does not advertise a telemetry endpoint"
+                           : "the app_telemetry_endpoint setting is not a usable endpoint";
       } else {
         meter_->enable();
         if (websocket_state_ == connection_state::disconnected) {
@@ -941,6 +983,9 @@ public:
           dial_target = addresses_[next_address_index_];
         }
       }
+    }
+    if (!log_off_reason.empty()) {
+      log_off(log_off_reason);
     }
     if (dial_target.has_value()) {
       auto dialer =
@@ -961,6 +1006,75 @@ public:
   }
 
 private:
+  [[nodiscard]] auto endpoint_url(const app_telemetry_address& address) const -> std::string
+  {
+    return fmt::format("{}://{}:{}{}",
+                       origin_.options().enable_tls ? "wss" : "ws",
+                       address.hostname,
+                       address.service,
+                       address.path);
+  }
+
+  // Logs once per reporter, so a later config that still advertises nothing stays silent.
+  void log_off(std::string_view reason)
+  {
+    if (off_logged_.exchange(true)) {
+      return;
+    }
+    log_quietly([&] {
+      CB_LOG_INFO("App telemetry is off: {}", reason);
+    });
+  }
+
+  // Empty when no WebSocket session has completed its upgrade since the last call. Clearing it
+  // makes the disconnect of a session log once, whichever of on_error() and stop() sees it first.
+  auto take_uptime() -> std::optional<std::chrono::milliseconds>
+  {
+    const auto since = ready_since_.exchange(0);
+    if (since == 0) {
+      return std::nullopt;
+    }
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() -
+      std::chrono::steady_clock::time_point{ std::chrono::steady_clock::duration{ since } });
+  }
+
+  void log_disconnected(const app_telemetry_address& address,
+                        std::chrono::milliseconds uptime,
+                        std::error_code ec,
+                        const std::string& reason,
+                        std::optional<std::chrono::milliseconds> retry_after)
+  {
+    log_quietly([&] {
+      CB_LOG_INFO("Disconnected from app telemetry endpoint {} after {}: {}{}",
+                  logger::system_data(endpoint_url(address)),
+                  uptime,
+                  ec ? fmt::format("{} ({})", reason, ec.message()) : reason,
+                  retry_after.has_value() ? fmt::format("; reconnecting in {}", *retry_after)
+                                          : std::string{ "; not reconnecting" });
+    });
+  }
+
+  // A session that completed its upgrade has an uptime and ends with a disconnect. Anything
+  // earlier, from name resolution to the upgrade, is a failed connect.
+  void log_end(const app_telemetry_address& address,
+               std::optional<std::chrono::milliseconds> uptime,
+               std::error_code ec,
+               const std::string& message,
+               std::optional<std::chrono::milliseconds> retry_after)
+  {
+    if (uptime.has_value()) {
+      return log_disconnected(address, *uptime, ec, message, retry_after);
+    }
+    log_quietly([&] {
+      CB_LOG_WARNING("Failed to connect to app telemetry endpoint {}: {}{}",
+                     logger::system_data(endpoint_url(address)),
+                     ec ? fmt::format("{} ({})", ec.message(), message) : message,
+                     retry_after.has_value() ? fmt::format("; retrying in {}", *retry_after)
+                                             : std::string{ "; not retrying" });
+    });
+  }
+
   std::shared_ptr<app_telemetry_meter> meter_;
   origin& origin_;
   asio::io_context& ctx_;
@@ -979,6 +1093,8 @@ private:
   const no_backoff no_backoff_calculator_{};
   const backoff_calculator* retry_backoff_calculator_{ &no_backoff_calculator_ };
   std::size_t connection_attempt_{ 0 };
+  std::atomic<std::chrono::steady_clock::rep> ready_since_{ 0 };
+  std::atomic<bool> off_logged_{ false };
   std::mutex config_mutex_{};
   topology::configuration::revision_tracker revision_tracker_{};
 };
