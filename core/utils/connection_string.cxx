@@ -303,27 +303,41 @@ parse_option(periodic_stats_mode& receiver,
   }
 }
 
+template<typename Integer>
+void
+parse_unsigned_option(Integer& receiver,
+                      const std::string& name,
+                      const std::string& value,
+                      std::vector<std::string>& warnings)
+{
+  Integer parsed = 0;
+  const auto* begin = value.data();
+  const auto* end = value.data() + value.size();
+  const auto [ptr, ec] = std::from_chars(begin, end, parsed, 10);
+  if (ec == std::errc::result_out_of_range) {
+    warnings.push_back(fmt::format(
+      R"(unable to parse "{}" parameter in connection string (value "{}" is out of range))",
+      name,
+      value));
+    return;
+  }
+  if (ec != std::errc{} || ptr != end) {
+    warnings.push_back(fmt::format(
+      R"(unable to parse "{}" parameter in connection string (value "{}" is not an unsigned integer))",
+      name,
+      value));
+    return;
+  }
+  receiver = parsed;
+}
+
 void
 parse_option(std::size_t& receiver,
              const std::string& name,
              const std::string& value,
              std::vector<std::string>& warnings)
 {
-  try {
-    receiver = std::stoull(value, nullptr, 10);
-  } catch (const std::invalid_argument& ex1) {
-    warnings.push_back(fmt::format(
-      R"(unable to parse "{}" parameter in connection string (value "{}" is not a number): {})",
-      name,
-      value,
-      ex1.what()));
-  } catch (const std::out_of_range& ex2) {
-    warnings.push_back(fmt::format(
-      R"(unable to parse "{}" parameter in connection string (value "{}" is out of range): {})",
-      name,
-      value,
-      ex2.what()));
-  }
+  parse_unsigned_option(receiver, name, value, warnings);
 }
 
 void
@@ -424,32 +438,7 @@ parse_option(std::uint32_t& receiver,
              const std::string& value,
              std::vector<std::string>& warnings)
 {
-  if (value.empty() || value.front() == '-') {
-    warnings.push_back(fmt::format(
-      R"(unable to parse "{}" parameter in connection string (value "{}" is not an unsigned integer))",
-      name,
-      value));
-    return;
-  }
-  std::uint32_t parsed = 0;
-  const auto* begin = value.data();
-  const auto* end = value.data() + value.size();
-  const auto [ptr, ec] = std::from_chars(begin, end, parsed, 10);
-  if (ec == std::errc::result_out_of_range) {
-    warnings.push_back(fmt::format(
-      R"(unable to parse "{}" parameter in connection string (value "{}" is out of range))",
-      name,
-      value));
-    return;
-  }
-  if (ec != std::errc{} || ptr != end) {
-    warnings.push_back(fmt::format(
-      R"(unable to parse "{}" parameter in connection string (value "{}" is not an unsigned integer))",
-      name,
-      value));
-    return;
-  }
-  receiver = parsed;
+  parse_unsigned_option(receiver, name, value, warnings);
 }
 
 void
@@ -688,6 +677,8 @@ extract_options(connection_string& connstr)
       parse_option(connstr.options.allow_enterprise_analytics, name, value, connstr.warnings);
     } else if (name == "enable_lazy_connections") {
       parse_option(connstr.options.enable_lazy_connections, name, value, connstr.warnings);
+    } else if (name == "max_allowed_instances") {
+      parse_option(connstr.options.max_allowed_instances, name, value, connstr.warnings);
     } else if (name == "log_redaction") {
       parse_option(connstr.options.log_redaction, name, value, connstr.warnings);
     } else {

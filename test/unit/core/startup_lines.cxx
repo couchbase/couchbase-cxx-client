@@ -23,11 +23,13 @@
 
 #include "core/cluster.hxx"
 #include "core/cluster_credentials.hxx"
+#include "core/impl/public_cluster.hxx"
 #include "core/logger/logger.hxx"
 #include "core/meta/version.hxx"
 #include "core/origin.hxx"
 #include "core/utils/connection_string.hxx"
 
+#include <couchbase/cluster_options.hxx>
 #include <couchbase/error_codes.hxx>
 #include <couchbase/logger.hxx>
 
@@ -235,6 +237,12 @@ open_and_wait(core_cluster& cluster, const std::string& connection_string)
   wait_for_success(cluster.open(connection_string));
 }
 
+auto
+too_many_clusters_lines(const captured_log& log) -> std::vector<std::string>
+{
+  return log.lines(couchbase::logger::log_level::warn, "cluster objects are now open at once");
+}
+
 void
 each_open_logs_one_startup_line_describing_the_sdk_and_its_settings([[maybe_unused]] context& ctx)
 {
@@ -348,6 +356,80 @@ a_compression_ratio_that_is_not_a_number_does_not_fail_the_open([[maybe_unused]]
   assert_contains(lines.front(), R"("compression_min_ratio":"nan")", "the ratio in effect");
 }
 
+void
+a_second_open_cluster_logs_one_warning_with_the_count_and_the_limit([[maybe_unused]] context& ctx)
+{
+  fake_kv_node node;
+  captured_log log;
+  {
+    core_cluster first;
+    open_and_wait(first, node.connection_string());
+    assert_true(too_many_clusters_lines(log).empty(), "one open cluster is within the limit");
+
+    core_cluster second;
+    open_and_wait(second, node.connection_string());
+    const auto lines = too_many_clusters_lines(log);
+    assert_eq(lines.size(), std::size_t{ 1 }, "one warning at WARN for the second cluster");
+    assert_contains(lines.front(), "2 cluster objects", "the count");
+    assert_contains(lines.front(), "limit of 1", "the limit");
+    assert_contains(lines.front(), "reuse a single cluster object", "the advice to reuse");
+    assert_contains(lines.front(), "close each one", "the advice to close");
+    assert_contains(lines.front(), "max_allowed_instances", "how to raise the limit");
+  }
+  log.clear();
+  core_cluster third;
+  open_and_wait(third, node.connection_string());
+  assert_true(too_many_clusters_lines(log).empty(),
+              "an open after both clusters closed is within the limit");
+}
+
+void
+max_allowed_instances_raises_the_limit([[maybe_unused]] context& ctx)
+{
+  fake_kv_node node;
+  const captured_log log;
+
+  core_cluster first;
+  open_and_wait(first, node.connection_string());
+
+  core_cluster from_connection_string;
+  open_and_wait(from_connection_string, node.connection_string() + "?max_allowed_instances=3");
+
+  couchbase::cluster_options options{ couchbase::password_authenticator::ldap_compatible(
+    "Administrator", std::string{ password }) };
+  options.behavior().max_allowed_instances(3);
+  core_cluster from_options;
+  wait_for_success(
+    from_options.open(core::impl::options_to_origin(node.connection_string(), options.build())));
+
+  assert_eq(startup_lines(log).size(), std::size_t{ 3 }, "three clusters open");
+  assert_true(too_many_clusters_lines(log).empty(),
+              "a limit of 3 from either source suppresses the warning");
+
+  core_cluster from_both;
+  wait_for_success(from_both.open(core::impl::options_to_origin(
+    node.connection_string() + "?max_allowed_instances=2", options.build())));
+  const auto lines = too_many_clusters_lines(log);
+  assert_eq(lines.size(), std::size_t{ 1 }, "the fourth cluster is over the limit");
+  assert_contains(lines.front(), "limit of 2", "the connection string overrides the options");
+}
+
+void
+a_limit_of_zero_disables_the_warning([[maybe_unused]] context& ctx)
+{
+  fake_kv_node node;
+  const captured_log log;
+  const auto connection_string = node.connection_string() + "?max_allowed_instances=0";
+
+  core_cluster first;
+  open_and_wait(first, connection_string);
+  core_cluster second;
+  open_and_wait(second, connection_string);
+
+  assert_eq(startup_lines(log).size(), std::size_t{ 2 }, "two clusters open");
+  assert_true(too_many_clusters_lines(log).empty(), "no warning");
+}
+
 // Regression: a close() between open()'s stopped_ check and its count left the count one too
 // high. With log redaction on, dump_configuration makes open() log a warning inside that window,
 // and the log callback closes the cluster from there.
@@ -451,6 +533,11 @@ tests() -> test_suite
       { CASE(a_failed_open_is_no_longer_counted), {}, timeout::fast },
       { CASE(a_cluster_destroyed_without_a_close_is_no_longer_counted), {}, timeout::fast },
       { CASE(a_compression_ratio_that_is_not_a_number_does_not_fail_the_open), {}, timeout::fast },
+      { CASE(a_second_open_cluster_logs_one_warning_with_the_count_and_the_limit),
+        {},
+        timeout::fast },
+      { CASE(max_allowed_instances_raises_the_limit), {}, timeout::fast },
+      { CASE(a_limit_of_zero_disables_the_warning), {}, timeout::fast },
       { CASE(a_close_during_open_leaves_the_count_unchanged), {}, timeout::fast },
       { CASE(the_startup_line_tags_the_connection_string_and_options_as_user_data),
         {},

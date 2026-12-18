@@ -358,6 +358,13 @@ unusable_parameters_are_reported_as_warnings([[maybe_unused]] context& ctx)
   assert_eq(spec.options.query_timeout.count(), 10000, "a parameter before the bad one applies");
   assert_eq(
     spec.options.management_timeout.count(), 11000, "a parameter after the bad one applies");
+
+  for (const auto* value : { "-1", "2abc", "", "99999999999999999999999" }) {
+    spec = parse_connection_string(std::string{ "couchbase://localhost?max_allowed_instances=" } +
+                                   value);
+    assert_eq(spec.warnings.size(), std::size_t{ 1 }, std::string{ "one warning for: " } + value);
+    assert_eq(spec.options.max_allowed_instances, std::size_t{ 1 }, "the default stays");
+  }
 }
 
 void

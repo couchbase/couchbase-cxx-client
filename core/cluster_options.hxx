@@ -130,6 +130,8 @@ public:
   bool allow_enterprise_analytics{ false };
   bool enable_lazy_connections{ false };
   bool log_redaction{ false };
+  // Cluster objects open at once in the process above which an open logs a warning.
+  std::size_t max_allowed_instances{ 1 };
 
   // Written to stderr, once per process, when the cluster opens and SDK logging is not enabled.
   // Empty: the core does not warn.
