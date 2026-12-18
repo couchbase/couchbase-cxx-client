@@ -306,23 +306,44 @@ transaction_context::existing_error(bool previous_op_failed)
 void
 transaction_context::handle_error(const std::exception_ptr& err, txn_complete_callback&& callback)
 {
-  auto auto_rollback = [this]() -> std::optional<final_error> {
+  auto self = shared_from_this();
+  auto auto_rollback = [self](std::function<void(std::optional<final_error>)>&& on_done) {
+    auto done =
+      std::make_shared<std::function<void(std::optional<final_error>)>>(std::move(on_done));
+    auto finish = [done](std::optional<final_error> err) {
+      if (auto fn = std::exchange(*done, nullptr)) {
+        fn(err);
+      }
+    };
     try {
-      current_attempt_context_->rollback();
-      return {};
+      self->current_attempt_context_->rollback([self, finish](const std::exception_ptr& rb_err) {
+        if (!rb_err) {
+          return finish(std::nullopt);
+        }
+        try {
+          std::rethrow_exception(rb_err);
+        } catch (const std::exception& e) {
+          CB_ATTEMPT_CTX_LOG_ERROR(
+            self->current_attempt_context_, "auto rollback failed: {}", e.what());
+        } catch (...) {
+          CB_ATTEMPT_CTX_LOG_ERROR(self->current_attempt_context_, "auto rollback failed");
+        }
+        return finish(self->current_attempt_context_->query_check_expired_ ? EXPIRED : FAILED);
+      });
     } catch (const std::exception& e) {
-      CB_ATTEMPT_CTX_LOG_ERROR(current_attempt_context_, "auto rollback failed: {}", e.what());
+      CB_ATTEMPT_CTX_LOG_ERROR(
+        self->current_attempt_context_, "auto rollback failed: {}", e.what());
+      return finish(self->current_attempt_context_->query_check_expired_ ? EXPIRED : FAILED);
     } catch (...) {
-      CB_ATTEMPT_CTX_LOG_ERROR(current_attempt_context_, "auto rollback failed");
+      CB_ATTEMPT_CTX_LOG_ERROR(self->current_attempt_context_, "auto rollback failed");
+      return finish(self->current_attempt_context_->query_check_expired_ ? EXPIRED : FAILED);
     }
-    return current_attempt_context_->query_check_expired_ ? EXPIRED : FAILED;
   };
 
   try {
     try {
       std::rethrow_exception(err);
     } catch (const op_exception& e) {
-      // turn this into a transaction_operation_failed
       throw transaction_operation_failed(FAIL_OTHER, e.what()).cause(e.cause());
     }
   } catch (const transaction_operation_failed& er) {
@@ -332,91 +353,107 @@ transaction_context::handle_error(const std::exception_ptr& err, txn_complete_ca
                              er.cause(),
                              er.should_retry(),
                              er.should_rollback());
+    auto finish_after_rollback = [self, er](txn_complete_callback&& cb) mutable {
+      if (er.should_retry()) {
+        CB_ATTEMPT_CTX_LOG_TRACE(self->current_attempt_context_,
+                                 "got retryable exception, retrying");
+        self->cleanup().add_attempt(self->current_attempt_context_);
+        return cb(std::nullopt, std::nullopt);
+      }
+      self->cleanup().add_attempt(self->current_attempt_context_);
+      auto final = er.get_final_exception(*self);
+      std::optional<::couchbase::transactions::transaction_result> res;
+      if (!final) {
+        res = self->get_transaction_result();
+      }
+      return cb(final, res);
+    };
+
     if (er.should_rollback()) {
       CB_ATTEMPT_CTX_LOG_TRACE(current_attempt_context_,
                                "got rollback-able exception, rolling back");
-      if (auto rollback_failed = auto_rollback(); rollback_failed) {
-        cleanup().add_attempt(current_attempt_context_);
-        // A failed auto-rollback raises the original error without retry, or EXPIRED in place of
-        // FAILED.
-        auto raised = er;
-        if (rollback_failed == EXPIRED && raised.to_raise() == FAILED) {
-          raised.expired();
+      return auto_rollback([self,
+                            er,
+                            callback = std::move(callback),
+                            finish_after_rollback = std::move(finish_after_rollback)](
+                             std::optional<final_error> rollback_failed) mutable {
+        if (rollback_failed) {
+          self->cleanup().add_attempt(self->current_attempt_context_);
+          // A failed auto-rollback raises the original error without retry, or EXPIRED in place of
+          // FAILED.
+          auto raised = er;
+          if (rollback_failed == EXPIRED && raised.to_raise() == FAILED) {
+            raised.expired();
+          }
+          auto final = raised.get_final_exception(*self);
+          assert(final);
+          return callback(final, std::nullopt);
         }
-        auto final = raised.get_final_exception(*this);
-        // if you get here, we didn't throw, yet we had an error.  Fall through
-        // in this case.  Note the current logic is such that rollback will not
-        // have a commit ambiguous error, so we should always throw.
-        assert(final);
-        return callback(final, std::nullopt);
-      }
-      if (er.should_retry() && has_expired_client_side()) {
-        CB_ATTEMPT_CTX_LOG_TRACE(current_attempt_context_,
-                                 "auto rollback succeeded, however we are expired so no retry");
-
-        return callback(transaction_operation_failed(FAIL_EXPIRY, "expired in auto rollback")
-                          .no_rollback()
-                          .expired()
-                          .get_final_exception(*this),
-                        {});
-      }
+        if (er.should_retry() && self->has_expired_client_side()) {
+          CB_ATTEMPT_CTX_LOG_TRACE(self->current_attempt_context_,
+                                   "auto rollback succeeded, however we are expired so no retry");
+          return callback(transaction_operation_failed(FAIL_EXPIRY, "expired in auto rollback")
+                            .no_rollback()
+                            .expired()
+                            .get_final_exception(*self),
+                          {});
+        }
+        return finish_after_rollback(std::move(callback));
+      });
     }
-    if (er.should_retry()) {
-      CB_ATTEMPT_CTX_LOG_TRACE(current_attempt_context_, "got retryable exception, retrying");
-      cleanup().add_attempt(current_attempt_context_);
-      return callback(std::nullopt, std::nullopt);
-    }
-
-    // throw the expected exception here
-    cleanup().add_attempt(current_attempt_context_);
-    auto final = er.get_final_exception(*this);
-    std::optional<::couchbase::transactions::transaction_result> res;
-    if (!final) {
-      res = get_transaction_result();
-    }
-    return callback(final, res);
+    return finish_after_rollback(std::move(callback));
   } catch (const std::exception& ex) {
     CB_ATTEMPT_CTX_LOG_ERROR(current_attempt_context_, "got runtime error \"{}\"", ex.what());
-    const auto rollback_failed = auto_rollback();
-    cleanup().add_attempt(current_attempt_context_);
-    // the assumption here is this must come from the logic, not
-    // our operations (which only throw transaction_operation_failed),
-    auto op_failed = transaction_operation_failed(FAIL_OTHER, ex.what());
-    if (rollback_failed == EXPIRED) {
-      op_failed.expired();
-    }
-    return callback(op_failed.get_final_exception(*this), std::nullopt);
+    const std::string msg = ex.what();
+    return auto_rollback([self, msg, callback = std::move(callback)](
+                           std::optional<final_error> rollback_failed) mutable {
+      self->cleanup().add_attempt(self->current_attempt_context_);
+      auto op_failed = transaction_operation_failed(FAIL_OTHER, msg);
+      if (rollback_failed == EXPIRED) {
+        op_failed.expired();
+      }
+      return callback(op_failed.get_final_exception(*self), std::nullopt);
+    });
   } catch (...) {
     CB_ATTEMPT_CTX_LOG_ERROR(current_attempt_context_, "got unexpected error, rolling back");
-    const auto rollback_failed = auto_rollback();
-    cleanup().add_attempt(current_attempt_context_);
-    // the assumption here is this must come from the logic, not
-    // our operations (which only throw transaction_operation_failed),
-    auto op_failed = transaction_operation_failed(FAIL_OTHER, "Unexpected error");
-    if (rollback_failed == EXPIRED) {
-      op_failed.expired();
-    }
-    return callback(op_failed.get_final_exception(*this), std::nullopt);
+    return auto_rollback(
+      [self, callback = std::move(callback)](std::optional<final_error> rollback_failed) mutable {
+        self->cleanup().add_attempt(self->current_attempt_context_);
+        auto op_failed = transaction_operation_failed(FAIL_OTHER, "Unexpected error");
+        if (rollback_failed == EXPIRED) {
+          op_failed.expired();
+        }
+        return callback(op_failed.get_final_exception(*self), std::nullopt);
+      });
   }
 }
 
 void
 transaction_context::finalize(txn_complete_callback&& cb)
 {
-
+  auto shared_cb = std::make_shared<txn_complete_callback>(std::move(cb));
   try {
     existing_error(false);
     if (current_attempt_context_->is_done()) {
-      return cb(std::nullopt, get_transaction_result());
-    }
-    commit([self = shared_from_this(), cb = std::move(cb)](const std::exception_ptr& err) mutable {
-      if (err) {
-        return self->handle_error(err, std::move(cb));
+      if (auto fn = std::exchange(*shared_cb, nullptr)) {
+        return fn(std::nullopt, get_transaction_result());
       }
-      cb(std::nullopt, self->get_transaction_result());
+      return;
+    }
+    commit([self = shared_from_this(), shared_cb](const std::exception_ptr& err) {
+      auto fn = std::exchange(*shared_cb, nullptr);
+      if (!fn) {
+        return;
+      }
+      if (err) {
+        return self->handle_error(err, std::move(fn));
+      }
+      fn(std::nullopt, self->get_transaction_result());
     });
   } catch (...) {
-    return handle_error(std::current_exception(), std::move(cb));
+    if (auto fn = std::exchange(*shared_cb, nullptr)) {
+      return handle_error(std::current_exception(), std::move(fn));
+    }
   }
 }
 

@@ -37,22 +37,24 @@ namespace transactions = couchbase::core::transactions;
 
 const std::string node_address{ "someipaddress" };
 
-// Spins until a worker thread has reached the call under test. It confirms the flag, not the wait
-// itself -- waitable_op_list exposes no hook inside either blocking call -- but without it the
-// interval below would pass on a thread that had not yet run.
-void
-wait_until_started(const std::atomic<bool>& started)
+auto
+read_mode_now(transactions::waitable_op_list& op_list) -> transactions::attempt_mode
 {
-  while (!started.load()) {
-    std::this_thread::yield();
-  }
+  transactions::attempt_mode observed{};
+  bool delivered{ false };
+  op_list.get_mode([&observed, &delivered](transactions::attempt_mode mode) {
+    observed = std::move(mode);
+    delivered = true;
+  });
+  assert_true(delivered, "get_mode delivers immediately when mode is resolved");
+  return observed;
 }
 
 void
 defaults_to_kv_mode([[maybe_unused]] context& ctx)
 {
   transactions::waitable_op_list op_list;
-  auto mode = op_list.get_mode();
+  auto mode = read_mode_now(op_list);
   assert_true(mode.query_node.empty(), "no query node is chosen before query mode is entered");
   assert_eq(mode.mode, transactions::attempt_mode::modes::KV, "the initial mode");
 }
@@ -73,7 +75,7 @@ set_query_mode_enters_query_mode_and_runs_begin_work([[maybe_unused]] context& c
       do_work_called = true;
     });
 
-  auto mode = op_list.get_mode();
+  auto mode = read_mode_now(op_list);
   assert_eq(mode.query_node, node_address, "the node the begin-work callback selected");
   assert_eq(mode.mode, transactions::attempt_mode::modes::QUERY, "the mode after the transition");
   assert_true(begin_work_called.load(), "the first caller runs the begin-work callback");
@@ -105,7 +107,7 @@ set_query_mode_waits_on_in_flight_ops([[maybe_unused]] context& ctx)
 
   assert_true(begin_work_called, "draining the second op triggers begin_work");
   assert_false(do_work_called, "the first caller does not run the do-work callback");
-  auto mode = op_list.get_mode();
+  auto mode = read_mode_now(op_list);
   assert_eq(mode.mode, transactions::attempt_mode::modes::QUERY, "the mode after the transition");
 }
 
@@ -148,8 +150,8 @@ void
 get_mode_waits_for_the_query_node([[maybe_unused]] context& ctx)
 {
   transactions::waitable_op_list op_list;
-  std::atomic<bool> begin_work_called{ false };
-  std::atomic<bool> do_work_called{ false };
+  bool begin_work_called{ false };
+  bool do_work_called{ false };
   op_list.increment_ops();
   op_list.set_query_mode(
     [&begin_work_called]() {
@@ -158,20 +160,18 @@ get_mode_waits_for_the_query_node([[maybe_unused]] context& ctx)
     [&do_work_called]() {
       do_work_called = true;
     });
-  std::atomic<bool> read_started{ false };
-  auto f = std::async(std::launch::async, [&op_list, &read_started] {
-    read_started = true;
-    auto mode = op_list.get_mode();
-    return mode.query_node == node_address && mode.mode == transactions::attempt_mode::modes::QUERY;
+  bool delivered{ false };
+  transactions::attempt_mode observed{};
+  op_list.get_mode([&delivered, &observed](transactions::attempt_mode mode) {
+    delivered = true;
+    observed = std::move(mode);
   });
-  wait_until_started(read_started);
-  // Not completing is an absence, and an interval is the only thing that shows one.
-  assert_eq(f.wait_for(std::chrono::milliseconds(100)),
-            std::future_status::timeout,
-            "get_mode blocks until the query node is published");
+  assert_false(delivered, "get_mode queues until the query node is published");
   op_list.set_query_node(node_address);
-  assert_true(f.get(), "the blocked reader observes query mode and the published node");
-  auto mode = op_list.get_mode();
+  assert_true(delivered, "publishing the query node delivers the queued get_mode callback");
+  assert_eq(observed.query_node, node_address, "the queued reader sees the published node");
+  assert_eq(observed.mode, transactions::attempt_mode::modes::QUERY, "the mode after transition");
+  auto mode = read_mode_now(op_list);
   assert_eq(mode.query_node, node_address, "the published node");
   assert_eq(mode.mode, transactions::attempt_mode::modes::QUERY, "the mode after the transition");
 }
@@ -270,7 +270,11 @@ void
 operations_after_commit_or_rollback_are_rejected_with_a_conflict([[maybe_unused]] context& ctx)
 {
   transactions::waitable_op_list op_list;
-  op_list.wait_and_block_ops();
+  bool drained{ false };
+  op_list.wait_and_block_ops([&drained]() {
+    drained = true;
+  });
+  assert_true(drained, "idle wait_and_block_ops invokes callback immediately");
 
   assert_throws<transactions::async_operation_conflict>(
     [&op_list]() {
