@@ -23,8 +23,11 @@
 
 #include <couchbase/codec/encoded_value.hxx>
 
-#include <atomic>
-#include <condition_variable>
+#include <asio/io_context.hpp>
+
+#include <chrono>
+#include <cstddef>
+#include <exception>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -88,22 +91,25 @@ private:
   std::string operation_id_;
 };
 
-struct unstaging_state {
-  static constexpr std::size_t MAX_PARALLELISM{ 1000 };
-
-  std::shared_ptr<attempt_context_impl> ctx_;
-  std::mutex mutex_{};
-  std::condition_variable cv_{};
-  std::atomic_size_t in_flight_count_{ 0 };
-  bool abort_{ false };
-
-  auto wait_until_unstage_possible() -> bool;
-  void notify_unstage_complete();
-  void notify_unstage_error();
-};
+namespace detail
+{
+void
+run_bounded_async_batch(
+  asio::io_context& io,
+  std::size_t item_count,
+  std::size_t max_parallelism,
+  std::chrono::nanoseconds remaining,
+  utils::movable_function<void(std::size_t, utils::movable_function<void(std::exception_ptr)>)>
+    launch_item,
+  utils::movable_function<std::exception_ptr()> make_timeout_error,
+  utils::movable_function<void(std::exception_ptr)> callback);
+} // namespace detail
 
 class staged_mutation_queue
 {
+public:
+  static constexpr std::size_t MAX_PARALLELISM{ 1000 };
+
 private:
   std::mutex mutex_;
   std::vector<staged_mutation> queue_;
@@ -176,7 +182,11 @@ public:
   void add(staged_mutation&& mutation);
   void extract_to(const std::string& prefix, core::operations::mutate_in_request& req);
   void commit(const std::shared_ptr<attempt_context_impl>& ctx);
+  void commit(const std::shared_ptr<attempt_context_impl>& ctx,
+              utils::movable_function<void(std::exception_ptr)> cb);
   void rollback(const std::shared_ptr<attempt_context_impl>& ctx);
+  void rollback(const std::shared_ptr<attempt_context_impl>& ctx,
+                utils::movable_function<void(std::exception_ptr)> cb);
   void iterate(const std::function<void(staged_mutation& /*mutation*/)>&);
   void remove_any(const core::document_id& /*id*/);
 
