@@ -861,20 +861,13 @@ public:
         ctx_, [self = shared_from_this(), hostname = std::move(hostname)]() mutable {
           return self->dns_srv_tracker_->get_srv_nodes(
             [self, hostname = std::move(hostname)](origin::node_list nodes,
-                                                   std::error_code ec) mutable {
+                                                   std::error_code /* ec */) mutable {
               auto handler = self->take_dns_srv_open_handler();
               if (!handler) {
                 return;
               }
-              if (ec) {
-#ifdef __clang_analyzer__
-                // TODO(CXXCBC-549): clang-tidy-19 reports potential memory leak here
-                [[clang::suppress]]
-#endif
-                return self->close([ec, handler = std::move(handler)]() mutable {
-                  handler(ec);
-                });
-              }
+              // A lookup that finds nothing, times out or fails leaves `nodes` empty, and the
+              // hostname from the connection string stays the seed node.
               if (!nodes.empty()) {
                 const std::scoped_lock lock(self->origin_mutex_);
                 self->origin_.set_nodes(std::move(nodes));
