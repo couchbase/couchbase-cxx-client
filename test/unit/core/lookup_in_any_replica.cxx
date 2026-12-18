@@ -15,8 +15,9 @@
  *   limitations under the License.
  */
 
-// Whether lookup_in_any_replica tells a timeout from other failures. The request runs against a
-// core that answers each copy from a script, the active copy first.
+// Whether lookup_in_any_replica tells a timeout from other failures, and when it completes without
+// waiting for every copy. The request runs against a core that answers each copy from a script,
+// the active copy first.
 
 #include "framework/errors.hxx"
 #include "framework/test_registry.hxx"
@@ -54,6 +55,8 @@ using couchbase::core::operations::lookup_in_any_replica_response;
 constexpr auto not_found = errc::key_value::document_not_found;
 constexpr auto timed_out = errc::common::unambiguous_timeout;
 constexpr auto temporary_failure = errc::common::temporary_failure;
+// A copy that never answers.
+const auto no_answer = std::make_error_code(std::errc::no_message);
 
 class scripted_core
 {
@@ -102,6 +105,9 @@ public:
   {
     typename std::decay_t<Request>::response_type response{};
     const auto ec = answers_.at(next_++);
+    if (ec == no_answer) {
+      return;
+    }
     response.ctx = couchbase::core::make_subdocument_error_context(
       couchbase::core::make_key_value_error_context(ec, request.id), ec, {}, {}, false);
     if (!ec) {
@@ -121,17 +127,28 @@ private:
 };
 
 auto
-lookup(std::vector<std::error_code> answers) -> lookup_in_any_replica_response
+try_lookup(std::vector<std::error_code> answers, bool complete_on_missing_from_active)
+  -> std::optional<lookup_in_any_replica_response>
 {
   lookup_in_any_replica_request request{ couchbase::core::document_id{
     "default", "_default", "_default", "foo" } };
   request.specs = couchbase::lookup_in_specs{ couchbase::lookup_in_specs::get("a") }.specs();
+  request.complete_on_missing_from_active = complete_on_missing_from_active;
   std::optional<lookup_in_any_replica_response> result;
   request.execute(std::make_shared<scripted_core>(std::move(answers)),
                   [&result](lookup_in_any_replica_response response) {
                     result = std::move(response);
                   });
-  assert_true(result.has_value(), "the lookup completes");
+  return result;
+}
+
+auto
+lookup(std::vector<std::error_code> answers,
+       bool complete_on_missing_from_active = false,
+       source_location loc = source_location::current()) -> lookup_in_any_replica_response
+{
+  auto result = try_lookup(std::move(answers), complete_on_missing_from_active);
+  assert_true(result.has_value(), "the lookup completes", loc);
   return result.value_or(lookup_in_any_replica_response{});
 }
 
@@ -139,9 +156,10 @@ void
 assert_irretrievable(std::vector<std::error_code> answers,
                      bool expect_timed_out,
                      const std::string& what,
+                     bool complete_on_missing_from_active = false,
                      source_location loc = source_location::current())
 {
-  const auto response = lookup(std::move(answers));
+  const auto response = lookup(std::move(answers), complete_on_missing_from_active, loc);
   assert_true(response.ctx.ec() == errc::key_value::document_irretrievable,
               what + ": the error is document_irretrievable",
               loc);
@@ -181,6 +199,34 @@ a_document_read_after_a_timeout_is_returned([[maybe_unused]] context& ctx)
   assert_success(response.ctx.ec(), "the replica returns the document");
   assert_false(response.timed_out, "a lookup that returned a document did not time out");
 }
+// Transactions read replicas with complete_on_missing_from_active, so a replica that does not
+// answer does not delay a document the active copy reports as missing.
+void
+a_document_missing_from_the_active_copy_completes_without_replicas([[maybe_unused]] context& ctx)
+{
+  assert_irretrievable({ not_found, no_answer }, false, "the replica does not answer", true);
+  assert_irretrievable({ not_found, no_answer, no_answer }, false, "no replica answers", true);
+  assert_irretrievable({ not_found, {} }, false, "a replica answers after the active copy", true);
+}
+
+// Only document_not_found from the active copy completes early.
+void
+other_failures_of_the_active_copy_still_wait_for_replicas([[maybe_unused]] context& ctx)
+{
+  assert_success(lookup({ temporary_failure, {} }, true).ctx.ec(),
+                 "a replica returns the document after a temporary failure");
+  assert_success(lookup({ timed_out, {} }, true).ctx.ec(),
+                 "a replica returns the document after a timeout");
+  assert_false(try_lookup({ temporary_failure, no_answer }, true).has_value(),
+               "a temporary failure waits for the replica");
+}
+
+void
+without_the_option_a_missing_document_waits_for_replicas([[maybe_unused]] context& ctx)
+{
+  assert_false(try_lookup({ not_found, no_answer }, false).has_value(),
+               "the lookup waits for the replica");
+}
 } // namespace
 
 auto
@@ -193,6 +239,11 @@ tests() -> test_suite
       { CASE(a_document_missing_from_the_active_copy_did_not_time_out), {}, timeout::instant },
       { CASE(other_failures_are_not_timeouts), {}, timeout::instant },
       { CASE(a_document_read_after_a_timeout_is_returned), {}, timeout::instant },
+      { CASE(a_document_missing_from_the_active_copy_completes_without_replicas),
+        {},
+        timeout::instant },
+      { CASE(other_failures_of_the_active_copy_still_wait_for_replicas), {}, timeout::instant },
+      { CASE(without_the_option_a_missing_document_waits_for_replicas), {}, timeout::instant },
     },
   };
 }

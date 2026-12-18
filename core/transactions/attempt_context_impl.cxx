@@ -3635,6 +3635,7 @@ attempt_context_impl::get_doc(const core::document_id& id,
       req.read_preference = couchbase::read_preference::selected_server_group_or_all_available;
       req.specs = specs;
       req.access_deleted = false;
+      req.complete_on_missing_from_active = true;
       req.timeout = timeout;
       execute_lookup(shared_from_this(), req, cb);
     } else {
