@@ -23,11 +23,13 @@
 
 #include "core/cluster.hxx"
 #include "core/cluster_credentials.hxx"
+#include "core/impl/public_cluster.hxx"
 #include "core/logger/logger.hxx"
 #include "core/meta/version.hxx"
 #include "core/origin.hxx"
 #include "core/utils/connection_string.hxx"
 
+#include <couchbase/cluster_options.hxx>
 #include <couchbase/error_codes.hxx>
 #include <couchbase/logger.hxx>
 
@@ -157,12 +159,17 @@ public:
             const core::cluster_credentials& credentials = credentials_for(password))
     -> std::future<std::error_code>
   {
+    return open(
+      core::origin{ credentials, core::utils::parse_connection_string(connection_string) });
+  }
+
+  auto open(core::origin origin) -> std::future<std::error_code>
+  {
     auto done = std::make_shared<std::promise<std::error_code>>();
     auto future = done->get_future();
-    core_.open(core::origin{ credentials, core::utils::parse_connection_string(connection_string) },
-               [done](std::error_code ec) {
-                 done->set_value(ec);
-               });
+    core_.open(std::move(origin), [done](std::error_code ec) {
+      done->set_value(ec);
+    });
     return future;
   }
 
@@ -188,11 +195,22 @@ private:
 };
 
 void
-open_and_wait(core_cluster& cluster, const std::string& connection_string)
+wait_for_success(std::future<std::error_code> opened)
 {
-  auto opened = cluster.open(connection_string);
   assert_eq(opened.wait_for(scaled_budget(10s)), std::future_status::ready, "open completes");
   assert_success(opened.get(), "open against the fake node");
+}
+
+void
+open_and_wait(core_cluster& cluster, const std::string& connection_string)
+{
+  wait_for_success(cluster.open(connection_string));
+}
+
+auto
+too_many_clusters_lines(const captured_log& log) -> std::vector<std::string>
+{
+  return log.lines(couchbase::logger::log_level::warn, "cluster objects are now open at once");
 }
 
 void
@@ -261,6 +279,57 @@ a_failed_open_is_no_longer_counted([[maybe_unused]] context& ctx)
     assert_eq(lines.size(), std::size_t{ 2 }, "one startup line per open, failed or not");
     assert_contains(lines.back(), "open_clusters=1", "the failed open is not counted");
   }
+}
+
+void
+a_second_open_cluster_logs_one_warning_with_the_count_and_the_limit([[maybe_unused]] context& ctx)
+{
+  fake_kv_node node;
+  captured_log log;
+  {
+    core_cluster first;
+    open_and_wait(first, node.connection_string());
+    assert_true(too_many_clusters_lines(log).empty(), "one open cluster is within the limit");
+
+    core_cluster second;
+    open_and_wait(second, node.connection_string());
+    const auto lines = too_many_clusters_lines(log);
+    assert_eq(lines.size(), std::size_t{ 1 }, "one warning at WARN for the second cluster");
+    assert_contains(lines.front(), "2 cluster objects", "the count");
+    assert_contains(lines.front(), "limit of 1", "the limit");
+    assert_contains(lines.front(), "reuse a single cluster object", "the advice to reuse");
+    assert_contains(lines.front(), "close each one", "the advice to close");
+    assert_contains(lines.front(), "max_allowed_instances", "how to raise the limit");
+  }
+  log.clear();
+  core_cluster third;
+  open_and_wait(third, node.connection_string());
+  assert_true(too_many_clusters_lines(log).empty(),
+              "an open after both clusters closed is within the limit");
+}
+
+void
+max_allowed_instances_raises_the_limit([[maybe_unused]] context& ctx)
+{
+  fake_kv_node node;
+  const captured_log log;
+
+  core_cluster first;
+  open_and_wait(first, node.connection_string());
+
+  core_cluster from_connection_string;
+  open_and_wait(from_connection_string, node.connection_string() + "?max_allowed_instances=3");
+
+  couchbase::cluster_options options{ couchbase::password_authenticator::ldap_compatible(
+    "Administrator", std::string{ password }) };
+  options.behavior().max_allowed_instances(3);
+  core_cluster from_options;
+  wait_for_success(
+    from_options.open(core::impl::options_to_origin(node.connection_string(), options.build())));
+
+  assert_eq(startup_lines(log).size(), std::size_t{ 3 }, "three clusters open");
+  assert_true(too_many_clusters_lines(log).empty(),
+              "a limit of 3 from either source suppresses the warning");
 }
 
 // Regression: a close() between open()'s stopped_ check and its count left the count one too
@@ -343,6 +412,10 @@ tests() -> test_suite
         timeout::fast },
       { CASE(a_closed_cluster_is_no_longer_counted), {}, timeout::fast },
       { CASE(a_failed_open_is_no_longer_counted), {}, timeout::fast },
+      { CASE(a_second_open_cluster_logs_one_warning_with_the_count_and_the_limit),
+        {},
+        timeout::fast },
+      { CASE(max_allowed_instances_raises_the_limit), {}, timeout::fast },
       { CASE(a_close_during_open_leaves_the_count_unchanged), {}, timeout::fast },
       { CASE(no_line_holds_the_password), {}, timeout::fast },
     },

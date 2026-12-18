@@ -158,6 +158,7 @@ options_to_origin(const std::string& connection_string, couchbase::cluster_optio
   user_options.enable_unordered_execution = opts.behavior.enable_unordered_execution;
   user_options.user_agent_extra = opts.behavior.user_agent_extra;
   user_options.preserve_bootstrap_nodes_order = opts.behavior.preserve_bootstrap_nodes_order;
+  user_options.max_allowed_instances = opts.behavior.max_allowed_instances;
 
   user_options.server_group = opts.network.server_group;
   user_options.enable_tcp_keep_alive = opts.network.enable_tcp_keep_alive;

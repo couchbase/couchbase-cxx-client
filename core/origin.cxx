@@ -293,6 +293,7 @@ origin::to_json() const -> std::string
         { "enable_lazy_connections", options_.enable_lazy_connections },
         { "custom_tracer", options_.tracer != nullptr },
         { "custom_meter", options_.meter != nullptr },
+        { "max_allowed_instances", options_.max_allowed_instances },
       },
     },
   };
