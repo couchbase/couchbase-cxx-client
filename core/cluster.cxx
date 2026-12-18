@@ -177,6 +177,7 @@
 #include "core/stats/periodic_stats_collector.hxx"
 #include "core/tls_verify_mode.hxx"
 #include "core/topology/capabilities.hxx"
+#include "core/topology/configuration_log.hxx"
 #include "core/tracing/noop_tracer.hxx"
 #include "core/tracing/threshold_logging_tracer.hxx"
 #include "core/tracing/tracer_wrapper.hxx"
@@ -2312,18 +2313,31 @@ public:
 
   void update_cluster_config(const topology::configuration& config)
   {
-    const std::scoped_lock lock(origin_mutex_);
-    // Defence in depth behind mcbp_session's config filter for cluster-level topology updates.
-    if (!config.has_address_for(origin_.options().network)) {
-      CB_LOG_ERROR(
-        R"([{}] ignoring cluster configuration rev={} because no node has an address on network "{}")",
-        id_,
-        config.rev_str(),
-        origin_.options().network);
-      return;
+    bool accepted = false;
+    std::optional<topology::configuration> previous{};
+    std::optional<topology::configuration::revision_id> current_revision{};
+    {
+      const std::scoped_lock lock(origin_mutex_);
+      // Defence in depth behind mcbp_session's config filter for cluster-level topology updates.
+      if (!config.has_address_for(origin_.options().network)) {
+        CB_LOG_ERROR(
+          R"([{}] ignoring cluster configuration rev={} because no node has an address on network "{}")",
+          id_,
+          config.rev_str(),
+          origin_.options().network);
+        return;
+      }
+      accepted = cluster_config_revision_tracker_.accept(config);
+      if (accepted) {
+        previous = std::exchange(cluster_config_, config);
+      } else if (cluster_config_) {
+        current_revision = cluster_config_->revision();
+      }
     }
-    if (cluster_config_revision_tracker_.accept(config)) {
-      cluster_config_ = config;
+    if (accepted) {
+      topology::log_accepted_config(std::nullopt, previous ? &previous.value() : nullptr, config);
+    } else if (current_revision && config.revision() < *current_revision) {
+      topology::log_older_config(std::nullopt, *current_revision, config);
     }
   }
 

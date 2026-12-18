@@ -58,6 +58,7 @@ public:
 private:
   topology::configuration config_{};
   std::optional<std::string_view> config_text_;
+  std::optional<std::string> parse_error_{};
 
 public:
   [[nodiscard]] auto config() -> const topology::configuration&
@@ -68,6 +69,12 @@ public:
   [[nodiscard]] auto config_text() const -> const std::optional<std::string_view>&
   {
     return config_text_;
+  }
+
+  /** Set, along with config_text(), when the config could not be parsed. */
+  [[nodiscard]] auto parse_error() const -> const std::optional<std::string>&
+  {
+    return parse_error_;
   }
 
   auto parse(key_value_status_code status,

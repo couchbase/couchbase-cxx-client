@@ -918,8 +918,7 @@ nmvb_non_newer_config_is_dropped_without_full_parse([[maybe_unused]] context& ct
     }
     const auto resp = run_get("doc-drop");
     assert_success(resp.ctx.ec(), "get succeeded via forward map after dropped nmvb config");
-    assert_eq(log.count(couchbase::logger::log_level::debug,
-                        "unable to parse cluster configuration from not_my_vbucket response"),
+    assert_eq(log.count(couchbase::logger::log_level::warn, "as it could not be parsed"),
               std::size_t{ 0 },
               "non-newer nmvb config must not reach protocol::parse_config()");
     assert_true(log.count(couchbase::logger::log_level::trace,
@@ -935,8 +934,7 @@ nmvb_non_newer_config_is_dropped_without_full_parse([[maybe_unused]] context& ct
   }
   assert_success(run_get("doc-malformed").ctx.ec(),
                  "get still succeeds when malformed nmvb config falls back to parse_config()");
-  assert_eq(log.count(couchbase::logger::log_level::debug,
-                      "unable to parse cluster configuration from not_my_vbucket response"),
+  assert_eq(log.count(couchbase::logger::log_level::warn, "as it could not be parsed"),
             std::size_t{ 1 },
             "malformed nmvb config falls back to protocol::parse_config()");
 

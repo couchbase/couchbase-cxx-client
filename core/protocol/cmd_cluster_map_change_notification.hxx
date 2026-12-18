@@ -36,6 +36,8 @@ private:
   std::string bucket_{};
   std::optional<std::string_view> config_text_;
   cmd_info info_{};
+  // Written by config(), which is const because it parses on each call.
+  mutable std::optional<std::string> parse_error_{};
 
 public:
   [[nodiscard]] auto protocol_revision() const -> std::uint32_t
@@ -62,6 +64,12 @@ public:
   [[nodiscard]] auto config_text() const -> const std::optional<std::string_view>&
   {
     return config_text_;
+  }
+
+  /** Set by config() when it could not parse config_text(). */
+  [[nodiscard]] auto parse_error() const -> const std::optional<std::string>&
+  {
+    return parse_error_;
   }
 
   auto parse(const header_buffer& header,

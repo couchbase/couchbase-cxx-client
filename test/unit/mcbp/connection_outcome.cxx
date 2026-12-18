@@ -625,6 +625,22 @@ a_configuration_without_a_vbucket_map_is_an_unexpected_disconnect([[maybe_unused
     1, level::warn, { "disconnected unexpectedly after ", "configuration without a vbucket map" });
   bucket->close();
 }
+
+void
+an_unparsable_configuration_is_an_unexpected_disconnect([[maybe_unused]] context& ctx)
+{
+  utils::fake_kv_node node{};
+  node.answer(opcode_get_cluster_config, 0x00, R"({"rev":)");
+  const log_lines log{};
+  connection_fixture connection{ node.port() };
+  connection.bootstrap();
+
+  connection.expect_lines(log, 2);
+  log.expect(1,
+             level::warn,
+             { "disconnected unexpectedly after ",
+               "the server sent a cluster configuration that could not be parsed" });
+}
 } // namespace
 
 auto
@@ -655,6 +671,7 @@ tests() -> test_suite
       { CASE(a_cluster_session_that_replaces_a_failed_one_continues_the_attempt_number),
         {},
         timeout::network },
+      { CASE(an_unparsable_configuration_is_an_unexpected_disconnect), {}, timeout::network },
       { CASE(a_configuration_without_a_vbucket_map_is_an_unexpected_disconnect),
         {},
         timeout::network },

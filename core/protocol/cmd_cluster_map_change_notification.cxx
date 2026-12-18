@@ -79,7 +79,8 @@ cluster_map_change_notification_request_body::config() const
   }
   try {
     return parse_config(config_text_.value(), info_.endpoint_address, info_.endpoint_port);
-  } catch (const std::exception&) {
+  } catch (const std::exception& e) {
+    parse_error_.emplace(e.what());
     return std::nullopt;
   }
 }
