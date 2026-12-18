@@ -361,6 +361,41 @@ atr_abort_retries_during_auto_rollback_without_holding_the_io_thread([[maybe_unu
   assert_true(slowest_dispatch < dispatch_budget,
               "the IO thread dispatches work while atr_abort backs off during auto-rollback");
 }
+
+// Multi-attempt async transactions::run retries, rolls back, and commits on a single IO thread.
+void
+async_run_retries_and_commits_without_holding_the_io_thread([[maybe_unused]] context& ctx)
+{
+  environment env;
+
+  constexpr int failures = 8;
+  std::atomic_int calls{ 0 };
+  auto hooks = std::make_shared<attempt_context_testing_hooks>();
+  hooks->before_staged_insert = fail_staged_insert(calls, failures, FAIL_TRANSIENT);
+  auto txns = create_transactions(env, hooks);
+
+  dispatch_probe probe(env.integration.io);
+  std::promise<std::optional<transaction_exception>> done;
+  txns->run(
+    {},
+    [&](const std::shared_ptr<async_attempt_context>& attempt) {
+      attempt->insert(
+        env.id, env.content, [](std::exception_ptr, std::optional<transaction_get_result>) {
+        });
+    },
+    [&done](std::optional<transaction_exception> err,
+            std::optional<couchbase::transactions::transaction_result>) {
+      done.set_value(std::move(err));
+    });
+  auto err = done.get_future().get();
+  const auto slowest_dispatch = probe.stop();
+
+  assert_false(err.has_value(), "async transactions::run succeeds after retries");
+  assert_eq(calls.load(), failures + 1, "each attempt stages the insert once");
+  assert_true(slowest_dispatch < dispatch_budget,
+              "the IO thread dispatches work across async transactions::run retries");
+  assert_document_committed(env);
+}
 } // namespace
 
 auto
@@ -381,6 +416,9 @@ tests() -> test_suite
         cluster,
         timeout::integration },
       { CASE(atr_abort_retries_during_auto_rollback_without_holding_the_io_thread),
+        cluster,
+        timeout::integration },
+      { CASE(async_run_retries_and_commits_without_holding_the_io_thread),
         cluster,
         timeout::integration },
     },
