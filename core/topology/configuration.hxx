@@ -46,6 +46,32 @@ enum class transport {
   tls,
 };
 
+enum class network_selection_reason {
+  /** "auto": a seed node matched an address of the selected network. */
+  matched,
+  /** "auto": no seed node matched, the fallback rule chose. */
+  fallback,
+  /** The user gave a network name, and the config has it. */
+  explicit_name,
+  /** The user gave a network name that the config has no addresses for. */
+  not_in_config,
+};
+
+struct network_selection {
+  std::string network;
+  std::string setting;
+  network_selection_reason reason;
+  std::vector<std::string> available;
+
+  /** The log line: it names the network, the setting, the reason and the available networks. */
+  [[nodiscard]] auto message() const -> std::string;
+
+  [[nodiscard]] auto is_warning() const -> bool
+  {
+    return reason == network_selection_reason::not_in_config;
+  }
+};
+
 struct configuration {
   enum class node_locator_type {
     unknown,
@@ -148,7 +174,17 @@ struct configuration {
     [[nodiscard]] auto effective_node_id(transport t) const -> couchbase::node_id;
   };
 
-  [[nodiscard]] auto select_network(const std::string& bootstrap_hostname) const -> std::string;
+  /**
+   * Selects the network for @p setting, which is "auto" or a network name given by the user.
+   * "auto" picks the network from the seed node that bootstrapped; a name is taken as given, even
+   * when no node carries addresses for it.
+   */
+  [[nodiscard]] auto select_network(const std::string& setting,
+                                    const std::string& bootstrap_hostname) const
+    -> network_selection;
+
+  /** "default" and every alternate address name found on any node, sorted. */
+  [[nodiscard]] auto available_networks() const -> std::vector<std::string>;
 
   /**
    * Returns one node_id per cluster node that currently serves the

@@ -25,6 +25,7 @@
 #include <gsl/narrow>
 
 #include <algorithm>
+#include <set>
 #include <stdexcept>
 
 namespace couchbase::core::topology
@@ -238,18 +239,43 @@ struct evanescent_config {
 } // namespace
 
 auto
-configuration::select_network(const std::string& bootstrap_hostname) const -> std::string
+configuration::available_networks() const -> std::vector<std::string>
 {
+  std::set<std::string> names{ "default" };
+  for (const auto& n : nodes) {
+    for (const auto& [name, address] : n.alt) {
+      names.insert(name);
+    }
+  }
+  return { names.begin(), names.end() };
+}
+
+auto
+configuration::select_network(const std::string& setting,
+                              const std::string& bootstrap_hostname) const -> network_selection
+{
+  auto available = available_networks();
+  const auto choose = [&](std::string network, network_selection_reason reason) {
+    return network_selection{ std::move(network), setting, reason, available };
+  };
+
+  if (setting != "auto") {
+    return choose(setting,
+                  std::find(available.begin(), available.end(), setting) != available.end()
+                    ? network_selection_reason::explicit_name
+                    : network_selection_reason::not_in_config);
+  }
+
   evanescent_config alt_conf;
 
   for (const auto& n : nodes) {
     if (n.hostname == bootstrap_hostname) {
-      return "default";
+      return choose("default", network_selection_reason::matched);
     }
     if (auto network = n.alt.find("external"); network != n.alt.end()) {
       if (network->second.hostname == bootstrap_hostname) {
         // we have a match with bootstrap host, external network is definitely usable
-        return "external";
+        return choose("external", network_selection_reason::matched);
       }
 
       // try to build endpoints for temporary config
@@ -270,10 +296,42 @@ configuration::select_network(const std::string& bootstrap_hostname) const -> st
 
   // check if external network allow us to use the cluster regardless bootstrap_hostname
   if (alt_conf.is_valid()) {
-    return "external";
+    return choose("external", network_selection_reason::fallback);
   }
 
-  return "default";
+  return choose("default", network_selection_reason::fallback);
+}
+
+auto
+network_selection::message() const -> std::string
+{
+  std::string why;
+  switch (reason) {
+    case network_selection_reason::matched:
+      why = "a seed node matched one of them";
+      break;
+    case network_selection_reason::fallback:
+      why = network == "default" ? "no seed node matched any address, so using the default"
+                                 : "no seed node matched any address, so using the alternate "
+                                   "addresses that cover every node";
+      break;
+    case network_selection_reason::explicit_name:
+      why = "the network was named in the cluster options";
+      break;
+    case network_selection_reason::not_in_config:
+      why = fmt::format("no addresses named \"{}\" are in the config", network);
+      break;
+  }
+  std::string names;
+  for (const auto& name : available) {
+    names += fmt::format("{}\"{}\"", names.empty() ? "" : ", ", name);
+  }
+  return fmt::format("Using the cluster's \"{}\" addresses to connect (network={}): {}.  "
+                     "Available: {}",
+                     network,
+                     setting,
+                     why,
+                     names);
 }
 
 auto

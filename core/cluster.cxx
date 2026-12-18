@@ -1832,29 +1832,36 @@ public:
       [self = shared_from_this(), initial_session = *initial_session, handler = std::move(handler)](
         std::error_code ec, const topology::configuration& config) mutable {
         if (!ec) {
+          std::optional<topology::network_selection> selection{};
+          std::string replaced_network{};
+          std::string replaced_nodes{};
           std::unique_lock origin_lock(self->origin_mutex_);
-          if (self->origin_.options().network == "auto") {
-            self->origin_.options().network =
-              config.select_network(initial_session.bootstrap_hostname());
-            if (self->origin_.options().network == "default") {
-              CB_LOG_DEBUG(R"({} detected network is "{}")",
-                           initial_session.log_prefix(),
-                           self->origin_.options().network);
-            } else {
-              CB_LOG_INFO(R"({} detected network is "{}")",
-                          initial_session.log_prefix(),
-                          self->origin_.options().network);
-            }
-          }
+          selection = config.select_network(self->origin_.options().network,
+                                            initial_session.bootstrap_hostname());
+          self->origin_.options().network = selection->network;
           if (self->origin_.options().network != "default") {
             self->origin_.set_nodes_from_config(config);
-            CB_LOG_INFO(
-              "replace list of bootstrap nodes with addresses of alternative network \"{}\": [{}]",
-              self->origin_.options().network,
-              logger::system_data_list(
-                self->origin_.get_node_addresses(), logger::list_entries::quoted, ","));
+            replaced_network = self->origin_.options().network;
+            replaced_nodes = logger::system_data_list(
+              self->origin_.get_node_addresses(), logger::list_entries::quoted, ",");
           }
           origin_lock.unlock();
+          // Logged after the unlock: no lock is held while a line is formatted or written, and a
+          // logging failure does not fail the open.
+          try {
+            if (selection->is_warning()) {
+              CB_LOG_WARNING("{} {}", initial_session.log_prefix(), selection->message());
+            } else {
+              CB_LOG_INFO("{} {}", initial_session.log_prefix(), selection->message());
+            }
+            if (!replaced_network.empty()) {
+              CB_LOG_DEBUG("replace list of bootstrap nodes with addresses of alternative network "
+                           "\"{}\": [{}]",
+                           replaced_network,
+                           replaced_nodes);
+            }
+          } catch (...) { // NOLINT(bugprone-empty-catch)
+          }
           self->attach_gcccp_session(std::move(initial_session), config, /* is_initial */ true);
           self->open_completed_.store(true, std::memory_order_release);
         }

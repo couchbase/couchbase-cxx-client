@@ -70,11 +70,18 @@ public:
     clock::time_point time;
   };
 
-  fake_kv_node()
+  // With an alternate network name, the node's entry in both configurations carries an alternate
+  // address of that name, with the given hostname and the node's own ports.
+  explicit fake_kv_node(const std::string& alternate_network = {},
+                        const std::string& alternate_hostname = {})
   {
+    const auto alternate = alternate_network.empty()
+                             ? std::string{}
+                             : R"(,"alternateAddresses":{")" + alternate_network +
+                                 R"(":{"hostname":")" + alternate_hostname + R"("}})";
     const auto nodes_ext =
       R"("nodesExt":[{"thisNode":true,"hostname":"127.0.0.1","services":{"kv":)" +
-      std::to_string(port_) + "}}]";
+      std::to_string(port_) + "}" + alternate + "}]";
     cluster_config_ = R"({"rev":1,)" + nodes_ext + "}";
     std::string vbucket_map;
     for (std::uint16_t i = 0; i < 1024; ++i) {

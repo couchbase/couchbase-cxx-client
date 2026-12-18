@@ -246,6 +246,111 @@ bytes_from_string(std::string_view text) -> std::vector<std::byte>
   return out;
 }
 
+auto
+config_with_alternates(std::string_view alternates) -> couchbase::core::topology::configuration
+{
+  const auto json =
+    fmt::format(R"({{
+    "rev": 1,
+    "nodesExt": [
+      {{
+        "thisNode": true,
+        "hostname": "10.0.0.1",
+        "services": {{ "kv": 11210, "mgmt": 8091 }}{}
+      }}
+    ]
+  }})",
+                alternates.empty() ? std::string{}
+                                   : fmt::format(R"(, "alternateAddresses": {{{}}})", alternates));
+  return couchbase::core::protocol::parse_config(json, "10.0.0.1", 11210);
+}
+
+constexpr std::string_view external_and_custom =
+  R"("external": { "hostname": "ext.example.com" }, "custom1": { "hostname": "c1.example.com" })";
+
+void
+auto_selection_reports_matched_when_a_seed_node_matches([[maybe_unused]] context& ctx)
+{
+  using couchbase::core::topology::network_selection_reason;
+  const auto config = config_with_alternates(external_and_custom);
+
+  const auto by_default = config.select_network("auto", "10.0.0.1");
+  assert_eq(by_default.network, std::string{ "default" }, "primary hostname selects default");
+  assert_true(by_default.reason == network_selection_reason::matched, "default is matched");
+
+  const auto by_external = config.select_network("auto", "ext.example.com");
+  assert_eq(by_external.network, std::string{ "external" }, "alternate hostname selects external");
+  assert_true(by_external.reason == network_selection_reason::matched, "external is matched");
+  assert_eq(by_external.message(),
+            std::string{ "Using the cluster's \"external\" addresses to connect (network=auto): a "
+                         "seed node matched one of them.  Available: \"custom1\", \"default\", "
+                         "\"external\"" },
+            "the line carries network, setting, reason and available networks");
+}
+
+void
+auto_selection_reports_fallback_when_no_seed_node_matches([[maybe_unused]] context& ctx)
+{
+  using couchbase::core::topology::network_selection_reason;
+
+  const auto with_external =
+    config_with_alternates(external_and_custom).select_network("auto", "elsewhere.example.com");
+  assert_eq(with_external.network, std::string{ "external" }, "external covers every node");
+  assert_true(with_external.reason == network_selection_reason::fallback, "fallback to external");
+
+  const auto only_default = config_with_alternates({}).select_network("auto", "elsewhere");
+  assert_eq(only_default.network, std::string{ "default" }, "no alternates selects default");
+  assert_true(only_default.reason == network_selection_reason::fallback, "fallback to default");
+  assert_eq(only_default.message(),
+            std::string{ "Using the cluster's \"default\" addresses to connect (network=auto): no "
+                         "seed node matched any address, so using the default.  Available: "
+                         "\"default\"" },
+            "the fallback line says no seed node matched");
+}
+
+void
+a_given_network_is_explicit_and_missing_names_are_flagged([[maybe_unused]] context& ctx)
+{
+  using couchbase::core::topology::network_selection_reason;
+  const auto config = config_with_alternates(external_and_custom);
+
+  const auto present = config.select_network("custom1", "10.0.0.1");
+  assert_eq(present.network, std::string{ "custom1" }, "the given network is selected");
+  assert_true(present.reason == network_selection_reason::explicit_name, "present is explicit");
+  assert_false(present.is_warning(), "a network the config has is not a warning");
+
+  const auto missing = config.select_network("nowhere", "10.0.0.1");
+  assert_eq(missing.network, std::string{ "nowhere" }, "the given network is kept");
+  assert_true(missing.reason == network_selection_reason::not_in_config, "missing is flagged");
+  assert_true(missing.is_warning(), "a network the config lacks is a warning");
+  assert_eq(missing.message(),
+            std::string{ "Using the cluster's \"nowhere\" addresses to connect (network=nowhere): "
+                         "no addresses named \"nowhere\" are in the config.  Available: "
+                         "\"custom1\", \"default\", \"external\"" },
+            "the line says the config has no such addresses");
+
+  assert_false(config.select_network("default", "10.0.0.1").is_warning(),
+               "default is always in the config");
+}
+
+void
+available_networks_span_every_node([[maybe_unused]] context& ctx)
+{
+  constexpr std::string_view json = R"({
+    "rev": 1,
+    "nodesExt": [
+      { "thisNode": true, "hostname": "10.0.0.1", "services": { "kv": 11210 },
+        "alternateAddresses": { "external": { "hostname": "a.example.com" } } },
+      { "hostname": "10.0.0.2", "services": { "kv": 11210 },
+        "alternateAddresses": { "zone2": { "hostname": "b.example.com" } } }
+    ]
+  })";
+  const auto config = couchbase::core::protocol::parse_config(json, "10.0.0.1", 11210);
+  const std::vector<std::string> expected{ "default", "external", "zone2" };
+  assert_true(config.available_networks() == expected,
+              "default plus every alternate name from any node");
+}
+
 void
 an_alternate_address_without_a_ports_object_parses_with_the_hostname_alone(
   [[maybe_unused]] context& ctx)
@@ -682,6 +787,10 @@ tests() -> test_suite
         timeout::instant },
       { CASE(map_key_by_hash_matches_map_key_across_vbuckets_and_replicas), {}, timeout::instant },
       { CASE(parses_conversational_query_capability), {}, timeout::instant },
+      { CASE(auto_selection_reports_matched_when_a_seed_node_matches), {}, timeout::instant },
+      { CASE(auto_selection_reports_fallback_when_no_seed_node_matches), {}, timeout::instant },
+      { CASE(a_given_network_is_explicit_and_missing_names_are_flagged), {}, timeout::instant },
+      { CASE(available_networks_span_every_node), {}, timeout::instant },
     },
   };
 }
