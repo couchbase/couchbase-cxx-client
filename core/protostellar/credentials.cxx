@@ -20,7 +20,6 @@
 #include "core/capella_ca.hxx"
 #include "core/cluster_credentials.hxx"
 #include "core/cluster_options.hxx"
-#include "core/logger/logger.hxx"
 #include "core/mozilla_ca_bundle.hxx"
 #include "core/platform/base64.h"
 #include "core/protostellar/dispatcher.hxx"
@@ -194,14 +193,7 @@ make_channel_credentials(const cluster_options& options, const cluster_credentia
   if (tls_peer_verification_disabled(options)) {
     // Encrypt the channel but skip server-certificate and hostname verification. Used against
     // dev/test gateways whose certificate cannot be chained to a trusted CA (e.g. the CNG cert
-    // served by the Couchbase operator on a k8s NodePort).
-    //
-    // Warn here rather than only at the call site: this is the one point every couchbase2 channel
-    // passes through, including callers that build a component directly without going through
-    // cluster::open. A deployment that enabled this by accident has to be able to see it.
-    CB_LOG_WARNING("couchbase2: TLS certificate verification is DISABLED (tls_verify=none); the "
-                   "connection is encrypted but unauthenticated and can be intercepted. Do not use "
-                   "this outside development.");
+    // served by the Couchbase operator on a k8s NodePort). The caller warns about it.
     grpc::experimental::TlsChannelCredentialsOptions tls;
     tls.set_verify_server_certs(false);
     tls.set_check_call_host(false);

@@ -19,6 +19,8 @@
 #include "framework/errors.hxx"
 #include "framework/test_registry.hxx"
 
+#include "utils/loopback_dns_srv_server.hxx"
+
 #include "core/app_telemetry_meter.hxx"
 #include "core/bucket.hxx"
 #include "core/bucket_unit_test_api.hxx"
@@ -74,6 +76,7 @@ namespace
 {
 using namespace std::chrono_literals;
 using couchbase::core::topology::configuration;
+using utils::loopback_dns_srv_server;
 
 class counting_config_listener : public couchbase::core::config_listener
 {
@@ -110,158 +113,6 @@ make_credentials() -> couchbase::core::cluster_credentials
   auth.allowed_sasl_mechanisms = { "PLAIN" };
   return auth;
 }
-
-auto
-encode_dns_name(std::string_view name) -> std::vector<std::uint8_t>
-{
-  std::vector<std::uint8_t> out;
-  std::size_t pos = 0;
-  while (pos < name.size()) {
-    auto dot = name.find('.', pos);
-    if (dot == std::string_view::npos) {
-      dot = name.size();
-    }
-    const auto len = dot - pos;
-    out.push_back(static_cast<std::uint8_t>(len));
-    for (std::size_t i = pos; i < dot; ++i) {
-      out.push_back(static_cast<std::uint8_t>(name[i]));
-    }
-    pos = dot + 1;
-  }
-  out.push_back(0);
-  return out;
-}
-
-// Loopback UDP DNS responder answering SRV queries with a single target host/port.
-class loopback_dns_srv_server
-{
-public:
-  loopback_dns_srv_server(std::string target_host, std::uint16_t target_port)
-    : socket_{ io_, asio::ip::udp::endpoint{ asio::ip::make_address("127.0.0.1"), 0 } }
-    , port_{ socket_.local_endpoint().port() }
-    , target_host_{ std::move(target_host) }
-    , target_port_{ target_port }
-  {
-  }
-
-  ~loopback_dns_srv_server()
-  {
-    stop();
-  }
-
-  [[nodiscard]] auto port() const -> std::uint16_t
-  {
-    return port_;
-  }
-
-  void set_target(std::string target_host, std::uint16_t target_port)
-  {
-    const std::scoped_lock lock(target_mutex_);
-    target_host_ = std::move(target_host);
-    target_port_ = target_port;
-  }
-
-  [[nodiscard]] auto queries_received() const -> std::size_t
-  {
-    return queries_.load(std::memory_order_acquire);
-  }
-
-  void start()
-  {
-    do_receive();
-    thread_ = std::thread([this]() {
-      io_.run();
-    });
-  }
-
-  void stop()
-  {
-    if (stopped_.exchange(true, std::memory_order_acq_rel)) {
-      return;
-    }
-    if (!thread_.joinable()) {
-      std::error_code ec;
-      socket_.close(ec);
-      return;
-    }
-    asio::post(io_, [this]() {
-      std::error_code ec;
-      socket_.close(ec);
-    });
-    thread_.join();
-  }
-
-private:
-  void do_receive()
-  {
-    socket_.async_receive_from(
-      asio::buffer(buf_), remote_, [this](std::error_code ec, std::size_t len) {
-        if (ec || len < 12) {
-          return;
-        }
-        queries_.fetch_add(1, std::memory_order_acq_rel);
-
-        // Build minimal DNS response copying the header transaction ID and question section.
-        std::vector<std::uint8_t> resp(buf_.begin(),
-                                       buf_.begin() + static_cast<std::ptrdiff_t>(len));
-        resp[2] = 0x81; // QR=1, RD=1
-        resp[3] = 0x80; // RA=1, RCODE=0
-        resp[6] = 0x00;
-        resp[7] = 0x01; // ANCOUNT=1
-        resp[8] = 0x00;
-        resp[9] = 0x00;
-        resp[10] = 0x00;
-        resp[11] = 0x00;
-
-        // Answer: pointer to QNAME at offset 12 (0xc00c), TYPE=SRV (33), CLASS=IN (1), TTL=60.
-        std::string host;
-        std::uint16_t port{ 0 };
-        {
-          const std::scoped_lock lock(target_mutex_);
-          host = target_host_;
-          port = target_port_;
-        }
-        const auto target_wire = encode_dns_name(host);
-        const auto rdlength = static_cast<std::uint16_t>(6 + target_wire.size());
-        resp.push_back(0xc0);
-        resp.push_back(0x0c);
-        resp.push_back(0x00);
-        resp.push_back(0x21); // SRV
-        resp.push_back(0x00);
-        resp.push_back(0x01); // IN
-        resp.push_back(0x00);
-        resp.push_back(0x00);
-        resp.push_back(0x00);
-        resp.push_back(0x3c); // TTL 60
-        resp.push_back(static_cast<std::uint8_t>((rdlength >> 8U) & 0xffU));
-        resp.push_back(static_cast<std::uint8_t>(rdlength & 0xffU));
-        // Priority=0, Weight=0, Port=port
-        resp.push_back(0x00);
-        resp.push_back(0x00);
-        resp.push_back(0x00);
-        resp.push_back(0x00);
-        resp.push_back(static_cast<std::uint8_t>((port >> 8U) & 0xffU));
-        resp.push_back(static_cast<std::uint8_t>(port & 0xffU));
-        resp.insert(resp.end(), target_wire.begin(), target_wire.end());
-
-        std::error_code send_ec;
-        socket_.send_to(asio::buffer(resp), remote_, 0, send_ec);
-        do_receive();
-      });
-  }
-
-  asio::io_context io_{};
-  asio::ip::udp::socket socket_;
-  std::uint16_t port_;
-  std::mutex target_mutex_{};
-  std::string target_host_;
-  std::uint16_t target_port_;
-  asio::ip::udp::endpoint remote_{};
-  std::array<std::uint8_t, 512> buf_{};
-  std::atomic_bool stopped_{ false };
-  std::atomic<std::size_t> queries_{ 0 };
-  std::thread thread_{};
-};
 
 void
 make_blank_configuration_does_not_double_nodes([[maybe_unused]] context& ctx)
