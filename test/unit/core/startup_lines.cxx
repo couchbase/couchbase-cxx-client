@@ -377,6 +377,64 @@ a_close_during_open_leaves_the_count_unchanged([[maybe_unused]] context& ctx)
   assert_contains(started.back(), "open_clusters=1", "the closed cluster is not counted");
 }
 
+auto
+warnings_containing(const captured_log& log, std::string_view text) -> std::vector<std::string>
+{
+  return log.lines(couchbase::logger::log_level::warn, text);
+}
+
+void
+disabled_verification_warns_once_per_open_and_not_on_a_credential_update(
+  [[maybe_unused]] context& ctx)
+{
+  fake_kv_node node;
+  const captured_log log;
+
+  // A JWT requires TLS, so updating it rebuilds the TLS context. The node speaks no TLS, and the
+  // bootstrap keeps retrying until the close.
+  core::cluster_credentials credentials;
+  credentials.jwt_token = "first.startup-lines.jwt";
+  core_cluster cluster;
+  cluster.open("couchbases://" + node.address() + "?tls_verify=none&bootstrap_timeout=60000",
+               credentials);
+
+  const auto lines = warnings_containing(log, "verification is disabled");
+  assert_eq(lines.size(), std::size_t{ 1 }, "one warning at WARN for the open");
+  assert_contains(lines.front(), "tls_verify=none", "the setting that disables verification");
+
+  credentials.jwt_token = "second.startup-lines.jwt";
+  assert_success(cluster.core().update_credentials(credentials).ec, "credential update");
+  assert_eq(warnings_containing(log, "verification is disabled").size(),
+            std::size_t{ 1 },
+            "no warning for the credential update");
+}
+
+void
+a_capella_hostname_without_tls_warns_once_per_open_and_not_on_a_credential_update(
+  [[maybe_unused]] context& ctx)
+{
+  fake_kv_node node;
+  const captured_log log;
+
+  // The open bootstraps from the fake node, so the Capella hostname is never resolved.
+  core_cluster cluster;
+  open_and_wait(cluster,
+                "couchbase://" + node.address() +
+                  ",cb.startup-lines.cloud.couchbase.com?preserve_bootstrap_nodes_order=true");
+
+  const auto lines = warnings_containing(log, "Capella hostname");
+  assert_eq(lines.size(), std::size_t{ 1 }, "one warning at WARN for the open");
+  assert_contains(lines.front(), "couchbase://", "the scheme that leaves TLS off");
+  assert_contains(lines.front(), "couchbases://", "how to enable TLS");
+
+  assert_success(
+    cluster.core().update_credentials(credentials_for("startup-line-updated-password")).ec,
+    "credential update");
+  assert_eq(warnings_containing(log, "Capella hostname").size(),
+            std::size_t{ 1 },
+            "no warning for the credential update");
+}
+
 void
 no_line_holds_the_password([[maybe_unused]] context& ctx)
 {
@@ -417,6 +475,12 @@ tests() -> test_suite
         timeout::fast },
       { CASE(max_allowed_instances_raises_the_limit), {}, timeout::fast },
       { CASE(a_close_during_open_leaves_the_count_unchanged), {}, timeout::fast },
+      { CASE(disabled_verification_warns_once_per_open_and_not_on_a_credential_update),
+        {},
+        timeout::fast },
+      { CASE(a_capella_hostname_without_tls_warns_once_per_open_and_not_on_a_credential_update),
+        {},
+        timeout::fast },
       { CASE(no_line_holds_the_password), {}, timeout::fast },
     },
   };

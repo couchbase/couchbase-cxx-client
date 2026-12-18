@@ -575,12 +575,6 @@ public:
         "[{}]: TLS certificate verification cannot be disabled when connecting to Couchbase "
         "Capella; enforcing peer verification (ignoring tls_verify=none).",
         id_);
-    } else if (effective_verify == tls_verify_mode::none) {
-      CB_LOG_WARNING(
-        "[{}]: TLS certificate verification is DISABLED (tls_verify=none). The server's "
-        "identity will NOT be checked and the connection is vulnerable to interception. This "
-        "is insecure and must not be used in production.",
-        id_);
     }
     switch (effective_verify) {
       case tls_verify_mode::none:
@@ -749,6 +743,21 @@ public:
         id_,
         open_clusters,
         limit);
+    }
+    // Logged here, once per open: configure_tls_context() runs again on each credential update.
+    if (origin_.options().enable_tls &&
+        effective_tls_verify_mode(origin_.options().tls_verify, has_capella_host()) ==
+          tls_verify_mode::none) {
+      CB_LOG_WARNING("[{}]: server certificate verification is disabled (tls_verify=none), so the "
+                     "SDK cannot detect a man-in-the-middle. Use this for testing only.",
+                     id_);
+    }
+    if (!origin_.options().enable_tls && has_capella_host()) {
+      CB_LOG_WARNING(
+        "[{}]: the connection string uses a Capella hostname, but TLS is not enabled "
+        "(couchbase:// scheme). Capella requires TLS, so connecting will fail. Use couchbases:// "
+        "to enable TLS.",
+        id_);
     }
     // The scheme is recognised in every build; only the ability to serve it is conditional. The
     // parser stays identical either way, so no API or ABI depends on the build mode -- a build
@@ -1423,9 +1432,8 @@ public:
                      id_,
                      logger::system_data(hostname));
     }
-    // The "verification is disabled" warning is not repeated here: make_channel_credentials() is
-    // the one point every couchbase2 channel passes through and warns there, so it also covers
-    // callers that build a component directly. Only the Capella clamp is specific to this path.
+    // open() has already logged the "verification is disabled" warning. Only the Capella clamp is
+    // specific to this path.
 
     // Build the channel before starting observability. The two sibling failure paths in open()
     // (an origin with no nodes) latch stopped_ and release the work guard while nothing has been
@@ -1834,16 +1842,8 @@ public:
                   id_);
     }
 
-    // Warn users if they attempt to use Capella without TLS being enabled.
     {
       auto has_capella_host = this->has_capella_host();
-      if (has_capella_host && !origin_.options().enable_tls) {
-        CB_LOG_WARNING("[{}]: TLS is required when connecting to Couchbase Capella. Please enable "
-                       "TLS by prefixing "
-                       "the connection string with \"couchbases://\" (note the final 's').",
-                       id_);
-      }
-
       if (origin_.options().enable_tls /* TLS is enabled */
           && origin_.options()
                .trust_certificate.empty() /* No CA certificate (or other SDK-specific trust source) is specified */
