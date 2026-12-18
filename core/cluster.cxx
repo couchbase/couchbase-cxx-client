@@ -206,10 +206,15 @@
 #include <set>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
+
+#ifndef _WIN32
+#include <sys/utsname.h>
+#endif
 
 namespace couchbase::core
 {
@@ -320,6 +325,26 @@ private:
 
 namespace
 {
+// Cluster objects open in this process. cluster_impl::open() adds one, and close() or a failed open
+// takes it away again.
+std::atomic_size_t open_cluster_count{ 0 };
+
+// The operating system the process runs on, for the startup line.
+auto
+runtime_platform() -> std::string
+{
+#ifdef _WIN32
+  // The system the SDK was built for: reading the running Windows version needs ntdll.
+  return meta::os();
+#else
+  utsname info{};
+  if (uname(&info) != 0) {
+    return "unknown";
+  }
+  return fmt::format("{} {} {}", info.sysname, info.release, info.machine);
+#endif
+}
+
 // A wait with an optional deadline, held by cluster_impl::defer_until_open() or
 // cluster_impl::wait_until(). complete() runs on the IO thread; the destructor runs `resume` on
 // whichever thread drops the last reference.
@@ -696,11 +721,24 @@ public:
     if (const auto& warning = origin_.options().logging_disabled_warning; !warning.empty()) {
       logger::warn_if_logging_disabled(warning);
     }
-    CB_LOG_DEBUG(R"(open cluster, id: "{}", core version: "{}", connection string: {}, {})",
-                 id_,
-                 couchbase::core::meta::sdk_semver(),
-                 logger::user_data(origin_.connection_string()),
-                 logger::user_data(origin_.to_json()));
+    const auto open_clusters = acquire_open_count();
+    // A close() since the stopped_ check above found nothing to release.
+    if (stopped_) {
+      release_open_count();
+      return handler(errc::network::cluster_closed);
+    }
+    // RFC 0087 "SDK startup": the instance is id_, as the client half of the HELLO connection ID.
+    const auto cpus = std::thread::hardware_concurrency();
+    CB_LOG_INFO(R"(SDK started: couchbase-cxx-client {} ({}), os="{}", cpus={}, instance={}, )"
+                R"(open_clusters={}, connection_string="{}", options={})",
+                meta::sdk_semver(),
+                meta::sdk_build_info_short(),
+                runtime_platform(),
+                cpus == 0 ? std::string{ "unknown" } : std::to_string(cpus),
+                id_,
+                open_clusters,
+                logger::system_data(origin_.connection_string()),
+                logger::system_data(origin_.to_json()));
     // The scheme is recognised in every build; only the ability to serve it is conditional. The
     // parser stays identical either way, so no API or ABI depends on the build mode -- a build
     // without couchbase2 support answers with a named error instead of attempting an MCBP handshake
@@ -716,6 +754,7 @@ public:
         id_,
         logger::user_data(origin_.connection_string()));
       stopped_ = true;
+      release_open_count();
       work_.reset();
       return handler(errc::common::feature_not_available);
 #endif
@@ -1387,6 +1426,7 @@ public:
     } catch (const std::exception& e) {
       CB_LOG_ERROR(R"([{}]: failed to establish couchbase2 channel: {})", id_, e.what());
       stopped_ = true;
+      release_open_count();
       work_.reset();
       return handler(errc::common::invalid_argument);
     }
@@ -2653,6 +2693,7 @@ public:
       return handler();
     }
     stopped_ = true;
+    release_open_count();
     asio::post(ctx_, [self = shared_from_this(), handler = std::move(handler)]() mutable {
       // Re-issued after stopped_ is set, so each deferred request completes with cluster_closed.
       self->run_deferred_until_open();
@@ -3034,6 +3075,23 @@ private:
     }
   }
 
+  // Counts this cluster in open_cluster_count, once until release_open_count(), and returns the
+  // count including it.
+  auto acquire_open_count() -> std::size_t
+  {
+    if (counted_.exchange(true)) {
+      return open_cluster_count.load();
+    }
+    return open_cluster_count.fetch_add(1) + 1;
+  }
+
+  void release_open_count()
+  {
+    if (counted_.exchange(false)) {
+      open_cluster_count.fetch_sub(1);
+    }
+  }
+
   auto has_capella_host() const -> bool
   {
     auto hostnames = origin_.get_hostnames();
@@ -3089,6 +3147,8 @@ private:
   std::shared_ptr<metrics::meter_wrapper> meter_{ nullptr };
   std::shared_ptr<orphan_reporter> orphan_reporter_{ nullptr };
   std::atomic_bool stopped_{ false };
+  // Whether open_cluster_count includes this cluster.
+  std::atomic_bool counted_{ false };
   std::mutex close_hooks_mutex_{};
   std::vector<std::pair<std::weak_ptr<void>, utils::movable_function<void()>>> close_hooks_{};
   std::mutex deferred_until_open_mutex_{};

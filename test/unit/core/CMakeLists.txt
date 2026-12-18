@@ -90,6 +90,7 @@ couchbase_add_test(unit/core/public_cluster_open_teardown LABEL unit LINK_CLIENT
 couchbase_add_test(unit/core/range_scan LABEL unit LINK_CLIENT)
 couchbase_add_test(unit/core/response_handler LABEL unit LINK_CLIENT)
 couchbase_add_test(unit/core/retry_context LABEL unit LINK_CLIENT)
+couchbase_add_test(unit/core/startup_lines LABEL unit LINK_CLIENT)
 couchbase_add_test(unit/core/topology_configuration LABEL unit LINK_CLIENT)
 couchbase_add_test(unit/core/utils LABEL unit LINK_CLIENT)
 couchbase_add_test(unit/core/uuid LABEL unit LINK_CLIENT)
