@@ -108,8 +108,12 @@ struct configuration {
   struct alternate_address {
     std::string name{};
     std::string hostname{};
+    /** hostname as sent by the server, before "$HOST" is replaced by the sender's address */
+    std::string raw_hostname{};
     port_map services_plain{};
     port_map services_tls{};
+    /** every integer entry of "ports", including services the SDK does not use */
+    std::map<std::string, std::int64_t> raw_ports{};
 
     auto operator==(const alternate_address& other) const -> bool
     {
@@ -127,8 +131,12 @@ struct configuration {
     bool this_node{ false };
     size_t index{};
     std::string hostname{};
+    /** hostname as sent by the server, before "$HOST" is replaced by the sender's address */
+    std::string raw_hostname{};
     port_map services_plain{};
     port_map services_tls{};
+    /** every integer entry of "services", including services the SDK does not use */
+    std::map<std::string, std::int64_t> raw_ports{};
     std::map<std::string, alternate_address> alt{};
     std::string server_group{};
     std::optional<std::string> app_telemetry_path{};
@@ -228,6 +236,7 @@ struct configuration {
   std::optional<std::vector<std::size_t>> kv_node_indices{};
   std::optional<std::string> uuid{};
   std::optional<std::string> bucket{};
+  std::optional<std::string> bucket_type{};
   std::optional<vbucket_map> vbmap{};
   std::optional<vbucket_map> vbmap_forward{};
   std::optional<std::uint64_t> collections_manifest_uid{};

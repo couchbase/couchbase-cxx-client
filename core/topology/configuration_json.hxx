@@ -22,8 +22,11 @@
 #include <tao/json/forward.hpp>
 
 #include <charconv>
+#include <cstdint>
 #include <limits>
+#include <map>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 
 namespace tao::json
@@ -114,6 +117,19 @@ struct traits<couchbase::core::topology::configuration> {
   }
 
   template<template<typename...> class Traits>
+  static auto read_raw_ports(const tao::json::basic_value<Traits>& s)
+    -> std::map<std::string, std::int64_t>
+  {
+    std::map<std::string, std::int64_t> ports;
+    for (const auto& [name, value] : s.get_object()) {
+      if (value.is_integer()) {
+        ports.emplace(name, value.template as<std::int64_t>());
+      }
+    }
+    return ports;
+  }
+
+  template<template<typename...> class Traits>
   static auto as(const tao::json::basic_value<Traits>& v)
     -> couchbase::core::topology::configuration
   {
@@ -165,6 +181,7 @@ struct traits<couchbase::core::topology::configuration> {
         }
         if (const auto s_it = o.find("services"); s_it != o.end() && !s_it->second.is_null()) {
           read_service_ports(s_it->second, n.services_plain, n.services_tls);
+          n.raw_ports = read_raw_ports(s_it->second);
         }
         {
           const auto& alt = o.find("alternateAddresses");
@@ -177,6 +194,7 @@ struct traits<couchbase::core::topology::configuration> {
                   ports != nullptr && !ports->is_null() && ports->is_object() &&
                   !ports->get_object().empty()) {
                 read_service_ports(*ports, addr.services_plain, addr.services_tls);
+                addr.raw_ports = read_raw_ports(*ports);
               } else {
                 // An alternate address that lists no ports uses the ports of the default network.
                 addr.services_plain = n.services_plain;
@@ -324,6 +342,12 @@ struct traits<couchbase::core::topology::configuration> {
         }
       }
     }
+    for (auto& n : result.nodes) {
+      n.raw_hostname = n.hostname;
+      for (auto& entry : n.alt) {
+        entry.second.raw_hostname = entry.second.hostname;
+      }
+    }
     if (const auto m = v.find("uuid"); m != nullptr && !m->is_null()) {
       result.uuid = m->get_string();
     }
@@ -339,6 +363,9 @@ struct traits<couchbase::core::topology::configuration> {
     }
     if (const auto m = v.find("name"); m != nullptr && !m->is_null()) {
       result.bucket = m->get_string();
+    }
+    if (const auto m = v.find("bucketType"); m != nullptr && !m->is_null()) {
+      result.bucket_type = m->get_string();
     }
 
     if (const auto m = v.find("vBucketServerMap"); m != nullptr && !m->is_null()) {
