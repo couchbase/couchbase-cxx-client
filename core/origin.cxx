@@ -26,6 +26,7 @@
 
 #include <tao/json.hpp>
 
+#include <cmath>
 #include <iterator>
 #include <mutex>
 #include <random>
@@ -153,6 +154,7 @@ struct traits<couchbase::core::tracing::threshold_logging_options> {
       { "search_threshold", o.search_threshold },
       { "analytics_threshold", o.analytics_threshold },
       { "management_threshold", o.management_threshold },
+      { "eventing_threshold", o.eventing_threshold },
     };
   }
 };
@@ -306,6 +308,27 @@ origin::to_json() const -> std::string
         { "periodic_stats_options", options_.periodic_stats },
         { "transactions_options", options_.transactions },
         { "server_group", options_.server_group },
+        { "key_value_scan_timeout", options_.key_value_scan_timeout },
+        { "tls_disable_deprecated_protocols", options_.tls_disable_deprecated_protocols },
+        { "tls_disable_v1_2", options_.tls_disable_v1_2 },
+        // The certificate itself is not logged, only whether one was passed by value.
+        { "trust_certificate_value_set", !options_.trust_certificate_value.empty() },
+        { "compression_min_size", options_.compression_min_size },
+        // JSON has no NaN or infinity, and tao::json::to_string() throws on them.
+        { "compression_min_ratio",
+          std::isfinite(options_.compression_min_ratio)
+            ? tao::json::value(options_.compression_min_ratio)
+            : tao::json::value(fmt::format("{}", options_.compression_min_ratio)) },
+        { "enable_app_telemetry", options_.enable_app_telemetry },
+        { "app_telemetry_endpoint", options_.app_telemetry_endpoint },
+        { "app_telemetry_ping_interval", options_.app_telemetry_ping_interval },
+        { "app_telemetry_ping_timeout", options_.app_telemetry_ping_timeout },
+        { "app_telemetry_backoff_interval", options_.app_telemetry_backoff_interval },
+        { "preserve_bootstrap_nodes_order", options_.preserve_bootstrap_nodes_order },
+        { "allow_enterprise_analytics", options_.allow_enterprise_analytics },
+        { "enable_lazy_connections", options_.enable_lazy_connections },
+        { "custom_tracer", options_.tracer != nullptr },
+        { "custom_meter", options_.meter != nullptr },
       },
     },
   };

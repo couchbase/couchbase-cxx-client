@@ -48,6 +48,13 @@ sdk_build_info_json() -> std::string;
 auto
 os() -> const std::string&;
 
+/**
+ * The SDK this library is embedded in, as "<name>/<version>", or an empty string when there is
+ * none.
+ */
+auto
+wrapper_sdk_id() -> std::string;
+
 auto
 user_agent_for_http(const std::string& client_id,
                     const std::string& session_id,

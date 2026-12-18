@@ -213,6 +213,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -220,6 +221,10 @@
 
 #ifdef COUCHBASE_CXX_CLIENT_TLS_KEY_LOG_FILE
 #include <fstream>
+#endif
+
+#ifndef _WIN32
+#include <sys/utsname.h>
 #endif
 
 namespace couchbase::core
@@ -331,6 +336,26 @@ private:
 
 namespace
 {
+// Cluster objects open in this process. cluster_impl::open() adds one. close(), a failed open or
+// the destructor takes it away again.
+std::atomic_size_t open_cluster_count{ 0 };
+
+// The operating system the process runs on, for the startup line.
+auto
+runtime_platform() -> std::string
+{
+#ifdef _WIN32
+  // The system the SDK was built for: reading the running Windows version needs ntdll.
+  return meta::os();
+#else
+  utsname info{};
+  if (uname(&info) < 0) {
+    return "unknown";
+  }
+  return fmt::format("{} {} {}", info.sysname, info.release, info.machine);
+#endif
+}
+
 // A wait with an optional deadline, held by cluster_impl::defer_until_open() or
 // cluster_impl::wait_until(). complete() runs on the IO thread; the destructor runs `resume` on
 // whichever thread drops the last reference.
@@ -637,6 +662,17 @@ public:
   {
   }
 
+  cluster_impl(const cluster_impl&) = delete;
+  cluster_impl(cluster_impl&&) = delete;
+  auto operator=(const cluster_impl&) -> cluster_impl& = delete;
+  auto operator=(cluster_impl&&) -> cluster_impl& = delete;
+
+  // A cluster destroyed without close() is no longer open.
+  ~cluster_impl()
+  {
+    release_open_count();
+  }
+
   auto io_context() -> asio::io_context&
   {
     return ctx_;
@@ -821,11 +857,24 @@ public:
     }
     io::warn_if_tcp_user_timeout_mismatches_keep_alive(
       io::make_tcp_socket_options(origin_.options()));
-    CB_LOG_DEBUG(R"(open cluster, id: "{}", core version: "{}", connection string: {}, {})",
-                 id_,
-                 couchbase::core::meta::sdk_semver(),
-                 logger::user_data(origin_.connection_string()),
-                 logger::user_data(origin_.to_json()));
+    const auto open_clusters = acquire_open_count();
+    if (!open_clusters.has_value()) {
+      return handler(errc::network::cluster_closed);
+    }
+    // RFC 0087 "SDK startup": the instance is id_, as the client half of the HELLO connection ID.
+    const auto wrapper = meta::wrapper_sdk_id();
+    const auto cpus = std::thread::hardware_concurrency();
+    CB_LOG_INFO(R"(SDK started: {}couchbase-cxx-client {} ({}), os="{}", cpus={}, instance={}, )"
+                R"(open_clusters={}, connection_string="{}", config={})",
+                wrapper.empty() ? wrapper : wrapper + ", ",
+                meta::sdk_semver(),
+                meta::sdk_build_info_short(),
+                runtime_platform(),
+                cpus == 0 ? std::string{ "unknown" } : std::to_string(cpus),
+                id_,
+                open_clusters.value(),
+                logger::user_data(origin_.connection_string()),
+                logger::user_data(origin_.to_json()));
     // The scheme is recognised in every build; only the ability to serve it is conditional. The
     // parser stays identical either way, so no API or ABI depends on the build mode -- a build
     // without couchbase2 support answers with a named error instead of attempting an MCBP handshake
@@ -841,6 +890,7 @@ public:
         id_,
         logger::user_data(origin_.connection_string()));
       stopped_ = true;
+      release_open_count();
       work_.reset();
       return handler(errc::common::feature_not_available);
 #endif
@@ -1558,6 +1608,7 @@ public:
     } catch (const std::exception& e) {
       CB_LOG_ERROR(R"([{}]: failed to establish couchbase2 channel: {})", id_, e.what());
       stopped_ = true;
+      release_open_count();
       work_.reset();
       return handler(errc::common::invalid_argument);
     }
@@ -1575,7 +1626,7 @@ public:
                                         make_compression_settings(options),
                                         tracer_ });
     }
-    CB_LOG_INFO(
+    CB_LOG_DEBUG(
       R"(open couchbase2 cluster, id: "{}", endpoint: "{}")", id_, logger::system_data(endpoint));
     return handler({});
   }
@@ -3021,6 +3072,7 @@ public:
     if (stopped_.exchange(true, std::memory_order_acq_rel)) {
       return handler();
     }
+    release_open_count();
     asio::post(ctx_, [self = shared_from_this(), handler = std::move(handler)]() mutable {
       // Re-issued after stopped_ is set, so each deferred request completes with cluster_closed.
       self->run_deferred_until_open();
@@ -3496,6 +3548,30 @@ private:
     }
   }
 
+  // Counts this cluster in open_cluster_count, once until release_open_count(), and returns the
+  // count including it. Returns nothing, and counts nothing, once stopped_ is set. close() sets
+  // stopped_ before it calls release_open_count(), so a close() that this check misses waits for
+  // the mutex and then releases the count taken here.
+  auto acquire_open_count() -> std::optional<std::size_t>
+  {
+    const std::scoped_lock lock(open_count_mutex_);
+    if (stopped_) {
+      return {};
+    }
+    if (std::exchange(counted_, true)) {
+      return open_cluster_count.load();
+    }
+    return open_cluster_count.fetch_add(1) + 1;
+  }
+
+  void release_open_count()
+  {
+    const std::scoped_lock lock(open_count_mutex_);
+    if (std::exchange(counted_, false)) {
+      open_cluster_count.fetch_sub(1);
+    }
+  }
+
   auto has_capella_host() const -> bool
   {
     auto hostnames = origin_.get_hostnames();
@@ -3561,6 +3637,9 @@ private:
   std::shared_ptr<stats::periodic_stats_collector> stats_collector_{ nullptr };
   std::atomic_bool stopped_{ false };
   std::atomic_bool teardown_finished_{ false };
+  // Whether open_cluster_count includes this cluster. Guarded by open_count_mutex_.
+  std::mutex open_count_mutex_{};
+  bool counted_{ false };
   std::mutex close_hooks_mutex_{};
   std::vector<std::pair<std::weak_ptr<void>, utils::movable_function<void()>>> close_hooks_{};
   std::mutex deferred_until_open_mutex_{};

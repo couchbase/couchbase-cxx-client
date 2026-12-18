@@ -290,17 +290,17 @@ has_wrapper_sdk_id() -> bool
 }
 
 auto
-wrapper_sdk_id() -> std::string
-{
-  return COUCHBASE_CXX_CLIENT_WRAPPER_UNIFIED_ID;
-}
-
-auto
 cxx_sdk_id() -> std::string
 {
   return fmt::format("cxx/{}", sdk_semver());
 }
 } // namespace
+
+auto
+wrapper_sdk_id() -> std::string
+{
+  return COUCHBASE_CXX_CLIENT_WRAPPER_UNIFIED_ID;
+}
 
 constexpr const char* ssl_lib_id =
 #if defined(COUCHBASE_CXX_CLIENT_STATIC_BORINGSSL)

@@ -96,6 +96,7 @@ couchbase_add_test(unit/core/range_scan LABEL unit LINK_CLIENT)
 couchbase_add_test(unit/core/range_scan_cancel LABEL unit LINK_CLIENT)
 couchbase_add_test(unit/core/response_handler LABEL unit LINK_CLIENT)
 couchbase_add_test(unit/core/retry_context LABEL unit LINK_CLIENT)
+couchbase_add_test(unit/core/startup_lines LABEL unit LINK_CLIENT)
 couchbase_add_test(unit/core/topology_configuration LABEL unit LINK_CLIENT)
 couchbase_add_test(unit/core/topology_lines LABEL unit LINK_CLIENT)
 couchbase_add_test(unit/core/utils LABEL unit LINK_CLIENT)
@@ -103,3 +104,29 @@ couchbase_add_test(unit/core/uuid LABEL unit LINK_CLIENT)
 couchbase_add_test(unit/core/vbucket_map_forward LABEL unit LINK_CLIENT)
 couchbase_add_test(unit/core/wait_until_ready LABEL unit LINK_CLIENT)
 couchbase_add_test(unit/core/websocket_codec LABEL unit LINK_CLIENT)
+
+# The wrapper SDK ID is fixed at build time and empty here. This test compiles its own copy of
+# version.cxx with an ID set. The linker then takes nothing from the copy in the static client, so
+# the rest of the client uses the ID too. A shared client would keep its own copy.
+if(TARGET couchbase_cxx_client_static_intermediate)
+  function(add_wrapper_sdk_id_test)
+    set(COUCHBASE_CXX_CLIENT_WRAPPER_UNIFIED_ID "test-wrapper/1.2.3")
+    set(wrapper_include_dir ${CMAKE_CURRENT_BINARY_DIR}/wrapper_sdk_id)
+    configure_file(${PROJECT_SOURCE_DIR}/cmake/build_version.hxx.in
+                   ${wrapper_include_dir}/couchbase/build_version.hxx @ONLY)
+
+    set(couchbase_cxx_client_test_library couchbase_cxx_client::couchbase_cxx_client_static_intermediate)
+    couchbase_add_test(unit/core/wrapper_sdk_id LABEL unit LINK_CLIENT LIBS llhttp::llhttp snappy hdr_histogram_static)
+    target_sources(unit_core_wrapper_sdk_id PRIVATE ${PROJECT_SOURCE_DIR}/core/meta/version.cxx)
+    target_include_directories(unit_core_wrapper_sdk_id BEFORE PRIVATE ${wrapper_include_dir})
+    # Each link of the whole client takes over 2 GB in a sanitizer build. Waiting for the shared
+    # library keeps this link from raising the peak of a parallel build.
+    if(TARGET couchbase_cxx_client)
+      add_dependencies(unit_core_wrapper_sdk_id couchbase_cxx_client)
+    endif()
+    if(COUCHBASE_CXX_CLIENT_BUILD_OPENTELEMETRY)
+      target_link_libraries(unit_core_wrapper_sdk_id PRIVATE opentelemetry_api)
+    endif()
+  endfunction()
+  add_wrapper_sdk_id_test()
+endif()
