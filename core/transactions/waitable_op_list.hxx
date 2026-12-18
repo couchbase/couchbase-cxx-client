@@ -23,7 +23,6 @@
 #include <asio/post.hpp>
 
 #include <cassert>
-#include <condition_variable>
 #include <deque>
 #include <mutex>
 #include <optional>
@@ -89,14 +88,6 @@ public:
   {
     change_count(-1);
   }
-  void wait_and_block_ops()
-  {
-    std::unique_lock<std::mutex> lock(mutex_);
-    cv_ops_.wait(lock, [this]() {
-      return (0 == count_);
-    });
-    allow_ops_ = false;
-  }
   template<typename Handler>
   void wait_and_block_ops(Handler&& cb)
   {
@@ -122,23 +113,6 @@ public:
   {
     const std::scoped_lock lock(mutex_);
     return mode_.mode == attempt_mode::modes::QUERY;
-  }
-  auto get_mode() -> attempt_mode
-  {
-    std::unique_lock<std::mutex> lock(mutex_);
-    if (mode_.mode == attempt_mode::modes::KV) {
-      return attempt_mode{};
-    }
-    if (!mode_.query_node.empty()) {
-      return mode_;
-    }
-    cv_query_.wait(lock, [this]() {
-      return mode_.mode == attempt_mode::modes::KV || !mode_.query_node.empty();
-    });
-    if (mode_.mode == attempt_mode::modes::KV) {
-      return attempt_mode{};
-    }
-    return mode_;
   }
   template<typename Handler>
   void get_mode(Handler&& cb)
@@ -194,7 +168,6 @@ public:
       mode_.mode = attempt_mode::modes::KV;
       mode_.query_node.clear();
       ready_mode_waiters.swap(mode_waiters_);
-      cv_query_.notify_all();
       ready_query_cb = pop_ready_query_waiter_locked();
     }
     for (auto& cb : ready_mode_waiters) {
@@ -216,7 +189,6 @@ public:
       mode_.query_node = node;
       ready_mode = mode_;
       ready_mode_waiters.swap(mode_waiters_);
-      cv_query_.notify_all();
       ready_query_cb = pop_ready_query_waiter_locked();
     }
     for (auto& cb : ready_mode_waiters) {
@@ -285,12 +257,9 @@ private:
       CB_TXN_LOG_TRACE("op count changed by {} to {}, {} in_flight", val, count_, in_flight_);
       assert(count_ >= 0);
       assert(in_flight_ >= 0);
-      if (0 == count_) {
-        cv_ops_.notify_all();
-        if (!drain_waiters_.empty()) {
-          allow_ops_ = false;
-          ready_drain_waiters.swap(drain_waiters_);
-        }
+      if (0 == count_ && !drain_waiters_.empty()) {
+        allow_ops_ = false;
+        ready_drain_waiters.swap(drain_waiters_);
       }
     }
     for (auto& cb : ready_drain_waiters) {
@@ -318,8 +287,6 @@ private:
   attempt_mode mode_;
   int32_t in_flight_;
   std::optional<asio::any_io_executor> executor_{};
-  std::condition_variable cv_ops_;
-  std::condition_variable cv_query_;
   std::deque<utils::movable_function<void()>> drain_waiters_;
   std::deque<utils::movable_function<void(attempt_mode)>> mode_waiters_;
   std::deque<query_mode_waiter> query_mode_waiters_;
