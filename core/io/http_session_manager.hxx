@@ -93,6 +93,8 @@ public:
 
   void update_config(topology::configuration config) override
   {
+    // configuration() copies config_ per request; a source would add a reference count to that.
+    config.source.reset();
     // Idle sessions to nodes that have left the cluster, collected under the lock
     // and stopped afterwards (stop() re-enters sessions_mutex_ via on_stop).
     std::vector<std::shared_ptr<http_session>> evicted;
@@ -149,6 +151,8 @@ public:
       std::uniform_int_distribution<std::size_t> dis(0, config.nodes.size() - 1);
       next_index = dis(random_generator());
     }
+    auto stored = config;
+    stored.source.reset();
     {
       std::scoped_lock lock(config_mutex_, next_index_mutex_);
       options_ = options;
@@ -164,7 +168,7 @@ public:
         return;
       }
       next_index_ = next_index;
-      config_ = config;
+      config_ = std::move(stored);
       update_cluster_capabilities(*cluster_capabilities_, config_);
     }
   }
