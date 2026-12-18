@@ -582,6 +582,7 @@ public:
             return self->completed();
           }
           self->phase_ = get_multi_phase::resolving_t1_atr_entry_missing;
+          self->missing_attempt_id_ = other_attempt_id;
           std::vector<get_multi_spec> to_fetch;
           to_fetch.reserve(fetched_in_t1.size());
           for (const auto& result : fetched_in_t1) {
@@ -596,7 +597,8 @@ public:
    * Implements the spec's "Document disambiguation" section. Runs once a fetch round has completed.
    * Counts how many distinct other transactions the fetched documents are involved in: zero means
    * no detectable read skew (done); exactly one proceeds to read-skew resolution; two or more is
-   * too complex to resolve and resets.
+   * too complex to resolve and resets. A refetch for T1's missing ATR entry that finds none of T1's
+   * metadata also resets, as "Implementation if T1's ATR entry is missing" requires.
    */
   void disambiguate_results()
   {
@@ -610,6 +612,15 @@ public:
       if (const auto& id = result.extract_transaction_id(); id) {
         transaction_ids.insert(id.value());
       }
+    }
+
+    // T1's ATR entry is missing, and the refetched documents no longer carry T1's metadata. T1 may
+    // have committed after the other documents were read, so they are fetched again as well.
+    if (phase_ == get_multi_phase::resolving_t1_atr_entry_missing && specs_.size() > 1 &&
+        std::none_of(transaction_ids.begin(), transaction_ids.end(), [this](const auto& id) {
+          return id.attempt == missing_attempt_id_;
+        })) {
+      return reset_and_retry();
     }
 
     switch (transaction_ids.size()) {
@@ -910,6 +921,8 @@ private:
 
   std::chrono::steady_clock::time_point deadline_{};
   get_multi_phase phase_{ get_multi_phase::first_doc_fetch };
+  // T1's attempt, set with resolving_t1_atr_entry_missing.
+  std::string missing_attempt_id_{};
   std::shared_ptr<async_exp_delay> round_backoff_{ nullptr };
 };
 
