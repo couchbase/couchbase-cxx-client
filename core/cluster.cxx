@@ -847,6 +847,7 @@ public:
       auto [hostname, port] = origin_.next_address();
       dns_srv_tracker_ = std::make_shared<impl::dns_srv_tracker>(
         ctx_, hostname, origin_.options().dns_config, origin_.options().enable_tls);
+      dns_srv_tracker_->set_current_seeds(origin_.get_node_addresses());
       dns_srv_tracker_->on_refresh([weak_self = weak_from_this()](origin::node_list nodes) {
         if (auto self = weak_self.lock(); self != nullptr) {
           self->rebootstrap_from_seeds(std::move(nodes));
@@ -871,7 +872,8 @@ public:
               if (!nodes.empty()) {
                 const std::scoped_lock lock(self->origin_mutex_);
                 self->origin_.set_nodes(std::move(nodes));
-                CB_LOG_INFO(
+                self->dns_srv_tracker_->set_current_seeds(self->origin_.get_node_addresses());
+                CB_LOG_DEBUG(
                   "replace list of bootstrap nodes with addresses from DNS SRV of \"{}\": [{}]",
                   logger::system_data(hostname),
                   logger::system_data_list(self->origin_.get_node_addresses(),
@@ -2160,6 +2162,9 @@ public:
               }
             } else {
               self->origin_.set_nodes(seeds);
+            }
+            if (self->dns_srv_tracker_ != nullptr) {
+              self->dns_srv_tracker_->set_current_seeds(self->origin_.get_node_addresses());
             }
           }
           self->attach_gcccp_session(std::move(new_session),
