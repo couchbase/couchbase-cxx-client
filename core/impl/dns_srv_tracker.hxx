@@ -61,6 +61,11 @@ public:
   [[nodiscard]] auto listener_count() -> std::size_t;
 
 private:
+  void query(bool re_resolution,
+             utils::movable_function<void(origin::node_list nodes, std::error_code ec)> callback);
+  void log_lookup(bool re_resolution,
+                  const io::dns::dns_srv_response& resp,
+                  const origin::node_list& nodes);
   void do_dns_refresh();
 
   asio::io_context& ctx_;
@@ -82,5 +87,11 @@ private:
   std::mutex refresh_callback_mutex_;
 
   std::atomic_bool refresh_in_progress_{ false };
+
+  // The targets of the latest lookup that found records. found_before_ is the evidence that DNS SRV
+  // is in use for this cluster.
+  std::mutex lookup_state_mutex_;
+  bool found_before_{ false };
+  origin::node_list found_seeds_{};
 };
 } // namespace couchbase::core::impl

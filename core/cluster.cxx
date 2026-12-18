@@ -753,7 +753,7 @@ public:
               if (!nodes.empty()) {
                 const std::scoped_lock lock(self->origin_mutex_);
                 self->origin_.set_nodes(std::move(nodes));
-                CB_LOG_INFO(
+                CB_LOG_DEBUG(
                   "replace list of bootstrap nodes with addresses from DNS SRV of \"{}\": [{}]",
                   logger::system_data(hostname),
                   logger::system_data_list(self->origin_.get_node_addresses(),
