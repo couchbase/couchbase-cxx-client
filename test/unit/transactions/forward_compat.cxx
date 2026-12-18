@@ -19,7 +19,13 @@
 
 #include "core/transactions/forward_compat.hxx"
 
+#include <asio/io_context.hpp>
+#include <asio/post.hpp>
+
 #include <tao/json/value.hpp>
+
+#include <chrono>
+#include <optional>
 
 namespace couchbase::test
 {
@@ -81,6 +87,107 @@ protocol_version_without_minor_part_defaults_minor_to_zero([[maybe_unused]] cont
   assert_true(!ok.has_value(),
               "a protocol rule without a minor part passes when major.0 is supported");
 }
+
+void
+async_retry_txn_with_ra_delay_does_not_block_io_thread([[maybe_unused]] context& ctx)
+{
+  asio::io_context io{ 1 };
+  const tao::json::value fc{
+    { "G",
+      tao::json::value::array({ { { "e", "UNSUPPORTED_EXT" }, { "b", "r" }, { "ra", 250U } } }) },
+  };
+
+  bool probe_ran_before_fc{ false };
+  bool fc_completed{ false };
+  std::optional<couchbase::core::transactions::transaction_operation_failed> observed;
+
+  const auto start = std::chrono::steady_clock::now();
+  check_forward_compat(
+    io,
+    forward_compat_stage::GETS,
+    fc,
+    [&](std::optional<couchbase::core::transactions::transaction_operation_failed> err) {
+      fc_completed = true;
+      observed = std::move(err);
+    });
+
+  assert_false(fc_completed, "callback waits for the ra timer");
+
+  asio::post(io, [&]() {
+    probe_ran_before_fc = !fc_completed;
+  });
+
+  io.run();
+  const auto total_elapsed = std::chrono::steady_clock::now() - start;
+
+  assert_true(probe_ran_before_fc, "posted work runs on the single IO thread before ra elapses");
+  assert_true(fc_completed, "forward-compat callback fires once ra expires");
+  assert_true(total_elapsed >= std::chrono::milliseconds{ 200 },
+              "callback waits for the configured ra delay");
+  assert_true(observed.has_value(), "RETRY_TXN produces transaction_operation_failed");
+  assert_true(observed->should_retry(), "RETRY_TXN sets should_retry");
+  assert_eq(observed->cause(),
+            couchbase::core::transactions::FORWARD_COMPATIBILITY_FAILURE,
+            "the failure reports FORWARD_COMPATIBILITY_FAILURE");
+}
+
+void
+async_fail_fast_and_continue_complete_inline([[maybe_unused]] context& ctx)
+{
+  asio::io_context io{ 1 };
+  const tao::json::value fail_fast{
+    { "G", tao::json::value::array({ { { "e", "UNSUPPORTED_EXT" }, { "b", "f" } } }) },
+  };
+  bool failed_inline{ false };
+  check_forward_compat(
+    io,
+    forward_compat_stage::GETS,
+    fail_fast,
+    [&](std::optional<couchbase::core::transactions::transaction_operation_failed> err) {
+      failed_inline = err.has_value() && !err->should_retry();
+    });
+  assert_true(failed_inline, "FAIL_FAST_TXN delivers inline without arming a timer");
+
+  bool passed_inline{ false };
+  check_forward_compat(
+    io,
+    forward_compat_stage::GETS,
+    std::nullopt,
+    [&](std::optional<couchbase::core::transactions::transaction_operation_failed> err) {
+      passed_inline = !err.has_value();
+    });
+  assert_true(passed_inline, "absent forward_compat delivers inline");
+}
+
+void
+async_malformed_forward_compat_completes_through_callback([[maybe_unused]] context& ctx)
+{
+  // A forward-compatibility rule missing required "b" fails parsing; the async overload delivers
+  // that failure through cb rather than throwing after callers have moved cb.
+  asio::io_context io{ 1 };
+  const tao::json::value malformed{
+    { "G", tao::json::value::array({ { { "e", "UNSUPPORTED_EXT" } } }) },
+  };
+  int calls{ 0 };
+  std::optional<couchbase::core::transactions::transaction_operation_failed> observed;
+  bool threw{ false };
+  try {
+    check_forward_compat(
+      io,
+      forward_compat_stage::GETS,
+      malformed,
+      [&](std::optional<couchbase::core::transactions::transaction_operation_failed> err) {
+        calls++;
+        observed = std::move(err);
+      });
+  } catch (...) {
+    threw = true;
+  }
+  io.run();
+  assert_false(threw, "a malformed forward-compat block does not throw out of the async check");
+  assert_eq(calls, 1, "the callback runs exactly once");
+  assert_true(observed.has_value(), "the malformed block is reported as an error");
+}
 } // namespace
 
 auto
@@ -93,6 +200,9 @@ tests() -> test_suite
       { CASE(unknown_stage_does_not_mask_known_stage_failure), {}, timeout::instant },
       { CASE(non_object_forward_compat_value_is_ignored), {}, timeout::instant },
       { CASE(protocol_version_without_minor_part_defaults_minor_to_zero), {}, timeout::instant },
+      { CASE(async_retry_txn_with_ra_delay_does_not_block_io_thread), {}, timeout::fast },
+      { CASE(async_fail_fast_and_continue_complete_inline), {}, timeout::instant },
+      { CASE(async_malformed_forward_compat_completes_through_callback), {}, timeout::instant },
     },
   };
 }
