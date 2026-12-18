@@ -84,10 +84,11 @@ defer_command_on_a_closed_bucket_completes_the_command([[maybe_unused]] context&
 
   std::atomic_bool invoked{ false };
   std::error_code observed{};
-  bucket->defer_command([&invoked, &observed](std::error_code ec) {
-    observed = ec;
-    invoked.store(true);
-  });
+  bucket->defer_command(bucket->deferred_drain_generation(),
+                        [&invoked, &observed](std::error_code ec) {
+                          observed = ec;
+                          invoked.store(true);
+                        });
 
   // Before the fix defer_command emplaced unconditionally, so a command deferred after the drain
   // sat in the queue forever and its handler never ran. The fix rejects enqueues into a closed
@@ -112,9 +113,10 @@ a_closed_bucket_does_not_retain_a_self_referential_deferred_command([[maybe_unus
     // Model the production cycle: the continuation captures a strong reference back to the owner
     // (here the bucket itself). A stranded command therefore keeps the bucket alive even with no
     // external reference.
-    bucket->defer_command([self = bucket](std::error_code /* ec */) {
-      (void)self;
-    });
+    bucket->defer_command(bucket->deferred_drain_generation(),
+                          [self = bucket](std::error_code /* ec */) {
+                            (void)self;
+                          });
   }
 
   // The local strong reference is gone. If the command was stranded, the cycle keeps the bucket
