@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <string>
 
 namespace couchbase
@@ -73,6 +74,24 @@ public:
     return *this;
   }
 
+  /**
+   * Sets how many cluster objects may be open at once in the process before each further open
+   * logs a warning.
+   *
+   * An application is expected to open one cluster object and reuse it. The limit never prevents a
+   * cluster from opening. The connection string option `max_allowed_instances` overrides this
+   * value.
+   *
+   * @param limit the number of cluster objects open at once that logs no warning. The default is 1.
+   *              0 disables the warning.
+   * @return this options object, for chaining
+   */
+  auto max_allowed_instances(std::size_t limit) -> behavior_options&
+  {
+    max_allowed_instances_ = limit;
+    return *this;
+  }
+
   struct built {
     std::string user_agent_extra;
     bool show_queries;
@@ -82,6 +101,7 @@ public:
     bool dump_configuration;
     std::string network;
     bool preserve_bootstrap_nodes_order;
+    std::size_t max_allowed_instances{ 1 };
   };
 
   [[nodiscard]] auto build() const -> built
@@ -95,6 +115,7 @@ public:
       dump_configuration_,
       network_,
       preserve_bootstrap_nodes_order_,
+      max_allowed_instances_,
     };
   }
 
@@ -107,5 +128,6 @@ private:
   bool dump_configuration_{ false };
   std::string network_{ "auto" };
   bool preserve_bootstrap_nodes_order_{ false };
+  std::size_t max_allowed_instances_{ 1 };
 };
 } // namespace couchbase

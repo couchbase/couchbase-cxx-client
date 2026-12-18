@@ -875,6 +875,17 @@ public:
                 open_clusters.value(),
                 logger::user_data(origin_.connection_string()),
                 logger::user_data(origin_.to_json()));
+    if (const auto limit = origin_.options().max_allowed_instances;
+        limit > 0 && open_clusters.value() > limit) {
+      CB_LOG_WARNING(
+        "[{}]: {} cluster objects are now open at once, above the warning limit of {}. "
+        "This may be a resource leak: reuse a single cluster object, and close each "
+        "one when it is no longer needed. If this many is intended, raise the limit "
+        "with the max_allowed_instances option, or set it to 0 to disable this warning.",
+        id_,
+        open_clusters.value(),
+        limit);
+    }
     // The scheme is recognised in every build; only the ability to serve it is conditional. The
     // parser stays identical either way, so no API or ABI depends on the build mode -- a build
     // without couchbase2 support answers with a named error instead of attempting an MCBP handshake
