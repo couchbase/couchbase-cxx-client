@@ -16,6 +16,7 @@
 
 #include "framework/test_registry.hxx"
 
+#include "core/transactions/attempt_context_testing_hooks.hxx"
 #include "core/transactions/internal/exceptions_internal.hxx"
 #include "core/transactions/internal/utils.hxx"
 #include "core/transactions/transaction_get_result.hxx"
@@ -573,6 +574,68 @@ async_exp_delay_caps_wait_at_optional_deadline([[maybe_unused]] context& ctx)
   io.run();
   assert_true(completed, "the deadline-capped callback fires");
 }
+
+void
+guarded_hook_reports_throw_before_callback_and_rethrows_after_callback(
+  [[maybe_unused]] context& ctx)
+{
+  // A hook throwing before invoking cb reports FAIL_OTHER once through cb.
+  couchbase::core::transactions::error_func1 throwing_before =
+    [](std::shared_ptr<couchbase::core::transactions::attempt_context>,
+       couchbase::core::utils::movable_function<void(
+         std::optional<couchbase::core::transactions::error_class>)>&&) {
+      throw std::runtime_error("hook threw before callback");
+    };
+  int before_calls{ 0 };
+  std::optional<couchbase::core::transactions::error_class> observed_ec;
+  throwing_before(nullptr, [&](std::optional<couchbase::core::transactions::error_class> ec) {
+    ++before_calls;
+    observed_ec = ec;
+  });
+  assert_eq(before_calls, 1, "callback runs once when hook throws before invoking it");
+  assert_true(observed_ec.has_value() && *observed_ec == couchbase::core::transactions::FAIL_OTHER,
+              "throw before callback maps to FAIL_OTHER");
+
+  // A hook whose continuation throws after cb has run rethrows without calling cb a second time.
+  couchbase::core::transactions::error_func1 throwing_after =
+    [](std::shared_ptr<couchbase::core::transactions::attempt_context>,
+       couchbase::core::utils::movable_function<void(
+         std::optional<couchbase::core::transactions::error_class>)>&& cb) {
+      cb(std::nullopt);
+      throw std::runtime_error("thrown after callback");
+    };
+  int after_calls{ 0 };
+  bool rethrown{ false };
+  try {
+    throwing_after(nullptr, [&](std::optional<couchbase::core::transactions::error_class>) {
+      ++after_calls;
+    });
+  } catch (const std::runtime_error&) {
+    rethrown = true;
+  }
+  assert_true(rethrown, "exception after callback propagates unchanged");
+  assert_eq(after_calls, 1, "callback is never invoked twice");
+
+  // A hook invoking cb twice only delivers the first call.
+  couchbase::core::transactions::error_func2 double_caller =
+    [](std::shared_ptr<couchbase::core::transactions::attempt_context>,
+       const std::string&,
+       couchbase::core::utils::movable_function<void(
+         std::optional<couchbase::core::transactions::error_class>)>&& cb) {
+      cb(std::nullopt);
+      cb(couchbase::core::transactions::FAIL_TRANSIENT);
+    };
+  int double_calls{ 0 };
+  std::optional<couchbase::core::transactions::error_class> first_ec{
+    couchbase::core::transactions::FAIL_OTHER
+  };
+  double_caller(nullptr, "doc", [&](std::optional<couchbase::core::transactions::error_class> ec) {
+    ++double_calls;
+    first_ec = ec;
+  });
+  assert_eq(double_calls, 1, "guarded_hook delivers callback at most once");
+  assert_false(first_ec.has_value(), "first callback argument is preserved");
+}
 } // namespace
 
 auto
@@ -607,6 +670,9 @@ tests() -> test_suite
       { CASE(parse_mutation_cas_decodes_the_kvengine_cas_macro), {}, timeout::instant },
       { CASE(async_exp_delay_clamps_high_retry_exponents_without_overflow), {}, timeout::slow },
       { CASE(async_exp_delay_caps_wait_at_optional_deadline), {}, timeout::slow },
+      { CASE(guarded_hook_reports_throw_before_callback_and_rethrows_after_callback),
+        {},
+        timeout::instant },
     },
   };
 }

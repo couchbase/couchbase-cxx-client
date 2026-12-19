@@ -294,6 +294,73 @@ a_retried_attempt_waits_without_holding_the_io_thread([[maybe_unused]] context& 
               "the IO thread dispatches work while the transaction waits between attempts");
   assert_document_committed(env);
 }
+// Fails a 1-arg attempt hook with ec for the first `failures` calls.
+auto
+fail_attempt_hook(std::atomic_int& calls, int failures, error_class ec) -> error_func1
+{
+  return [&calls, failures, ec](
+           std::shared_ptr<attempt_context>,
+           couchbase::core::utils::movable_function<void(std::optional<error_class>)>&& handler) {
+    if (calls++ < failures) {
+      return handler(ec);
+    }
+    handler(std::nullopt);
+  };
+}
+
+// ATR commit ambiguity retries on a constant delay without stalling the IO thread.
+void
+atr_commit_ambiguity_retries_without_holding_the_io_thread([[maybe_unused]] context& ctx)
+{
+  environment env;
+
+  constexpr int failures = 20;
+  std::atomic_int calls{ 0 };
+  auto hooks = std::make_shared<attempt_context_testing_hooks>();
+  hooks->before_atr_commit = fail_attempt_hook(calls, failures, FAIL_AMBIGUOUS);
+  auto txns = create_transactions(env, hooks);
+
+  dispatch_probe probe(env.integration.io);
+  txns->run([&](const std::shared_ptr<attempt_context>& attempt) {
+    attempt->insert(env.id, env.content);
+  });
+  const auto slowest_dispatch = probe.stop();
+
+  assert_eq(calls.load(), failures + 1, "atr_commit retries until the hook succeeds");
+  assert_true(slowest_dispatch < dispatch_budget,
+              "the IO thread dispatches work while atr_commit retries");
+  assert_document_committed(env);
+}
+
+// Failed commit triggers async auto-rollback whose ATR abort retries without stalling the IO
+// thread.
+void
+atr_abort_retries_during_auto_rollback_without_holding_the_io_thread([[maybe_unused]] context& ctx)
+{
+  environment env;
+
+  constexpr int abort_failures = 8;
+  std::atomic_int commit_calls{ 0 };
+  std::atomic_int abort_calls{ 0 };
+  auto hooks = std::make_shared<attempt_context_testing_hooks>();
+  hooks->before_atr_commit = fail_attempt_hook(commit_calls, 1, FAIL_OTHER);
+  hooks->before_atr_aborted = fail_attempt_hook(abort_calls, abort_failures, FAIL_TRANSIENT);
+  auto txns = create_transactions(env, hooks);
+
+  dispatch_probe probe(env.integration.io);
+  assert_throws<transaction_exception>(
+    [&] {
+      txns->run([&](const std::shared_ptr<attempt_context>& attempt) {
+        attempt->insert(env.id, env.content);
+      });
+    },
+    "non-retryable atr_commit error fails the transaction after auto-rollback");
+  const auto slowest_dispatch = probe.stop();
+
+  assert_eq(abort_calls.load(), abort_failures + 1, "atr_abort retries until it succeeds");
+  assert_true(slowest_dispatch < dispatch_budget,
+              "the IO thread dispatches work while atr_abort backs off during auto-rollback");
+}
 } // namespace
 
 auto
@@ -308,6 +375,12 @@ tests() -> test_suite
         cluster,
         timeout::integration },
       { CASE(a_retried_attempt_waits_without_holding_the_io_thread),
+        cluster,
+        timeout::integration },
+      { CASE(atr_commit_ambiguity_retries_without_holding_the_io_thread),
+        cluster,
+        timeout::integration },
+      { CASE(atr_abort_retries_during_auto_rollback_without_holding_the_io_thread),
         cluster,
         timeout::integration },
     },
