@@ -25,6 +25,7 @@
 #include <chrono>
 #include <future>
 #include <list>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -66,20 +67,20 @@ set_query_mode_enters_query_mode_and_runs_begin_work([[maybe_unused]] context& c
   std::atomic<bool> begin_work_called{ false };
   std::atomic<bool> do_work_called{ false };
   op_list.increment_ops();
-  op_list.set_query_mode(
-    [&op_list, &begin_work_called]() {
+  op_list.set_query_mode([&op_list, &begin_work_called, &do_work_called](bool needs_begin_work) {
+    if (needs_begin_work) {
       op_list.set_query_node(node_address);
       begin_work_called = true;
-    },
-    [&do_work_called]() {
+    } else {
       do_work_called = true;
-    });
+    }
+  });
 
   auto mode = read_mode_now(op_list);
   assert_eq(mode.query_node, node_address, "the node the begin-work callback selected");
   assert_eq(mode.mode, transactions::attempt_mode::modes::QUERY, "the mode after the transition");
-  assert_true(begin_work_called.load(), "the first caller runs the begin-work callback");
-  assert_false(do_work_called.load(), "the first caller does not run the do-work callback");
+  assert_true(begin_work_called.load(), "the first caller runs the begin-work path");
+  assert_false(do_work_called.load(), "the first caller does not run the do-work path");
 }
 
 void
@@ -91,14 +92,14 @@ set_query_mode_waits_on_in_flight_ops([[maybe_unused]] context& ctx)
   bool begin_work_called{ false };
   bool do_work_called{ false };
 
-  op_list.set_query_mode(
-    [&op_list, &begin_work_called]() {
+  op_list.set_query_mode([&op_list, &begin_work_called, &do_work_called](bool needs_begin_work) {
+    if (needs_begin_work) {
       op_list.set_query_node(node_address);
       begin_work_called = true;
-    },
-    [&do_work_called]() {
+    } else {
       do_work_called = true;
-    });
+    }
+  });
 
   assert_false(begin_work_called, "begin_work waits while a second op is in flight");
   assert_false(do_work_called, "do_work does not run while a second op is in flight");
@@ -106,7 +107,7 @@ set_query_mode_waits_on_in_flight_ops([[maybe_unused]] context& ctx)
   op_list.decrement_in_flight();
 
   assert_true(begin_work_called, "draining the second op triggers begin_work");
-  assert_false(do_work_called, "the first caller does not run the do-work callback");
+  assert_false(do_work_called, "the first caller does not run the do-work path");
   auto mode = read_mode_now(op_list);
   assert_eq(mode.mode, transactions::attempt_mode::modes::QUERY, "the mode after the transition");
 }
@@ -120,18 +121,16 @@ only_the_first_concurrent_caller_runs_begin_work([[maybe_unused]] context& ctx)
   std::atomic<int> begin_work_calls{ 0 };
   auto call_set_query_mode = [&op_list, &begin_work_calls, &do_work_calls]() {
     op_list.increment_ops();
-    op_list.set_query_mode(
-      [&op_list, &begin_work_calls] {
+    op_list.set_query_mode([&op_list, &begin_work_calls, &do_work_calls](bool needs_begin_work) {
+      if (needs_begin_work) {
         begin_work_calls++;
         op_list.set_query_node(node_address);
-        op_list.decrement_in_flight();
-        op_list.decrement_ops();
-      },
-      [&op_list, &do_work_calls]() {
+      } else {
         do_work_calls++;
-        op_list.decrement_in_flight();
-        op_list.decrement_ops();
-      });
+      }
+      op_list.decrement_in_flight();
+      op_list.decrement_ops();
+    });
   };
 
   std::list<std::future<void>> futures;
@@ -141,9 +140,8 @@ only_the_first_concurrent_caller_runs_begin_work([[maybe_unused]] context& ctx)
   for (auto& f : futures) {
     f.get();
   }
-  assert_eq(
-    do_work_calls.load(), num_futures - 1, "every caller but one runs the do-work callback");
-  assert_eq(begin_work_calls.load(), 1, "exactly one caller runs the begin-work callback");
+  assert_eq(do_work_calls.load(), num_futures - 1, "every caller but one runs the do-work path");
+  assert_eq(begin_work_calls.load(), 1, "exactly one caller runs the begin-work path");
 }
 
 void
@@ -153,13 +151,13 @@ get_mode_waits_for_the_query_node([[maybe_unused]] context& ctx)
   bool begin_work_called{ false };
   bool do_work_called{ false };
   op_list.increment_ops();
-  op_list.set_query_mode(
-    [&begin_work_called]() {
+  op_list.set_query_mode([&begin_work_called, &do_work_called](bool needs_begin_work) {
+    if (needs_begin_work) {
       begin_work_called = true;
-    },
-    [&do_work_called]() {
+    } else {
       do_work_called = true;
-    });
+    }
+  });
   bool delivered{ false };
   transactions::attempt_mode observed{};
   op_list.get_mode([&delivered, &observed](transactions::attempt_mode mode) {
@@ -181,12 +179,11 @@ reset_query_mode_returns_to_kv_mode([[maybe_unused]] context& ctx)
 {
   transactions::waitable_op_list op_list;
   op_list.increment_ops();
-  op_list.set_query_mode(
-    [&op_list]() {
+  op_list.set_query_mode([&op_list](bool needs_begin_work) {
+    if (needs_begin_work) {
       op_list.set_query_node(node_address);
-    },
-    []() {
-    });
+    }
+  });
   assert_true(op_list.query_mode_entered(), "query mode is entered");
 
   op_list.reset_query_mode();
@@ -204,12 +201,11 @@ reset_query_mode_is_synchronized_against_readers([[maybe_unused]] context& ctx)
   for (int i = 0; i < 100; ++i) {
     transactions::waitable_op_list op_list;
     op_list.increment_ops();
-    op_list.set_query_mode(
-      [&op_list]() {
+    op_list.set_query_mode([&op_list](bool needs_begin_work) {
+      if (needs_begin_work) {
         op_list.set_query_node(node_address);
-      },
-      []() {
-      });
+      }
+    });
 
     std::thread reader([&op_list]() {
       for (int j = 0; j < 100; ++j) {
@@ -230,12 +226,11 @@ query_mode_entered_reflects_the_current_mode([[maybe_unused]] context& ctx)
   assert_false(op_list.query_mode_entered(), "query mode is not entered before the transition");
 
   op_list.increment_ops();
-  op_list.set_query_mode(
-    [&op_list]() {
+  op_list.set_query_mode([&op_list](bool needs_begin_work) {
+    if (needs_begin_work) {
       op_list.set_query_node(node_address);
-    },
-    []() {
-    });
+    }
+  });
   assert_true(op_list.query_mode_entered(), "query mode is entered after the transition");
 }
 
@@ -250,13 +245,12 @@ query_mode_entered_stays_false_until_in_flight_ops_drain([[maybe_unused]] contex
   op_list.increment_ops(); // a second in-flight op that must drain before query mode is entered
 
   bool begin_work_called{ false };
-  op_list.set_query_mode(
-    [&op_list, &begin_work_called]() {
+  op_list.set_query_mode([&op_list, &begin_work_called](bool needs_begin_work) {
+    if (needs_begin_work) {
       op_list.set_query_node(node_address);
       begin_work_called = true;
-    },
-    []() {
-    });
+    }
+  });
 
   assert_false(begin_work_called, "begin_work waits while a second op is in flight");
   assert_false(op_list.query_mode_entered(), "the mode is still KV while the drain is pending");
@@ -276,11 +270,31 @@ operations_after_commit_or_rollback_are_rejected_with_a_conflict([[maybe_unused]
   });
   assert_true(drained, "idle wait_and_block_ops invokes callback immediately");
 
+  assert_false(op_list.try_increment_ops(),
+               "try_increment_ops returns false after commit/rollback without throwing");
   assert_throws<transactions::async_operation_conflict>(
     [&op_list]() {
       op_list.increment_ops();
     },
     "an operation started after commit/rollback is rejected");
+}
+
+void
+try_increment_ops_counts_and_drains_cleanly([[maybe_unused]] context& ctx)
+{
+  transactions::waitable_op_list op_list;
+  assert_true(op_list.try_increment_ops(), "try_increment_ops succeeds while ops are allowed");
+
+  bool drained{ false };
+  op_list.wait_and_block_ops([&drained]() {
+    drained = true;
+  });
+  assert_false(drained, "drain waits while op counted by try_increment_ops is active");
+
+  op_list.decrement_in_flight();
+  op_list.decrement_ops();
+  assert_true(drained, "drain completes once counted op finishes");
+  assert_false(op_list.try_increment_ops(), "try_increment_ops rejects ops after drain");
 }
 
 void
@@ -335,31 +349,19 @@ three_consecutive_set_query_mode_calls_serialize_on_one_thread([[maybe_unused]] 
   std::vector<std::string> order;
 
   op_list.increment_ops();
-  op_list.set_query_mode(
-    [&order]() {
-      order.emplace_back("q1:begin_work");
-    },
-    [&order]() {
-      order.emplace_back("q1:do_query");
-    });
+  op_list.set_query_mode([&order](bool needs_begin_work) {
+    order.emplace_back(needs_begin_work ? "q1:begin_work" : "q1:do_query");
+  });
 
   op_list.increment_ops();
-  op_list.set_query_mode(
-    [&order]() {
-      order.emplace_back("q2:begin_work");
-    },
-    [&order]() {
-      order.emplace_back("q2:do_query");
-    });
+  op_list.set_query_mode([&order](bool needs_begin_work) {
+    order.emplace_back(needs_begin_work ? "q2:begin_work" : "q2:do_query");
+  });
 
   op_list.increment_ops();
-  op_list.set_query_mode(
-    [&order]() {
-      order.emplace_back("q3:begin_work");
-    },
-    [&order]() {
-      order.emplace_back("q3:do_query");
-    });
+  op_list.set_query_mode([&order](bool needs_begin_work) {
+    order.emplace_back(needs_begin_work ? "q3:begin_work" : "q3:do_query");
+  });
 
   assert_eq(order.size(), std::size_t{ 1 }, "only q1 begins work immediately");
   assert_eq(order[0], std::string{ "q1:begin_work" }, "first caller runs begin_work");
@@ -386,11 +388,8 @@ get_mode_async_waits_for_query_node_on_one_thread([[maybe_unused]] context& ctx)
 {
   transactions::waitable_op_list op_list;
   op_list.increment_ops();
-  op_list.set_query_mode(
-    []() {
-    },
-    []() {
-    });
+  op_list.set_query_mode([](bool) {
+  });
 
   bool delivered{ false };
   transactions::attempt_mode observed{};
@@ -412,11 +411,8 @@ reset_query_mode_wakes_get_mode_with_kv_and_runs_begin_work_not_do_query(
 {
   transactions::waitable_op_list op_list;
   op_list.increment_ops(); // q1
-  op_list.set_query_mode(
-    []() {
-    },
-    []() {
-    });
+  op_list.set_query_mode([](bool) {
+  });
 
   // KV op calls get_mode while q1's BEGIN WORK is in flight.
   op_list.increment_ops(); // kv op
@@ -432,21 +428,21 @@ reset_query_mode_wakes_get_mode_with_kv_and_runs_begin_work_not_do_query(
   op_list.increment_ops(); // q2
   bool q2_begin_work{ false };
   bool q2_do_query{ false };
-  op_list.set_query_mode(
-    [&op_list, &q2_begin_work]() {
+  op_list.set_query_mode([&op_list, &q2_begin_work, &q2_do_query](bool needs_begin_work) {
+    if (needs_begin_work) {
       assert_true(op_list.query_mode_entered(), "mode is QUERY when q2 begins work");
       q2_begin_work = true;
-    },
-    [&q2_do_query]() {
+    } else {
       q2_do_query = true;
-    });
+    }
+  });
 
   // q1's BEGIN WORK fails and resets mode to KV.
   op_list.reset_query_mode();
   assert_true(kv_mode_delivered, "reset_query_mode wakes queued get_mode waiters");
   assert_eq(kv_observed.mode, transactions::attempt_mode::modes::KV, "get_mode observes KV mode");
   assert_true(kv_observed.query_node.empty(), "query_node is empty on KV reset");
-  assert_false(q2_do_query, "reset_query_mode never runs do_query_cb while mode is KV");
+  assert_false(q2_do_query, "reset_query_mode never runs do_query while mode is KV");
   assert_false(q2_begin_work, "q2 waits until q1 and kv op finish");
 
   // q1 completes, then kv op completes.
@@ -457,7 +453,7 @@ reset_query_mode_wakes_get_mode_with_kv_and_runs_begin_work_not_do_query(
   op_list.decrement_in_flight();
   op_list.decrement_ops();
   assert_true(q2_begin_work, "q2 runs begin_work once in_flight reaches zero");
-  assert_false(q2_do_query, "q2 never runs do_query_cb after KV reset");
+  assert_false(q2_do_query, "q2 never runs do_query after KV reset");
 }
 
 void
@@ -469,17 +465,16 @@ reentrant_op_list_calls_inside_callbacks_do_not_deadlock([[maybe_unused]] contex
   bool nested_mode_checked{ false };
   bool nested_drain_checked{ false };
 
-  op_list.set_query_mode(
-    [&op_list, &nested_mode_checked]() {
+  op_list.set_query_mode([&op_list, &nested_mode_checked](bool needs_begin_work) {
+    if (needs_begin_work) {
       op_list.set_query_node(node_address);
       op_list.get_mode([&op_list, &nested_mode_checked](transactions::attempt_mode mode) {
         assert_true(mode.is_query(), "nested get_mode sees QUERY mode");
         assert_true(op_list.query_mode_entered(), "query_mode_entered is callable re-entrantly");
         nested_mode_checked = true;
       });
-    },
-    []() {
-    });
+    }
+  });
   assert_true(nested_mode_checked,
               "re-entrant get_mode inside set_query_mode runs without deadlock");
 
@@ -504,26 +499,22 @@ executor_posts_queued_waiters_without_reentering_caller_lock([[maybe_unused]] co
 
   // First query enters query mode and sets the query node.
   op_list.increment_ops();
-  op_list.set_query_mode(
-    [&op_list]() {
+  op_list.set_query_mode([&op_list](bool needs_begin_work) {
+    if (needs_begin_work) {
       op_list.set_query_node(node_address);
-    },
-    []() {
-    });
+    }
+  });
 
   // Queue two follow-up queries whose hooks share a non-recursive mutex.
   auto queue_query = [&]() {
     op_list.increment_ops();
-    op_list.set_query_mode(
-      []() {
-        assert_true(false, "follow-up query must not run begin_work_cb");
-      },
-      [&]() {
-        const std::scoped_lock lock(hook_mutex);
-        ++queries_ran;
-        op_list.decrement_in_flight();
-        op_list.decrement_ops();
-      });
+    op_list.set_query_mode([&](bool needs_begin_work) {
+      assert_false(needs_begin_work, "follow-up query must not run begin_work");
+      const std::scoped_lock lock(hook_mutex);
+      ++queries_ran;
+      op_list.decrement_in_flight();
+      op_list.decrement_ops();
+    });
   };
   queue_query();
   queue_query();
@@ -551,18 +542,15 @@ set_query_mode_posts_previously_queued_waiter_instead_of_running_inline(
   op_list.increment_ops();
 
   // q1 queues while q2 is still in flight (in_flight_ drops 2 -> 1).
-  op_list.set_query_mode(
-    [&]() {
-      assert_false(caller_lock_held, "q1 must not run inline while q2 holds caller lock");
-      const std::scoped_lock lock(shared_mutex);
-      ++q1_begin_work_calls;
-      op_list.set_query_node(node_address);
-      op_list.decrement_in_flight();
-      op_list.decrement_ops();
-    },
-    []() {
-      assert_true(false, "q1 must run begin_work_cb, not do_query_cb");
-    });
+  op_list.set_query_mode([&](bool needs_begin_work) {
+    assert_true(needs_begin_work, "q1 must run begin_work, not do_query");
+    assert_false(caller_lock_held, "q1 must not run inline while q2 holds caller lock");
+    const std::scoped_lock lock(shared_mutex);
+    ++q1_begin_work_calls;
+    op_list.set_query_node(node_address);
+    op_list.decrement_in_flight();
+    op_list.decrement_ops();
+  });
   assert_eq(q1_begin_work_calls, 0, "q1 waits while q2 is in flight");
 
   // q2 releases the last in-flight slot while holding shared_mutex; q1 must be posted onto the
@@ -570,23 +558,41 @@ set_query_mode_posts_previously_queued_waiter_instead_of_running_inline(
   {
     const std::scoped_lock lock(shared_mutex);
     caller_lock_held = true;
-    op_list.set_query_mode(
-      []() {
-        assert_true(false, "q2 must not run begin_work_cb");
-      },
-      [&]() {
-        const std::scoped_lock inner_lock(shared_mutex);
-        ++q2_do_query_calls;
-        op_list.decrement_in_flight();
-        op_list.decrement_ops();
-      });
+    op_list.set_query_mode([&](bool needs_begin_work) {
+      assert_false(needs_begin_work, "q2 must not run begin_work");
+      const std::scoped_lock inner_lock(shared_mutex);
+      ++q2_do_query_calls;
+      op_list.decrement_in_flight();
+      op_list.decrement_ops();
+    });
     assert_eq(q1_begin_work_calls, 0, "q1 stays queued until q2 returns and the executor runs");
     caller_lock_held = false;
   }
 
   io.run();
-  assert_eq(q1_begin_work_calls, 1, "q1 runs begin_work_cb once on the executor");
-  assert_eq(q2_do_query_calls, 1, "q2 runs do_query_cb once after q1 publishes the query node");
+  assert_eq(q1_begin_work_calls, 1, "q1 runs begin_work once on the executor");
+  assert_eq(q2_do_query_calls, 1, "q2 runs do_query once after q1 publishes the query node");
+}
+
+void
+set_query_mode_accepts_move_only_handler([[maybe_unused]] context& ctx)
+{
+  transactions::waitable_op_list op_list;
+  op_list.increment_ops();
+  op_list.increment_ops();
+
+  int observed_token{ 0 };
+  bool observed_begin_work{ false };
+  auto token = std::make_unique<int>(42);
+  op_list.set_query_mode(
+    [tok = std::move(token), &observed_token, &observed_begin_work](bool needs_begin_work) {
+      observed_token = *tok;
+      observed_begin_work = needs_begin_work;
+    });
+
+  op_list.decrement_in_flight();
+  assert_eq(observed_token, 42, "move-only handler runs after drain");
+  assert_true(observed_begin_work, "first queued waiter receives needs_begin_work=true");
 }
 } // namespace
 
@@ -606,6 +612,7 @@ tests() -> test_suite
       { CASE(query_mode_entered_reflects_the_current_mode) },
       { CASE(query_mode_entered_stays_false_until_in_flight_ops_drain) },
       { CASE(operations_after_commit_or_rollback_are_rejected_with_a_conflict) },
+      { CASE(try_increment_ops_counts_and_drains_cleanly) },
       { CASE(wait_and_block_ops_async_drains_and_allows_chained_ops) },
       { CASE(wait_and_block_ops_async_blocks_immediately_when_idle) },
       { CASE(three_consecutive_set_query_mode_calls_serialize_on_one_thread) },
@@ -614,6 +621,7 @@ tests() -> test_suite
       { CASE(reentrant_op_list_calls_inside_callbacks_do_not_deadlock) },
       { CASE(executor_posts_queued_waiters_without_reentering_caller_lock) },
       { CASE(set_query_mode_posts_previously_queued_waiter_instead_of_running_inline) },
+      { CASE(set_query_mode_accepts_move_only_handler) },
     },
   };
 }

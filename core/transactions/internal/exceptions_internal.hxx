@@ -159,9 +159,10 @@ public:
   {
   }
 
-  static transaction_operation_failed merge_errors(std::list<transaction_operation_failed> errors,
-                                                   std::optional<external_exception> cause = {},
-                                                   bool do_throw = true)
+  static transaction_operation_failed merge_errors(
+    const std::list<transaction_operation_failed>& errors,
+    std::optional<external_exception> cause = {},
+    bool do_throw = true)
   {
     // default would be to set retry false, rollback true.  If
     // _all_ errors set retry to true, we set retry to true.  If _any_ errors
@@ -173,7 +174,7 @@ public:
     assert(errors.size() > 0);
     // start with first error
     auto error_to_throw = errors.front();
-    for (auto& ex : errors) {
+    for (const auto& ex : errors) {
       if (!ex.retry_) {
         error_to_throw = ex;
       }
