@@ -43,6 +43,18 @@ public:
     list_.push_back(ex);
     size_ = list_.size();
   }
+  [[nodiscard]] auto merge_error(std::optional<external_exception> cause = {})
+    -> std::optional<transaction_operation_failed>
+  {
+    if (empty()) {
+      return std::nullopt;
+    }
+    const std::scoped_lock<std::mutex> lock(mutex_);
+    if (list_.empty()) {
+      return std::nullopt;
+    }
+    return transaction_operation_failed::merge_errors(list_, cause, false);
+  }
   void do_throw(std::optional<external_exception> cause = {})
   {
     assert(size_.load() > 0);

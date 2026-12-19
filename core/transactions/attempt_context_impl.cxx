@@ -249,14 +249,15 @@ attempt_context_impl::get(const core::document_id& id) -> transaction_get_result
 void
 attempt_context_impl::get(const core::document_id& id, Callback&& cb)
 {
-  cache_error_async(cb, [self = shared_from_this(), id, cb]() mutable {
-    // Mode is read after cache_error_async incremented the op count, closing the
-    // race with set_query_mode() -- see the comment in insert() for the rationale.
-    self->get_mode_in_op(std::move(cb), [self, id](attempt_mode mode, Callback&& cb) mutable {
+  if (!begin_op(cb)) {
+    return;
+  }
+  // Mode is read after begin_op() counted the op; see insert() for the ordering rationale.
+  get_mode_in_op(
+    std::move(cb), [self = shared_from_this(), id](attempt_mode mode, Callback& cb) mutable {
       if (mode.is_query()) {
         return self->get_with_query(id, false, std::move(cb));
       }
-      self->check_if_done(cb);
       self->do_get(
         id,
         false,
@@ -326,7 +327,6 @@ attempt_context_impl::get(const core::document_id& id, Callback&& cb)
           return handler(ec);
         });
     });
-  });
 }
 
 auto
@@ -348,11 +348,12 @@ attempt_context_impl::get_optional(const core::document_id& id)
 void
 attempt_context_impl::get_optional(const core::document_id& id, Callback&& cb)
 {
-
-  cache_error_async(cb, [self = shared_from_this(), id, cb]() mutable {
-    // Mode is read after cache_error_async incremented the op count, closing the
-    // race with set_query_mode() -- see the comment in insert() for the rationale.
-    self->get_mode_in_op(std::move(cb), [self, id](attempt_mode mode, Callback&& cb) mutable {
+  if (!begin_op(cb)) {
+    return;
+  }
+  // Mode is read after begin_op() counted the op; see insert() for the ordering rationale.
+  get_mode_in_op(
+    std::move(cb), [self = shared_from_this(), id](attempt_mode mode, Callback& cb) mutable {
       if (mode.is_query()) {
         return self->get_with_query(id, true, std::move(cb));
       }
@@ -362,7 +363,6 @@ attempt_context_impl::get_optional(const core::document_id& id, Callback&& cb)
             return self->op_completed_with_error(
               std::move(cb), transaction_operation_failed(FAIL_OTHER, ec.message()));
           }
-          self->check_if_done(cb);
           self->do_get(
             id,
             false,
@@ -436,7 +436,6 @@ attempt_context_impl::get_optional(const core::document_id& id, Callback&& cb)
             });
         });
     });
-  });
 }
 
 void
@@ -444,8 +443,11 @@ attempt_context_impl::get_replica_from_preferred_server_group(
   const core::document_id& id,
   std::function<void(std::exception_ptr, std::optional<transaction_get_result>)>&& cb)
 {
-  cache_error_async(cb, [self = shared_from_this(), id, cb]() mutable {
-    self->get_mode_in_op(std::move(cb), [self, id](attempt_mode mode, Callback&& cb) mutable {
+  if (!begin_op(cb)) {
+    return;
+  }
+  get_mode_in_op(
+    std::move(cb), [self = shared_from_this(), id](attempt_mode mode, Callback& cb) mutable {
       if (mode.is_query()) {
         return self->op_completed_with_error(
           std::move(cb),
@@ -453,7 +455,6 @@ attempt_context_impl::get_replica_from_preferred_server_group(
                                        FEATURE_NOT_AVAILABLE_EXCEPTION,
                                        "Get Replica is not supported in Query Mode"));
       }
-      self->check_if_done(cb);
       self->do_get(
         id,
         true,
@@ -532,7 +533,6 @@ attempt_context_impl::get_replica_from_preferred_server_group(
           return handler(ec);
         });
     });
-  });
 }
 
 auto
@@ -635,34 +635,34 @@ attempt_context_impl::get_multi(
   transaction_get_multi_mode mode,
   std::function<void(std::exception_ptr, std::optional<transaction_get_multi_result>)>&& cb)
 {
-  cache_error_async(cb, [self = shared_from_this(), ids, mode, cb]() mutable {
-    self->get_mode_in_op(
-      std::move(cb),
-      [self, ids, mode](
-        attempt_mode current_mode,
-        std::function<void(std::exception_ptr, std::optional<transaction_get_multi_result>)>&&
-          cb) mutable {
-        if (current_mode.is_query()) {
-          return self->op_completed_with_error(
-            std::move(cb),
-            op_exception({ errc::transaction_op::feature_not_available },
-                         "Get Multi is not supported in Query Mode",
-                         FEATURE_NOT_AVAILABLE_EXCEPTION));
-        }
-        self->check_if_done(cb);
-        const auto manager = std::make_shared<get_multi_orchestrator>(self, ids);
-        manager->get_multi(
-          mode,
-          [self, cb = std::move(cb)](std::exception_ptr err,
-                                     std::optional<transaction_get_multi_result> res) mutable {
-            if (err) {
-              self->op_completed_with_error(std::move(cb), std::move(err));
-              return;
-            }
-            self->op_completed_with_callback(std::move(cb), std::move(res));
-          });
-      });
-  });
+  if (!begin_op(cb)) {
+    return;
+  }
+  get_mode_in_op(
+    std::move(cb),
+    [self = shared_from_this(), ids, mode](
+      attempt_mode current_mode,
+      std::function<void(std::exception_ptr, std::optional<transaction_get_multi_result>)>&
+        cb) mutable {
+      if (current_mode.is_query()) {
+        return self->op_completed_with_error(
+          std::move(cb),
+          op_exception({ errc::transaction_op::feature_not_available },
+                       "Get Multi is not supported in Query Mode",
+                       FEATURE_NOT_AVAILABLE_EXCEPTION));
+      }
+      const auto manager = std::make_shared<get_multi_orchestrator>(self, ids);
+      manager->get_multi(
+        mode,
+        [self, cb = std::move(cb)](std::exception_ptr err,
+                                   std::optional<transaction_get_multi_result> res) mutable {
+          if (err) {
+            self->op_completed_with_error(std::move(cb), std::move(err));
+            return;
+          }
+          self->op_completed_with_callback(std::move(cb), std::move(res));
+        });
+    });
 }
 
 auto
@@ -745,38 +745,38 @@ attempt_context_impl::get_multi_replicas_from_preferred_server_group(
     void(std::exception_ptr,
          std::optional<transaction_get_multi_replicas_from_preferred_server_group_result>)>&& cb)
 {
-  cache_error_async(cb, [self = shared_from_this(), ids, mode, cb]() mutable {
-    self->get_mode_in_op(
-      std::move(cb),
-      [self, ids, mode](
-        attempt_mode current_mode,
-        std::function<void(
-          std::exception_ptr,
-          std::optional<transaction_get_multi_replicas_from_preferred_server_group_result>)>&&
-          cb) mutable {
-        if (current_mode.is_query()) {
-          return self->op_completed_with_error(
-            std::move(cb),
-            op_exception({ errc::transaction_op::feature_not_available },
-                         "Get Multi Replica is not supported in Query Mode",
-                         FEATURE_NOT_AVAILABLE_EXCEPTION));
-        }
-        self->check_if_done(cb);
-        const auto manager = std::make_shared<get_multi_orchestrator>(self, ids);
-        manager->get_multi_replicas_from_preferred_server_group(
-          mode,
-          [self, cb = std::move(cb)](
-            std::exception_ptr err,
-            std::optional<transaction_get_multi_replicas_from_preferred_server_group_result>
-              res) mutable {
-            if (err) {
-              self->op_completed_with_error(std::move(cb), std::move(err));
-              return;
-            }
-            self->op_completed_with_callback(std::move(cb), std::move(res));
-          });
-      });
-  });
+  if (!begin_op(cb)) {
+    return;
+  }
+  get_mode_in_op(
+    std::move(cb),
+    [self = shared_from_this(), ids, mode](
+      attempt_mode current_mode,
+      std::function<void(
+        std::exception_ptr,
+        std::optional<transaction_get_multi_replicas_from_preferred_server_group_result>)>&
+        cb) mutable {
+      if (current_mode.is_query()) {
+        return self->op_completed_with_error(
+          std::move(cb),
+          op_exception({ errc::transaction_op::feature_not_available },
+                       "Get Multi Replica is not supported in Query Mode",
+                       FEATURE_NOT_AVAILABLE_EXCEPTION));
+      }
+      const auto manager = std::make_shared<get_multi_orchestrator>(self, ids);
+      manager->get_multi_replicas_from_preferred_server_group(
+        mode,
+        [self, cb = std::move(cb)](
+          std::exception_ptr err,
+          std::optional<transaction_get_multi_replicas_from_preferred_server_group_result>
+            res) mutable {
+          if (err) {
+            self->op_completed_with_error(std::move(cb), std::move(err));
+            return;
+          }
+          self->op_completed_with_callback(std::move(cb), std::move(res));
+        });
+    });
 }
 
 auto
@@ -948,116 +948,121 @@ attempt_context_impl::replace(const transaction_get_result& document,
                               codec::encoded_value content,
                               Callback&& cb)
 {
-
-  return cache_error_async(
-    cb, [self = shared_from_this(), cb, document, content = std::move(content)]() mutable {
-      // Mode is read after cache_error_async incremented the op count, closing the
-      // race with set_query_mode() -- see the comment in insert() for the rationale.
-      self->get_mode_in_op(
-        std::move(cb),
-        [self, document, content = std::move(content)](attempt_mode mode, Callback&& cb) mutable {
-          if (mode.is_query()) {
-            return self->replace_raw_with_query(document, std::move(content), std::move(cb));
+  if (!begin_op(cb)) {
+    return;
+  }
+  // Mode is read after begin_op() counted the op; see insert() for the ordering rationale.
+  get_mode_in_op(
+    std::move(cb),
+    [self = shared_from_this(), document, content = std::move(content)](attempt_mode mode,
+                                                                        Callback& cb) mutable {
+      if (mode.is_query()) {
+        return self->replace_raw_with_query(document, std::move(content), std::move(cb));
+      }
+      self->ensure_open_bucket(
+        document.bucket(),
+        [self, cb = std::move(cb), document, content = std::move(content)](
+          std::error_code ec) mutable {
+          if (ec) {
+            return self->op_completed_with_error(
+              std::move(cb), transaction_operation_failed(FAIL_OTHER, ec.message()));
           }
-          self->ensure_open_bucket(
-            document.bucket(),
-            [self, cb = std::move(cb), document, content = std::move(content)](
-              std::error_code ec) mutable {
-              if (ec) {
-                return self->op_completed_with_error(
-                  std::move(cb), transaction_operation_failed(FAIL_OTHER, ec.message()));
-              }
-              try {
-                auto op_id = uid_generator::next();
-                // a get can return a 'empty' doc, so check for that and short-circuit
-                // the eventual error that will occur...
-                if (document.key().empty() || document.bucket().empty()) {
-                  return self->op_completed_with_error(
-                    std::move(cb),
-                    transaction_operation_failed(FAIL_DOC_NOT_FOUND, "can't replace empty doc")
-                      .cause(external_exception::DOCUMENT_NOT_FOUND_EXCEPTION));
-                }
-                CB_ATTEMPT_CTX_LOG_TRACE(
-                  self, "replacing {} with {}", document, utils::to_string(content.data));
-                self->check_if_done(cb);
-                const staged_mutation* existing_sm =
-                  self->staged_mutations_->find_any(document.id());
-                if (existing_sm != nullptr && existing_sm->type() == staged_mutation_type::REMOVE) {
-                  CB_ATTEMPT_CTX_LOG_DEBUG(
-                    self, "found existing REMOVE of {} while replacing", document);
-                  return self->op_completed_with_error(
-                    std::move(cb),
-                    transaction_operation_failed(FAIL_DOC_NOT_FOUND,
-                                                 "cannot replace a document that has been "
-                                                 "removed in the same transaction")
-                      .cause(external_exception::DOCUMENT_NOT_FOUND_EXCEPTION));
-                }
-                if (self->check_expiry_pre_commit(STAGE_REPLACE, document.id().key())) {
-                  return self->op_completed_with_error(
-                    std::move(cb),
-                    transaction_operation_failed(FAIL_EXPIRY, "transaction expired").expired());
-                }
+          std::string op_id;
+          const staged_mutation* existing_sm = nullptr;
+          std::optional<transaction_operation_failed> caught_err;
+          try {
+            op_id = uid_generator::next();
+            // a get can return a 'empty' doc, so check for that and short-circuit
+            // the eventual error that will occur...
+            if (document.key().empty() || document.bucket().empty()) {
+              return self->op_completed_with_error(
+                std::move(cb),
+                transaction_operation_failed(FAIL_DOC_NOT_FOUND, "can't replace empty doc")
+                  .cause(external_exception::DOCUMENT_NOT_FOUND_EXCEPTION));
+            }
+            CB_ATTEMPT_CTX_LOG_TRACE(
+              self, "replacing {} with {}", document, utils::to_string(content.data));
+            existing_sm = self->staged_mutations_->find_any(document.id());
+            if (existing_sm != nullptr && existing_sm->type() == staged_mutation_type::REMOVE) {
+              CB_ATTEMPT_CTX_LOG_DEBUG(
+                self, "found existing REMOVE of {} while replacing", document);
+              return self->op_completed_with_error(
+                std::move(cb),
+                transaction_operation_failed(FAIL_DOC_NOT_FOUND,
+                                             "cannot replace a document that has been "
+                                             "removed in the same transaction")
+                  .cause(external_exception::DOCUMENT_NOT_FOUND_EXCEPTION));
+            }
+            if (self->check_expiry_pre_commit(STAGE_REPLACE, document.id().key())) {
+              return self->op_completed_with_error(
+                std::move(cb),
+                transaction_operation_failed(FAIL_EXPIRY, "transaction expired").expired());
+            }
+          } catch (const transaction_operation_failed& e) {
+            caught_err = e;
+          } catch (const client_error& e) {
+            const error_class errc = e.ec();
+            if (errc == FAIL_EXPIRY) {
+              self->expiry_overtime_mode_ = true;
+              caught_err = transaction_operation_failed(errc, e.what()).expired();
+            } else {
+              caught_err = transaction_operation_failed(errc, e.what());
+            }
+          } catch (const std::exception& e) {
+            caught_err = transaction_operation_failed(FAIL_OTHER, e.what());
+          }
+          if (caught_err) {
+            return self->op_completed_with_error(std::move(cb), std::move(*caught_err));
+          }
 
-                self->check_and_handle_blocking_transactions(
-                  document,
-                  forward_compat_stage::WRITE_WRITE_CONFLICT_REPLACING,
-                  [self,
-                   existing_sm,
-                   document,
-                   cb = std::move(cb),
-                   op_id,
-                   content =
-                     std::move(content)](std::optional<transaction_operation_failed> e1) mutable {
-                    if (e1) {
-                      return self->op_completed_with_error(std::move(cb), *e1);
-                    }
-                    auto tmp_doc = document_id{ document.id().bucket(),
-                                                document.id().scope(),
-                                                document.id().collection(),
-                                                document.id().key() };
-                    self->select_atr_if_needed_unlocked(
-                      tmp_doc,
-                      [self,
-                       existing_sm,
-                       document,
-                       cb = std::move(cb),
-                       op_id,
-                       content = std::move(content)](
-                        std::optional<transaction_operation_failed> e2) mutable {
-                        if (e2) {
-                          return self->op_completed_with_error(std::move(cb), *e2);
-                        }
-                        if (existing_sm != nullptr &&
-                            existing_sm->type() == staged_mutation_type::INSERT) {
-                          CB_ATTEMPT_CTX_LOG_DEBUG(
-                            self, "found existing INSERT of {} while replacing", document);
-                          self->create_staged_insert(document.id(),
-                                                     std::move(content),
-                                                     document.cas().value(),
-                                                     self->staged_insert_delay(),
-                                                     op_id,
-                                                     std::move(cb));
-                          return;
-                        }
-                        self->create_staged_replace(document.id(),
-                                                    std::move(content),
-                                                    document.content().flags,
-                                                    document.cas(),
-                                                    op_id,
-                                                    document.metadata(),
-                                                    std::move(cb));
-                      });
-                  });
-              } catch (const client_error& e) {
-                const error_class errc = e.ec();
-                switch (errc) {
-                  case FAIL_EXPIRY:
-                    self->expiry_overtime_mode_ = true;
-                    throw transaction_operation_failed(errc, e.what()).expired();
-                  default:
-                    throw transaction_operation_failed(errc, e.what());
-                }
+          self->check_and_handle_blocking_transactions(
+            document,
+            forward_compat_stage::WRITE_WRITE_CONFLICT_REPLACING,
+            [self,
+             existing_sm,
+             document,
+             cb = std::move(cb),
+             op_id = std::move(op_id),
+             content = std::move(content)](std::optional<transaction_operation_failed> e1) mutable {
+              if (e1) {
+                return self->op_completed_with_error(std::move(cb), *e1);
               }
+              auto tmp_doc = document_id{ document.id().bucket(),
+                                          document.id().scope(),
+                                          document.id().collection(),
+                                          document.id().key() };
+              self->select_atr_if_needed_unlocked(
+                tmp_doc,
+                [self,
+                 existing_sm,
+                 document,
+                 cb = std::move(cb),
+                 op_id = std::move(op_id),
+                 content =
+                   std::move(content)](std::optional<transaction_operation_failed> e2) mutable {
+                  if (e2) {
+                    return self->op_completed_with_error(std::move(cb), *e2);
+                  }
+                  if (existing_sm != nullptr &&
+                      existing_sm->type() == staged_mutation_type::INSERT) {
+                    CB_ATTEMPT_CTX_LOG_DEBUG(
+                      self, "found existing INSERT of {} while replacing", document);
+                    self->create_staged_insert(document.id(),
+                                               std::move(content),
+                                               document.cas().value(),
+                                               self->staged_insert_delay(),
+                                               op_id,
+                                               std::move(cb));
+                    return;
+                  }
+                  self->create_staged_replace(document.id(),
+                                              std::move(content),
+                                              document.content().flags,
+                                              document.cas(),
+                                              op_id,
+                                              document.metadata(),
+                                              std::move(cb));
+                });
             });
         });
     });
@@ -1364,80 +1369,88 @@ attempt_context_impl::insert(const core::document_id& id,
                              codec::encoded_value content,
                              Callback&& cb)
 {
-  return cache_error_async(
-    cb, [self = shared_from_this(), id, cb, content = std::move(content)]() mutable {
-      // The op count was incremented by cache_error_async before this lambda runs.
-      // Reading the mode here -- after the increment -- closes a race with
-      // set_query_mode(): a query switching to query mode first waits for all
-      // in-flight KV ops to drain before issuing BEGIN WORK, so once this op is
-      // counted, either we observe KV mode and our staged mutation is guaranteed to
-      // be part of BEGIN WORK, or we observe query mode and route through query.
-      // Checking the mode before the increment (as the code used to) left a window
-      // where a query could flip the mode in the gap, after which this op would
-      // stage a KV mutation that BEGIN WORK had already missed -- silently losing it.
-      self->get_mode_in_op(
-        std::move(cb),
-        [self, id, content = std::move(content)](attempt_mode mode, Callback&& cb) mutable {
-          if (mode.is_query()) {
-            return self->insert_raw_with_query(id, std::move(content), std::move(cb));
+  if (!begin_op(cb)) {
+    return;
+  }
+  // begin_op() has counted this op before mode is read. A query entering query mode waits for all
+  // in-flight KV ops to drain before issuing BEGIN WORK, so once counted this op either observes KV
+  // mode (and its staged mutation is included in BEGIN WORK) or observes query mode and routes
+  // through query.
+  get_mode_in_op(
+    std::move(cb),
+    [self = shared_from_this(), id, content = std::move(content)](attempt_mode mode,
+                                                                  Callback& cb) mutable {
+      if (mode.is_query()) {
+        return self->insert_raw_with_query(id, std::move(content), std::move(cb));
+      }
+      self->ensure_open_bucket(
+        id.bucket(),
+        [self, id, content = std::move(content), cb = std::move(cb)](std::error_code ec) mutable {
+          if (ec) {
+            return self->op_completed_with_error(
+              std::move(cb), transaction_operation_failed(FAIL_OTHER, ec.message()));
           }
-          self->ensure_open_bucket(
-            id.bucket(),
-            [self, id, content = std::move(content), cb = std::move(cb)](
-              std::error_code ec) mutable {
-              if (ec) {
-                return self->op_completed_with_error(
-                  std::move(cb), transaction_operation_failed(FAIL_OTHER, ec.message()));
+          std::string op_id;
+          const staged_mutation* existing_sm = nullptr;
+          std::optional<transaction_operation_failed> caught_err;
+          try {
+            op_id = uid_generator::next();
+            existing_sm = self->staged_mutations_->find_any(id);
+            if ((existing_sm != nullptr) &&
+                (existing_sm->type() == staged_mutation_type::INSERT ||
+                 existing_sm->type() == staged_mutation_type::REPLACE)) {
+              CB_ATTEMPT_CTX_LOG_DEBUG(
+                self, "found existing insert or replace of {} while inserting", id);
+              return self->op_completed_with_error(
+                std::move(cb),
+                document_exists("found existing insert or replace of same document"));
+            }
+            if (self->check_expiry_pre_commit(STAGE_INSERT, id.key())) {
+              return self->op_completed_with_error(
+                std::move(cb),
+                transaction_operation_failed(FAIL_EXPIRY, "transaction expired").expired());
+            }
+          } catch (const transaction_operation_failed& e) {
+            caught_err = e;
+          } catch (const client_error& e) {
+            const error_class errc = e.ec();
+            if (errc == FAIL_EXPIRY) {
+              self->expiry_overtime_mode_ = true;
+              caught_err = transaction_operation_failed(errc, e.what()).expired();
+            } else {
+              caught_err = transaction_operation_failed(errc, e.what());
+            }
+          } catch (const std::exception& e) {
+            caught_err = transaction_operation_failed(FAIL_OTHER, e.what());
+          }
+          if (caught_err) {
+            return self->op_completed_with_error(std::move(cb), std::move(*caught_err));
+          }
+          self->select_atr_if_needed_unlocked(
+            id,
+            [self,
+             existing_sm,
+             cb = std::move(cb),
+             id,
+             op_id = std::move(op_id),
+             content =
+               std::move(content)](std::optional<transaction_operation_failed> err) mutable {
+              if (err) {
+                return self->op_completed_with_error(std::move(cb), *err);
               }
-              try {
-                self->check_if_done(cb);
-                auto op_id = uid_generator::next();
-                const staged_mutation* existing_sm = self->staged_mutations_->find_any(id);
-                if ((existing_sm != nullptr) &&
-                    (existing_sm->type() == staged_mutation_type::INSERT ||
-                     existing_sm->type() == staged_mutation_type::REPLACE)) {
-                  CB_ATTEMPT_CTX_LOG_DEBUG(
-                    self, "found existing insert or replace of {} while inserting", id);
-                  return self->op_completed_with_error(
-                    std::move(cb),
-                    document_exists("found existing insert or replace of same document"));
-                }
-                if (self->check_expiry_pre_commit(STAGE_INSERT, id.key())) {
-                  return self->op_completed_with_error(
-                    std::move(cb),
-                    transaction_operation_failed(FAIL_EXPIRY, "transaction expired").expired());
-                }
-                self->select_atr_if_needed_unlocked(
-                  id,
-                  [self, existing_sm, cb = std::move(cb), id, op_id, content = std::move(content)](
-                    std::optional<transaction_operation_failed> err) mutable {
-                    if (err) {
-                      return self->op_completed_with_error(std::move(cb), *err);
-                    }
-                    if (existing_sm != nullptr &&
-                        existing_sm->type() == staged_mutation_type::REMOVE) {
-                      CB_ATTEMPT_CTX_LOG_DEBUG(
-                        self, "found existing remove of {} while inserting", id);
-                      return self->create_staged_replace(existing_sm->id(),
-                                                         std::move(content),
-                                                         existing_sm->current_user_flags(),
-                                                         existing_sm->cas(),
-                                                         op_id,
-                                                         existing_sm->doc_metadata(),
-                                                         std::move(cb));
-                    }
-                    const std::uint64_t cas = 0;
-                    self->create_staged_insert(id,
-                                               std::move(content),
-                                               cas,
-                                               self->staged_insert_delay(),
-                                               op_id,
-                                               std::move(cb));
-                  });
-              } catch (const std::exception& e) {
-                return self->op_completed_with_error(
-                  std::move(cb), transaction_operation_failed(FAIL_OTHER, e.what()));
+              if (existing_sm != nullptr && existing_sm->type() == staged_mutation_type::REMOVE) {
+                CB_ATTEMPT_CTX_LOG_DEBUG(self, "found existing remove of {} while inserting", id);
+                return self->create_staged_replace(existing_sm->id(),
+                                                   std::move(content),
+                                                   existing_sm->current_user_flags(),
+                                                   existing_sm->cas(),
+                                                   op_id,
+                                                   existing_sm->doc_metadata(),
+                                                   std::move(cb));
               }
+              const std::uint64_t cas = 0;
+              self->create_staged_insert(
+                id, std::move(content), cas, self->staged_insert_delay(), op_id, std::move(cb));
             });
         });
     });
@@ -1564,183 +1577,224 @@ attempt_context_impl::check_atr_entry_for_blocking_document(
 void
 attempt_context_impl::remove(const transaction_get_result& document, VoidCallback&& cb)
 {
-
-  return cache_error_async(cb, [self = shared_from_this(), document, cb]() mutable {
-    // Mode is read after cache_error_async incremented the op count, closing the
-    // race with set_query_mode() -- see the comment in insert() for the rationale.
-    self->get_mode_in_op(
-      std::move(cb), [self, document](attempt_mode mode, VoidCallback&& cb) mutable {
-        if (mode.is_query()) {
-          return self->remove_with_query(document, std::move(cb));
-        }
-        self->check_if_done(cb);
-        self->ensure_open_bucket(
-          document.bucket(), [self, document, cb = std::move(cb)](std::error_code ec) mutable {
-            if (ec) {
-              return self->op_completed_with_error(
-                std::move(cb), transaction_operation_failed(FAIL_OTHER, ec.message()));
-            }
-            const staged_mutation* existing_sm = self->staged_mutations_->find_any(document.id());
-            auto error_handler =
-              [self](error_class ec, const std::string& msg, VoidCallback&& cb) mutable {
-                transaction_operation_failed err(ec, msg);
-                switch (ec) {
-                  case FAIL_EXPIRY:
-                    self->expiry_overtime_mode_ = true;
-                    return self->op_completed_with_error(std::move(cb), err.expired());
-                  case FAIL_DOC_NOT_FOUND:
-                  case FAIL_DOC_ALREADY_EXISTS:
-                  case FAIL_CAS_MISMATCH:
-                  case FAIL_TRANSIENT:
-                  case FAIL_AMBIGUOUS:
-                    return self->op_completed_with_error(std::move(cb), err.retry());
-                  case FAIL_HARD:
-                    return self->op_completed_with_error(std::move(cb), err.no_rollback());
-                  default:
-                    return self->op_completed_with_error(std::move(cb), err);
-                }
-              };
+  if (!begin_op(cb)) {
+    return;
+  }
+  // Mode is read after begin_op() counted the op; see insert() for the ordering rationale.
+  get_mode_in_op(
+    std::move(cb),
+    [self = shared_from_this(), document](attempt_mode mode, VoidCallback& cb) mutable {
+      if (mode.is_query()) {
+        return self->remove_with_query(document, std::move(cb));
+      }
+      self->ensure_open_bucket(
+        document.bucket(), [self, document, cb = std::move(cb)](std::error_code ec) mutable {
+          if (ec) {
+            return self->op_completed_with_error(
+              std::move(cb), transaction_operation_failed(FAIL_OTHER, ec.message()));
+          }
+          auto error_handler =
+            [self](error_class ec, const std::string& msg, VoidCallback&& cb) mutable {
+              transaction_operation_failed err(ec, msg);
+              switch (ec) {
+                case FAIL_EXPIRY:
+                  self->expiry_overtime_mode_ = true;
+                  return self->op_completed_with_error(std::move(cb), err.expired());
+                case FAIL_DOC_NOT_FOUND:
+                case FAIL_DOC_ALREADY_EXISTS:
+                case FAIL_CAS_MISMATCH:
+                case FAIL_TRANSIENT:
+                case FAIL_AMBIGUOUS:
+                  return self->op_completed_with_error(std::move(cb), err.retry());
+                case FAIL_HARD:
+                  return self->op_completed_with_error(std::move(cb), err.no_rollback());
+                default:
+                  return self->op_completed_with_error(std::move(cb), err);
+              }
+            };
+          const staged_mutation* existing_sm = nullptr;
+          std::string op_id;
+          std::optional<transaction_operation_failed> caught_err;
+          try {
+            existing_sm = self->staged_mutations_->find_any(document.id());
             if (self->check_expiry_pre_commit(STAGE_REMOVE, document.id().key())) {
               return error_handler(FAIL_EXPIRY, "transaction expired", std::move(cb));
             }
             CB_ATTEMPT_CTX_LOG_DEBUG(self, "removing {}", document);
-            auto op_id = uid_generator::next();
-            if (existing_sm != nullptr) {
-              if (existing_sm->type() == staged_mutation_type::REMOVE) {
-                CB_ATTEMPT_CTX_LOG_DEBUG(
-                  self, "found existing REMOVE of {} while removing", document);
-                return self->op_completed_with_error(
-                  std::move(cb),
-                  transaction_operation_failed(FAIL_DOC_NOT_FOUND,
-                                               "cannot remove a document that has been "
-                                               "removed in the same transaction")
-                    .cause(external_exception::DOCUMENT_NOT_FOUND_EXCEPTION));
-              }
-              if (existing_sm->type() == staged_mutation_type::INSERT) {
-                self->remove_staged_insert(document.id(), std::move(cb));
-                return;
-              }
+            op_id = uid_generator::next();
+            if (existing_sm != nullptr && existing_sm->type() == staged_mutation_type::REMOVE) {
+              CB_ATTEMPT_CTX_LOG_DEBUG(
+                self, "found existing REMOVE of {} while removing", document);
+              return self->op_completed_with_error(
+                std::move(cb),
+                transaction_operation_failed(FAIL_DOC_NOT_FOUND,
+                                             "cannot remove a document that has been "
+                                             "removed in the same transaction")
+                  .cause(external_exception::DOCUMENT_NOT_FOUND_EXCEPTION));
             }
-            return self->check_and_handle_blocking_transactions(
-              document,
-              forward_compat_stage::WRITE_WRITE_CONFLICT_REMOVING,
-              [self, document, cb = std::move(cb), op_id, error_handler = std::move(error_handler)](
-                std::optional<transaction_operation_failed> err1) mutable {
-                if (err1) {
-                  return self->op_completed_with_error(std::move(cb), *err1);
-                }
-                auto tmp_doc = document_id{ document.id().bucket(),
-                                            document.id().scope(),
-                                            document.id().collection(),
-                                            document.id().key() };
-                return self->select_atr_if_needed_unlocked(
-                  tmp_doc,
-                  [self,
-                   document = document,
-                   cb = std::move(cb),
-                   op_id,
-                   error_handler = std::move(error_handler)](
-                    std::optional<transaction_operation_failed> err2) mutable {
-                    if (err2) {
-                      return self->op_completed_with_error(std::move(cb), *err2);
-                    }
-                    auto key = document.id().key();
-                    return self->hooks_.before_staged_remove(
-                      self,
-                      key,
-                      [self,
-                       document = std::move(document),
-                       cb = std::move(cb),
-                       op_id,
-                       error_handler = std::move(error_handler)](auto ec) mutable {
-                        if (ec) {
-                          return error_handler(
-                            *ec, "before_staged_remove hook raised error", std::move(cb));
+          } catch (const transaction_operation_failed& e) {
+            caught_err = e;
+          } catch (const client_error& e) {
+            const error_class errc = e.ec();
+            if (errc == FAIL_EXPIRY) {
+              self->expiry_overtime_mode_ = true;
+              caught_err = transaction_operation_failed(errc, e.what()).expired();
+            } else {
+              caught_err = transaction_operation_failed(errc, e.what());
+            }
+          } catch (const std::exception& e) {
+            caught_err = transaction_operation_failed(FAIL_OTHER, e.what());
+          }
+          if (caught_err) {
+            return self->op_completed_with_error(std::move(cb), std::move(*caught_err));
+          }
+          if (existing_sm != nullptr && existing_sm->type() == staged_mutation_type::INSERT) {
+            self->remove_staged_insert(document.id(), std::move(cb));
+            return;
+          }
+          self->check_and_handle_blocking_transactions(
+            document,
+            forward_compat_stage::WRITE_WRITE_CONFLICT_REMOVING,
+            [self,
+             document,
+             cb = std::move(cb),
+             op_id = std::move(op_id),
+             error_handler =
+               std::move(error_handler)](std::optional<transaction_operation_failed> err1) mutable {
+              if (err1) {
+                return self->op_completed_with_error(std::move(cb), *err1);
+              }
+              auto tmp_doc = document_id{ document.id().bucket(),
+                                          document.id().scope(),
+                                          document.id().collection(),
+                                          document.id().key() };
+              return self->select_atr_if_needed_unlocked(
+                tmp_doc,
+                [self,
+                 document = document,
+                 cb = std::move(cb),
+                 op_id = std::move(op_id),
+                 error_handler = std::move(error_handler)](
+                  std::optional<transaction_operation_failed> err2) mutable {
+                  if (err2) {
+                    return self->op_completed_with_error(std::move(cb), *err2);
+                  }
+                  auto key = document.id().key();
+                  return self->hooks_.before_staged_remove(
+                    self,
+                    key,
+                    [self,
+                     document = std::move(document),
+                     cb = std::move(cb),
+                     op_id = std::move(op_id),
+                     error_handler = std::move(error_handler)](auto ec) mutable {
+                      if (ec) {
+                        return error_handler(
+                          *ec, "before_staged_remove hook raised error", std::move(cb));
+                      }
+                      // ExtThreadSafety invariant -- see create_staged_insert() for the
+                      // full rationale and spec reference
+                      // (couchbase-transactions-specs/transactions-extensions.md,
+                      // "ExtThreadSafety").  remove() reads the mode after this op is
+                      // counted, so reaching this staging point in query mode means that
+                      // ordering has regressed.
+                      assert(!self->op_list_.query_mode_entered() &&
+                             "ExtThreadSafety: KV remove staged after query mode entered -- "
+                             "would be missing from BEGIN WORK and lost at commit");
+                      CB_ATTEMPT_CTX_LOG_TRACE(self,
+                                               "about to remove doc {} with cas {}",
+                                               document.id(),
+                                               document.cas().value());
+                      core::operations::mutate_in_request req{ document.id() };
+                      auto txn =
+                        self->create_document_metadata("remove", op_id, document.metadata(), 0);
+                      req.specs =
+                        mutate_in_specs{
+                          mutate_in_specs::upsert_raw("txn", core::utils::to_binary(jsonify(txn)))
+                            .xattr()
+                            .create_path(),
+                          mutate_in_specs::upsert("txn.op.crc32",
+                                                  subdoc::mutate_in_macro::value_crc32c)
+                            .xattr()
+                            .create_path(),
                         }
-                        // ExtThreadSafety invariant -- see create_staged_insert() for the
-                        // full rationale and spec reference
-                        // (couchbase-transactions-specs/transactions-extensions.md,
-                        // "ExtThreadSafety").  remove() reads the mode after this op is
-                        // counted, so reaching this staging point in query mode means that
-                        // ordering has regressed.
-                        assert(!self->op_list_.query_mode_entered() &&
-                               "ExtThreadSafety: KV remove staged after query mode entered -- "
-                               "would be missing from BEGIN WORK and lost at commit");
-                        CB_ATTEMPT_CTX_LOG_TRACE(self,
-                                                 "about to remove doc {} with cas {}",
-                                                 document.id(),
-                                                 document.cas().value());
-                        core::operations::mutate_in_request req{ document.id() };
-                        auto txn =
-                          self->create_document_metadata("remove", op_id, document.metadata(), 0);
-                        req.specs =
-                          mutate_in_specs{
-                            mutate_in_specs::upsert_raw("txn", core::utils::to_binary(jsonify(txn)))
-                              .xattr()
-                              .create_path(),
-                            mutate_in_specs::upsert("txn.op.crc32",
-                                                    subdoc::mutate_in_macro::value_crc32c)
-                              .xattr()
-                              .create_path(),
+                          .specs();
+                      req.durability_level = self->overall()->config().level;
+                      req.cas = document.cas();
+                      req.access_deleted = document.links().is_deleted();
+                      return self->overall()->cluster_ref().execute(
+                        req,
+                        [self,
+                         document = std::move(document),
+                         cb = std::move(cb),
+                         error_handler = std::move(error_handler)](
+                          core::operations::mutate_in_response resp) mutable {
+                          auto ec = error_class_from_response(resp);
+                          if (ec) {
+                            return error_handler(*ec, resp.ctx.ec().message(), std::move(cb));
                           }
-                            .specs();
-                        req.durability_level = self->overall()->config().level;
-                        req.cas = document.cas();
-                        req.access_deleted = document.links().is_deleted();
-                        return self->overall()->cluster_ref().execute(
-                          req,
-                          [self,
-                           document = std::move(document),
-                           cb = std::move(cb),
-                           error_handler = std::move(error_handler)](
-                            core::operations::mutate_in_response resp) mutable {
-                            auto ec = error_class_from_response(resp);
-                            if (ec) {
-                              return error_handler(*ec, resp.ctx.ec().message(), std::move(cb));
-                            }
-                            auto key = document.id().key();
-                            return self->hooks_.after_staged_remove_complete(
-                              self,
-                              key,
-                              [self,
-                               document = std::move(document),
-                               cb = std::move(cb),
-                               error_handler = std::move(error_handler),
-                               resp = std::move(resp)](auto ec) mutable {
-                                if (ec) {
-                                  return error_handler(*ec, resp.ctx.ec().message(), std::move(cb));
-                                }
+                          auto key = document.id().key();
+                          return self->hooks_.after_staged_remove_complete(
+                            self,
+                            key,
+                            [self,
+                             document = std::move(document),
+                             cb = std::move(cb),
+                             error_handler = std::move(error_handler),
+                             resp = std::move(resp)](auto ec) mutable {
+                              if (ec) {
+                                return error_handler(*ec, resp.ctx.ec().message(), std::move(cb));
+                              }
 
-                                CB_ATTEMPT_CTX_LOG_TRACE(self,
-                                                         "removed doc {} CAS={}, rc={}",
-                                                         document.id(),
-                                                         resp.cas.value(),
-                                                         resp.ctx.ec().message());
+                              CB_ATTEMPT_CTX_LOG_TRACE(self,
+                                                       "removed doc {} CAS={}, rc={}",
+                                                       document.id(),
+                                                       resp.cas.value(),
+                                                       resp.ctx.ec().message());
 
-                                self->staged_mutations_->add(staged_mutation{
-                                  staged_mutation_type::REMOVE,
-                                  document.id(),
-                                  resp.cas,
-                                  {},
-                                  document.content().flags,
-                                  document.content().flags,
-                                  document.metadata(),
-                                });
-                                return self->op_completed_with_callback(cb);
+                              self->staged_mutations_->add(staged_mutation{
+                                staged_mutation_type::REMOVE,
+                                document.id(),
+                                resp.cas,
+                                {},
+                                document.content().flags,
+                                document.content().flags,
+                                document.metadata(),
                               });
-                          });
-                      });
-                  });
-              });
-          });
-      });
-  });
+                              return self->op_completed_with_callback(std::move(cb));
+                            });
+                        });
+                    });
+                });
+            });
+        });
+    });
 }
 
 void
 attempt_context_impl::remove_staged_insert(const core::document_id& id, VoidCallback&& cb)
 {
-  if (auto ec = error_if_expired_and_not_in_overtime(STAGE_REMOVE_STAGED_INSERT, id.key()); ec) {
+  std::optional<error_class> expired_ec;
+  std::optional<transaction_operation_failed> caught_err;
+  try {
+    expired_ec = error_if_expired_and_not_in_overtime(STAGE_REMOVE_STAGED_INSERT, id.key());
+  } catch (const transaction_operation_failed& e) {
+    caught_err = e;
+  } catch (const client_error& e) {
+    const error_class errc = e.ec();
+    if (errc == FAIL_EXPIRY) {
+      expiry_overtime_mode_ = true;
+      caught_err = transaction_operation_failed(errc, e.what()).no_rollback().expired();
+    } else {
+      caught_err = transaction_operation_failed(errc, e.what());
+    }
+  } catch (const std::exception& e) {
+    caught_err = transaction_operation_failed(FAIL_OTHER, e.what());
+  }
+  if (caught_err) {
+    return op_completed_with_error(std::move(cb), std::move(*caught_err));
+  }
+  if (expired_ec) {
     return op_completed_with_error(
       std::move(cb),
       transaction_operation_failed(FAIL_EXPIRY, std::string("expired in remove_staged_insert"))
@@ -1915,11 +1969,17 @@ attempt_context_impl::query_begin_work(const std::optional<std::string>& query_c
       }
       // we check for expiry _after_ this call, so we always set the query
       // node if we can.
-      if (self->has_expired_client_side(STAGE_QUERY_BEGIN_WORK, {})) {
-        return cb(
-          std::make_exception_ptr(transaction_operation_failed(FAIL_EXPIRY, "expired in BEGIN WORK")
-                                    .no_rollback()
-                                    .expired()));
+      try {
+        if (self->has_expired_client_side(STAGE_QUERY_BEGIN_WORK, {})) {
+          return cb(std::make_exception_ptr(
+            transaction_operation_failed(FAIL_EXPIRY, "expired in BEGIN WORK")
+              .no_rollback()
+              .expired()));
+        }
+      } catch (const transaction_operation_failed&) {
+        return cb(std::current_exception());
+      } catch (const std::exception& e) {
+        return cb(std::make_exception_ptr(transaction_operation_failed(FAIL_OTHER, e.what())));
       }
       return cb(err);
     });
@@ -2135,39 +2195,6 @@ attempt_context_impl::wrap_query(
                        check_expiry,
                        query_context,
                        cb = std::move(cb)](std::optional<std::string> send_to_node) mutable {
-    if (send_to_node) {
-      req.send_to_node = std::move(send_to_node);
-    }
-    // set the query_context, if one has been set, unless this query already has
-    // one
-    if (!query_context && !self->query_context_.empty()) {
-      req.query_context = self->query_context_;
-    } else if (query_context) {
-      req.query_context = query_context;
-    }
-
-    if (check_expiry) {
-      if (self->has_expired_client_side(hook_point, std::nullopt)) {
-        self->query_check_expired_ = true;
-        auto err = std::make_exception_ptr(
-          transaction_operation_failed(FAIL_EXPIRY,
-                                       fmt::format("{} expired in stage {}", statement, hook_point))
-            .no_rollback()
-            .expired());
-        return cb(err, {});
-      }
-    }
-
-    if (!params.empty()) {
-      req.positional_parameters = std::move(params);
-    }
-    if (statement != BEGIN_WORK) {
-      req.raw["txid"] = jsonify(self->id());
-    }
-    if (txdata.is_object() && !txdata.get_object().empty()) {
-      req.raw["txdata"] = core::utils::json::generate(txdata);
-    }
-    req.statement = statement;
     auto shared_cb = std::make_shared<
       utils::movable_function<void(std::exception_ptr, core::operations::query_response)>>(
       std::move(cb));
@@ -2178,6 +2205,39 @@ attempt_context_impl::wrap_query(
       }
     };
     try {
+      if (send_to_node) {
+        req.send_to_node = std::move(send_to_node);
+      }
+      // set the query_context, if one has been set, unless this query already has
+      // one
+      if (!query_context && !self->query_context_.empty()) {
+        req.query_context = self->query_context_;
+      } else if (query_context) {
+        req.query_context = query_context;
+      }
+
+      if (check_expiry) {
+        if (self->has_expired_client_side(hook_point, std::nullopt)) {
+          self->query_check_expired_ = true;
+          auto err = std::make_exception_ptr(
+            transaction_operation_failed(
+              FAIL_EXPIRY, fmt::format("{} expired in stage {}", statement, hook_point))
+              .no_rollback()
+              .expired());
+          return complete_cb(std::move(err), {});
+        }
+      }
+
+      if (!params.empty()) {
+        req.positional_parameters = std::move(params);
+      }
+      if (statement != BEGIN_WORK) {
+        req.raw["txid"] = jsonify(self->id());
+      }
+      if (txdata.is_object() && !txdata.get_object().empty()) {
+        req.raw["txdata"] = core::utils::json::generate(txdata);
+      }
+      req.statement = statement;
       return self->hooks_.before_query(
         self, statement, [self, statement, req = std::move(req), complete_cb](auto ec) mutable {
           if (ec) {
@@ -2213,8 +2273,16 @@ attempt_context_impl::wrap_query(
               }
             });
         });
-    } catch (...) {
+    } catch (const transaction_operation_failed&) {
       return complete_cb(std::current_exception(), {});
+    } catch (const op_exception&) {
+      return complete_cb(std::current_exception(), {});
+    } catch (const std::exception& e) {
+      return complete_cb(
+        std::make_exception_ptr(transaction_operation_failed(FAIL_OTHER, e.what())), {});
+    } catch (...) {
+      return complete_cb(
+        std::make_exception_ptr(transaction_operation_failed(FAIL_OTHER, "unexpected error")), {});
     }
   };
 
@@ -2237,41 +2305,43 @@ attempt_context_impl::query(const std::string& statement,
                             std::optional<std::string> query_context,
                             QueryCallback&& cb)
 {
-  return cache_error_async(
-    cb,
-    [self = shared_from_this(),
-     statement,
-     options,
-     cb,
-     query_context = std::move(query_context)]() mutable {
-      self->check_if_done(cb);
-      // decrement in_flight, as we just incremented it in cache_error_async.
-      self->op_list_.set_query_mode(
-        [self, statement, options, query_context, cb]() mutable {
-          self->run_op_continuation(
-            std::move(cb), [self, statement, options, query_context](QueryCallback&& cb) mutable {
-              // set query context if set
-              if (query_context) {
-                self->query_context_ = query_context.value();
-              }
-              self->query_begin_work(
-                query_context,
-                [self, statement, query_context, options, cb = std::move(cb)](
-                  std::exception_ptr err) mutable {
-                  if (err) {
-                    return self->op_completed_with_error(std::move(cb), std::move(err));
-                  }
-                  return self->do_query(statement, options, query_context, std::move(cb));
-                });
-            });
-        },
-        [self, statement, options, query_context, cb]() mutable {
-          self->run_op_continuation(
-            std::move(cb), [self, statement, options, query_context](QueryCallback&& cb) mutable {
-              return self->do_query(statement, options, query_context, std::move(cb));
-            });
-        });
-    });
+  if (!begin_op(cb)) {
+    return;
+  }
+  // set_query_mode() releases the in_flight slot acquired by begin_op() until this query is ready.
+  op_list_.set_query_mode([self = shared_from_this(),
+                           stmt = statement,
+                           opts = options,
+                           query_context = std::move(query_context),
+                           cb = std::move(cb)](bool needs_begin_work) mutable {
+    self->run_op_continuation(
+      std::move(cb),
+      [self,
+       stmt = std::move(stmt),
+       opts = std::move(opts),
+       query_context = std::move(query_context),
+       needs_begin_work](QueryCallback& cb) mutable {
+        if (needs_begin_work) {
+          if (query_context) {
+            self->query_context_ = query_context.value();
+          }
+          self->query_begin_work(query_context,
+                                 [self,
+                                  stmt = std::move(stmt),
+                                  query_context,
+                                  opts = std::move(opts),
+                                  cb = std::move(cb)](std::exception_ptr err) mutable {
+                                   if (err) {
+                                     return self->op_completed_with_error(std::move(cb),
+                                                                          std::move(err));
+                                   }
+                                   return self->do_query(stmt, opts, query_context, std::move(cb));
+                                 });
+          return;
+        }
+        return self->do_query(stmt, opts, query_context, std::move(cb));
+      });
+  });
 }
 
 auto
@@ -2331,16 +2401,9 @@ attempt_context_impl::do_public_query(
 }
 
 auto
-make_params(const core::document_id& id, std::optional<codec::encoded_value> content)
+make_params(const core::document_id& id, const std::optional<codec::encoded_value>& content)
   -> std::vector<core::json_string>
 {
-  if (content && !codec::codec_flags::has_common_flags(content->flags,
-                                                       codec::codec_flags::json_common_flags)) {
-    throw transaction_operation_failed(
-      FAIL_OTHER, "Binary documents are only supported in a KV-only transaction")
-      .cause(FEATURE_NOT_AVAILABLE_EXCEPTION);
-  }
-
   std::vector<core::json_string> retval;
   auto keyspace = fmt::format("default:`{}`.`{}`.`{}`", id.bucket(), id.scope(), id.collection());
   retval.emplace_back(jsonify(keyspace));
@@ -2369,17 +2432,17 @@ make_kv_txdata(std::optional<transaction_get_result> doc = std::nullopt) -> tao:
 void
 attempt_context_impl::get_with_query(const core::document_id& id, bool optional, Callback&& cb)
 {
-  // Called only from get()/get_optional(), already within their cache_error_async()
-  // (op counted, existing_error() checked); see insert_raw_with_query() for why we do
-  // not re-wrap.
+  // Called from get()/get_optional() after begin_op() has already counted the op.
   auto self = shared_from_this();
   couchbase::transactions::transaction_query_options opts;
   opts.readonly(true);
+  auto params = make_params(id, std::nullopt);
+  auto txdata = make_kv_txdata();
   return self->wrap_query(
     KV_GET,
     opts,
-    make_params(id, {}),
-    make_kv_txdata(),
+    std::move(params),
+    txdata,
     STAGE_QUERY_KV_GET,
     true,
     {},
@@ -2439,17 +2502,23 @@ attempt_context_impl::insert_raw_with_query(const core::document_id& id,
                                             codec::encoded_value content,
                                             Callback&& cb)
 {
-  // Called only from insert(), already within its cache_error_async(): the op has
-  // been counted in the wait-group and existing_error() has been checked, so we must
-  // not wrap again here -- double-counting would leave the op permanently in-flight
-  // and deadlock the commit/rollback wait.
+  // Called from insert() after begin_op() has already counted the op.
+  if (!codec::codec_flags::has_common_flags(content.flags, codec::codec_flags::json_common_flags)) {
+    return op_completed_with_error(
+      std::move(cb),
+      transaction_operation_failed(FAIL_OTHER,
+                                   "Binary documents are only supported in a KV-only transaction")
+        .cause(FEATURE_NOT_AVAILABLE_EXCEPTION));
+  }
   auto self = shared_from_this();
   const couchbase::transactions::transaction_query_options opts;
+  auto params = make_params(id, std::move(content));
+  auto txdata = make_kv_txdata();
   return self->wrap_query(
     KV_INSERT,
     opts,
-    make_params(id, std::move(content)),
-    make_kv_txdata(),
+    std::move(params),
+    txdata,
     STAGE_QUERY_KV_INSERT,
     true,
     {},
@@ -2496,15 +2565,23 @@ attempt_context_impl::replace_raw_with_query(const transaction_get_result& docum
                                              codec::encoded_value content,
                                              Callback&& cb)
 {
-  // Called only from replace(), already within its cache_error_async() (op counted,
-  // existing_error() checked); see insert_raw_with_query() for why we do not re-wrap.
+  // Called from replace() after begin_op() has already counted the op.
+  if (!codec::codec_flags::has_common_flags(content.flags, codec::codec_flags::json_common_flags)) {
+    return op_completed_with_error(
+      std::move(cb),
+      transaction_operation_failed(FAIL_OTHER,
+                                   "Binary documents are only supported in a KV-only transaction")
+        .cause(FEATURE_NOT_AVAILABLE_EXCEPTION));
+  }
   auto self = shared_from_this();
   const couchbase::transactions::transaction_query_options opts;
+  auto params = make_params(document.id(), std::move(content));
+  auto txdata = make_kv_txdata(document);
   return self->wrap_query(
     KV_REPLACE,
     opts,
-    make_params(document.id(), std::move(content)),
-    make_kv_txdata(document),
+    std::move(params),
+    txdata,
     STAGE_QUERY_KV_REPLACE,
     true,
     {},
@@ -2555,15 +2632,16 @@ attempt_context_impl::replace_raw_with_query(const transaction_get_result& docum
 void
 attempt_context_impl::remove_with_query(const transaction_get_result& document, VoidCallback&& cb)
 {
-  // Called only from remove(), already within its cache_error_async() (op counted,
-  // existing_error() checked); see insert_raw_with_query() for why we do not re-wrap.
+  // Called from remove() after begin_op() has already counted the op.
   auto self = shared_from_this();
   const couchbase::transactions::transaction_query_options opts;
+  auto params = make_params(document.id(), std::nullopt);
+  auto txdata = make_kv_txdata(document);
   return self->wrap_query(
     KV_REMOVE,
     opts,
-    make_params(document.id(), {}),
-    make_kv_txdata(document),
+    std::move(params),
+    txdata,
     STAGE_QUERY_KV_REMOVE,
     true,
     {},
@@ -3658,17 +3736,16 @@ attempt_context_impl::check_for_own_write(const core::document_id& id) -> staged
   return nullptr;
 }
 
-template<typename Handler>
 void
-attempt_context_impl::check_if_done(Handler& cb)
+attempt_context_impl::log_dropped_continuation_error(const std::exception_ptr& err) const
 {
-  if (is_done_) {
-    return op_completed_with_error(
-      std::forward<Handler>(cb),
-      transaction_operation_failed(FAIL_OTHER,
-                                   "Cannot perform operations after transaction has been "
-                                   "committed or rolled back")
-        .no_rollback());
+  try {
+    std::rethrow_exception(err);
+  } catch (const std::exception& e) {
+    CB_ATTEMPT_CTX_LOG_ERROR(
+      this, "continuation threw after moving callback; error dropped: {}", e.what());
+  } catch (...) {
+    CB_ATTEMPT_CTX_LOG_ERROR(this, "continuation threw unknown exception after moving callback");
   }
 }
 
@@ -3679,205 +3756,219 @@ attempt_context_impl::do_get(const core::document_id& id,
                              std::optional<std::string> resolving_missing_atr_entry,
                              Handler&& cb)
 {
+  bool expired{ false };
+  std::optional<transaction_get_result> own_write_result{};
+  std::optional<std::string> own_remove_msg{};
+  std::shared_ptr<attempt_context_impl> self;
   try {
     if (check_expiry_pre_commit(STAGE_GET, id.key())) {
-      return cb(FAIL_EXPIRY, std::nullopt, "expired in do_get", std::nullopt);
-    }
-
-    // Check if we already have a staged insert/replace for this document AND we have the content
-    // for it (i.e. the cluster does not support replace body_with_xattr)
-    if (const staged_mutation* own_write = check_for_own_write(id); own_write != nullptr) {
-      const auto own_write_content = own_write->staged_content();
-      if (own_write_content.has_value()) {
+      expired = true;
+    } else if (const staged_mutation* own_write = check_for_own_write(id); own_write != nullptr) {
+      // Return staged content directly when cached in memory (clusters without
+      // replace_body_with_xattr).
+      if (const auto own_write_content = own_write->staged_content();
+          own_write_content.has_value()) {
         CB_ATTEMPT_CTX_LOG_DEBUG(this, "found own-write of mutated doc {}", id);
-        return cb(std::nullopt,
-                  std::nullopt,
-                  std::nullopt,
-                  transaction_get_result{
-                    own_write->id(),
-                    codec::encoded_value{ own_write_content.value(), own_write->staged_flags() },
-                    own_write->cas().value(),
-                    {},
-                    {},
-                  });
+        own_write_result = transaction_get_result{
+          own_write->id(),
+          codec::encoded_value{ own_write_content.value(), own_write->staged_flags() },
+          own_write->cas().value(),
+          {},
+          {},
+        };
       }
     }
-    if (const staged_mutation* own_remove = staged_mutations_->find_remove(id);
-        own_remove != nullptr) {
-      auto msg = fmt::format("found own-write of removed doc {}", id);
-      CB_ATTEMPT_CTX_LOG_DEBUG(this, "{}", msg);
-      return cb(FAIL_DOC_NOT_FOUND, std::nullopt, msg, std::nullopt);
+    if (!expired && !own_write_result) {
+      if (const staged_mutation* own_remove = staged_mutations_->find_remove(id);
+          own_remove != nullptr) {
+        own_remove_msg = fmt::format("found own-write of removed doc {}", id);
+        CB_ATTEMPT_CTX_LOG_DEBUG(this, "{}", *own_remove_msg);
+      } else {
+        self = shared_from_this();
+      }
     }
+  } catch (const transaction_operation_failed& ex) {
+    return cb(ex.ec(), ex.cause(), ex.what(), std::nullopt);
+  } catch (const client_error& ex) {
+    return cb(ex.ec(), std::nullopt, ex.what(), std::nullopt);
+  } catch (const std::exception& ex) {
+    return cb(FAIL_OTHER, std::nullopt, ex.what(), std::nullopt);
+  }
 
-    return hooks_.before_doc_get(
-      shared_from_this(),
-      id.key(),
-      [self = shared_from_this(),
-       id,
-       allow_replica,
-       resolving_missing_atr_entry = std::move(resolving_missing_atr_entry),
-       cb = std::forward<Handler>(cb)](auto ec) mutable {
-        if (ec) {
-          return cb(ec, std::nullopt, "before_doc_get hook raised error", std::nullopt);
-        }
+  if (expired) {
+    return cb(FAIL_EXPIRY, std::nullopt, "expired in do_get", std::nullopt);
+  }
+  if (own_write_result) {
+    return cb(std::nullopt, std::nullopt, std::nullopt, std::move(own_write_result));
+  }
+  if (own_remove_msg) {
+    return cb(FAIL_DOC_NOT_FOUND, std::nullopt, std::move(own_remove_msg), std::nullopt);
+  }
 
-        return self->get_doc(
-          id,
-          allow_replica,
-          std::nullopt,
-          [self,
-           id,
-           allow_replica,
-           resolving_missing_atr_entry = std::move(resolving_missing_atr_entry),
-           cb = std::move(cb)](std::optional<error_class> ec,
-                               std::optional<external_exception> cause,
-                               const std::optional<std::string>& err_message,
-                               std::optional<transaction_get_result> doc,
-                               bool /* timed_out */) mutable {
-            if (!ec && !doc) {
-              // it just isn't there.
+  return hooks_.before_doc_get(
+    self,
+    id.key(),
+    [self,
+     id,
+     allow_replica,
+     resolving_missing_atr_entry = std::move(resolving_missing_atr_entry),
+     cb = std::forward<Handler>(cb)](auto ec) mutable {
+      if (ec) {
+        return cb(ec, std::nullopt, "before_doc_get hook raised error", std::nullopt);
+      }
+
+      return self->get_doc(
+        id,
+        allow_replica,
+        std::nullopt,
+        [self,
+         id,
+         allow_replica,
+         resolving_missing_atr_entry = std::move(resolving_missing_atr_entry),
+         cb = std::move(cb)](std::optional<error_class> ec,
+                             std::optional<external_exception> cause,
+                             const std::optional<std::string>& err_message,
+                             std::optional<transaction_get_result> doc,
+                             bool /* timed_out */) mutable {
+          if (!ec && !doc) {
+            // it just isn't there.
+            return cb(std::nullopt, std::nullopt, std::nullopt, std::nullopt);
+          }
+
+          if (ec) {
+            return cb(ec, cause, err_message, std::nullopt);
+          }
+
+          if (!doc->links().is_document_in_transaction()) {
+            if (doc->links().is_deleted()) {
+              CB_ATTEMPT_CTX_LOG_DEBUG(self,
+                                       "doc not in txn, and is_deleted, so not returning it.");
+              // doc has been deleted, not in txn, so don't return it
+              return cb(std::nullopt, std::nullopt, std::nullopt, std::nullopt);
+            }
+            return cb(std::nullopt, std::nullopt, std::nullopt, doc);
+          }
+
+          if (doc->links().staged_attempt_id() == self->id()) {
+            // This is a RYOW, and we can optimise here by not looking up the document's ATR.
+
+            if (doc->links().is_document_being_removed()) {
+              // The document is being removed by this attempt, return empty.
               return cb(std::nullopt, std::nullopt, std::nullopt, std::nullopt);
             }
 
-            if (ec) {
-              return cb(ec, cause, err_message, std::nullopt);
+            // Return the post-transaction version.
+            return cb(std::nullopt,
+                      std::nullopt,
+                      std::nullopt,
+                      transaction_get_result::create_from(
+                        *doc, doc->links().staged_content_json_or_binary()));
+          }
+
+          CB_ATTEMPT_CTX_LOG_DEBUG(self,
+                                   "doc {} in transaction, resolving_missing_atr_entry={}",
+                                   *doc,
+                                   resolving_missing_atr_entry.value_or("-"));
+
+          if (resolving_missing_atr_entry.has_value() &&
+              resolving_missing_atr_entry.value() == doc->links().staged_attempt_id()) {
+            CB_ATTEMPT_CTX_LOG_DEBUG(self, "doc is in lost pending transaction");
+
+            if (doc->links().is_document_being_inserted()) {
+              // this document is being inserted, so should not be visible
+              // yet
+              return cb(std::nullopt, std::nullopt, std::nullopt, std::nullopt);
             }
 
-            if (!doc->links().is_document_in_transaction()) {
-              if (doc->links().is_deleted()) {
-                CB_ATTEMPT_CTX_LOG_DEBUG(self,
-                                         "doc not in txn, and is_deleted, so not returning it.");
-                // doc has been deleted, not in txn, so don't return it
-                return cb(std::nullopt, std::nullopt, std::nullopt, std::nullopt);
-              }
-              return cb(std::nullopt, std::nullopt, std::nullopt, doc);
-            }
+            return cb(std::nullopt, std::nullopt, std::nullopt, doc);
+          }
 
-            if (doc->links().staged_attempt_id() == self->id()) {
-              // This is a RYOW, and we can optimise here by not looking up the document's ATR.
-
-              if (doc->links().is_document_being_removed()) {
-                // The document is being removed by this attempt, return empty.
-                return cb(std::nullopt, std::nullopt, std::nullopt, std::nullopt);
-              }
-
-              // Return the post-transaction version.
-              return cb(std::nullopt,
-                        std::nullopt,
-                        std::nullopt,
-                        transaction_get_result::create_from(
-                          *doc, doc->links().staged_content_json_or_binary()));
-            }
-
-            CB_ATTEMPT_CTX_LOG_DEBUG(self,
-                                     "doc {} in transaction, resolving_missing_atr_entry={}",
-                                     *doc,
-                                     resolving_missing_atr_entry.value_or("-"));
-
-            if (resolving_missing_atr_entry.has_value() &&
-                resolving_missing_atr_entry.value() == doc->links().staged_attempt_id()) {
-              CB_ATTEMPT_CTX_LOG_DEBUG(self, "doc is in lost pending transaction");
-
-              if (doc->links().is_document_being_inserted()) {
-                // this document is being inserted, so should not be visible
-                // yet
-                return cb(std::nullopt, std::nullopt, std::nullopt, std::nullopt);
-              }
-
-              return cb(std::nullopt, std::nullopt, std::nullopt, doc);
-            }
-
-            const core::document_id doc_atr_id{ doc->links().atr_bucket_name().value(),
-                                                doc->links().atr_scope_name().value(),
-                                                doc->links().atr_collection_name().value(),
-                                                doc->links().atr_id().value() };
-            active_transaction_record::get_atr(
-              self->cluster_ref(),
-              doc_atr_id,
-              [self, id, allow_replica, doc, cb = std::move(cb)](
-                std::error_code ec2, std::optional<active_transaction_record> atr) mutable {
-                if (!ec2 && atr) {
-                  const active_transaction_record& atr_doc = atr.value();
-                  std::optional<atr_entry> entry;
-                  for (const auto& e : atr_doc.entries()) {
-                    if (doc->links().staged_attempt_id().value() == e.attempt_id()) {
-                      entry.emplace(e);
-                      break;
-                    }
+          const core::document_id doc_atr_id{ doc->links().atr_bucket_name().value(),
+                                              doc->links().atr_scope_name().value(),
+                                              doc->links().atr_collection_name().value(),
+                                              doc->links().atr_id().value() };
+          active_transaction_record::get_atr(
+            self->cluster_ref(),
+            doc_atr_id,
+            [self, id, allow_replica, doc, cb = std::move(cb)](
+              std::error_code ec2, std::optional<active_transaction_record> atr) mutable {
+              if (!ec2 && atr) {
+                const active_transaction_record& atr_doc = atr.value();
+                std::optional<atr_entry> entry;
+                for (const auto& e : atr_doc.entries()) {
+                  if (doc->links().staged_attempt_id().value() == e.attempt_id()) {
+                    entry.emplace(e);
+                    break;
                   }
-                  auto content = doc->content();
-                  if (entry) {
-                    if (doc->links().staged_attempt_id() && entry->attempt_id() == self->id()) {
-                      // Attempt is reading its own writes
-                      // This is here as backup, it should be returned
-                      // from the in-memory cache instead
-                      content = doc->links().staged_content_json_or_binary();
-                    } else {
-                      const auto entry_state = entry->state();
-                      return check_forward_compat(
-                        self->cluster_ref().io_context(),
-                        forward_compat_stage::GETS_READING_ATR,
-                        entry->forward_compat(),
-                        [doc, entry_state, cb = std::move(cb)](
-                          std::optional<transaction_operation_failed> err) mutable {
-                          if (err) {
-                            return cb(FAIL_OTHER, err->cause(), err->what(), std::nullopt);
-                          }
-                          bool ignore_doc = false;
-                          auto content = doc->content();
-                          switch (entry_state) {
-                            case attempt_state::COMPLETED:
-                            case attempt_state::COMMITTED:
-                              if (doc->links().is_document_being_removed()) {
-                                ignore_doc = true;
-                              } else {
-                                content = doc->links().staged_content_json_or_binary();
-                              }
-                              break;
-                            default:
-                              if (doc->links().is_document_being_inserted()) {
-                                // This document is being inserted, so should
-                                // not be visible yet
-                                ignore_doc = true;
-                              }
-                              break;
-                          }
-                          if (ignore_doc) {
-                            return cb(std::nullopt, std::nullopt, std::nullopt, std::nullopt);
-                          }
-                          return cb(std::nullopt,
-                                    std::nullopt,
-                                    std::nullopt,
-                                    transaction_get_result::create_from(*doc, content));
-                        });
-                    }
-                  } else {
-                    // failed to get the ATR entry
-                    CB_ATTEMPT_CTX_LOG_DEBUG(self,
-                                             "could not get ATR entry, checking again with {}",
-                                             doc->links().staged_attempt_id().value_or("-"));
-                    return self->do_get(id, allow_replica, doc->links().staged_attempt_id(), cb);
-                  }
-                  return cb(std::nullopt,
-                            std::nullopt,
-                            std::nullopt,
-                            transaction_get_result::create_from(*doc, content));
                 }
-                // failed to get the ATR
-                CB_ATTEMPT_CTX_LOG_DEBUG(self,
-                                         "could not get ATR, checking again with {}",
-                                         doc->links().staged_attempt_id().value_or("-"));
-                return self->do_get(id, allow_replica, doc->links().staged_attempt_id(), cb);
-              });
-          });
-      });
-  } catch (const transaction_operation_failed&) {
-    throw;
-  } catch (const std::exception& ex) {
-    std::ostringstream stream;
-    stream << "got error while getting doc " << id.key() << ": " << ex.what();
-    throw transaction_operation_failed(FAIL_OTHER, ex.what());
-  }
+                auto content = doc->content();
+                if (entry) {
+                  if (doc->links().staged_attempt_id() && entry->attempt_id() == self->id()) {
+                    // Attempt is reading its own writes
+                    // This is here as backup, it should be returned
+                    // from the in-memory cache instead
+                    content = doc->links().staged_content_json_or_binary();
+                  } else {
+                    const auto entry_state = entry->state();
+                    return check_forward_compat(
+                      self->cluster_ref().io_context(),
+                      forward_compat_stage::GETS_READING_ATR,
+                      entry->forward_compat(),
+                      [doc, entry_state, cb = std::move(cb)](
+                        std::optional<transaction_operation_failed> err) mutable {
+                        if (err) {
+                          return cb(FAIL_OTHER, err->cause(), err->what(), std::nullopt);
+                        }
+                        bool ignore_doc = false;
+                        auto content = doc->content();
+                        switch (entry_state) {
+                          case attempt_state::COMPLETED:
+                          case attempt_state::COMMITTED:
+                            if (doc->links().is_document_being_removed()) {
+                              ignore_doc = true;
+                            } else {
+                              content = doc->links().staged_content_json_or_binary();
+                            }
+                            break;
+                          default:
+                            if (doc->links().is_document_being_inserted()) {
+                              // This document is being inserted, so should
+                              // not be visible yet
+                              ignore_doc = true;
+                            }
+                            break;
+                        }
+                        if (ignore_doc) {
+                          return cb(std::nullopt, std::nullopt, std::nullopt, std::nullopt);
+                        }
+                        return cb(std::nullopt,
+                                  std::nullopt,
+                                  std::nullopt,
+                                  transaction_get_result::create_from(*doc, content));
+                      });
+                  }
+                } else {
+                  // failed to get the ATR entry
+                  CB_ATTEMPT_CTX_LOG_DEBUG(self,
+                                           "could not get ATR entry, checking again with {}",
+                                           doc->links().staged_attempt_id().value_or("-"));
+                  return self->do_get(
+                    id, allow_replica, doc->links().staged_attempt_id(), std::move(cb));
+                }
+                return cb(std::nullopt,
+                          std::nullopt,
+                          std::nullopt,
+                          transaction_get_result::create_from(*doc, content));
+              }
+              // failed to get the ATR
+              CB_ATTEMPT_CTX_LOG_DEBUG(self,
+                                       "could not get ATR, checking again with {}",
+                                       doc->links().staged_attempt_id().value_or("-"));
+              return self->do_get(
+                id, allow_replica, doc->links().staged_attempt_id(), std::move(cb));
+            });
+        });
+    });
 }
 
 namespace
@@ -3897,13 +3988,16 @@ lookup_timed_out(const Response& resp) -> bool
 
 template<typename LookupInRequest, typename Callback>
 void
-execute_lookup(const std::shared_ptr<attempt_context_impl>& ctx,
-               LookupInRequest& req,
+execute_lookup(std::shared_ptr<attempt_context_impl> ctx,
+               std::shared_ptr<transaction_context> overall,
+               const LookupInRequest& req,
                Callback&& cb)
 {
-  auto overall = ctx->overall();
-  overall->cluster_ref().execute(
-    req, [ctx, overall, cb = std::forward<Callback>(cb)](const auto& resp) {
+  const auto& cluster = overall->cluster_ref();
+  cluster.execute(
+    req,
+    [ctx = std::move(ctx), overall = std::move(overall), cb = std::forward<Callback>(cb)](
+      const auto& resp) mutable {
       auto ec = error_class_from_response(resp);
       if (ec) {
         CB_ATTEMPT_CTX_LOG_TRACE(ctx, "get_doc got error {} : {}", resp.ctx.ec().message(), *ec);
@@ -3942,44 +4036,53 @@ attempt_context_impl::get_doc(const core::document_id& id,
                                                  std::optional<transaction_get_result>,
                                                  bool timed_out)>&& cb)
 {
-  const auto specs =
-    lookup_in_specs{
-      lookup_in_specs::get("txn.id").xattr(),
-      lookup_in_specs::get("txn.atr").xattr(),
-      lookup_in_specs::get("txn.op.type").xattr(),
-      lookup_in_specs::get("txn.op.stgd").xattr(),
-      lookup_in_specs::get("txn.op.crc32").xattr(),
-      lookup_in_specs::get("txn.restore").xattr(),
-      lookup_in_specs::get("txn.fc").xattr(),
-      lookup_in_specs::get(subdoc::lookup_in_macro::document).xattr(),
-      lookup_in_specs::get("txn.op.bin").xattr().binary(),
-      lookup_in_specs::get("txn.aux").xattr(),
-      lookup_in_specs::get(""),
-    }
-      .specs();
-
+  std::shared_ptr<attempt_context_impl> self;
+  std::shared_ptr<transaction_context> overall;
+  std::optional<core::operations::lookup_in_any_replica_request> replica_req;
+  std::optional<core::operations::lookup_in_request> active_req;
   try {
+    const auto specs =
+      lookup_in_specs{
+        lookup_in_specs::get("txn.id").xattr(),
+        lookup_in_specs::get("txn.atr").xattr(),
+        lookup_in_specs::get("txn.op.type").xattr(),
+        lookup_in_specs::get("txn.op.stgd").xattr(),
+        lookup_in_specs::get("txn.op.crc32").xattr(),
+        lookup_in_specs::get("txn.restore").xattr(),
+        lookup_in_specs::get("txn.fc").xattr(),
+        lookup_in_specs::get(subdoc::lookup_in_macro::document).xattr(),
+        lookup_in_specs::get("txn.op.bin").xattr().binary(),
+        lookup_in_specs::get("txn.aux").xattr(),
+        lookup_in_specs::get(""),
+      }
+        .specs();
+    self = shared_from_this();
+    overall = self->overall();
     if (allow_replica) {
-      // Per the transactions spec ("Fetching an individual document") and MB-63241, a replica read
-      // must not be combined with the accessDeleted flag; the reference SDKs omit it on the replica
-      // path. We therefore always read replicas without accessDeleted (so tombstones are not
-      // visible there) and need no bucket-config capability probe.
-      core::operations::lookup_in_any_replica_request req{ id };
-      req.read_preference = couchbase::read_preference::selected_server_group_or_all_available;
-      req.specs = specs;
-      req.access_deleted = false;
-      req.complete_on_missing_from_active = true;
-      req.timeout = timeout;
-      execute_lookup(shared_from_this(), req, cb);
+      // Per the transactions spec ("Fetching an individual document") and MB-63241, replica reads
+      // omit accessDeleted (tombstones are not visible on replicas and no capability probe is
+      // needed).
+      replica_req.emplace(core::operations::lookup_in_any_replica_request{ id });
+      replica_req->read_preference =
+        couchbase::read_preference::selected_server_group_or_all_available;
+      replica_req->specs = specs;
+      replica_req->access_deleted = false;
+      replica_req->complete_on_missing_from_active = true;
+      replica_req->timeout = timeout;
     } else {
-      core::operations::lookup_in_request req{ id };
-      req.access_deleted = true;
-      req.specs = specs;
-      req.timeout = timeout;
-      execute_lookup(shared_from_this(), req, cb);
+      active_req.emplace(core::operations::lookup_in_request{ id });
+      active_req->access_deleted = true;
+      active_req->specs = specs;
+      active_req->timeout = timeout;
     }
   } catch (const std::exception& e) {
     return cb(FAIL_OTHER, std::nullopt, e.what(), std::nullopt, false);
+  }
+
+  if (replica_req) {
+    execute_lookup(std::move(self), std::move(overall), *replica_req, std::move(cb));
+  } else if (active_req) {
+    execute_lookup(std::move(self), std::move(overall), *active_req, std::move(cb));
   }
 }
 
@@ -4269,14 +4372,34 @@ attempt_context_impl::create_staged_insert(const core::document_id& id,
                                            const std::string& op_id,
                                            Handler&& cb)
 {
-  if (auto ec = error_if_expired_and_not_in_overtime(STAGE_CREATE_STAGED_INSERT, id.key()); ec) {
+  std::optional<error_class> expired_ec;
+  std::optional<transaction_operation_failed> caught_err;
+  try {
+    expired_ec = error_if_expired_and_not_in_overtime(STAGE_CREATE_STAGED_INSERT, id.key());
+  } catch (const transaction_operation_failed& e) {
+    caught_err = e;
+  } catch (const client_error& e) {
+    const error_class errc = e.ec();
+    if (errc == FAIL_EXPIRY) {
+      expiry_overtime_mode_ = true;
+      caught_err = transaction_operation_failed(errc, e.what()).expired();
+    } else {
+      caught_err = transaction_operation_failed(errc, e.what());
+    }
+  } catch (const std::exception& e) {
+    caught_err = transaction_operation_failed(FAIL_OTHER, e.what());
+  }
+  if (caught_err) {
+    return op_completed_with_error(std::forward<Handler>(cb), std::move(*caught_err));
+  }
+  if (expired_ec) {
     return create_staged_insert_error_handler(id,
                                               std::move(content),
                                               cas,
                                               std::forward<Delay>(delay),
                                               op_id,
                                               std::forward<Handler>(cb),
-                                              *ec,
+                                              *expired_ec,
                                               UNKNOWN,
                                               "create_staged_insert expired and not in overtime");
   }
@@ -4642,30 +4765,22 @@ attempt_context_impl::handle_err_from_callback(const std::exception_ptr& e)
 }
 
 void
-attempt_context_impl::op_completed_with_error(const VoidCallback& cb, const std::exception_ptr& err)
+attempt_context_impl::cache_error_if_needed(const std::exception_ptr& err)
 {
   try {
     std::rethrow_exception(err);
   } catch (const transaction_operation_failed& e) {
-    // if this is a transaction_operation_failed, we need to cache it before
-    // moving on...
     errors_.push_back(e);
-    try {
-      op_list_.decrement_in_flight();
-      cb(std::current_exception());
-      op_list_.decrement_ops();
-    } catch (...) {
-      handle_err_from_callback(std::current_exception());
-    }
   } catch (...) {
-    try {
-      op_list_.decrement_in_flight();
-      cb(std::current_exception());
-      op_list_.decrement_ops();
-    } catch (...) {
-      handle_err_from_callback(std::current_exception());
-    }
+    CB_ATTEMPT_CTX_LOG_TRACE(this, "non-transaction_operation_failed error not cached");
   }
+}
+
+void
+attempt_context_impl::op_completed_with_error(const VoidCallback& cb, std::exception_ptr err)
+{
+  cache_error_if_needed(err);
+  complete_op_with_error_ptr(cb, std::move(err));
 }
 
 auto

@@ -84,6 +84,20 @@ public:
   {
     change_count(1);
   }
+  [[nodiscard]] auto try_increment_ops() -> bool
+  {
+    const std::scoped_lock lock(mutex_);
+    if (!allow_ops_) {
+      CB_TXN_LOG_ERROR("operation attempted after commit/rollback");
+      return false;
+    }
+    count_ += 1;
+    in_flight_ += 1;
+    CB_TXN_LOG_TRACE("op count changed by {} to {}, {} in_flight", 1, count_, in_flight_);
+    assert(count_ >= 0);
+    assert(in_flight_ >= 0);
+    return true;
+  }
   void decrement_ops()
   {
     change_count(-1);
@@ -135,89 +149,109 @@ public:
     }
   }
 
-  template<typename BeginWorkHandler, typename DoQueryHandler>
-  void set_query_mode(BeginWorkHandler&& begin_work_cb, DoQueryHandler&& cb)
+  template<typename Handler>
+  void set_query_mode(Handler&& cb)
   {
-    utils::movable_function<void()> ready_cb;
-    bool wake_queued_waiter{ false };
+    ready_query_waiter ready{};
+    bool run_inline{ false };
+    bool inline_needs_begin_work{ false };
     {
       const std::scoped_lock lock(mutex_);
-      // Called within an op counted by increment_ops(); release this op's in_flight_ slot until it
-      // is granted permission to run.
+      // Called within a counted operation; release this op's in_flight_ slot until it is granted
+      // permission to run.
       in_flight_--;
       assert(in_flight_ >= 0);
-      wake_queued_waiter = !query_mode_waiters_.empty();
-      query_mode_waiters_.push_back(query_mode_waiter{
-        std::forward<BeginWorkHandler>(begin_work_cb), std::forward<DoQueryHandler>(cb) });
-      ready_cb = pop_ready_query_waiter_locked();
-    }
-    if (ready_cb) {
-      if (wake_queued_waiter) {
-        dispatch_waiter(std::move(ready_cb));
+      if (query_mode_waiters_.empty() && in_flight_ == 0) {
+        if (mode_.mode == attempt_mode::modes::KV) {
+          CB_TXN_LOG_TRACE("set_query_mode: in_flight ops = 0, setting mode to query");
+          mode_.mode = attempt_mode::modes::QUERY;
+          mode_.query_node.clear();
+          in_flight_++;
+          run_inline = true;
+          inline_needs_begin_work = true;
+        } else if (!mode_.query_node.empty()) {
+          in_flight_++;
+          CB_TXN_LOG_TRACE("set_query_mode: node set, continuing...");
+          run_inline = true;
+          inline_needs_begin_work = false;
+        } else {
+          query_mode_waiters_.emplace_back(std::forward<Handler>(cb));
+        }
       } else {
-        ready_cb();
+        query_mode_waiters_.emplace_back(std::forward<Handler>(cb));
+        ready = pop_ready_query_waiter_locked();
       }
     }
+    if (run_inline) {
+      std::forward<Handler>(cb)(inline_needs_begin_work);
+      return;
+    }
+    dispatch_query_waiter(std::move(ready));
   }
   void reset_query_mode()
   {
     std::deque<utils::movable_function<void(attempt_mode)>> ready_mode_waiters;
-    utils::movable_function<void()> ready_query_cb;
+    ready_query_waiter ready_query{};
     {
       const std::scoped_lock lock(mutex_);
       mode_.mode = attempt_mode::modes::KV;
       mode_.query_node.clear();
       ready_mode_waiters.swap(mode_waiters_);
-      ready_query_cb = pop_ready_query_waiter_locked();
+      ready_query = pop_ready_query_waiter_locked();
     }
     for (auto& cb : ready_mode_waiters) {
       dispatch_waiter([cb = std::move(cb)]() mutable {
         cb(attempt_mode{});
       });
     }
-    dispatch_waiter(std::move(ready_query_cb));
+    dispatch_query_waiter(std::move(ready_query));
   }
 
   void set_query_node(const std::string& node)
   {
     attempt_mode ready_mode{};
     std::deque<utils::movable_function<void(attempt_mode)>> ready_mode_waiters;
-    utils::movable_function<void()> ready_query_cb;
+    ready_query_waiter ready_query{};
     {
       const std::scoped_lock lock(mutex_);
       assert(mode_.mode == attempt_mode::modes::QUERY);
       mode_.query_node = node;
       ready_mode = mode_;
       ready_mode_waiters.swap(mode_waiters_);
-      ready_query_cb = pop_ready_query_waiter_locked();
+      ready_query = pop_ready_query_waiter_locked();
     }
     for (auto& cb : ready_mode_waiters) {
       dispatch_waiter([cb = std::move(cb), ready_mode]() mutable {
         cb(ready_mode);
       });
     }
-    dispatch_waiter(std::move(ready_query_cb));
+    dispatch_query_waiter(std::move(ready_query));
   }
   void decrement_in_flight()
   {
-    utils::movable_function<void()> ready_cb;
+    ready_query_waiter ready_query{};
     {
       const std::scoped_lock lock(mutex_);
       in_flight_--;
       CB_TXN_LOG_TRACE("in_flight decremented to {}", in_flight_);
       assert(in_flight_ >= 0);
-      ready_cb = pop_ready_query_waiter_locked();
+      ready_query = pop_ready_query_waiter_locked();
     }
-    dispatch_waiter(std::move(ready_cb));
+    dispatch_query_waiter(std::move(ready_query));
   }
 
 private:
-  struct query_mode_waiter {
-    utils::movable_function<void()> begin_work_cb;
-    utils::movable_function<void()> do_query_cb;
+  struct ready_query_waiter {
+    utils::movable_function<void(bool)> cb{};
+    bool needs_begin_work{ false };
+
+    explicit operator bool() const noexcept
+    {
+      return static_cast<bool>(cb);
+    }
   };
 
-  auto pop_ready_query_waiter_locked() -> utils::movable_function<void()>
+  auto pop_ready_query_waiter_locked() -> ready_query_waiter
   {
     if (query_mode_waiters_.empty() || in_flight_ != 0) {
       return {};
@@ -229,7 +263,7 @@ private:
       mode_.mode = attempt_mode::modes::QUERY;
       mode_.query_node.clear();
       in_flight_++;
-      return std::move(waiter.begin_work_cb);
+      return { std::move(waiter), true };
     }
     if (mode_.query_node.empty()) {
       return {};
@@ -238,7 +272,7 @@ private:
     query_mode_waiters_.pop_front();
     in_flight_++;
     CB_TXN_LOG_TRACE("set_query_mode: node set, continuing...");
-    return std::move(waiter.do_query_cb);
+    return { std::move(waiter), false };
   }
 
   void change_count(int32_t val)
@@ -281,6 +315,21 @@ private:
     }
   }
 
+  void dispatch_query_waiter(ready_query_waiter&& waiter) const
+  {
+    if (!waiter) {
+      return;
+    }
+    if (executor_) {
+      asio::post(*executor_,
+                 [cb = std::move(waiter.cb), needs_begin_work = waiter.needs_begin_work]() mutable {
+                   cb(needs_begin_work);
+                 });
+    } else {
+      waiter.cb(waiter.needs_begin_work);
+    }
+  }
+
 private:
   int32_t count_;
   bool allow_ops_;
@@ -289,7 +338,7 @@ private:
   std::optional<asio::any_io_executor> executor_{};
   std::deque<utils::movable_function<void()>> drain_waiters_;
   std::deque<utils::movable_function<void(attempt_mode)>> mode_waiters_;
-  std::deque<query_mode_waiter> query_mode_waiters_;
+  std::deque<utils::movable_function<void(bool)>> query_mode_waiters_;
   mutable std::mutex mutex_;
 };
 } // namespace couchbase::core::transactions
