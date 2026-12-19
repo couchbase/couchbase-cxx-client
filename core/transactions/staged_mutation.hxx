@@ -181,10 +181,8 @@ public:
   auto empty() -> bool;
   void add(staged_mutation&& mutation);
   void extract_to(const std::string& prefix, core::operations::mutate_in_request& req);
-  void commit(const std::shared_ptr<attempt_context_impl>& ctx);
   void commit(const std::shared_ptr<attempt_context_impl>& ctx,
               utils::movable_function<void(std::exception_ptr)> cb);
-  void rollback(const std::shared_ptr<attempt_context_impl>& ctx);
   void rollback(const std::shared_ptr<attempt_context_impl>& ctx,
                 utils::movable_function<void(std::exception_ptr)> cb);
   void iterate(const std::function<void(staged_mutation& /*mutation*/)>&);

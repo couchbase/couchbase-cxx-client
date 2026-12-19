@@ -75,6 +75,8 @@ class transactions;
 enum class forward_compat_stage : std::uint8_t;
 class staged_mutation_queue;
 class staged_mutation;
+struct async_constant_delay;
+struct async_exp_delay;
 struct async_timed_exp_delay;
 struct attempt_context_testing_hooks;
 
@@ -549,15 +551,18 @@ private:
   template<typename Handler>
   void check_if_done(Handler& cb);
 
-  void atr_commit(bool ambiguity_resolution_mode);
+  void atr_commit(bool ambiguity_resolution_mode,
+                  std::shared_ptr<async_constant_delay> delay,
+                  VoidCallback&& cb);
 
-  void atr_commit_ambiguity_resolution();
+  void atr_commit_ambiguity_resolution(std::shared_ptr<async_constant_delay> delay,
+                                       VoidCallback&& cb);
 
-  void atr_complete();
+  void atr_complete(VoidCallback&& cb);
 
-  void atr_abort();
+  void atr_abort(std::shared_ptr<async_exp_delay> delay, VoidCallback&& cb);
 
-  void atr_rollback_complete();
+  void atr_rollback_complete(std::shared_ptr<async_exp_delay> delay, VoidCallback&& cb);
 
   void select_atr_if_needed_unlocked(
     const core::document_id& id,

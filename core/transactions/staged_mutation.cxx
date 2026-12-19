@@ -33,7 +33,6 @@
 #include <asio/post.hpp>
 #include <asio/steady_timer.hpp>
 
-#include <future>
 #include <memory>
 
 namespace couchbase::core::transactions
@@ -497,21 +496,6 @@ staged_mutation_queue::iterate(const std::function<void(staged_mutation&)>& op)
 }
 
 void
-staged_mutation_queue::commit(const std::shared_ptr<attempt_context_impl>& ctx)
-{
-  auto barrier = std::make_shared<std::promise<void>>();
-  auto future = barrier->get_future();
-  commit(ctx, [barrier](const std::exception_ptr& err) {
-    if (err) {
-      barrier->set_exception(err);
-    } else {
-      barrier->set_value();
-    }
-  });
-  future.get();
-}
-
-void
 staged_mutation_queue::commit(const std::shared_ptr<attempt_context_impl>& ctx,
                               utils::movable_function<void(std::exception_ptr)> cb)
 {
@@ -550,21 +534,6 @@ staged_mutation_queue::commit(const std::shared_ptr<attempt_context_impl>& ctx,
                                        .failed_post_commit());
     },
     std::move(cb));
-}
-
-void
-staged_mutation_queue::rollback(const std::shared_ptr<attempt_context_impl>& ctx)
-{
-  auto barrier = std::make_shared<std::promise<void>>();
-  auto future = barrier->get_future();
-  rollback(ctx, [barrier](const std::exception_ptr& err) {
-    if (err) {
-      barrier->set_exception(err);
-    } else {
-      barrier->set_value();
-    }
-  });
-  future.get();
 }
 
 void
