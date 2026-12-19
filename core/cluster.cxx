@@ -177,6 +177,7 @@
 #include "core/tracing/tracer_wrapper.hxx"
 #include "core/utils/deadline.hxx"
 #include "core/utils/instance_id.hxx"
+#include "core/utils/jwt.hxx"
 #include "core/utils/movable_function.hxx"
 #include "crud_component.hxx"
 #include "dispatcher.hxx"
@@ -193,6 +194,8 @@
 #include <asio/executor_work_guard.hpp>
 #include <asio/post.hpp>
 #include <asio/ssl/verify_mode.hpp>
+
+#include <spdlog/fmt/bundled/chrono.h>
 
 #include <algorithm>
 #include <atomic>
@@ -1063,6 +1066,37 @@ public:
   }
 
   auto update_credentials(const cluster_credentials& auth) -> core::error
+  {
+    auto result = apply_credentials(auth);
+    if (!result.ec) {
+      log_credentials_updated(auth);
+    }
+    return result;
+  }
+
+  // The locks are released by the time update_credentials() logs.
+  void log_credentials_updated(const cluster_credentials& auth) const noexcept
+  {
+    try {
+      if (auth.uses_jwt()) {
+        if (const auto expiry = utils::jwt_expiry(auth.jwt_token); expiry.has_value()) {
+          CB_LOG_INFO("[{}]: Credentials updated: JWT (expires {:%Y-%m-%dT%H:%M:%SZ})",
+                      id_,
+                      fmt::gmtime(std::chrono::system_clock::to_time_t(*expiry)));
+        } else {
+          CB_LOG_INFO("[{}]: Credentials updated: JWT (expiry unknown)", id_);
+        }
+      } else if (auth.uses_certificate()) {
+        CB_LOG_INFO("[{}]: Credentials updated: client certificate", id_);
+      } else {
+        CB_LOG_INFO("[{}]: Credentials updated: {}", id_, logger::user_data(auth.username));
+      }
+    } catch (...) { // NOLINT(bugprone-empty-catch)
+      // The update has been applied; a failure to describe it does not change its result.
+    }
+  }
+
+  auto apply_credentials(const cluster_credentials& auth) -> core::error
   {
     // origin_mutex_ as well: while open() bootstraps, the IO thread writes origin_.
     const std::scoped_lock lock(update_credentials_mutex_, origin_mutex_);

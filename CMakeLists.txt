@@ -539,6 +539,7 @@ set(couchbase_cxx_client_FILES
     core/utils/duration_parser.cxx
     core/utils/json.cxx
     core/utils/json_streaming_lexer.cxx
+    core/utils/jwt.cxx
     core/utils/mutation_token.cxx
     core/utils/split_string.cxx
     core/utils/url_codec.cxx

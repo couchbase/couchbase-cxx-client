@@ -457,6 +457,79 @@ no_line_holds_the_password([[maybe_unused]] context& ctx)
   }
 }
 
+auto
+credential_update_lines(const captured_log& log) -> std::vector<std::string>
+{
+  return log.lines(couchbase::logger::log_level::info, "Credentials updated:");
+}
+
+void
+an_accepted_password_update_logs_one_line_with_the_username([[maybe_unused]] context& ctx)
+{
+  fake_kv_node node;
+  const captured_log log;
+  constexpr std::string_view updated_password{ "credential-line-updated-password" };
+
+  core_cluster cluster;
+  open_and_wait(cluster, node.connection_string());
+  assert_true(credential_update_lines(log).empty(), "the open logs no credential update");
+  assert_success(cluster.core().update_credentials(credentials_for(updated_password)).ec,
+                 "credential update");
+
+  const auto lines = credential_update_lines(log);
+  assert_eq(lines.size(), std::size_t{ 1 }, "one line at INFO for the update");
+  assert_contains(lines.front(), "Administrator", "the username");
+  assert_true(lines.front().find(updated_password) == std::string::npos, "not the password");
+}
+
+void
+an_accepted_jwt_update_logs_the_expiry_and_no_part_of_the_token([[maybe_unused]] context& ctx)
+{
+  fake_kv_node node;
+  const captured_log log;
+
+  core::cluster_credentials credentials;
+  credentials.jwt_token = "first.credential-line.jwt";
+  core_cluster cluster;
+  cluster.open("couchbases://" + node.address() + "?tls_verify=none&bootstrap_timeout=60000",
+               credentials);
+
+  // {"alg":"none"} . {"exp":1796295600} . signature
+  const std::string header{ "eyJhbGciOiJub25lIn0" };
+  const std::string payload{ "eyJleHAiOjE3OTYyOTU2MDB9" };
+  const std::string signature{ "credential-line-signature" };
+  credentials.jwt_token = header + "." + payload + "." + signature;
+  assert_success(cluster.core().update_credentials(credentials).ec, "credential update");
+
+  const auto lines = credential_update_lines(log);
+  assert_eq(lines.size(), std::size_t{ 1 }, "one line at INFO for the update");
+  assert_contains(lines.front(), "JWT (expires 2026-12-03T11:00:00Z)", "the expiry");
+  for (const auto& segment : { header, payload, signature }) {
+    assert_true(lines.front().find(segment) == std::string::npos, "no segment of the token");
+  }
+
+  credentials.jwt_token = "no.expiry.here";
+  assert_success(cluster.core().update_credentials(credentials).ec, "second credential update");
+  assert_contains(
+    credential_update_lines(log).back(), "JWT (expiry unknown)", "a token without an expiry");
+}
+
+void
+a_rejected_credential_update_logs_no_line([[maybe_unused]] context& ctx)
+{
+  fake_kv_node node;
+  const captured_log log;
+
+  core_cluster cluster;
+  open_and_wait(cluster, node.connection_string());
+  core::cluster_credentials jwt;
+  jwt.jwt_token = "a.b.c";
+  assert_error(cluster.core().update_credentials(jwt).ec,
+               errc::common::invalid_argument,
+               "a type change is rejected");
+  assert_true(credential_update_lines(log).empty(), "no line for a rejected update");
+}
+
 } // namespace
 
 auto
@@ -482,6 +555,9 @@ tests() -> test_suite
         {},
         timeout::fast },
       { CASE(no_line_holds_the_password), {}, timeout::fast },
+      { CASE(an_accepted_password_update_logs_one_line_with_the_username), {}, timeout::fast },
+      { CASE(an_accepted_jwt_update_logs_the_expiry_and_no_part_of_the_token), {}, timeout::fast },
+      { CASE(a_rejected_credential_update_logs_no_line), {}, timeout::fast },
     },
   };
 }
