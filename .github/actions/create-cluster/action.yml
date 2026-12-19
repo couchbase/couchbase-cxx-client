@@ -30,7 +30,7 @@ runs:
         # v0.0.131 is the floor: earlier releases can lose a node to an unsynchronised append during
         # docker deployment, and `cbdinocluster ip` can then return that unprovisioned container.
         # create-cng-cluster pins the same release; bump both together.
-        wget -nv -O $HOME/bin/cbdinocluster https://github.com/couchbaselabs/cbdinocluster/releases/download/v0.0.134/cbdinocluster-linux-amd64
+        curl -fsSL --retry 5 --retry-max-time 180 --retry-all-errors --remove-on-error --connect-timeout 15 --max-time 120 -o $HOME/bin/cbdinocluster https://github.com/couchbaselabs/cbdinocluster/releases/download/v0.0.134/cbdinocluster-linux-amd64
         chmod +x $HOME/bin/cbdinocluster
         echo "$HOME/bin" >> $GITHUB_PATH
     - name: Initialize cbdinocluster
