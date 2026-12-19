@@ -1,0 +1,677 @@
+{
+  "sha": "f8c3295b15be92220c889560df592fa484fbc3c9",
+  "date": "2026-12-19T07:05:35Z",
+  "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+  "rows": {
+    "json_generate_binary/escaped": {
+      "median": 9868.4453125,
+      "lower": 9840.015625,
+      "upper": 9940.6484375,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 9896.21027375708,
+      "max_rss_bytes": 35893248
+    },
+    "json_generate_binary/large": {
+      "median": 30065.890625,
+      "lower": 29983.75,
+      "upper": 30275.9375,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 30260.236030828517,
+      "max_rss_bytes": 35893248
+    },
+    "json_generate_binary/small": {
+      "median": 266.955078125,
+      "lower": 266.3408203125,
+      "upper": 295.54248046875,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 268.52358593322856,
+      "max_rss_bytes": 35893248
+    },
+    "json_streaming_lexer/metadata_no_header": {
+      "median": 4212.60546875,
+      "lower": 4194.615234375,
+      "upper": 4241.6640625,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 4245.59440736246,
+      "max_rss_bytes": 35893248
+    },
+    "json_streaming_lexer/rows_10": {
+      "median": 3635.7216796875,
+      "lower": 3608.146484375,
+      "upper": 3650.404296875,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 3649.4954427083335,
+      "max_rss_bytes": 35893248
+    },
+    "json_streaming_lexer/rows_1000": {
+      "median": 231328.5,
+      "lower": 230237.375,
+      "upper": 233339.625,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 232460.02304147466,
+      "max_rss_bytes": 35893248
+    },
+    "kv_error_context_success/t1": {
+      "median": 201.2530517578125,
+      "lower": 194.581787109375,
+      "upper": 203.6241455078125,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 201.36131854302943,
+      "max_rss_bytes": 35893248
+    },
+    "kv_get/cluster/bare/q64": {
+      "median": 9201.921875,
+      "lower": 8997.0234375,
+      "upper": 9775.357421875,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 13666.793172393365,
+      "max_rss_bytes": 35495936,
+      "server_version": "8.0.4"
+    },
+    "kv_get/cluster/bare/t1": {
+      "median": 121600.0,
+      "lower": 118528.0,
+      "upper": 125184.0,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 81204.57004646426,
+      "max_rss_bytes": 35495936,
+      "ops_per_second": 7761.796782647381,
+      "server_version": "8.0.4"
+    },
+    "kv_get/cluster/q64": {
+      "median": 10587.599609375,
+      "lower": 10511.70703125,
+      "upper": 11139.4375,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 16071.605713555859,
+      "max_rss_bytes": 35495936,
+      "server_version": "8.0.4"
+    },
+    "kv_get/cluster/t1": {
+      "median": 133632.0,
+      "lower": 125184.0,
+      "upper": 188928.0,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 89675.29983077037,
+      "max_rss_bytes": 35495936,
+      "ops_per_second": 6587.707306695766,
+      "server_version": "8.0.4"
+    },
+    "kv_get/cluster/t8": {
+      "median": 255488.0,
+      "lower": 254464.0,
+      "upper": 269312.0,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 49553.58000961076,
+      "max_rss_bytes": 35495936,
+      "ops_per_second": 29389.39379702052,
+      "server_version": "8.0.4"
+    },
+    "kv_get/fake/bare/q64": {
+      "median": 8075.734375,
+      "lower": 7914.3828125,
+      "upper": 8254.666015625,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 13153.982226178781,
+      "max_rss_bytes": 35893248
+    },
+    "kv_get/fake/bare/t1": {
+      "median": 66304.0,
+      "lower": 64384.0,
+      "upper": 68352.0,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 62557.11180874185,
+      "max_rss_bytes": 35893248,
+      "ops_per_second": 14483.809310462742
+    },
+    "kv_get/fake/q64": {
+      "median": 10929.3984375,
+      "lower": 10767.19140625,
+      "upper": 11053.134765625,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 17489.723958333332,
+      "max_rss_bytes": 35893248
+    },
+    "kv_get/fake/t1": {
+      "median": 67840.0,
+      "lower": 66816.0,
+      "upper": 68864.0,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 64170.94666989251,
+      "max_rss_bytes": 35893248,
+      "ops_per_second": 14066.769580562977
+    },
+    "kv_get/fake/t8": {
+      "median": 140800.0,
+      "lower": 126720.0,
+      "upper": 143872.0,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 29955.488716451913,
+      "max_rss_bytes": 35893248,
+      "ops_per_second": 56049.75666619311
+    },
+    "kv_get_node_down/t1/idle": {
+      "median": 67328.0,
+      "lower": 65152.0,
+      "upper": 68352.0,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 62242.56613575774,
+      "max_rss_bytes": 86650880,
+      "ops_per_second": 14392.083671874147
+    },
+    "kv_get_node_down/t1/retrying": {
+      "median": 66816.0,
+      "lower": 65792.0,
+      "upper": 68352.0,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 61576.333622936574,
+      "max_rss_bytes": 86650880,
+      "ops_per_second": 14366.040662113784
+    },
+    "kv_get_node_down/t1/retrying/short_bootstrap": {
+      "median": 67328.0,
+      "lower": 63360.0,
+      "upper": 70400.0,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 68683.46291866028,
+      "max_rss_bytes": 117149696,
+      "ops_per_second": 13020.149378813183
+    },
+    "kv_get_node_down/t8/idle": {
+      "median": 135680.0,
+      "lower": 132608.0,
+      "upper": 143872.0,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 30289.725162918887,
+      "max_rss_bytes": 86650880,
+      "ops_per_second": 58103.105607926685
+    },
+    "kv_get_node_down/t8/retrying": {
+      "median": 131584.0,
+      "lower": 124160.0,
+      "upper": 140800.0,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 29375.95637654817,
+      "max_rss_bytes": 86650880,
+      "ops_per_second": 58999.6487524483
+    },
+    "kv_get_node_down/t8/retrying/short_bootstrap": {
+      "median": 137728.0,
+      "lower": 128768.0,
+      "upper": 141824.0,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 32621.740586574804,
+      "max_rss_bytes": 121544704,
+      "ops_per_second": 51927.386556213365
+    },
+    "kv_upsert/cluster/bare/q64": {
+      "median": 43169.8515625,
+      "lower": 40340.68359375,
+      "upper": 45237.15234375,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 20801.263992537315,
+      "max_rss_bytes": 35495936,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert/cluster/bare/t1": {
+      "median": 271360.0,
+      "lower": 260608.0,
+      "upper": 351232.0,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 114436.37865911236,
+      "max_rss_bytes": 35495936,
+      "ops_per_second": 3057.2968768032774,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert/cluster/q64": {
+      "median": 46037.38671875,
+      "lower": 44128.71484375,
+      "upper": 51465.6875,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 23943.262487170716,
+      "max_rss_bytes": 35495936,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert/cluster/t1": {
+      "median": 277504.0,
+      "lower": 271360.0,
+      "upper": 318464.0,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 120713.94799054373,
+      "max_rss_bytes": 35495936,
+      "ops_per_second": 3124.54141768562,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert/cluster/t8": {
+      "median": 849920.0,
+      "lower": 763904.0,
+      "upper": 1060864.0,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 69437.45480838756,
+      "max_rss_bytes": 35495936,
+      "ops_per_second": 8541.410604825021,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert/fake/bare/q64": {
+      "median": 8103.48828125,
+      "lower": 8054.640625,
+      "upper": 8287.27734375,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 16201.809465392562,
+      "max_rss_bytes": 35893248
+    },
+    "kv_upsert/fake/bare/t1": {
+      "median": 66816.0,
+      "lower": 65792.0,
+      "upper": 68864.0,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 62645.61798519428,
+      "max_rss_bytes": 35893248,
+      "ops_per_second": 14645.734682013457
+    },
+    "kv_upsert/fake/q64": {
+      "median": 10891.46484375,
+      "lower": 10828.74609375,
+      "upper": 11134.67578125,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 19843.051531456953,
+      "max_rss_bytes": 35893248
+    },
+    "kv_upsert/fake/t1": {
+      "median": 69888.0,
+      "lower": 66816.0,
+      "upper": 70912.0,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 65727.2562325362,
+      "max_rss_bytes": 35893248,
+      "ops_per_second": 13768.06728143766
+    },
+    "kv_upsert/fake/t8": {
+      "median": 119040.0,
+      "lower": 118016.0,
+      "upper": 133632.0,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 30011.326602702888,
+      "max_rss_bytes": 35893248,
+      "ops_per_second": 65686.28703557252
+    },
+    "kv_upsert_get/cluster/c20": {
+      "median": 4186112.0,
+      "lower": 3612672.0,
+      "upper": 5029888.0,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 227442.04041769964,
+      "max_rss_bytes": 67878912,
+      "ops_per_second": 4521.766495447302,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert_get/cluster/c20/mixed": {
+      "median": 4210688.0,
+      "lower": 3301376.0,
+      "upper": 5423104.0,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 223987.3573851372,
+      "max_rss_bytes": 68210688,
+      "ops_per_second": 4409.904897680336,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert_get/cluster/t20": {
+      "median": 2367488.0,
+      "lower": 2203648.0,
+      "upper": 2629632.0,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 110881.39494734419,
+      "max_rss_bytes": 35495936,
+      "ops_per_second": 7605.39166999984,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert_get/cluster/t20/mixed": {
+      "median": 2334720.0,
+      "lower": 2093056.0,
+      "upper": 2498560.0,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 108123.7678591206,
+      "max_rss_bytes": 35495936,
+      "ops_per_second": 7687.428810169387,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert_get/cluster/t20/mixed/bare": {
+      "median": 2269184.0,
+      "lower": 2068480.0,
+      "upper": 2498560.0,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 100037.69780656199,
+      "max_rss_bytes": 35495936,
+      "ops_per_second": 7646.955093371539,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert_get/cluster/t20/mixed/trace": {
+      "median": 2711552.0,
+      "lower": 2416640.0,
+      "upper": 3432448.0,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 152780.57254030017,
+      "max_rss_bytes": 68210688,
+      "ops_per_second": 6880.46003339261,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert_get/cluster/t20/raw": {
+      "median": 2252800.0,
+      "lower": 2043904.0,
+      "upper": 2351104.0,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 101941.44274853462,
+      "max_rss_bytes": 35495936,
+      "ops_per_second": 7845.730796767483,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert_get/fake/c20": {
+      "median": 555008.0,
+      "lower": 550912.0,
+      "upper": 559104.0,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 97739.99660902,
+      "max_rss_bytes": 86396928,
+      "ops_per_second": 35409.429005171616
+    },
+    "kv_upsert_get/fake/c20/mixed": {
+      "median": 538624.0,
+      "lower": 530432.0,
+      "upper": 542720.0,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 94414.63782007394,
+      "max_rss_bytes": 86650880,
+      "ops_per_second": 36378.55855330283
+    },
+    "kv_upsert_get/fake/t20": {
+      "median": 504832.0,
+      "lower": 494592.0,
+      "upper": 513024.0,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 55060.69042316258,
+      "max_rss_bytes": 62197760,
+      "ops_per_second": 39313.627342459455
+    },
+    "kv_upsert_get/fake/t20/mixed": {
+      "median": 513024.0,
+      "lower": 508928.0,
+      "upper": 515072.0,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 52316.64371685027,
+      "max_rss_bytes": 62316544,
+      "ops_per_second": 38983.53205670758
+    },
+    "kv_upsert_get/fake/t20/mixed/bare": {
+      "median": 470016.0,
+      "lower": 463872.0,
+      "upper": 476160.0,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 48529.508158616525,
+      "max_rss_bytes": 62861312,
+      "ops_per_second": 42882.17716158444
+    },
+    "kv_upsert_get/fake/t20/mixed/trace": {
+      "median": 665600.0,
+      "lower": 661504.0,
+      "upper": 669696.0,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 87728.83083039607,
+      "max_rss_bytes": 86650880,
+      "ops_per_second": 29547.83014751866
+    },
+    "kv_upsert_get/fake/t20/raw": {
+      "median": 510976.0,
+      "lower": 506880.0,
+      "upper": 526336.0,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 50535.83757383589,
+      "max_rss_bytes": 62304256,
+      "ops_per_second": 38672.43704320579
+    },
+    "mcbp_command_upsert/kib_1": {
+      "median": 110.46661376953125,
+      "lower": 110.24462890625,
+      "upper": 110.82122802734375,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 111.26511210691382,
+      "max_rss_bytes": 35893248
+    },
+    "mcbp_command_upsert/kib_64": {
+      "median": 110.62469482421875,
+      "lower": 110.08920288085938,
+      "upper": 111.414306640625,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 111.33489445375902,
+      "max_rss_bytes": 35893248
+    },
+    "mcbp_get_make_response/kib_1": {
+      "median": 87.49139404296875,
+      "lower": 86.96881103515625,
+      "upper": 87.82501220703125,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 88.0755230485539,
+      "max_rss_bytes": 35893248
+    },
+    "mcbp_get_make_response/kib_64": {
+      "median": 1802.7080078125,
+      "lower": 1767.36474609375,
+      "upper": 1829.5673828125,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 1801.3876997716895,
+      "max_rss_bytes": 35893248
+    },
+    "mcbp_parser_next/plain": {
+      "median": 32.945770263671875,
+      "lower": 32.91331481933594,
+      "upper": 33.145904541015625,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 33.28644046938516,
+      "max_rss_bytes": 35893248
+    },
+    "mcbp_parser_next/small": {
+      "median": 7.649833679199219,
+      "lower": 7.613994598388672,
+      "upper": 7.689807891845703,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 7.716921705696451,
+      "max_rss_bytes": 35893248
+    },
+    "mcbp_parser_next/snappy": {
+      "median": 137.96795654296875,
+      "lower": 137.5732421875,
+      "upper": 138.807861328125,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 139.24478889863238,
+      "max_rss_bytes": 35893248
+    },
+    "mcbp_protocol_key/default_collection": {
+      "median": 79.6357421875,
+      "lower": 79.21694946289062,
+      "upper": 79.9136962890625,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 80.18180115582192,
+      "max_rss_bytes": 35893248
+    },
+    "mcbp_protocol_key/named_collection": {
+      "median": 80.51708984375,
+      "lower": 80.23822021484375,
+      "upper": 81.01806640625,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 80.97921781075017,
+      "max_rss_bytes": 35893248
+    },
+    "mcbp_session_dispatch_lookups/t1": {
+      "median": 9.996864318847656,
+      "lower": 9.932853698730469,
+      "upper": 10.04144287109375,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 9.994725102100944,
+      "max_rss_bytes": 35893248
+    },
+    "mcbp_session_dispatch_lookups/t8": {
+      "median": 13.789863586425781,
+      "lower": 13.577957153320312,
+      "upper": 14.31174087524414,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 13.693949179273318,
+      "max_rss_bytes": 35893248
+    },
+    "meter_wrapper_logging/t1": {
+      "median": 108.29449462890625,
+      "lower": 108.170654296875,
+      "upper": 108.399658203125,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 109.0499824011705,
+      "max_rss_bytes": 35893248
+    },
+    "meter_wrapper_logging/t8": {
+      "median": 457.212646484375,
+      "lower": 432.6767578125,
+      "upper": 472.67919921875,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 444.38770826891727,
+      "max_rss_bytes": 35893248
+    },
+    "meter_wrapper_noop/t1": {
+      "median": 42.132415771484375,
+      "lower": 42.023956298828125,
+      "upper": 43.534393310546875,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 42.50308294981224,
+      "max_rss_bytes": 35893248
+    },
+    "query_stream_sync_wrapper/batch_16": {
+      "median": 2440022.0,
+      "lower": 2372203.0,
+      "upper": 2460692.0,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 2148272.9498164016,
+      "max_rss_bytes": 35893248
+    },
+    "query_stream_sync_wrapper/batch_64": {
+      "median": 1192764.0,
+      "lower": 1134396.0,
+      "upper": 1219008.75,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 1283064.2857142857,
+      "max_rss_bytes": 35893248
+    },
+    "query_stream_sync_wrapper/next_row": {
+      "median": 28571158.0,
+      "lower": 28121389.0,
+      "upper": 29315750.0,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 20860183.098591547,
+      "max_rss_bytes": 35893248
+    },
+    "row_streamer_drain/batch_16": {
+      "median": 616306.75,
+      "lower": 613566.0,
+      "upper": 616958.5,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 621750.7711289327,
+      "max_rss_bytes": 35893248
+    },
+    "row_streamer_drain/batch_64": {
+      "median": 632616.5,
+      "lower": 628428.0,
+      "upper": 633742.0,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 637533.8822039266,
+      "max_rss_bytes": 35893248
+    },
+    "row_streamer_drain/next_row": {
+      "median": 968887.25,
+      "lower": 964475.5,
+      "upper": 980720.0,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 975589.5953757225,
+      "max_rss_bytes": 35893248
+    },
+    "tracer_wrapper_threshold/t1": {
+      "median": 158.25482177734375,
+      "lower": 158.05419921875,
+      "upper": 158.7828369140625,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 159.51867469420515,
+      "max_rss_bytes": 35893248
+    },
+    "tracer_wrapper_threshold/t8": {
+      "median": 461.03369140625,
+      "lower": 394.7750244140625,
+      "upper": 473.737060546875,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 449.37190585281434,
+      "max_rss_bytes": 35893248
+    },
+    "vbucket_hash/crc32_64b_t1": {
+      "median": 21.714439392089844,
+      "lower": 21.70465087890625,
+      "upper": 21.75684356689453,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 21.9098061238259,
+      "max_rss_bytes": 35893248
+    },
+    "vbucket_hash/crc32_t1": {
+      "median": 5.6466522216796875,
+      "lower": 5.629570007324219,
+      "upper": 5.684078216552734,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 5.714883783081326,
+      "max_rss_bytes": 35893248
+    },
+    "vbucket_hash/map_key_64b_t1": {
+      "median": 38.147552490234375,
+      "lower": 38.0762939453125,
+      "upper": 38.334136962890625,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 38.37391974254372,
+      "max_rss_bytes": 35893248
+    },
+    "vbucket_hash/map_key_64b_t8": {
+      "median": 53.17655944824219,
+      "lower": 52.868011474609375,
+      "upper": 53.90966796875,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 53.19018628065962,
+      "max_rss_bytes": 35893248
+    },
+    "vbucket_hash/map_key_t1": {
+      "median": 13.272972106933594,
+      "lower": 13.251632690429688,
+      "upper": 13.30471420288086,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 13.40986605412655,
+      "max_rss_bytes": 35893248
+    },
+    "vbucket_hash/map_key_t8": {
+      "median": 24.10528564453125,
+      "lower": 23.878829956054688,
+      "upper": 24.261459350585938,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 24.050297128887234,
+      "max_rss_bytes": 35893248
+    }
+  },
+  "descriptions": {
+    "json_generate_binary": "Serialises a small JSON document and an 80-item nested document with core::utils::json::generate_binary.",
+    "json_streaming_lexer": "Parses a query response of 10 or 1,000 rows with core::utils::json::streaming_lexer, fed in 4 KiB chunks.",
+    "kv_error_context_success": "Builds key_value_error_context for a successful KV response.",
+    "kv_get": "Gets one of 1,000 small JSON documents per operation, blocking on 1 or 8 threads, or 64 in flight.",
+    "kv_get_node_down": "Gets one of 1,000 small JSON documents on a live node, blocking on 1 or 8 threads, while a second node refuses connections: idle, or with 1,024 gets to that node retrying in the background; short_bootstrap keeps 16,384 such gets with a 500 ms bootstrap_timeout.",
+    "kv_upsert": "Upserts one of 1,000 small JSON documents per operation, blocking on 1 or 8 threads, or 64 in flight.",
+    "kv_upsert_get": "Upserts, then gets, one of 100,000 512-byte JSON documents per operation on 20 threads, sharing one cluster or with one each, with and without trace logging.",
+    "mcbp_command_upsert": "Constructs an mcbp_command for an upsert_request carrying a 1 KiB or 64 KiB value.",
+    "mcbp_get_make_response": "Decodes a 1 KiB or 64 KiB GET response frame and builds get_response with get_request::make_response.",
+    "mcbp_parser_next": "Decodes one GET response frame per iteration with mcbp_parser::next, plain and Snappy-compressed.",
+    "mcbp_protocol_key": "Constructs a document_id and encodes its MCBP protocol key for the default and a named collection.",
+    "mcbp_session_dispatch_lookups": "Performs the four session lookups of one KV dispatch per iteration on 1 and 8 threads.",
+    "meter_wrapper_logging": "Records a cached KV metric through meter_wrapper and logging_meter on 1 and 8 threads.",
+    "meter_wrapper_noop": "Records a KV metric through meter_wrapper when metrics use noop_meter.",
+    "query_stream_sync_wrapper": "Drains a 1,000-row query response through core::query_stream from a synchronous caller thread waiting on a background io_context thread with next_row() vs next_rows(16/64).",
+    "row_streamer_drain": "Drains a 1,000-row query response through core::row_streamer on one io_context thread with next_row() vs next_rows(16/64).",
+    "tracer_wrapper_threshold": "Creates and ends a KV span through tracer_wrapper and threshold_logging_tracer on 1 and 8 threads.",
+    "vbucket_hash": "Hashes a key with CRC32, and maps it to its vBucket and node in a 1,024-vBucket map."
+  },
+  "run": "2026-12-19T08:01:43Z"
+}
