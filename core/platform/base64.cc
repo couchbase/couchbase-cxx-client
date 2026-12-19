@@ -228,7 +228,7 @@ decode(std::string_view blob) -> std::vector<std::byte>
   const auto* in = blob.data();
   size_t offset = 0;
   while (offset < blob.size()) {
-    if (std::isspace(static_cast<int>(*in)) != 0) {
+    if (std::isspace(static_cast<unsigned char>(*in)) != 0) {
       ++offset;
       ++in;
       continue;

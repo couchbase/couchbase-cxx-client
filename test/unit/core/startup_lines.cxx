@@ -799,6 +799,159 @@ no_line_holds_the_password([[maybe_unused]] context& ctx)
   }
 }
 
+auto
+credential_update_lines(const captured_log& log) -> std::vector<std::string>
+{
+  return log.lines(couchbase::logger::log_level::info, "Credentials updated:");
+}
+
+void
+an_accepted_password_update_logs_one_line_with_the_username([[maybe_unused]] context& ctx)
+{
+  fake_kv_node node;
+  const captured_log log;
+  constexpr std::string_view updated_password{ "credential-line-updated-password" };
+
+  core_cluster cluster;
+  open_and_wait(cluster, node.connection_string());
+  assert_true(credential_update_lines(log).empty(), "the open logs no credential update");
+  assert_success(cluster.core().update_credentials(credentials_for(updated_password)).ec,
+                 "credential update");
+
+  const auto lines = credential_update_lines(log);
+  assert_eq(lines.size(), std::size_t{ 1 }, "one line at INFO for the update");
+  assert_contains(lines.front(), "user [Administrator]", "the username");
+  assert_true(lines.front().find(updated_password) == std::string::npos, "not the password");
+}
+
+void
+an_accepted_jwt_update_logs_the_expiry_and_no_part_of_the_token([[maybe_unused]] context& ctx)
+{
+  fake_kv_node node;
+  const captured_log log;
+
+  core::cluster_credentials credentials;
+  credentials.jwt_token = "first.credential-line.jwt";
+  core_cluster cluster;
+  cluster.open("couchbases://" + node.address() + "?tls_verify=none&bootstrap_timeout=60000",
+               credentials);
+
+  // {"alg":"none"} . {"exp":1796295600} . signature
+  const std::string header{ "eyJhbGciOiJub25lIn0" };
+  const std::string payload{ "eyJleHAiOjE3OTYyOTU2MDB9" };
+  const std::string signature{ "credential-line-signature" };
+  credentials.jwt_token = header + "." + payload + "." + signature;
+  assert_success(cluster.core().update_credentials(credentials).ec, "credential update");
+
+  const auto lines = credential_update_lines(log);
+  assert_eq(lines.size(), std::size_t{ 1 }, "one line at INFO for the update");
+  assert_contains(lines.front(), "JWT (expires 2026-12-03T11:00:00Z)", "the expiry");
+  for (const auto& segment : { header, payload, signature }) {
+    assert_true(lines.front().find(segment) == std::string::npos, "no segment of the token");
+  }
+
+  credentials.jwt_token = "no.expiry.here";
+  assert_success(cluster.core().update_credentials(credentials).ec, "second credential update");
+  assert_contains(
+    credential_update_lines(log).back(), "JWT (expiry unknown)", "a token without an expiry");
+}
+
+// Regression: on Windows gmtime() fails for these times, and the update logged no line.
+void
+a_jwt_update_logs_one_line_whatever_the_expiry([[maybe_unused]] context& ctx)
+{
+  fake_kv_node node;
+  const captured_log log;
+
+  core::cluster_credentials credentials;
+  credentials.jwt_token = "first.credential-line.jwt";
+  core_cluster cluster;
+  cluster.open("couchbases://" + node.address() + "?tls_verify=none&bootstrap_timeout=60000",
+               credentials);
+
+  // {"exp":-1}, {"exp":253402300799}
+  std::size_t updates = 0;
+  for (const auto* payload : { "eyJleHAiOi0xfQ", "eyJleHAiOjI1MzQwMjMwMDc5OX0" }) {
+    credentials.jwt_token = std::string{ "e30." } + payload + ".signature";
+    assert_success(cluster.core().update_credentials(credentials).ec, "credential update");
+    ++updates;
+    const auto lines = credential_update_lines(log);
+    assert_eq(lines.size(), updates, "one line at INFO for each update");
+    assert_contains(lines.back(), "Credentials updated: JWT (", "the identity");
+  }
+}
+
+// The log callback holds the update at its line and at the warning that follows it, so a session
+// told to reauthenticate before either has time to start.
+void
+the_credential_update_line_precedes_the_reauthentication([[maybe_unused]] context& ctx)
+{
+  fake_kv_node node;
+  const tls_relay relay{ node.port() };
+  // Declared before the cluster: its IO thread uses them until the cluster is destroyed.
+  std::atomic_bool reauthentication_started{ false };
+  std::atomic_bool started_before_the_lines{ false };
+  const captured_log log{ [&](std::string_view msg) {
+    if (msg.find("starting reauthentication") != std::string_view::npos) {
+      reauthentication_started = true;
+    } else if (msg.find("Credentials updated:") != std::string_view::npos ||
+               msg.find("verification is disabled") != std::string_view::npos) {
+      std::this_thread::sleep_for(100ms);
+      if (reauthentication_started) {
+        started_before_the_lines = true;
+      }
+    }
+  } };
+  core_cluster cluster;
+  open_with_jwt_and_leave_capella(cluster, node, relay);
+
+  core::cluster_credentials credentials;
+  credentials.jwt_token = "second.startup-lines.jwt";
+  assert_success(cluster.core().update_credentials(credentials).ec, "credential update");
+  assert_eq(credential_update_lines(log).size(), std::size_t{ 1 }, "one line for the update");
+  assert_eq(warnings_containing(log, "verification is disabled").size(),
+            std::size_t{ 1 },
+            "one warning for the update");
+  assert_true(!started_before_the_lines, "no reauthentication before the lines");
+
+  const auto deadline = std::chrono::steady_clock::now() + scaled_budget(1s);
+  while (!reauthentication_started && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(5ms);
+  }
+  assert_true(reauthentication_started, "the session reauthenticates after the lines");
+}
+
+#ifdef COUCHBASE_CXX_CLIENT_BUILD_COUCHBASE2
+void
+an_accepted_update_on_couchbase2_logs_one_line([[maybe_unused]] context& ctx)
+{
+  const captured_log log;
+  core_cluster cluster;
+  open_and_wait(cluster, "couchbase2://127.0.0.1?tls_verify=none");
+  assert_success(
+    cluster.core().update_credentials(credentials_for("startup-line-updated-password")).ec,
+    "credential update");
+  assert_eq(
+    credential_update_lines(log).size(), std::size_t{ 1 }, "one line at INFO for the update");
+}
+#endif
+
+void
+a_rejected_credential_update_logs_no_line([[maybe_unused]] context& ctx)
+{
+  fake_kv_node node;
+  const captured_log log;
+
+  core_cluster cluster;
+  open_and_wait(cluster, node.connection_string());
+  core::cluster_credentials jwt;
+  jwt.jwt_token = "a.b.c";
+  assert_error(cluster.core().update_credentials(jwt).ec,
+               errc::common::invalid_argument,
+               "a type change is rejected");
+  assert_true(credential_update_lines(log).empty(), "no line for a rejected update");
+}
+
 } // namespace
 
 auto
@@ -845,6 +998,14 @@ tests() -> test_suite
       { CASE(couchbase2_warns_about_the_endpoint_it_connects_to), {}, timeout::fast },
 #endif
       { CASE(no_line_holds_the_password), {}, timeout::fast },
+      { CASE(an_accepted_password_update_logs_one_line_with_the_username), {}, timeout::fast },
+      { CASE(an_accepted_jwt_update_logs_the_expiry_and_no_part_of_the_token), {}, timeout::fast },
+      { CASE(a_jwt_update_logs_one_line_whatever_the_expiry), {}, timeout::fast },
+      { CASE(the_credential_update_line_precedes_the_reauthentication), {}, timeout::fast },
+#ifdef COUCHBASE_CXX_CLIENT_BUILD_COUCHBASE2
+      { CASE(an_accepted_update_on_couchbase2_logs_one_line), {}, timeout::fast },
+#endif
+      { CASE(a_rejected_credential_update_logs_no_line), {}, timeout::fast },
     },
   };
 }
