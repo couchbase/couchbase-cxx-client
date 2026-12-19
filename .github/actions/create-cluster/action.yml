@@ -27,7 +27,10 @@ runs:
       shell: bash
       run: |
         mkdir -p "$HOME/bin"
-        wget -nv -O $HOME/bin/cbdinocluster https://github.com/couchbaselabs/cbdinocluster/releases/download/v0.0.86/cbdinocluster-linux-amd64
+        # v0.0.131 is the floor: earlier releases can lose a node to an unsynchronised append during
+        # docker deployment, and `cbdinocluster ip` can then return that unprovisioned container.
+        # create-cng-cluster pins the same release; bump both together.
+        wget -nv -O $HOME/bin/cbdinocluster https://github.com/couchbaselabs/cbdinocluster/releases/download/v0.0.134/cbdinocluster-linux-amd64
         chmod +x $HOME/bin/cbdinocluster
         echo "$HOME/bin" >> $GITHUB_PATH
     - name: Initialize cbdinocluster

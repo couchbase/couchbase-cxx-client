@@ -39,11 +39,11 @@ runs:
       run: |
         mkdir -p "$HOME/bin"
         wget -nv -O $HOME/bin/k3d https://github.com/k3d-io/k3d/releases/download/v5.9.0/k3d-linux-amd64
-        # Newer than the v0.0.86 that create-cluster (docker deployer) pins: the cao deployer only
-        # learned to create buckets in v0.0.104 ("Implemented gocbcorex based helper for caodeploy"),
-        # and before that `buckets add` fails outright with "caodeploy does not support creating
-        # buckets". v0.0.104 is the floor; this pins the newest release at time of writing.
-        wget -nv -O $HOME/bin/cbdinocluster https://github.com/couchbaselabs/cbdinocluster/releases/download/v0.0.119/cbdinocluster-linux-amd64
+        # The cao deployer only learned to create buckets in v0.0.104 ("Implemented gocbcorex based
+        # helper for caodeploy"), and before that `buckets add` fails outright with "caodeploy does
+        # not support creating buckets". v0.0.104 is the floor; this pins the newest release at time
+        # of writing. create-cluster pins the same release; bump both together.
+        wget -nv -O $HOME/bin/cbdinocluster https://github.com/couchbaselabs/cbdinocluster/releases/download/v0.0.134/cbdinocluster-linux-amd64
         chmod +x $HOME/bin/k3d $HOME/bin/cbdinocluster
         echo "$HOME/bin" >> $GITHUB_PATH
     - name: Create Kubernetes cluster
