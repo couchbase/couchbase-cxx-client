@@ -208,6 +208,12 @@ public:
 
   [[nodiscard]] virtual auto is_open() const -> bool = 0;
 
+  // Protocol version and cipher suite, once the TLS handshake has completed.
+  [[nodiscard]] virtual auto tls_session() const -> std::string
+  {
+    return {};
+  }
+
   virtual void close(utils::movable_function<void(std::error_code)>&& handler) = 0;
 
   virtual void set_options() = 0;
@@ -295,6 +301,8 @@ public:
   tls_stream_impl(asio::io_context& ctx, tls_context_provider& tls);
 
   [[nodiscard]] auto local_endpoint() const -> asio::ip::tcp::endpoint override;
+
+  [[nodiscard]] auto tls_session() const -> std::string override;
 
   [[nodiscard]] auto is_open() const -> bool override;
 
