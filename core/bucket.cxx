@@ -686,7 +686,8 @@ public:
         });
         self->drain_deferred_queue({});
       },
-      true);
+      true,
+      reconnect_schedule_.connect_attempts(session.bootstrap_address()));
     sessions_.insert_or_assign(index, std::move(session));
     return true;
   }
@@ -821,7 +822,8 @@ public:
           });
           self->drain_deferred_queue({});
         },
-        true);
+        true,
+        reconnect_schedule_.connect_attempts(session.bootstrap_address()));
       sessions_.insert_or_assign(kv_node_index, std::move(session));
       ++kv_node_index;
     }
@@ -895,10 +897,6 @@ public:
     new_session.bootstrap([self = shared_from_this(), new_session, h = std::move(handler)](
                             std::error_code ec, topology::configuration cfg) mutable {
       if (ec) {
-        CB_LOG_WARNING(R"({} failed to bootstrap session ec={}, bucket="{}")",
-                       new_session.log_prefix(),
-                       ec.message(),
-                       logger::metadata(self->name_));
         self->remove_session(new_session.id());
         {
           const std::scoped_lock lock(self->sessions_mutex_);
@@ -922,7 +920,8 @@ public:
           {
             const std::scoped_lock lock(self->sessions_mutex_);
             self->bootstrapping_session_.reset();
-            new_session.stop(retry_reason::do_not_retry);
+            new_session.stop(retry_reason::node_not_available,
+                             "configuration without a vbucket map");
           }
           if (self->state_listener_ != nullptr) {
             self->state_listener_->unregister_config_listener(self);
@@ -936,7 +935,7 @@ public:
           {
             const std::scoped_lock lock(self->sessions_mutex_);
             self->bootstrapping_session_.reset();
-            new_session.stop(retry_reason::do_not_retry);
+            new_session.stop(retry_reason::node_not_available, "configuration without this node");
           }
           if (self->state_listener_ != nullptr) {
             self->state_listener_->unregister_config_listener(self);
@@ -955,7 +954,7 @@ public:
             // sessions_: a session established after close() would be stranded, and its on_stop
             // handler could post restart_sessions() during shutdown. Stop it here instead -- no
             // on_stop is registered, so stopping under the lock cannot re-enter remove_session().
-            new_session.stop(retry_reason::do_not_retry);
+            new_session.stop(retry_reason::do_not_retry, "bucket closed");
           } else {
             new_session.on_configuration_update(self);
             new_session.on_stop([id = new_session.id(), self]() {
@@ -1014,10 +1013,6 @@ public:
         }
       }
       if (ec || self->closed_) {
-        CB_LOG_WARNING(R"({} rebootstrap session failed ec={}, keeping bucket="{}" open)",
-                       session.log_prefix(),
-                       ec.message(),
-                       logger::metadata(self->name_));
         session.stop(retry_reason::do_not_retry);
         return;
       }
@@ -1025,11 +1020,11 @@ public:
         cfg.node_locator != topology::configuration::node_locator_type::ketama &&
         (!cfg.vbmap || cfg.vbmap->empty());
       if (missing_vbmap) {
-        CB_LOG_WARNING(
+        CB_LOG_DEBUG(
           R"({} rebootstrap received bucket="{}" config without a vbucket map, ignoring)",
           session.log_prefix(),
           logger::metadata(self->name_));
-        session.stop(retry_reason::do_not_retry);
+        session.stop(retry_reason::node_not_available, "configuration without a vbucket map");
         return;
       }
       cfg.force = true;
@@ -1434,15 +1429,15 @@ public:
       std::swap(rebootstrap_session, rebootstrap_session_);
     }
     for (auto& [index, session] : old_sessions) {
-      session.stop(retry_reason::do_not_retry);
+      session.stop(retry_reason::do_not_retry, "bucket closed");
     }
     // Stop the session that is still bootstrapping (if any): this completes its bootstrap with an
     // error, releasing the continuation that would otherwise strand the session and this bucket.
     if (bootstrapping_session) {
-      bootstrapping_session->stop(retry_reason::do_not_retry);
+      bootstrapping_session->stop(retry_reason::do_not_retry, "bucket closed");
     }
     if (rebootstrap_session) {
-      rebootstrap_session->stop(retry_reason::do_not_retry);
+      rebootstrap_session->stop(retry_reason::do_not_retry, "bucket closed");
     }
   }
 
@@ -1623,6 +1618,7 @@ public:
               if (recovered_matches_node) {
                 auto session = std::move(*recovered_session);
                 recovered_session.reset();
+                *reconnect_schedule_.connect_attempts(fmt::format("{}:{}", hostname, port)) = 0;
                 session.on_configuration_update(shared_from_this());
                 session.on_stop([id = session.id(), self = shared_from_this()]() {
                   self->remove_session(id);
@@ -1665,7 +1661,7 @@ public:
                 [self = shared_from_this(), session, idx = next_index](
                   std::error_code err, topology::configuration cfg) mutable {
                   if (err) {
-                    CB_LOG_WARNING(
+                    CB_LOG_DEBUG(
                       R"({} failed to bootstrap session="{}", address="{}", index={}, ec={})",
                       session.log_prefix(),
                       session.id(),
@@ -1682,7 +1678,8 @@ public:
                   });
                   self->drain_deferred_queue({});
                 },
-                true);
+                true,
+                reconnect_schedule_.connect_attempts(session.bootstrap_address()));
               new_sessions.insert_or_assign(next_index, std::move(session));
               ++next_index;
             }
@@ -1709,7 +1706,17 @@ public:
     // remove_session(), which re-acquires the mutex) so bucket-capturing handlers are cleared
     // immediately.
     for (auto& session : dropped_sessions) {
-      session.stop(retry_reason::do_not_retry);
+      const bool node_removed = std::any_of(removed.begin(), removed.end(), [&](const auto& node) {
+        return node.hostname_for(origin_.options().network) == session.bootstrap_hostname() &&
+               node.port_or(origin_.options().network,
+                            service_type::key_value,
+                            origin_.options().enable_tls,
+                            0) == session.bootstrap_port_number();
+      });
+      session.stop(retry_reason::do_not_retry,
+                   fmt::format("{} in revision {}",
+                               node_removed ? "node removed" : "connection not needed",
+                               config.rev_str()));
     }
     if (superseded) {
       return false;

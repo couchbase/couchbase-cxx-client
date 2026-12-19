@@ -17,8 +17,11 @@
 
 #include "streams.hxx"
 
+#include "core/logger/logger.hxx"
 #include "core/utils/instance_id.hxx"
 #include "core/utils/process_id.hxx"
+
+#include <couchbase/error_codes.hxx>
 
 #include <asio/buffer.hpp>
 #include <asio/dispatch.hpp>
@@ -45,6 +48,89 @@
 
 namespace couchbase::core::io
 {
+auto
+to_string(connection_stage stage) -> std::string_view
+{
+  switch (stage) {
+    case connection_stage::tcp:
+      return "tcp";
+    case connection_stage::tls:
+      return "tls";
+    case connection_stage::hello:
+      return "hello";
+    case connection_stage::auth:
+      return "auth";
+    case connection_stage::select_bucket:
+      return "select_bucket";
+    default:
+      return "none";
+  }
+}
+
+auto
+to_string(connect_failure failure) -> std::string_view
+{
+  switch (failure) {
+    case connect_failure::connect_timeout:
+      return "ConnectTimeout";
+    case connect_failure::connection_refused:
+      return "ConnectionRefused";
+    case connect_failure::tls_failure:
+      return "TlsFailure";
+    case connect_failure::authentication_failure:
+      return "AuthenticationFailure";
+    case connect_failure::bucket_not_accessible:
+      return "BucketNotAccessible";
+    case connect_failure::bucket_not_on_node:
+      return "BucketNotOnNode";
+    default:
+      return "Other";
+  }
+}
+
+auto
+classify_connect_failure(std::error_code ec, connection_stage stage) -> connect_failure
+{
+  if (ec == errc::common::unambiguous_timeout || ec == asio::error::timed_out) {
+    return connect_failure::connect_timeout;
+  }
+  if (ec == asio::error::connection_refused) {
+    return connect_failure::connection_refused;
+  }
+  // With TLS 1.3 the server can reject the client certificate as late as the hello stage.
+  if (stage == connection_stage::tls || ec.category() == asio::error::get_ssl_category()) {
+    return connect_failure::tls_failure;
+  }
+  if (ec == errc::common::authentication_failure) {
+    return connect_failure::authentication_failure;
+  }
+  if (ec == errc::common::bucket_not_found) {
+    return connect_failure::bucket_not_accessible;
+  }
+  if (ec == errc::network::configuration_not_available) {
+    return connect_failure::bucket_not_on_node;
+  }
+  return connect_failure::other;
+}
+
+auto
+describe_connect_failure(std::error_code ec, bool reached_tls) -> std::string
+{
+  const auto stage = reached_tls ? connection_stage::tls : connection_stage::tcp;
+  return fmt::format(
+    "at stage {}: {}", to_string(stage), to_string(classify_connect_failure(ec, stage)));
+}
+
+void
+log_connection_event(logger::level level, const std::string& line)
+{
+  try {
+    COUCHBASE_LOG(__FILE__, __LINE__, COUCHBASE_LOGGER_FUNCTION, level, "{}", line);
+  } catch (...) {
+    return;
+  }
+}
+
 namespace
 {
 /**
@@ -777,6 +863,16 @@ tls_stream_impl::local_endpoint() const -> asio::ip::tcp::endpoint
 }
 
 auto
+tls_stream_impl::tls_session() const -> std::string
+{
+  if (!slot_->stream) {
+    return {};
+  }
+  const auto* ssl = slot_->stream->native_handle();
+  return std::string{ SSL_get_version(ssl) } + ", " + SSL_get_cipher_name(ssl);
+}
+
+auto
 tls_stream_impl::is_open() const -> bool
 {
   return slot_->open.load(std::memory_order_acquire);
@@ -842,6 +938,7 @@ tls_stream_impl::async_connect(const asio::ip::tcp::resolver::results_type::endp
     inherited_.add(slot_->stream, std::shared_ptr<std::atomic<bool>>(slot_, &slot_->open));
   }
   auto slot = slot_;
+  slot->reached_tls = false;
   auto stream = slot->stream;
   const auto gen = slot->generation.load(std::memory_order_acquire);
   if (!stream->lowest_layer().is_open()) {
@@ -865,6 +962,7 @@ tls_stream_impl::async_connect(const asio::ip::tcp::resolver::results_type::endp
       if (ec_connect) {
         return handler(ec_connect);
       }
+      slot->reached_tls = true;
       // Verify the server's identity against `hostname` (SAN/CN) and set SNI
       // before the handshake.
       if (auto ec_identity = configure_tls_handshake(*stream, hostname); ec_identity) {

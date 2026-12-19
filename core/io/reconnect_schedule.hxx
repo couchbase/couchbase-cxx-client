@@ -19,9 +19,11 @@
 
 #include "core/utils/jittered_exponential_backoff.hxx"
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 
@@ -70,8 +72,18 @@ public:
     return node.not_before;
   }
 
+  // The number of connection attempts to `address` since its connection was last ready. The
+  // sessions to the address share it, so the count continues when one session replaces another.
+  auto connect_attempts(const std::string& address) -> std::shared_ptr<std::atomic<std::size_t>>
+  {
+    return nodes_[address].connect_attempts;
+  }
+
 private:
   struct node_state {
+    std::shared_ptr<std::atomic<std::size_t>> connect_attempts{
+      std::make_shared<std::atomic<std::size_t>>(0)
+    };
     std::size_t consecutive_failures{ 0 };
     clock::time_point not_before{};
     // Set while the node's current session is bootstrapped.

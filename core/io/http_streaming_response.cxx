@@ -173,8 +173,8 @@ public:
     // The session is already claimed above, so the gap between deciding the stop and running it
     // stays invisible to the pool.
     if (to_stop) {
-      asio::post(to_stop->get_executor(), [to_stop]() {
-        to_stop->stop();
+      asio::post(to_stop->get_executor(), [to_stop, ec]() {
+        to_stop->stop(ec.message());
       });
     }
     return true;

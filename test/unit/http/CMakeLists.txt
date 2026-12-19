@@ -1,5 +1,6 @@
 couchbase_add_test(unit/http/session_connect LABEL unit LINK_CLIENT)
 couchbase_add_test(unit/http/session_idle LABEL unit LINK_CLIENT)
+couchbase_add_test(unit/http/http_connection_lines LABEL unit LINK_CLIENT)
 couchbase_add_test(unit/http/session_manager_close LABEL unit LINK_CLIENT)
 couchbase_add_test(unit/http/session_manager_check_in LABEL unit LINK_CLIENT)
 couchbase_add_test(unit/http/session_manager_eviction LABEL unit LINK_CLIENT)

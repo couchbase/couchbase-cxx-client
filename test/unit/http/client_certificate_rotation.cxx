@@ -35,6 +35,7 @@
 #include "core/free_form_http_request.hxx"
 #include "core/http_component.hxx"
 #include "core/io/http_session_manager.hxx"
+#include "core/logger/logger.hxx"
 #include "core/metrics/meter_wrapper.hxx"
 #include "core/metrics/noop_meter.hxx"
 #include "core/operations/http_noop.hxx"
@@ -839,7 +840,18 @@ a_rejected_certificate_retries_until_the_request_times_out([[maybe_unused]] cont
   assert_success(*first, "the first request succeeds");
 
   f.rotate_to(f.client_expired);
+  int warnings = 0;
+  int connected = 0;
+  couchbase::core::logger::register_log_callback([&](auto message, auto severity, const auto&) {
+    connected += message.find(" (TLSv1.3, ") != message.npos ? 1 : 0;
+    warnings += severity >= couchbase::core::logger::level::warn ? 1 : 0;
+  });
   const auto refused = f.request(scaled_budget(2s));
+  couchbase::core::logger::unregister_log_callback();
+#if defined(TLS1_3_VERSION)
+  assert_true(connected > 1, "each connection is logged with its TLS version and cipher");
+  assert_eq(warnings, 1, "only the first refusal is logged as a warning");
+#endif
   assert_true(refused.has_value(), "the request with the expired certificate completes");
   assert_true(*refused == couchbase::errc::common::unambiguous_timeout ||
                 *refused == couchbase::errc::common::ambiguous_timeout,
