@@ -31,6 +31,10 @@
 #include "result_fmt.hxx"
 
 #include <asio/post.hpp>
+#include <asio/steady_timer.hpp>
+
+#include <future>
+#include <memory>
 
 namespace couchbase::core::transactions
 {
@@ -128,39 +132,232 @@ staged_mutation::cas(couchbase::cas cas)
   cas_ = cas;
 }
 
-auto
-unstaging_state::wait_until_unstage_possible() -> bool
+namespace detail
 {
-  std::unique_lock lock(mutex_);
-  auto success = cv_.wait_for(lock, ctx_->overall()->remaining(), [this] {
-    return (in_flight_count_ < MAX_PARALLELISM) || abort_;
-  });
-  if (!abort_) {
-    if (success) {
-      in_flight_count_++;
-    } else {
-      abort_ = true;
+namespace
+{
+auto
+saturating_deadline(std::chrono::nanoseconds remaining) -> std::chrono::steady_clock::time_point
+{
+  const auto now = std::chrono::steady_clock::now();
+  if (remaining <= std::chrono::nanoseconds::zero()) {
+    return now;
+  }
+  const auto max_offset = std::chrono::steady_clock::time_point::max() - now;
+  if (remaining >= max_offset) {
+    return std::chrono::steady_clock::time_point::max();
+  }
+  return now + remaining;
+}
+
+class bounded_async_batch_runner : public std::enable_shared_from_this<bounded_async_batch_runner>
+{
+public:
+  bounded_async_batch_runner(
+    asio::io_context& io,
+    std::size_t item_count,
+    std::size_t max_parallelism,
+    std::chrono::nanoseconds remaining,
+    utils::movable_function<void(std::size_t, utils::movable_function<void(std::exception_ptr)>)>
+      launch_item,
+    utils::movable_function<std::exception_ptr()> make_timeout_error,
+    utils::movable_function<void(std::exception_ptr)> callback)
+    : io_{ io }
+    , item_count_{ item_count }
+    , max_parallelism_{ max_parallelism == 0 ? std::size_t{ 1 } : max_parallelism }
+    , deadline_{ saturating_deadline(remaining) }
+    , launch_item_{ std::move(launch_item) }
+    , make_timeout_error_{ std::move(make_timeout_error) }
+    , callback_{ std::move(callback) }
+  {
+  }
+
+  void start()
+  {
+    if (item_count_ == 0) {
+      auto cb = std::move(callback_);
+      completed_ = true;
+      cb({});
+      return;
+    }
+    pump();
+  }
+
+private:
+  void arm_timer()
+  {
+    auto timer = std::make_shared<asio::steady_timer>(io_);
+    {
+      const std::scoped_lock lock(mutex_);
+      if (completed_) {
+        return;
+      }
+      timer_ = timer;
+    }
+    timer->expires_at(deadline_);
+    timer->async_wait([self = shared_from_this()](const asio::error_code& ec) {
+      if (ec == asio::error::operation_aborted) {
+        return;
+      }
+      self->on_timeout();
+    });
+  }
+
+  void on_timeout()
+  {
+    {
+      const std::scoped_lock lock(mutex_);
+      if (completed_) {
+        return;
+      }
+      if (next_index_ < item_count_) {
+        aborted_ = true;
+      }
+    }
+    maybe_finish();
+  }
+
+  void on_item_done(std::exception_ptr err)
+  {
+    {
+      const std::scoped_lock lock(mutex_);
+      in_flight_--;
+      if (err) {
+        aborted_ = true;
+        if (!first_error_) {
+          first_error_ = std::move(err);
+        }
+      }
+    }
+    pump();
+  }
+
+  void on_launch_throw()
+  {
+    const std::scoped_lock lock(mutex_);
+    in_flight_--;
+    aborted_ = true;
+  }
+
+  void pump()
+  {
+    while (true) {
+      std::size_t idx{ 0 };
+      bool should_launch{ false };
+      bool should_arm_timer{ false };
+      {
+        const std::scoped_lock lock(mutex_);
+        if (pumping_) {
+          return;
+        }
+        if (!aborted_ && next_index_ < item_count_ && in_flight_ < max_parallelism_) {
+          if (timer_armed_ && std::chrono::steady_clock::now() >= deadline_) {
+            aborted_ = true;
+          } else {
+            idx = next_index_++;
+            in_flight_++;
+            should_launch = true;
+            pumping_ = true;
+            if (!timer_armed_ && next_index_ < item_count_ && in_flight_ == max_parallelism_) {
+              timer_armed_ = true;
+              should_arm_timer = true;
+            }
+          }
+        }
+      }
+      if (!should_launch) {
+        maybe_finish();
+        return;
+      }
+      if (should_arm_timer) {
+        arm_timer();
+      }
+      try {
+        launch_item_(idx, [self = shared_from_this()](std::exception_ptr err) mutable {
+          self->on_item_done(std::move(err));
+        });
+      } catch (...) {
+        on_launch_throw();
+      }
+      {
+        const std::scoped_lock lock(mutex_);
+        pumping_ = false;
+      }
     }
   }
-  return !abort_;
-}
+
+  void maybe_finish()
+  {
+    utils::movable_function<void(std::exception_ptr)> cb;
+    std::exception_ptr result_err;
+    std::shared_ptr<asio::steady_timer> timer;
+    {
+      const std::scoped_lock lock(mutex_);
+      if (completed_ || pumping_ || in_flight_ != 0) {
+        return;
+      }
+      if (!aborted_ && next_index_ < item_count_) {
+        return;
+      }
+      completed_ = true;
+      timer = std::move(timer_);
+      cb = std::move(callback_);
+      if (first_error_) {
+        result_err = std::move(first_error_);
+      } else if (aborted_ && make_timeout_error_) {
+        result_err = make_timeout_error_();
+      }
+    }
+    if (timer) {
+      timer->cancel();
+    }
+    if (cb) {
+      cb(std::move(result_err));
+    }
+  }
+
+  asio::io_context& io_;
+  std::size_t item_count_;
+  std::size_t max_parallelism_;
+  std::chrono::steady_clock::time_point deadline_;
+  utils::movable_function<void(std::size_t, utils::movable_function<void(std::exception_ptr)>)>
+    launch_item_;
+  utils::movable_function<std::exception_ptr()> make_timeout_error_;
+  utils::movable_function<void(std::exception_ptr)> callback_;
+
+  std::mutex mutex_{};
+  std::size_t next_index_{ 0 };
+  std::size_t in_flight_{ 0 };
+  bool aborted_{ false };
+  bool timer_armed_{ false };
+  bool pumping_{ false };
+  bool completed_{ false };
+  std::exception_ptr first_error_{};
+  std::shared_ptr<asio::steady_timer> timer_{};
+};
+} // namespace
 
 void
-unstaging_state::notify_unstage_complete()
+run_bounded_async_batch(
+  asio::io_context& io,
+  std::size_t item_count,
+  std::size_t max_parallelism,
+  std::chrono::nanoseconds remaining,
+  utils::movable_function<void(std::size_t, utils::movable_function<void(std::exception_ptr)>)>
+    launch_item,
+  utils::movable_function<std::exception_ptr()> make_timeout_error,
+  utils::movable_function<void(std::exception_ptr)> callback)
 {
-  const std::scoped_lock lock(mutex_);
-  in_flight_count_--;
-  cv_.notify_one();
+  auto runner = std::make_shared<bounded_async_batch_runner>(io,
+                                                             item_count,
+                                                             max_parallelism,
+                                                             remaining,
+                                                             std::move(launch_item),
+                                                             std::move(make_timeout_error),
+                                                             std::move(callback));
+  runner->start();
 }
-
-void
-unstaging_state::notify_unstage_error()
-{
-  const std::scoped_lock lock(mutex_);
-  abort_ = true;
-  in_flight_count_--;
-  cv_.notify_all();
-}
+} // namespace detail
 
 auto
 staged_mutation_queue::empty() -> bool
@@ -302,182 +499,110 @@ staged_mutation_queue::iterate(const std::function<void(staged_mutation&)>& op)
 void
 staged_mutation_queue::commit(const std::shared_ptr<attempt_context_impl>& ctx)
 {
-  CB_ATTEMPT_CTX_LOG_TRACE(ctx, "committing staged mutations...");
-  const std::scoped_lock<std::mutex> lock(mutex_);
-
-  unstaging_state state{ ctx };
-  std::vector<std::future<void>> futures{};
-  futures.reserve(queue_.size());
-
-  bool aborted = false;
-
-  for (auto& item : queue_) {
-    aborted = !state.wait_until_unstage_possible();
-    if (aborted) {
-      // Do not commit any more mutations
-      break;
+  auto barrier = std::make_shared<std::promise<void>>();
+  auto future = barrier->get_future();
+  commit(ctx, [barrier](const std::exception_ptr& err) {
+    if (err) {
+      barrier->set_exception(err);
+    } else {
+      barrier->set_value();
     }
+  });
+  future.get();
+}
 
-    auto barrier = std::make_shared<std::promise<void>>();
-    auto future = barrier->get_future();
+void
+staged_mutation_queue::commit(const std::shared_ptr<attempt_context_impl>& ctx,
+                              utils::movable_function<void(std::exception_ptr)> cb)
+{
+  CB_ATTEMPT_CTX_LOG_TRACE(ctx, "committing staged mutations...");
+  // Operations are drained and blocked via wait_and_block_ops() before commit starts, so queue_
+  // is not resized while unstaging runs and entries remain available for any later extract_to().
+  std::size_t item_count{ 0 };
+  {
+    const std::scoped_lock<std::mutex> lock(mutex_);
+    item_count = queue_.size();
+  }
 
-    try {
+  detail::run_bounded_async_batch(
+    ctx->cluster_ref().io_context(),
+    item_count,
+    MAX_PARALLELISM,
+    ctx->overall()->remaining(),
+    [this, ctx](std::size_t idx, utils::movable_function<void(std::exception_ptr)> done) {
+      auto& item = queue_[idx];
       auto timer = std::make_shared<asio::steady_timer>(ctx->cluster_ref().io_context());
       async_constant_delay delay(timer);
 
       switch (item.type()) {
         case staged_mutation_type::REMOVE:
-          remove_doc(ctx, item, delay, [&state, barrier](const std::exception_ptr& exc) {
-            if (exc) {
-              state.notify_unstage_error();
-              barrier->set_exception(exc);
-            } else {
-              state.notify_unstage_complete();
-              barrier->set_value();
-            }
-          });
+          remove_doc(ctx, item, delay, std::move(done));
           break;
         case staged_mutation_type::INSERT:
         case staged_mutation_type::REPLACE:
-          commit_doc(ctx, item, delay, [&state, barrier](const std::exception_ptr& exc) {
-            if (exc) {
-              state.notify_unstage_error();
-              barrier->set_exception(exc);
-            } else {
-              state.notify_unstage_complete();
-              barrier->set_value();
-            }
-          });
+          commit_doc(ctx, item, delay, std::move(done));
           break;
       }
-    } catch (...) {
-      // This should not happen, but catching it to ensure that we wait for in-flight operations
-      CB_ATTEMPT_CTX_LOG_ERROR(ctx,
-                               "caught exception while trying to initiate commit for {}. Aborting "
-                               "rest of commit and waiting for "
-                               "in-flight rollback operations to finish",
-                               item.id());
-      aborted = true;
-      break;
-    }
-
-#ifdef __clang_analyzer__
-    // TODO(CXXCBC-549): clang-tidy reports potential memory leak here
-    [[clang::suppress]]
-#endif
-    futures.push_back(std::move(future));
-  }
-
-  std::exception_ptr exc{};
-  for (auto& future : futures) {
-    try {
-      future.get();
-    } catch (...) {
-      if (!exc) {
-        exc = std::current_exception();
-      }
-    }
-  }
-  if (exc) {
-    rethrow_exception(exc);
-  }
-  if (aborted) {
-    // Commit was aborted but no exception was raised from the futures (possibly timeout during
-    // wait_until_unstage_possible())
-    throw transaction_operation_failed(FAIL_OTHER, "commit aborted")
-      .no_rollback()
-      .failed_post_commit();
-  }
+    },
+    []() {
+      return std::make_exception_ptr(transaction_operation_failed(FAIL_OTHER, "commit aborted")
+                                       .no_rollback()
+                                       .failed_post_commit());
+    },
+    std::move(cb));
 }
 
 void
 staged_mutation_queue::rollback(const std::shared_ptr<attempt_context_impl>& ctx)
 {
-  CB_ATTEMPT_CTX_LOG_TRACE(ctx, "rolling back staged mutations...");
-  const std::scoped_lock<std::mutex> lock(mutex_);
-
-  unstaging_state state{ ctx };
-  std::vector<std::future<void>> futures{};
-  futures.reserve(queue_.size());
-
-  bool aborted = false;
-
-  for (auto& item : queue_) {
-    aborted = !state.wait_until_unstage_possible();
-    if (aborted) {
-      // Do not roll back any more mutations
-      break;
+  auto barrier = std::make_shared<std::promise<void>>();
+  auto future = barrier->get_future();
+  rollback(ctx, [barrier](const std::exception_ptr& err) {
+    if (err) {
+      barrier->set_exception(err);
+    } else {
+      barrier->set_value();
     }
+  });
+  future.get();
+}
 
-    auto barrier = std::make_shared<std::promise<void>>();
-    auto future = barrier->get_future();
+void
+staged_mutation_queue::rollback(const std::shared_ptr<attempt_context_impl>& ctx,
+                                utils::movable_function<void(std::exception_ptr)> cb)
+{
+  CB_ATTEMPT_CTX_LOG_TRACE(ctx, "rolling back staged mutations...");
+  std::size_t item_count{ 0 };
+  {
+    const std::scoped_lock<std::mutex> lock(mutex_);
+    item_count = queue_.size();
+  }
 
-    try {
+  detail::run_bounded_async_batch(
+    ctx->cluster_ref().io_context(),
+    item_count,
+    MAX_PARALLELISM,
+    ctx->overall()->remaining(),
+    [this, ctx](std::size_t idx, utils::movable_function<void(std::exception_ptr)> done) {
+      auto& item = queue_[idx];
       auto timer = std::make_shared<asio::steady_timer>(ctx->cluster_ref().io_context());
       async_exp_delay delay(timer);
 
       switch (item.type()) {
         case staged_mutation_type::INSERT:
-          rollback_insert(ctx, item, delay, [&state, barrier](const std::exception_ptr& exc) {
-            if (exc) {
-              state.notify_unstage_error();
-              barrier->set_exception(exc);
-            } else {
-              state.notify_unstage_complete();
-              barrier->set_value();
-            }
-          });
+          rollback_insert(ctx, item, delay, std::move(done));
           break;
         case staged_mutation_type::REMOVE:
         case staged_mutation_type::REPLACE:
-          rollback_remove_or_replace(
-            ctx, item, delay, [&state, barrier](const std::exception_ptr& exc) {
-              if (exc) {
-                state.notify_unstage_error();
-                barrier->set_exception(exc);
-              } else {
-                state.notify_unstage_complete();
-                barrier->set_value();
-              }
-            });
+          rollback_remove_or_replace(ctx, item, delay, std::move(done));
           break;
       }
-    } catch (...) {
-      // This should not happen, but catching it to ensure that we wait for in-flight operations
-      CB_ATTEMPT_CTX_LOG_ERROR(ctx,
-                               "caught exception while trying to initiate rollback for {}. "
-                               "Aborting rollback and waiting for "
-                               "in-flight rollback operations to finish",
-                               item.id());
-      aborted = true;
-      break;
-    }
-
-#ifdef __clang_analyzer__
-    // TODO(CXXCBC-549): clang-tidy reports potential memory leak here
-    [[clang::suppress]]
-#endif
-    futures.push_back(std::move(future));
-  }
-
-  std::exception_ptr exc{};
-  for (auto& future : futures) {
-    try {
-      future.get();
-    } catch (...) {
-      if (!exc) {
-        exc = std::current_exception();
-      }
-    }
-  }
-  if (exc) {
-    rethrow_exception(exc);
-  }
-  if (aborted) {
-    // Rollback was aborted but no exception was raised from the futures (possibly timeout during
-    // wait_until_unstage_possible())
-    throw transaction_operation_failed(FAIL_OTHER, "rollback aborted").no_rollback();
-  }
+    },
+    []() {
+      return std::make_exception_ptr(
+        transaction_operation_failed(FAIL_OTHER, "rollback aborted").no_rollback());
+    },
+    std::move(cb));
 }
 
 void
