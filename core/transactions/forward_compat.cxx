@@ -21,7 +21,10 @@
 
 #include "core/utils/split_string.hxx"
 
+#include <asio/steady_timer.hpp>
+
 #include <chrono>
+#include <memory>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -207,8 +210,13 @@ public:
     }
   }
 
-  auto check_internal(forward_compat_stage stage, const forward_compat_supported& supported)
-    -> std::optional<transaction_operation_failed>
+  struct check_result {
+    std::optional<transaction_operation_failed> error{};
+    std::optional<std::chrono::milliseconds> retry_delay{};
+  };
+
+  auto evaluate(forward_compat_stage stage, const forward_compat_supported& supported)
+    -> check_result
   {
     if (auto it = compat_map_.find(stage); it != compat_map_.end()) {
       transaction_operation_failed ex(FAIL_OTHER, "Forward Compatibililty failure");
@@ -218,21 +226,28 @@ public:
         switch (behavior.behavior) {
           case forward_compat_behavior::FAIL_FAST_TXN:
             CB_TXN_LOG_TRACE("forward compatiblity FAIL_FAST_TXN");
-            return ex;
+            return { std::move(ex), std::nullopt };
           case forward_compat_behavior::RETRY_TXN:
             CB_TXN_LOG_TRACE("forward compatibility RETRY_TXN");
-            if (behavior.retry_delay) {
-              CB_TXN_LOG_TRACE("delay {}ms before retrying", behavior.retry_delay->count());
-              std::this_thread::sleep_for(*behavior.retry_delay);
-            }
-            return ex.retry();
+            return { ex.retry(), behavior.retry_delay };
           case forward_compat_behavior::CONTINUE:
           default:
             break;
         }
       }
     }
-    return std::nullopt;
+    return {};
+  }
+
+  auto check_internal(forward_compat_stage stage, const forward_compat_supported& supported)
+    -> std::optional<transaction_operation_failed>
+  {
+    auto res = evaluate(stage, supported);
+    if (res.error && res.retry_delay) {
+      CB_TXN_LOG_TRACE("delay {}ms before retrying", res.retry_delay->count());
+      std::this_thread::sleep_for(*res.retry_delay);
+    }
+    return res.error;
   }
 
 private:
@@ -251,6 +266,39 @@ check_forward_compat(forward_compat_stage stage, std::optional<tao::json::value>
     return fc.check_internal(stage, supported);
   }
   return std::nullopt;
+}
+
+void
+check_forward_compat(asio::io_context& io,
+                     forward_compat_stage stage,
+                     std::optional<tao::json::value> json,
+                     utils::movable_function<void(std::optional<transaction_operation_failed>)> cb)
+{
+  if (!json) {
+    return cb(std::nullopt);
+  }
+  forward_compat::check_result res;
+  try {
+    const forward_compat_supported supported;
+    forward_compat fc(json.value());
+    res = fc.evaluate(stage, supported);
+  } catch (const std::exception& e) {
+    // Callers move their continuation into cb before invoking check_forward_compat(), so parse
+    // failures report through cb rather than escaping the handler.
+    return cb(transaction_operation_failed(FAIL_OTHER, e.what()));
+  } catch (...) {
+    return cb(transaction_operation_failed(FAIL_OTHER, "unexpected forward-compatibility error"));
+  }
+  if (!res.error || !res.retry_delay) {
+    return cb(std::move(res.error));
+  }
+  CB_TXN_LOG_TRACE("delay {}ms before retrying", res.retry_delay->count());
+  auto timer = std::make_shared<asio::steady_timer>(io);
+  timer->expires_after(*res.retry_delay);
+  timer->async_wait(
+    [timer, err = std::move(res.error), cb = std::move(cb)](const asio::error_code&) mutable {
+      cb(std::move(err));
+    });
 }
 
 auto

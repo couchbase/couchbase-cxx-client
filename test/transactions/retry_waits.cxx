@@ -396,6 +396,43 @@ async_run_retries_and_commits_without_holding_the_io_thread([[maybe_unused]] con
               "the IO thread dispatches work across async transactions::run retries");
   assert_document_committed(env);
 }
+
+// Asynchronous before_staged_insert and before_staged_replace hooks that complete via the single IO
+// thread must not deadlock staging.
+void
+async_staging_hooks_complete_on_single_io_thread([[maybe_unused]] context& ctx)
+{
+  environment env;
+
+  auto hooks = std::make_shared<attempt_context_testing_hooks>();
+  hooks->before_staged_insert =
+    [&env](std::shared_ptr<attempt_context>,
+           const std::string&,
+           couchbase::core::utils::movable_function<void(std::optional<error_class>)>&& handler) {
+      asio::post(env.integration.io, [handler = std::move(handler)]() mutable {
+        handler(std::nullopt);
+      });
+    };
+  hooks->before_staged_replace =
+    [&env](std::shared_ptr<attempt_context>,
+           const std::string&,
+           couchbase::core::utils::movable_function<void(std::optional<error_class>)>&& handler) {
+      asio::post(env.integration.io, [handler = std::move(handler)]() mutable {
+        handler(std::nullopt);
+      });
+    };
+  auto txns = create_transactions(env, hooks);
+
+  txns->run([&](const std::shared_ptr<attempt_context>& attempt) {
+    attempt->insert(env.id, env.content);
+  });
+  txns->run([&](const std::shared_ptr<attempt_context>& attempt) {
+    auto doc = attempt->get(env.id);
+    attempt->replace(doc, env.content);
+  });
+
+  assert_document_committed(env);
+}
 } // namespace
 
 auto
@@ -421,6 +458,7 @@ tests() -> test_suite
       { CASE(async_run_retries_and_commits_without_holding_the_io_thread),
         cluster,
         timeout::integration },
+      { CASE(async_staging_hooks_complete_on_single_io_thread), cluster, timeout::integration },
     },
   };
 }
