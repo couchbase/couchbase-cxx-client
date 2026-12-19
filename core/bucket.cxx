@@ -69,6 +69,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include <functional>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -317,12 +318,13 @@ public:
 
   auto direct_dispatch(std::shared_ptr<mcbp::queue_request> req) -> std::error_code
   {
+    const auto drain_generation = deferred_drain_generation();
     if (closed_) {
       req->cancel(errc::network::bucket_closed);
       return errc::network::bucket_closed;
     }
     if (!configured_) {
-      return defer_command([self = shared_from_this(), req](std::error_code ec) {
+      return defer_command(drain_generation, [self = shared_from_this(), req](std::error_code ec) {
         if (ec == errc::common::request_canceled) {
           return req->cancel(ec);
         }
@@ -348,7 +350,7 @@ public:
         }
         return errc::common::service_not_available;
       }
-      return defer_command([self = shared_from_this(), req](std::error_code ec) {
+      return defer_command(drain_generation, [self = shared_from_this(), req](std::error_code ec) {
         if (ec == errc::common::request_canceled) {
           return req->cancel(ec);
         }
@@ -384,6 +386,7 @@ public:
 
     CB_LOG_DEBUG("request being re-queued. opaque={}, opcode={}", req->opaque_, req->command_);
 
+    const auto drain_generation = deferred_drain_generation();
     auto routed = route_request(req);
     if (!routed.session || !routed.session->has_config()) {
       if (!routed.connect_pending) {
@@ -397,14 +400,15 @@ public:
         handle_error(errc::common::service_not_available);
         return errc::common::service_not_available;
       }
-      return defer_command([self = shared_from_this(), req, handle_error](std::error_code ec) {
-        if (ec == errc::common::request_canceled) {
-          return req->cancel(ec);
-        }
-        if (auto rc = self->direct_dispatch(req); rc) {
-          handle_error(rc);
-        }
-      });
+      return defer_command(drain_generation,
+                           [self = shared_from_this(), req, handle_error](std::error_code ec) {
+                             if (ec == errc::common::request_canceled) {
+                               return req->cancel(ec);
+                             }
+                             if (auto rc = self->direct_dispatch(req); rc) {
+                               handle_error(rc);
+                             }
+                           });
     }
     auto session = routed.session;
     if (session->is_stopped()) {
@@ -1045,6 +1049,7 @@ public:
     utils::movable_function<void(std::error_code, std::shared_ptr<topology::configuration>)>&&
       handler)
   {
+    const auto drain_generation = deferred_drain_generation();
     if (closed_) {
       return handler(errc::network::configuration_not_available, nullptr);
     }
@@ -1065,6 +1070,7 @@ public:
     // graph: the continuation strongly captures the cluster_impl (core), which owns this bucket,
     // which owns the deferred queue that would hold the orphaned continuation (CXXCBC-846).
     defer_command(
+      drain_generation,
       [self = shared_from_this(), handler = std::move(handler)](std::error_code ec) mutable {
         if (ec == errc::common::request_canceled || self->closed_ || !self->configured_) {
           return handler(errc::network::configuration_not_available, nullptr);
@@ -1088,6 +1094,7 @@ public:
     {
       const std::scoped_lock lock(deferred_commands_mutex_);
       std::swap(deferred_commands_, commands);
+      ++deferred_drain_generation_;
     }
     if (!commands.empty()) {
       CB_LOG_TRACE(
@@ -1891,14 +1898,35 @@ public:
     config_listeners_.emplace_back(std::move(handler));
   }
 
-  auto defer_command(utils::movable_function<void(std::error_code)> command) -> std::error_code
+  void on_before_defer(std::function<void()> hook)
   {
+    before_defer_hook_ = std::move(hook);
+  }
+
+  [[nodiscard]] auto deferred_drain_generation() const -> std::uint64_t
+  {
+    return deferred_drain_generation_;
+  }
+
+  // drain_generation is deferred_drain_generation() read before the caller found the bucket or
+  // session unconfigured. A drain since then may have been the last one due before this append, so
+  // the command runs now and repeats its check.
+  auto defer_command(std::uint64_t drain_generation,
+                     utils::movable_function<void(std::error_code)> command) -> std::error_code
+  {
+    if (before_defer_hook_) {
+      before_defer_hook_();
+    }
     {
       const std::scoped_lock lock_for_deferred_commands(deferred_commands_mutex_);
-      if (!closed_) {
+      if (!closed_ && deferred_drain_generation_ == drain_generation) {
         deferred_commands_.emplace(std::move(command));
         return {};
       }
+    }
+    if (!closed_) {
+      command({});
+      return {};
     }
     // The bucket was closed (and its deferred queue already drained) before this command could be
     // parked. Enqueuing now would strand the command forever, leaking whatever its continuation
@@ -1970,6 +1998,10 @@ private:
 
   std::queue<utils::movable_function<void(std::error_code)>> deferred_commands_{};
   std::mutex deferred_commands_mutex_{};
+  // Incremented by every drain under deferred_commands_mutex_.
+  std::atomic_uint64_t deferred_drain_generation_{ 0 };
+  // Set only through bucket_unit_test_api, before the bucket is used across threads.
+  std::function<void()> before_defer_hook_{};
 
   // Requests waiting for a retry backoff, so that close() can complete them.
   mcbp::operation_queue retry_backoff_queue_{};
@@ -2147,10 +2179,17 @@ bucket::is_configured() const -> bool
   return impl_->is_configured();
 }
 
-void
-bucket::defer_command(utils::movable_function<void(std::error_code)> command)
+auto
+bucket::deferred_drain_generation() const -> std::uint64_t
 {
-  impl_->defer_command(std::move(command));
+  return impl_->deferred_drain_generation();
+}
+
+void
+bucket::defer_command(std::uint64_t drain_generation,
+                      utils::movable_function<void(std::error_code)> command)
+{
+  impl_->defer_command(drain_generation, std::move(command));
 }
 
 void
@@ -2243,6 +2282,12 @@ bucket_unit_test_api::find_session_by_index(std::size_t index) const
   -> std::optional<io::mcbp_session>
 {
   return impl_->find_session_by_index(index);
+}
+
+void
+bucket_unit_test_api::on_before_defer(std::function<void()> hook)
+{
+  impl_->on_before_defer(std::move(hook));
 }
 
 auto
