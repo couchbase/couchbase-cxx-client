@@ -1,5 +1,12 @@
 [
   {
+    "id": "eebe5593243c898b9d150a6d7068654fba45d751-20261219T160758Z",
+    "sha": "eebe5593243c898b9d150a6d7068654fba45d751",
+    "date": "2026-12-19T07:17:55-08:00",
+    "run": "2026-12-19T16:07:58Z",
+    "cpu_model": "AMD EPYC 9V74 80-Core Processor"
+  },
+  {
     "id": "bd47e9bd2d95cb87ba122b7cdc2dafbd21a413f0-20261219T160418Z",
     "sha": "bd47e9bd2d95cb87ba122b7cdc2dafbd21a413f0",
     "date": "2026-12-19T07:12:09-08:00",
