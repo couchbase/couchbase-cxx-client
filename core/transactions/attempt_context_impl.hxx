@@ -46,6 +46,7 @@
 #include <mutex>
 #include <string>
 #include <utility>
+#include <vector>
 
 // implemented in core::impl::query, to take advantage of the statics over there
 namespace couchbase::core
@@ -88,6 +89,14 @@ class attempt_context_impl
   , public std::enable_shared_from_this<attempt_context_impl>
 {
 private:
+  enum class atr_selection_state : std::uint8_t {
+    not_started,
+    in_progress,
+    ready,
+  };
+  using atr_selection_callback =
+    utils::movable_function<void(std::optional<transaction_operation_failed>)>;
+
   std::weak_ptr<transaction_context> overall_;
   std::optional<core::document_id> atr_id_;
   bool is_done_{ false };
@@ -95,6 +104,8 @@ private:
   attempt_context_testing_hooks& hooks_;
   error_list errors_;
   std::mutex mutex_;
+  atr_selection_state atr_selection_state_{ atr_selection_state::not_started };
+  std::vector<atr_selection_callback> atr_selection_waiters_;
   waitable_op_list op_list_;
   std::string query_context_;
 
@@ -323,7 +334,7 @@ private:
   // example after waiting in op_list_.get_mode() or op_list_.set_query_mode()). Holds cb on the
   // stack and passes it by reference so any exception thrown before cb is moved out routes through
   // op_completed_with_error() without heap allocation.
-  template<typename Handler, typename Func>
+  template<bool AllowPostMoveThrow = false, typename Handler, typename Func>
   void run_op_continuation(Handler&& cb, Func&& func)
   {
     auto local_cb = std::forward<Handler>(cb);
@@ -341,7 +352,9 @@ private:
         std::make_exception_ptr(transaction_operation_failed(FAIL_OTHER, "unexpected error"));
     }
     if (caught_err) {
-      assert(local_cb && "continuation threw after moving callback");
+      if constexpr (!AllowPostMoveThrow) {
+        assert(local_cb && "continuation threw after moving callback");
+      }
       if (local_cb) {
         op_completed_with_error(std::move(local_cb), std::move(caught_err));
       } else {
@@ -361,6 +374,22 @@ private:
           func(std::move(mode), local_cb);
         });
     });
+  }
+
+  template<typename Handler, typename Func>
+  void select_atr_in_op(const core::document_id& id, Handler&& cb, Func&& func)
+  {
+    select_atr_if_needed_unlocked(
+      id,
+      [self = shared_from_this(), cb = std::forward<Handler>(cb), func = std::forward<Func>(func)](
+        std::optional<transaction_operation_failed> err) mutable {
+        // ATR continuations invoke guarded_hook staging callbacks synchronously after moving
+        // local_cb; log post-callback hook exceptions so waiter fan-out continues.
+        self->run_op_continuation<true>(
+          std::move(cb), [err = std::move(err), func = std::move(func)](auto& local_cb) mutable {
+            func(std::move(err), local_cb);
+          });
+      });
   }
 
   explicit attempt_context_impl(const std::shared_ptr<transaction_context>& transaction_ctx);
@@ -513,10 +542,9 @@ private:
   void check_expiry_during_commit_or_rollback(const std::string& stage,
                                               std::optional<const std::string> doc_id);
 
-  template<typename Handler>
-  void set_atr_pending_locked(const core::document_id& id,
-                              std::unique_lock<std::mutex>&& lock,
-                              Handler&& fn);
+  void set_atr_pending(const core::document_id& id,
+                       const core::document_id& atr_id,
+                       atr_selection_callback&& fn);
 
   auto error_if_expired_and_not_in_overtime(const std::string& stage,
                                             std::optional<const std::string> doc_id)
@@ -549,8 +577,7 @@ private:
 
   void atr_rollback_complete(std::shared_ptr<async_exp_delay> delay, VoidCallback&& cb);
 
-  template<typename Handler>
-  void select_atr_if_needed_unlocked(const core::document_id& id, Handler&& cb);
+  void select_atr_if_needed_unlocked(const core::document_id& id, atr_selection_callback&& cb);
 
   template<typename Handler>
   void do_get(const core::document_id& id,

@@ -1021,15 +1021,15 @@ attempt_context_impl::replace(const transaction_get_result& document,
                                           document.id().scope(),
                                           document.id().collection(),
                                           document.id().key() };
-              self->select_atr_if_needed_unlocked(
+              self->select_atr_in_op(
                 tmp_doc,
+                std::move(cb),
                 [self,
                  existing_sm,
                  document,
-                 cb = std::move(cb),
                  op_id = std::move(op_id),
-                 content =
-                   std::move(content)](std::optional<transaction_operation_failed> e2) mutable {
+                 content = std::move(content)](std::optional<transaction_operation_failed> e2,
+                                               Callback& cb) mutable {
                   if (e2) {
                     return self->op_completed_with_error(std::move(cb), *e2);
                   }
@@ -1416,15 +1416,11 @@ attempt_context_impl::insert(const core::document_id& id,
           if (caught_err) {
             return self->op_completed_with_error(std::move(cb), std::move(*caught_err));
           }
-          self->select_atr_if_needed_unlocked(
+          self->select_atr_in_op(
             id,
-            [self,
-             existing_sm,
-             cb = std::move(cb),
-             id,
-             op_id = std::move(op_id),
-             content =
-               std::move(content)](std::optional<transaction_operation_failed> err) mutable {
+            std::move(cb),
+            [self, existing_sm, id, op_id = std::move(op_id), content = std::move(content)](
+              std::optional<transaction_operation_failed> err, Callback& cb) mutable {
               if (err) {
                 return self->op_completed_with_error(std::move(cb), *err);
               }
@@ -1446,43 +1442,90 @@ attempt_context_impl::insert(const core::document_id& id,
     });
 }
 
-template<typename Handler>
 void
-attempt_context_impl::select_atr_if_needed_unlocked(const core::document_id& id, Handler&& cb)
+attempt_context_impl::select_atr_if_needed_unlocked(const core::document_id& id,
+                                                    atr_selection_callback&& cb)
 {
-  try {
+  auto fail_waiters = [this](const std::string& message) {
+    std::vector<atr_selection_callback> waiters;
+    {
+      const std::scoped_lock<std::mutex> lock(mutex_);
+      atr_selection_state_ = atr_selection_state::not_started;
+      waiters = std::exchange(atr_selection_waiters_, {});
+    }
+    const auto err = transaction_operation_failed(FAIL_OTHER, message);
+    for (auto& waiter : waiters) {
+      waiter(err);
+    }
+  };
+
+  std::optional<core::document_id> selected_atr;
+  {
     std::unique_lock<std::mutex> lock(mutex_);
-    if (atr_id_) {
+    if (atr_selection_state_ == atr_selection_state::ready) {
+      lock.unlock();
       CB_ATTEMPT_CTX_LOG_TRACE(this, "atr exists, moving on");
       return cb(std::nullopt);
     }
-    std::size_t vbucket_id = 0;
-    std::optional<const std::string> hook_atr =
-      hooks_.random_atr_id_for_vbucket(shared_from_this());
-    if (hook_atr) {
-      atr_id_ = atr_id_from_bucket_and_key(overall()->config(), id.bucket(), hook_atr.value());
-    } else {
-      vbucket_id = atr_ids::vbucket_for_key(id.key());
-      atr_id_ = atr_id_from_bucket_and_key(
-        overall()->config(), id.bucket(), atr_ids::atr_id_for_vbucket(vbucket_id));
+    if (atr_selection_state_ == atr_selection_state::in_progress) {
+      atr_selection_waiters_.emplace_back(std::move(cb));
+      return;
     }
-    // TODO(SA): cleanup the transaction_context - this should be set (threadsafe)
-    // from the above calls
-    overall()->atr_collection(collection_spec_from_id(id));
-    overall()->atr_id(atr_id_->key());
-    state(attempt_state::NOT_STARTED);
-    CB_ATTEMPT_CTX_LOG_TRACE(
-      this,
-      R"(first mutated doc in transaction is "{}" on vbucket {}, so using atr "{}")",
-      id,
-      vbucket_id,
-      atr_id_.value());
-    overall()->cleanup().add_collection(
-      { atr_id_->bucket(), atr_id_->scope(), atr_id_->collection() });
-    set_atr_pending_locked(id, std::move(lock), std::forward<Handler>(cb));
+    atr_selection_state_ = atr_selection_state::in_progress;
+    atr_selection_waiters_.emplace_back(std::move(cb));
+    selected_atr = atr_id_;
+  }
+
+  try {
+    if (!selected_atr) {
+      std::size_t vbucket_id = 0;
+      const std::optional<const std::string> hook_atr =
+        hooks_.random_atr_id_for_vbucket(shared_from_this());
+      if (hook_atr) {
+        selected_atr =
+          atr_id_from_bucket_and_key(overall()->config(), id.bucket(), hook_atr.value());
+      } else {
+        vbucket_id = atr_ids::vbucket_for_key(id.key());
+        selected_atr = atr_id_from_bucket_and_key(
+          overall()->config(), id.bucket(), atr_ids::atr_id_for_vbucket(vbucket_id));
+      }
+      {
+        const std::scoped_lock<std::mutex> lock(mutex_);
+        atr_id_ = selected_atr;
+      }
+      overall()->atr_collection(collection_spec_from_id(id));
+      overall()->atr_id(selected_atr->key());
+      state(attempt_state::NOT_STARTED);
+      CB_ATTEMPT_CTX_LOG_TRACE(
+        this,
+        R"(first mutated doc in transaction is "{}" on vbucket {}, so using atr "{}")",
+        id,
+        vbucket_id,
+        selected_atr.value());
+      overall()->cleanup().add_collection(
+        { selected_atr->bucket(), selected_atr->scope(), selected_atr->collection() });
+    }
   } catch (const std::exception& e) {
     CB_ATTEMPT_CTX_LOG_ERROR(this, "unexpected error \"{}\" during select atr if needed", e.what());
+    fail_waiters(e.what());
+    return;
   }
+
+  set_atr_pending(
+    id,
+    selected_atr.value(),
+    [self = shared_from_this()](std::optional<transaction_operation_failed> err) mutable {
+      std::vector<atr_selection_callback> waiters;
+      {
+        const std::scoped_lock<std::mutex> lock(self->mutex_);
+        self->atr_selection_state_ =
+          err.has_value() ? atr_selection_state::not_started : atr_selection_state::ready;
+        waiters = std::exchange(self->atr_selection_waiters_, {});
+      }
+      for (auto& waiter : waiters) {
+        waiter(err);
+      }
+    });
 }
 template<typename Handler>
 void
@@ -1657,14 +1700,14 @@ attempt_context_impl::remove(const transaction_get_result& document, VoidCallbac
                                           document.id().scope(),
                                           document.id().collection(),
                                           document.id().key() };
-              return self->select_atr_if_needed_unlocked(
+              return self->select_atr_in_op(
                 tmp_doc,
+                std::move(cb),
                 [self,
                  document = document,
-                 cb = std::move(cb),
                  op_id = std::move(op_id),
                  error_handler = std::move(error_handler)](
-                  std::optional<transaction_operation_failed> err2) mutable {
+                  std::optional<transaction_operation_failed> err2, VoidCallback& cb) mutable {
                   if (err2) {
                     return self->op_completed_with_error(std::move(cb), *err2);
                   }
@@ -3562,152 +3605,143 @@ attempt_context_impl::check_expiry_during_commit_or_rollback(
   }
 }
 
-template<typename Handler>
 void
-attempt_context_impl::set_atr_pending_locked(const core::document_id& id,
-                                             std::unique_lock<std::mutex>&& lock,
-                                             Handler&& fn)
+attempt_context_impl::set_atr_pending(const core::document_id& id,
+                                      const core::document_id& atr_id,
+                                      atr_selection_callback&& fn)
 {
   try {
-    if (staged_mutations_->empty()) {
-      const std::string prefix(ATR_FIELD_ATTEMPTS + "." + this->id() + ".");
-      if (!atr_id_) {
-        return fn(
-          transaction_operation_failed(FAIL_OTHER, std::string("ATR ID is not initialized")));
-      }
-      if (auto ec = error_if_expired_and_not_in_overtime(STAGE_ATR_PENDING, {})) {
-        return fn(transaction_operation_failed(*ec, "transaction expired setting ATR").expired());
-      }
-      auto error_handler = [self = shared_from_this(), &lock](error_class ec,
-                                                              const std::string& message,
-                                                              const core::document_id& doc_id,
-                                                              auto&& fn) mutable {
-        transaction_operation_failed err(ec, message);
-        CB_ATTEMPT_CTX_LOG_TRACE(self, "got {} trying to set atr to pending", message);
-        if (self->expiry_overtime_mode_.load()) {
-          return fn(err.no_rollback().expired());
-        }
-        switch (ec) {
-          case FAIL_EXPIRY:
-            self->expiry_overtime_mode_ = true;
-            // this should trigger rollback (unlike the above when already in
-            // overtime mode)
-            return fn(err.expired());
-          case FAIL_ATR_FULL:
-            return fn(err);
-          case FAIL_PATH_ALREADY_EXISTS:
-            // assuming this got resolved, moving on as if ok
-            return fn(std::nullopt);
-          case FAIL_AMBIGUOUS:
-            // Retry just this
-            CB_ATTEMPT_CTX_LOG_DEBUG(self, "got FAIL_AMBIGUOUS, retrying set atr pending", ec);
-            return self->overall()->after_delay(
-              std::chrono::milliseconds(1),
-              [self, doc_id, &lock, fn = std::forward<decltype(fn)>(fn)]() mutable {
-                self->set_atr_pending_locked(doc_id, std::move(lock), std::move(fn));
-              });
-          case FAIL_TRANSIENT:
-            // Retry txn
-            return fn(err.retry());
-          case FAIL_HARD:
-            return fn(err.no_rollback());
-          default:
-            return fn(err);
-        }
-      };
-      return hooks_.before_atr_pending(
-        shared_from_this(),
-        [self = shared_from_this(),
-         id,
-         prefix,
-         fn = std::forward<Handler>(fn),
-         error_handler = std::move(error_handler)](auto ec) mutable {
-          if (ec) {
-            return error_handler(*ec, "before_atr_pending hook raised error", id, std::move(fn));
-          }
-
-          CB_ATTEMPT_CTX_LOG_DEBUG(self, "updating atr {}", self->atr_id_.value());
-
-          const std::chrono::nanoseconds remaining = self->overall()->remaining();
-          // This bounds the value to [0-timeout].  It should always be in this
-          // range, this is just to protect against the application clock
-          // changing.
-          const auto remaining_bounded_nanos =
-            std::max(std::min(remaining.count(), self->overall()->config().timeout.count()),
-                     static_cast<std::chrono::nanoseconds::rep>(0));
-          const auto remaining_bounded_msecs = remaining_bounded_nanos / 1'000'000;
-
-          core::operations::mutate_in_request req{ self->atr_id_.value() };
-
-          req.specs =
-            couchbase::mutate_in_specs{
-              couchbase::mutate_in_specs::insert(prefix + ATR_FIELD_TRANSACTION_ID,
-                                                 self->overall()->transaction_id())
-                .xattr()
-                .create_path(),
-              couchbase::mutate_in_specs::insert(prefix + ATR_FIELD_STATUS,
-                                                 attempt_state_name(attempt_state::PENDING))
-                .xattr()
-                .create_path(),
-              couchbase::mutate_in_specs::insert(prefix + ATR_FIELD_START_TIMESTAMP,
-                                                 subdoc::mutate_in_macro::cas)
-                .xattr()
-                .create_path(),
-              couchbase::mutate_in_specs::insert(prefix + ATR_FIELD_EXPIRES_AFTER_MSECS,
-                                                 remaining_bounded_msecs)
-                .xattr()
-                .create_path(),
-              // ExtStoreDurability
-              couchbase::mutate_in_specs::insert(
-                prefix + ATR_FIELD_DURABILITY_LEVEL,
-                store_durability_level_to_string(self->overall()->config().level))
-                .xattr()
-                .create_path(),
-              // subdoc::opcode::set_doc used in replace w/ empty path
-              // ExtBinaryMetadata
-              couchbase::mutate_in_specs::replace_raw({},
-                                                      std::vector<std::byte>{ std::byte{ 0x00 } }),
-            }
-              .specs();
-          req.store_semantics = couchbase::store_semantics::upsert;
-
-          wrap_durable_request(req, self->overall()->config());
-          return self->overall()->cluster_ref().execute(
-            req,
-            [self, fn = std::move(fn), error_handler = std::move(error_handler)](
-              core::operations::mutate_in_response resp) mutable {
-              auto ec = error_class_from_response(resp);
-              if (ec) {
-                return error_handler(
-                  *ec,
-                  resp.ctx.ec().message(),
-                  { resp.ctx.bucket(), resp.ctx.scope(), resp.ctx.collection(), resp.ctx.id() },
-                  std::move(fn));
-              }
-              return self->hooks_.after_atr_pending(
-                self,
-                [self,
-                 fn = std::move(fn),
-                 error_handler = std::move(error_handler),
-                 resp = std::move(resp)](auto ec) mutable {
-                  if (ec) {
-                    return error_handler(
-                      *ec,
-                      fmt::format("after_atr_pending returned hook raised {}", *ec),
-                      { resp.ctx.bucket(), resp.ctx.scope(), resp.ctx.collection(), resp.ctx.id() },
-                      std::move(fn));
-                  }
-
-                  self->state(attempt_state::PENDING);
-                  CB_ATTEMPT_CTX_LOG_DEBUG(self,
-                                           "set ATR {} to Pending, got CAS (start time) {}",
-                                           self->atr_id_.value(),
-                                           resp.cas.value());
-                  return fn(std::nullopt);
-                });
-            });
-        });
+    if (!staged_mutations_->empty()) {
+      return fn(std::nullopt);
     }
+    const std::string prefix(ATR_FIELD_ATTEMPTS + "." + this->id() + ".");
+    if (auto ec = error_if_expired_and_not_in_overtime(STAGE_ATR_PENDING, {})) {
+      return fn(transaction_operation_failed(*ec, "transaction expired setting ATR").expired());
+    }
+    auto error_handler = [self = shared_from_this(), atr_id](error_class ec,
+                                                             const std::string& message,
+                                                             const core::document_id& doc_id,
+                                                             atr_selection_callback&& fn) mutable {
+      transaction_operation_failed err(ec, message);
+      CB_ATTEMPT_CTX_LOG_TRACE(self, "got {} trying to set atr to pending", message);
+      if (self->expiry_overtime_mode_.load()) {
+        return fn(err.no_rollback().expired());
+      }
+      switch (ec) {
+        case FAIL_EXPIRY:
+          self->expiry_overtime_mode_ = true;
+          // Trigger rollback when entering expiry overtime mode.
+          return fn(err.expired());
+        case FAIL_ATR_FULL:
+          return fn(err);
+        case FAIL_PATH_ALREADY_EXISTS:
+          // The entry already exists on the ATR, so treat pending creation as complete.
+          self->state(attempt_state::PENDING);
+          return fn(std::nullopt);
+        case FAIL_AMBIGUOUS:
+          CB_ATTEMPT_CTX_LOG_DEBUG(self, "got FAIL_AMBIGUOUS, retrying set atr pending", ec);
+          return self->overall()->after_delay(
+            std::chrono::milliseconds(1), [self, doc_id, atr_id, fn = std::move(fn)]() mutable {
+              self->set_atr_pending(doc_id, atr_id, std::move(fn));
+            });
+        case FAIL_TRANSIENT:
+          return fn(err.retry());
+        case FAIL_HARD:
+          return fn(err.no_rollback());
+        default:
+          return fn(err);
+      }
+    };
+    return hooks_.before_atr_pending(
+      shared_from_this(),
+      [self = shared_from_this(),
+       id,
+       atr_id,
+       prefix,
+       fn = std::move(fn),
+       error_handler = std::move(error_handler)](auto ec) mutable {
+        if (ec) {
+          return error_handler(*ec, "before_atr_pending hook raised error", id, std::move(fn));
+        }
+
+        CB_ATTEMPT_CTX_LOG_DEBUG(self, "updating atr {}", atr_id);
+
+        const std::chrono::nanoseconds remaining = self->overall()->remaining();
+        // Bound remaining time to [0, timeout] against application clock jumps.
+        const auto remaining_bounded_nanos =
+          std::max(std::min(remaining.count(), self->overall()->config().timeout.count()),
+                   static_cast<std::chrono::nanoseconds::rep>(0));
+        const auto remaining_bounded_msecs = remaining_bounded_nanos / 1'000'000;
+
+        core::operations::mutate_in_request req{ atr_id };
+
+        req.specs =
+          couchbase::mutate_in_specs{
+            couchbase::mutate_in_specs::insert(prefix + ATR_FIELD_TRANSACTION_ID,
+                                               self->overall()->transaction_id())
+              .xattr()
+              .create_path(),
+            couchbase::mutate_in_specs::insert(prefix + ATR_FIELD_STATUS,
+                                               attempt_state_name(attempt_state::PENDING))
+              .xattr()
+              .create_path(),
+            couchbase::mutate_in_specs::insert(prefix + ATR_FIELD_START_TIMESTAMP,
+                                               subdoc::mutate_in_macro::cas)
+              .xattr()
+              .create_path(),
+            couchbase::mutate_in_specs::insert(prefix + ATR_FIELD_EXPIRES_AFTER_MSECS,
+                                               remaining_bounded_msecs)
+              .xattr()
+              .create_path(),
+            // ExtStoreDurability
+            couchbase::mutate_in_specs::insert(
+              prefix + ATR_FIELD_DURABILITY_LEVEL,
+              store_durability_level_to_string(self->overall()->config().level))
+              .xattr()
+              .create_path(),
+            // subdoc::opcode::set_doc used in replace w/ empty path
+            // ExtBinaryMetadata
+            couchbase::mutate_in_specs::replace_raw({},
+                                                    std::vector<std::byte>{ std::byte{ 0x00 } }),
+          }
+            .specs();
+        req.store_semantics = couchbase::store_semantics::upsert;
+
+        wrap_durable_request(req, self->overall()->config());
+        return self->overall()->cluster_ref().execute(
+          req,
+          [self, atr_id, fn = std::move(fn), error_handler = std::move(error_handler)](
+            core::operations::mutate_in_response resp) mutable {
+            auto ec = error_class_from_response(resp);
+            if (ec) {
+              return error_handler(
+                *ec,
+                resp.ctx.ec().message(),
+                { resp.ctx.bucket(), resp.ctx.scope(), resp.ctx.collection(), resp.ctx.id() },
+                std::move(fn));
+            }
+            return self->hooks_.after_atr_pending(
+              self,
+              [self,
+               atr_id,
+               fn = std::move(fn),
+               error_handler = std::move(error_handler),
+               resp = std::move(resp)](auto ec) mutable {
+                if (ec) {
+                  return error_handler(
+                    *ec,
+                    fmt::format("after_atr_pending returned hook raised {}", *ec),
+                    { resp.ctx.bucket(), resp.ctx.scope(), resp.ctx.collection(), resp.ctx.id() },
+                    std::move(fn));
+                }
+
+                self->state(attempt_state::PENDING);
+                CB_ATTEMPT_CTX_LOG_DEBUG(
+                  self, "set ATR {} to Pending, got CAS (start time) {}", atr_id, resp.cas.value());
+                return fn(std::nullopt);
+              });
+          });
+      });
   } catch (const std::exception& e) {
     CB_ATTEMPT_CTX_LOG_ERROR(this, "unexpected error setting atr pending {}", e.what());
     return fn(transaction_operation_failed(FAIL_OTHER, "unexpected error setting atr pending"));
