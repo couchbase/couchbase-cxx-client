@@ -505,6 +505,8 @@ set(couchbase_cxx_client_FILES
     core/tls_context_provider.cxx
     core/topology/capabilities.cxx
     core/topology/configuration.cxx
+    core/topology/configuration_diff.cxx
+    core/topology/configuration_log.cxx
     core/tracing/threshold_logging_tracer.cxx
     core/tracing/tracer_wrapper.cxx
     core/tracing/wrapper_sdk_tracer.cxx

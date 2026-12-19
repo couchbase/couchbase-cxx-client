@@ -305,6 +305,12 @@ struct traits<couchbase::core::topology::configuration> {
         }
       }
     }
+    for (auto& n : result.nodes) {
+      n.raw_hostname = n.hostname;
+      for (auto& entry : n.alt) {
+        entry.second.raw_hostname = entry.second.hostname;
+      }
+    }
     if (const auto m = v.find("uuid"); m != nullptr && !m->is_null()) {
       result.uuid = m->get_string();
     }
@@ -320,6 +326,9 @@ struct traits<couchbase::core::topology::configuration> {
     }
     if (const auto m = v.find("name"); m != nullptr && !m->is_null()) {
       result.bucket = m->get_string();
+    }
+    if (const auto m = v.find("bucketType"); m != nullptr && !m->is_null()) {
+      result.bucket_type = m->get_string();
     }
 
     if (const auto m = v.find("vBucketServerMap"); m != nullptr && !m->is_null()) {
