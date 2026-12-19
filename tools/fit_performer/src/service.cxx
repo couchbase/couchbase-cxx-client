@@ -31,6 +31,7 @@
 #include "exceptions.hxx"
 #include "metrics/metrics_reporter.hxx"
 #include "performer.pb.h"
+#include "redacted_debug_string.hxx"
 #include "transactions.commands.pb.h"
 
 #include <couchbase/build_config.hxx>
@@ -112,11 +113,15 @@ check_for_wait(const Cmd& cmd)
 {
   if (cmd.wait_msecs() > 0) {
     if (fit_cxx::performer_logs(spdlog::level::trace)) {
-      spdlog::trace("waiting {}ms before executing cmd {}", cmd.wait_msecs(), cmd.DebugString());
+      spdlog::trace("waiting {}ms before executing cmd {}",
+                    cmd.wait_msecs(),
+                    TxnSvcUtils::redacted_debug_string(cmd));
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(cmd.wait_msecs()));
     if (fit_cxx::performer_logs(spdlog::level::trace)) {
-      spdlog::trace("done waiting {}ms, executing cmd {}", cmd.wait_msecs(), cmd.DebugString());
+      spdlog::trace("done waiting {}ms, executing cmd {}",
+                    cmd.wait_msecs(),
+                    TxnSvcUtils::redacted_debug_string(cmd));
     }
   }
 }
@@ -207,7 +212,9 @@ TxnService::startTxn(ConnectionPtr conn,
             latches_after_commit.emplace_back(name, txn_ctx.latches().get(name));
           } else {
             if (fit_cxx::performer_logs(spdlog::level::trace)) {
-              spdlog::trace("{} executing command: {}", request->name(), command.DebugString());
+              spdlog::trace("{} executing command: {}",
+                            request->name(),
+                            TxnSvcUtils::redacted_debug_string(command));
             }
             op_err = execute_command(conn, ctx, command, request->name(), txn_ctx);
           }
@@ -281,7 +288,8 @@ TxnService::transactionCreate(grpc::ServerContext* /*context*/,
                               protocol::transactions::TransactionResult* response)
 {
   // limit length of the DebugString in cases of very large transaction lambdas...
-  spdlog::info("transactionCreate called with {}", request->DebugString().substr(0, 2048));
+  spdlog::info("transactionCreate called with {}",
+               TxnSvcUtils::redacted_debug_string(*request).substr(0, 2048));
   auto conn = getConn(request->cluster_connection_id());
   if (!conn) {
     return { ::grpc::CANCELLED,
@@ -865,7 +873,7 @@ TxnService::execute_command(ConnectionPtr conn,
                             fit_cxx::transaction_context& txn_ctx)
 {
   if (fit_cxx::performer_logs(spdlog::level::trace)) {
-    spdlog::trace("{} executing {}", logger_prefix, cmd.DebugString());
+    spdlog::trace("{} executing {}", logger_prefix, TxnSvcUtils::redacted_debug_string(cmd));
   }
   check_for_wait(cmd);
   if (cmd.has_test_fail()) {
@@ -1306,7 +1314,7 @@ TxnService::execute_command(ConnectionPtr conn,
     return first_error;
   } else {
     throw performer_exception::unimplemented("Do not understand transaction command " +
-                                             cmd.DebugString());
+                                             TxnSvcUtils::redacted_debug_string(cmd));
   }
   return {};
 }
@@ -1402,7 +1410,7 @@ TxnService::transactionStream(
   try {
     while (stream->Read(&d2p)) {
       if (d2p.has_create()) {
-        spdlog::info("got create: {}", d2p.DebugString());
+        spdlog::info("got create: {}", TxnSvcUtils::redacted_debug_string(d2p));
         if (worker.joinable()) {
           spdlog::error("received a second create on the same stream, ignoring");
           continue;
@@ -1681,25 +1689,8 @@ TxnService::clusterConnectionCreate(grpc::ServerContext* /*context*/,
                                     const protocol::shared::ClusterConnectionCreateRequest* request,
                                     protocol::shared::ClusterConnectionCreateResponse* response)
 {
-  // Redact secret material before logging: the request carries the cluster password, JWT, and the
-  // client certificate/private-key PEM, and DebugString() would otherwise emit them verbatim at
-  // info level into logs that CI commonly aggregates.
-  auto redacted = *request;
-  redacted.clear_cluster_password();
-  if (redacted.has_authenticator()) {
-    auto* auth = redacted.mutable_authenticator();
-    if (auth->has_password_auth()) {
-      auth->mutable_password_auth()->clear_password();
-    }
-    if (auth->has_jwt_auth()) {
-      auth->mutable_jwt_auth()->clear_jwt();
-    }
-    if (auth->has_certificate_auth()) {
-      auth->mutable_certificate_auth()->clear_cert();
-      auth->mutable_certificate_auth()->clear_key();
-    }
-  }
-  spdlog::info("clusterConnectionCreate called with {}", redacted.DebugString());
+  spdlog::info("clusterConnectionCreate called with {}",
+               TxnSvcUtils::redacted_debug_string(*request));
   // Construct the connection (which can block while it retries connecting) BEFORE taking the lock,
   // so connection setup does not stall every other RPC that needs mutex_/getConn().
   ConnectionPtr conn;
@@ -1814,7 +1805,7 @@ TxnService::run(grpc::ServerContext* /*context*/,
                 const protocol::run::Request* request,
                 grpc::ServerWriter<::protocol::run::Result>* writer)
 {
-  spdlog::info("got run with {}", request->DebugString());
+  spdlog::info("got run with {}", TxnSvcUtils::redacted_debug_string(*request));
   std::string run_id{ couchbase::core::uuid::to_string(couchbase::core::uuid::random()) };
   constexpr auto cmd_timeout = std::chrono::seconds(60);
   auto conn = getConn(request->workloads().cluster_connection_id());
@@ -1905,8 +1896,9 @@ TxnService::run(grpc::ServerContext* /*context*/,
                 stream_futures.push_back(std::move(stream_fut.value()));
               }
               if (cmd_fut.wait_for(cmd_timeout) != std::future_status::ready) {
-                spdlog::error(
-                  "command {} timed out after {} seconds", cmd.DebugString(), cmd_timeout.count());
+                spdlog::error("command {} timed out after {} seconds",
+                              TxnSvcUtils::redacted_debug_string(cmd),
+                              cmd_timeout.count());
                 return;
               }
               counter++;
@@ -1968,7 +1960,7 @@ TxnService::run(grpc::ServerContext* /*context*/,
                   timed_out = true;
                   // Unblock any in-progress wait_on_latch so startTxn can unwind on timeout.
                   txn_ctx.latches().cancel_all();
-                  spdlog::error("command {} timed out", cmd.DebugString());
+                  spdlog::error("command {} timed out", TxnSvcUtils::redacted_debug_string(cmd));
                   return 0;
                 });
               counter++;
@@ -2019,7 +2011,7 @@ TxnService::execute_sdk_command(ConnectionPtr conn,
   // the performer silently reports success for a command it never executed.
   if (cmd.command_case() == protocol::sdk::Command::COMMAND_NOT_SET) {
     throw performer_exception::invalid_argument("sdk command has no operation set: " +
-                                                cmd.ShortDebugString());
+                                                TxnSvcUtils::redacted_debug_string(cmd));
   }
   if (cmd.has_get()) {
     auto coll = to_collection(conn, cmd.get().location());
@@ -2234,7 +2226,7 @@ TxnService::execute_sdk_command(ConnectionPtr conn,
       batcher->send_result(res);
     } else {
       throw performer_exception::invalid_argument("unrecognized cluster command: " +
-                                                  cluster_cmd.ShortDebugString());
+                                                  TxnSvcUtils::redacted_debug_string(cluster_cmd));
     }
   }
   if (cmd.has_bucket_command()) {
@@ -2262,7 +2254,7 @@ TxnService::execute_sdk_command(ConnectionPtr conn,
       batcher->send_result(res);
     } else {
       throw performer_exception::invalid_argument("unrecognized bucket command: " +
-                                                  bucket_cmd.ShortDebugString());
+                                                  TxnSvcUtils::redacted_debug_string(bucket_cmd));
     }
   }
   if (cmd.has_scope_command()) {
@@ -2310,7 +2302,7 @@ TxnService::execute_sdk_command(ConnectionPtr conn,
       batcher->send_result(res);
     } else {
       throw performer_exception::invalid_argument("unrecognized scope command: " +
-                                                  scope_cmd.ShortDebugString());
+                                                  TxnSvcUtils::redacted_debug_string(scope_cmd));
     }
   }
   if (cmd.has_collection_command()) {
@@ -2523,8 +2515,8 @@ TxnService::execute_sdk_command(ConnectionPtr conn,
         collection_cmd.query_index_manager(), cmd_args);
       batcher->send_result(res);
     } else {
-      throw performer_exception::invalid_argument("unrecognized collection command: " +
-                                                  collection_cmd.ShortDebugString());
+      throw performer_exception::invalid_argument(
+        "unrecognized collection command: " + TxnSvcUtils::redacted_debug_string(collection_cmd));
     }
   }
 
