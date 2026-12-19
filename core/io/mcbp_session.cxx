@@ -729,10 +729,12 @@ class mcbp_session_impl
                                logger::not_redacted(text.value()));
                 }
               }
-              std::optional<topology::configuration> config = req.body().config();
-              if (session_ != nullptr && config.has_value() &&
-                  configuration_belongs_to_session(config->bucket, session_->bucket_name_)) {
-                session_->update_configuration(std::move(config.value()));
+              if (session_ != nullptr && session_->accepts_pushed_configuration(req.body())) {
+                std::optional<topology::configuration> config = req.body().config();
+                if (config.has_value() &&
+                    configuration_belongs_to_session(config->bucket, session_->bucket_name_)) {
+                  session_->update_configuration(std::move(config.value()));
+                }
               }
             } break;
             default:
@@ -968,10 +970,12 @@ class mcbp_session_impl
                                logger::not_redacted(text.value()));
                 }
               }
-              std::optional<topology::configuration> config = req.body().config();
-              if (session_ != nullptr && config.has_value() &&
-                  configuration_belongs_to_session(config->bucket, session_->bucket_name_)) {
-                session_->update_configuration(std::move(config.value()));
+              if (session_ != nullptr && session_->accepts_pushed_configuration(req.body())) {
+                std::optional<topology::configuration> config = req.body().config();
+                if (config.has_value() &&
+                    configuration_belongs_to_session(config->bucket, session_->bucket_name_)) {
+                  session_->update_configuration(std::move(config.value()));
+                }
               }
             } break;
             default:
@@ -2044,6 +2048,28 @@ public:
   {
     const std::scoped_lock lock(session_info_mutex_);
     config_listeners_.emplace_back(std::move(handler));
+  }
+
+  // Checked before the body is parsed, because parsing a cluster map is what costs the I/O
+  // thread time.
+  [[nodiscard]] auto accepts_pushed_configuration(
+    const protocol::cluster_map_change_notification_request_body& body) const -> bool
+  {
+    bool may_apply = false;
+    {
+      const std::scoped_lock lock(config_mutex_);
+      may_apply =
+        pushed_configuration_may_apply(body.bucket(), body.revision(), bucket_name_, config_.get());
+    }
+    if (!may_apply) {
+      const auto& rev = body.revision();
+      CB_LOG_TRACE("{} ignoring pushed configuration without parsing it (bucket=\"{}\", rev={})",
+                   log_prefix_,
+                   logger::metadata(body.bucket()),
+                   rev ? fmt::format("{}:{}", rev->epoch.value_or(0), rev->rev.value_or(0))
+                       : std::string{ "(none)" });
+    }
+    return may_apply;
   }
 
   void update_configuration(topology::configuration config)

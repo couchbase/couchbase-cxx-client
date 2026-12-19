@@ -19,6 +19,7 @@
 
 #include "core/io/configuration_belongs_to_session.hxx"
 
+#include <cstdint>
 #include <optional>
 #include <string>
 
@@ -27,6 +28,8 @@ namespace couchbase::test
 namespace
 {
 using couchbase::core::io::configuration_belongs_to_session;
+using couchbase::core::io::pushed_configuration_may_apply;
+using revision_id = couchbase::core::topology::configuration::revision_id;
 
 // The argument order is (config_bucket, session_bucket). This named constant makes each call site
 // below read in terms of *what kind* of config arrives on *what kind* of session, rather than as a
@@ -102,6 +105,58 @@ an_empty_bucket_name_is_a_name_and_matches_itself([[maybe_unused]] context& ctx)
   assert_false(configuration_belongs_to_session(cluster_level, std::string{}),
                "the absence of a name is not an empty name");
 }
+
+auto
+configuration_at(std::optional<std::int64_t> epoch, std::int64_t rev)
+  -> couchbase::core::topology::configuration
+{
+  couchbase::core::topology::configuration config{};
+  config.epoch = epoch;
+  config.rev = rev;
+  return config;
+}
+
+void
+a_pushed_configuration_for_another_bucket_is_not_parsed([[maybe_unused]] context& ctx)
+{
+  const std::optional<std::string> session{ "default" };
+  assert_false(pushed_configuration_may_apply("", std::nullopt, session, nullptr),
+               "the global configuration on a bucket session");
+  assert_false(pushed_configuration_may_apply("travel-sample", std::nullopt, session, nullptr),
+               "another bucket's configuration");
+  assert_false(pushed_configuration_may_apply("default", std::nullopt, cluster_level, nullptr),
+               "a bucket configuration on a cluster-level session");
+  assert_true(pushed_configuration_may_apply("default", std::nullopt, session, nullptr),
+              "the session's own bucket");
+  assert_true(pushed_configuration_may_apply("", std::nullopt, cluster_level, nullptr),
+              "the global configuration on a cluster-level session");
+}
+
+void
+a_pushed_revision_no_newer_than_the_current_one_is_not_parsed([[maybe_unused]] context& ctx)
+{
+  const std::optional<std::string> session{ "default" };
+  const auto current = configuration_at(1, 100);
+  assert_false(pushed_configuration_may_apply("default", revision_id{ 1, 100 }, session, &current),
+               "the revision already held");
+  assert_false(pushed_configuration_may_apply("default", revision_id{ 1, 99 }, session, &current),
+               "an older revision");
+  assert_false(pushed_configuration_may_apply("default", revision_id{ 0, 200 }, session, &current),
+               "a newer revision in an older epoch");
+  assert_true(pushed_configuration_may_apply("default", revision_id{ 1, 101 }, session, &current),
+              "a newer revision");
+  assert_true(pushed_configuration_may_apply("default", revision_id{ 2, 1 }, session, &current),
+              "a newer epoch");
+  assert_true(pushed_configuration_may_apply("default", std::nullopt, session, &current),
+              "a notification without a revision");
+  assert_true(pushed_configuration_may_apply("default", revision_id{ 1, 100 }, session, nullptr),
+              "a session without a configuration");
+
+  const auto without_epoch = configuration_at(std::nullopt, 100);
+  assert_false(pushed_configuration_may_apply(
+                 "default", revision_id{ std::nullopt, 100 }, session, &without_epoch),
+               "an uninitialised epoch matches a configuration without revEpoch");
+}
 } // namespace
 
 auto
@@ -119,6 +174,8 @@ tests() -> test_suite
       { CASE(bucket_names_are_not_prefix_matched) },
       { CASE(whitespace_in_a_bucket_name_is_significant) },
       { CASE(an_empty_bucket_name_is_a_name_and_matches_itself) },
+      { CASE(a_pushed_configuration_for_another_bucket_is_not_parsed) },
+      { CASE(a_pushed_revision_no_newer_than_the_current_one_is_not_parsed) },
     },
   };
 }

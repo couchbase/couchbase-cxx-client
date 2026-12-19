@@ -32,9 +32,10 @@ public:
 
 private:
   std::uint32_t protocol_revision_{};
+  std::optional<topology::configuration::revision_id> revision_{};
   std::string bucket_{};
-  std::optional<topology::configuration> config_{};
   std::optional<std::string_view> config_text_;
+  cmd_info info_{};
 
 public:
   [[nodiscard]] auto protocol_revision() const -> std::uint32_t
@@ -42,15 +43,21 @@ public:
     return protocol_revision_;
   }
 
+  /// The (epoch, revision) of the 16-byte extras form; std::nullopt for any other form.
+  [[nodiscard]] auto revision() const -> const std::optional<topology::configuration::revision_id>&
+  {
+    return revision_;
+  }
+
+  /// The bucket named by the key; empty for the global configuration.
   [[nodiscard]] auto bucket() const -> const std::string&
   {
     return bucket_;
   }
 
-  [[nodiscard]] auto config() -> std::optional<topology::configuration>
-  {
-    return config_;
-  }
+  /// Parses the configuration text on each call; std::nullopt if absent or invalid. Reads the
+  /// body given to parse(), which must still be alive.
+  [[nodiscard]] auto config() const -> std::optional<topology::configuration>;
 
   [[nodiscard]] auto config_text() const -> const std::optional<std::string_view>&
   {
