@@ -19,20 +19,66 @@
 #include "core/utils/movable_function.hxx"
 
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
+#include <type_traits>
+#include <utility>
 
 namespace couchbase::core::transactions
 {
 class attempt_context;
 
-using error_func1 =
-  std::function<void(std::shared_ptr<attempt_context>,
-                     core::utils::movable_function<void(std::optional<error_class>)>&&)>;
-using error_func2 =
-  std::function<void(std::shared_ptr<attempt_context>,
-                     const std::string&,
-                     core::utils::movable_function<void(std::optional<error_class>)>&&)>;
+// Hooks run inside Asio handlers, where an escaping exception terminates the process. A hook that
+// throws before its callback runs fails the stage with FAIL_OTHER; an exception thrown after the
+// callback runs comes from the continuation and propagates unchanged.
+template<typename... Args>
+class guarded_hook
+{
+public:
+  using callback = core::utils::movable_function<void(std::optional<error_class>)>;
+  using function = std::function<void(Args..., callback&&)>;
+
+  guarded_hook() = default;
+
+  template<typename F,
+           std::enable_if_t<!std::is_same_v<std::decay_t<F>, guarded_hook> &&
+                              std::is_constructible_v<function, F&&>,
+                            int> = 0>
+  guarded_hook(F&& fn) // NOLINT(google-explicit-constructor,hicpp-explicit-conversions)
+    : fn_(std::forward<F>(fn))
+  {
+  }
+
+  explicit operator bool() const noexcept
+  {
+    return static_cast<bool>(fn_);
+  }
+
+  void operator()(Args... args, callback&& cb) const
+  {
+    auto pending = std::make_shared<callback>(std::move(cb));
+    try {
+      fn_(std::forward<Args>(args)..., [pending](std::optional<error_class> ec) {
+        if (auto next = std::exchange(*pending, {}); next) {
+          next(ec);
+        }
+      });
+    } catch (...) {
+      if (auto next = std::exchange(*pending, {}); next) {
+        next(FAIL_OTHER);
+        return;
+      }
+      throw;
+    }
+  }
+
+private:
+  function fn_;
+};
+
+using error_func1 = guarded_hook<std::shared_ptr<attempt_context>>;
+using error_func2 = guarded_hook<std::shared_ptr<attempt_context>, const std::string&>;
 
 static const std::string STAGE_ROLLBACK = "rollback";
 static const std::string STAGE_GET = "get";

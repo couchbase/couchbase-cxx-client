@@ -82,6 +82,10 @@ public:
    *
    * @snippet{trimleft} test/test_transaction_examples.cxx simple-async-txn
    *
+   * @note @p logic runs on the SDK I/O thread and must not block. Call `cluster::close()` (or
+   * `transactions::close()`) off the I/O thread before releasing the last reference to the cluster
+   * or transactions instance.
+   *
    * @param logic a lambda or function which uses the yielded {@link async_attempt_context} to
    * perform the desired transactional operations.
    * @param complete_callback a lambda or function to which is yielded a {transaction_error_context}

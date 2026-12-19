@@ -33,6 +33,7 @@
 
 #include <asio/post.hpp>
 
+#include <cassert>
 #include <deque>
 #include <functional>
 #include <future>
@@ -761,6 +762,9 @@ transactions_cleanup::stop()
 void
 transactions_cleanup::close()
 {
+  if (closed_.exchange(true)) {
+    return;
+  }
   stop();
   CB_LOST_ATTEMPT_CLEANUP_LOG_DEBUG("all lost attempt cleanup threads closed");
   // In a forked child the record is the parent's, and the parent is still registered under it.
@@ -771,6 +775,21 @@ transactions_cleanup::close()
 
 transactions_cleanup::~transactions_cleanup()
 {
+  if (!closed_.load() && cluster_.io_context().get_executor().running_in_this_thread()) {
+    bool has_blocking_cleanup{ false };
+    {
+      const std::scoped_lock lock(mutex_);
+      has_blocking_cleanup =
+        cleanup_thr_.joinable() || !lost_attempt_cleanup_workers_.empty() || !collections_.empty();
+    }
+    if (has_blocking_cleanup) {
+      CB_LOST_ATTEMPT_CLEANUP_LOG_ERROR(
+        "transactions_cleanup destroyed on SDK I/O thread without prior close() (client_uuid={}); "
+        "call close() off the I/O thread before releasing the last transactions reference",
+        client_uuid_);
+      assert(false && "transactions_cleanup destroyed on SDK I/O thread without prior close()");
+    }
+  }
   close();
 }
 } // namespace couchbase::core::transactions

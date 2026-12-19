@@ -16,6 +16,9 @@
 
 #include "framework/test_registry.hxx"
 
+#include "core/cluster.hxx"
+#include "core/transactions.hxx"
+#include "core/transactions/attempt_context_testing_hooks.hxx"
 #include "core/transactions/internal/exceptions_internal.hxx"
 #include "core/transactions/internal/utils.hxx"
 #include "core/transactions/transaction_get_result.hxx"
@@ -24,6 +27,7 @@
 #include <couchbase/transactions/transaction_get_result.hxx>
 
 #include <asio/io_context.hpp>
+#include <asio/post.hpp>
 #include <asio/steady_timer.hpp>
 
 #include <chrono>
@@ -170,75 +174,6 @@ exponential_backoff_with_a_timeout_always_calls_the_operation([[maybe_unused]] c
   assert_false(state.timings.empty(), "a budget as short as the first delay still calls once");
 }
 
-void
-exponential_backoff_stops_at_the_attempt_limit([[maybe_unused]] context& ctx)
-{
-  retry_state state;
-
-  assert_throws<retry_operation_retries_exhausted>(
-    [&state]() {
-      retry_op_exponential_backoff<void>(one_ms, 20, [&state] {
-        state.function();
-      });
-    },
-    "exhausting the attempts is reported rather than retried forever");
-
-  assert_eq(
-    state.timings.size(), std::size_t{ 21 }, "twenty retries follow the first call, and no more");
-}
-
-void
-exponential_backoff_with_no_retries_still_calls_the_operation([[maybe_unused]] context& ctx)
-{
-  retry_state state;
-
-  assert_throws<retry_operation_retries_exhausted>(
-    [&state]() {
-      retry_op_exponential_backoff<void>(one_ms, 0, [&state] {
-        state.function();
-      });
-    },
-    "exhausting the attempts is reported rather than retried forever");
-
-  assert_eq(state.timings.size(), std::size_t{ 1 }, "a retry budget of zero still calls once");
-}
-
-void
-exponential_backoff_never_retries_faster_than_the_capped_schedule([[maybe_unused]] context& ctx)
-{
-  retry_state state;
-
-  assert_throws<retry_operation_retries_exhausted>(
-    [&state]() {
-      retry_op_exponential_backoff<void>(one_ms, 10, [&state] {
-        state.function();
-      });
-    },
-    "exhausting the attempts is reported rather than retried forever");
-
-  // The nominal delays double from 1 ms and stop at 2^DEFAULT_RETRY_OP_EXPONENT_CAP: 1, 2, 4, 8,
-  // 16, 32, 64, 128, 256 ms, and 256 thereafter. The bound below is that sequence less the jitter,
-  // which this overload keeps on the capped delay. There is no deadline here, so the final
-  // interval is a full delay and is simply left unasserted.
-  //
-  // The cap itself is not observable this way: an uncapped run would clear every floor below by a
-  // wider margin, and the first interval where the two differ is the one left unasserted. What is
-  // held here is the floor of the whole capped sequence.
-  std::size_t count = 0;
-  const auto last = state.timings.size() - 1;
-  for (const auto& t : state.timing_differences()) {
-    if (count == 0) {
-      assert_eq(t.count(), 0, "the first call is not delayed");
-    } else if (count < last) {
-      const auto min = min_jitter_fraction *
-                       std::pow(2, std::fmin(DEFAULT_RETRY_OP_EXPONENT_CAP, count - 1)) * 1000;
-      assert_true(static_cast<double>(t.count()) >= min,
-                  "the delay doubles up to the exponent cap, less the jitter");
-    }
-    count++;
-  }
-}
-
 // Calls delay until it fails, recording when each call completes, and returns the failure.
 auto
 run_until_failure(const async_timed_exp_delay& delay,
@@ -339,24 +274,6 @@ timed_exp_delay_waits_without_blocking_the_caller([[maybe_unused]] context& ctx)
   assert_true(completed, "the callback runs once the timer fires");
   assert_true(std::chrono::steady_clock::now() - called_at >= hundred_ms * min_jitter_fraction,
               "the timer waits for the delay");
-}
-
-void
-constant_delay_throws_once_its_attempts_are_exhausted([[maybe_unused]] context& ctx)
-{
-  retry_state state;
-  auto op = constant_delay(ten_ms, 10);
-
-  try {
-    while (true) {
-      op();
-      state.function2();
-    }
-  } catch (const retry_operation_retries_exhausted&) {
-    assert_eq(state.timings.size(), std::size_t{ 10 }, "the operation runs once per attempt");
-    return;
-  }
-  fail("the delay reports its exhausted attempts rather than blocking forever");
 }
 
 struct conversion_fixture {
@@ -573,6 +490,155 @@ async_exp_delay_caps_wait_at_optional_deadline([[maybe_unused]] context& ctx)
   io.run();
   assert_true(completed, "the deadline-capped callback fires");
 }
+
+void
+async_run_on_value_constructed_transactions_executes_on_single_io_thread(
+  [[maybe_unused]] context& ctx)
+{
+  asio::io_context io{ 1 };
+  couchbase::core::cluster cluster{ io };
+  couchbase::transactions::transactions_config cfg{};
+  cfg.cleanup_config().cleanup_lost_attempts(false);
+  cfg.cleanup_config().cleanup_client_attempts(false);
+
+  // Constructed by value (not owned by std::shared_ptr): weak_from_this().lock() must not throw
+  // std::bad_weak_ptr, and the entire retry/rollback/commit loop must stay on io's thread.
+  couchbase::core::transactions::transactions txns{ cluster, cfg };
+  const auto io_thread = std::this_thread::get_id();
+  int attempts{ 0 };
+  bool probe_ran{ false };
+  bool completed{ false };
+  std::optional<transaction_exception> observed_err;
+  std::optional<couchbase::transactions::transaction_result> observed_res;
+
+  txns.run(
+    [&](std::shared_ptr<async_attempt_context>) {
+      assert_eq(std::this_thread::get_id(), io_thread, "async_logic runs on the io_context thread");
+      if (++attempts == 1) {
+        asio::post(io, [&probe_ran]() {
+          probe_ran = true;
+        });
+        throw transaction_operation_failed(FAIL_TRANSIENT, "retry once").retry();
+      }
+    },
+    [&](std::optional<transaction_exception> err,
+        std::optional<couchbase::transactions::transaction_result> res) {
+      assert_eq(std::this_thread::get_id(), io_thread, "completion callback runs on io_context");
+      completed = true;
+      observed_err = std::move(err);
+      observed_res = std::move(res);
+      io.stop();
+    });
+
+  io.run();
+  txns.close();
+
+  assert_true(completed, "async transaction completes");
+  assert_eq(attempts, 2, "retryable error triggers a second attempt");
+  assert_true(probe_ran, "work posted to single-threaded io_context runs between attempts");
+  assert_false(observed_err.has_value(), "retried transaction succeeds without error");
+  assert_true(observed_res.has_value(), "retried transaction produces a transaction_result");
+}
+
+void
+async_run_keeps_shared_transactions_alive_until_completion([[maybe_unused]] context& ctx)
+{
+  asio::io_context io{ 1 };
+  couchbase::core::cluster cluster{ io };
+  couchbase::transactions::transactions_config cfg{};
+  cfg.cleanup_config().cleanup_lost_attempts(false);
+  cfg.cleanup_config().cleanup_client_attempts(false);
+
+  auto txns = std::make_shared<couchbase::core::transactions::transactions>(cluster, cfg);
+  std::weak_ptr<couchbase::core::transactions::transactions> weak_txns = txns;
+  bool completed{ false };
+  int attempts{ 0 };
+
+  txns->run(
+    [&](std::shared_ptr<async_attempt_context>) {
+      if (++attempts == 1) {
+        throw transaction_operation_failed(FAIL_TRANSIENT, "retry after owner dropped").retry();
+      }
+    },
+    [&](std::optional<transaction_exception> err,
+        std::optional<couchbase::transactions::transaction_result> res) {
+      completed = true;
+      assert_false(err.has_value(), "transaction succeeds after caller releases shared_ptr");
+      assert_true(res.has_value(), "transaction produces a result");
+      io.stop();
+    });
+
+  // Drop the caller's reference while the async run is queued on io_context.
+  txns.reset();
+  assert_false(weak_txns.expired(), "in-flight async run holds ownership of transactions");
+
+  io.run();
+  assert_true(completed, "async transaction completes cleanly");
+  assert_eq(attempts, 2, "both attempts execute before transactions is destroyed");
+  assert_true(weak_txns.expired(), "transactions is released once async run completes");
+}
+
+void
+guarded_hook_reports_throw_before_callback_and_rethrows_after_callback(
+  [[maybe_unused]] context& ctx)
+{
+  // A hook throwing before invoking cb reports FAIL_OTHER once through cb.
+  couchbase::core::transactions::error_func1 throwing_before =
+    [](std::shared_ptr<couchbase::core::transactions::attempt_context>,
+       couchbase::core::utils::movable_function<void(
+         std::optional<couchbase::core::transactions::error_class>)>&&) {
+      throw std::runtime_error("hook threw before callback");
+    };
+  int before_calls{ 0 };
+  std::optional<couchbase::core::transactions::error_class> observed_ec;
+  throwing_before(nullptr, [&](std::optional<couchbase::core::transactions::error_class> ec) {
+    ++before_calls;
+    observed_ec = ec;
+  });
+  assert_eq(before_calls, 1, "callback runs once when hook throws before invoking it");
+  assert_true(observed_ec.has_value() && *observed_ec == couchbase::core::transactions::FAIL_OTHER,
+              "throw before callback maps to FAIL_OTHER");
+
+  // A hook whose continuation throws after cb has run rethrows without calling cb a second time.
+  couchbase::core::transactions::error_func1 throwing_after =
+    [](std::shared_ptr<couchbase::core::transactions::attempt_context>,
+       couchbase::core::utils::movable_function<void(
+         std::optional<couchbase::core::transactions::error_class>)>&& cb) {
+      cb(std::nullopt);
+      throw std::runtime_error("thrown after callback");
+    };
+  int after_calls{ 0 };
+  bool rethrown{ false };
+  try {
+    throwing_after(nullptr, [&](std::optional<couchbase::core::transactions::error_class>) {
+      ++after_calls;
+    });
+  } catch (const std::runtime_error&) {
+    rethrown = true;
+  }
+  assert_true(rethrown, "exception after callback propagates unchanged");
+  assert_eq(after_calls, 1, "callback is never invoked twice");
+
+  // A hook invoking cb twice only delivers the first call.
+  couchbase::core::transactions::error_func2 double_caller =
+    [](std::shared_ptr<couchbase::core::transactions::attempt_context>,
+       const std::string&,
+       couchbase::core::utils::movable_function<void(
+         std::optional<couchbase::core::transactions::error_class>)>&& cb) {
+      cb(std::nullopt);
+      cb(couchbase::core::transactions::FAIL_TRANSIENT);
+    };
+  int double_calls{ 0 };
+  std::optional<couchbase::core::transactions::error_class> first_ec{
+    couchbase::core::transactions::FAIL_OTHER
+  };
+  double_caller(nullptr, "doc", [&](std::optional<couchbase::core::transactions::error_class> ec) {
+    ++double_calls;
+    first_ec = ec;
+  });
+  assert_eq(double_calls, 1, "guarded_hook delivers callback at most once");
+  assert_false(first_ec.has_value(), "first callback argument is preserved");
+}
 } // namespace
 
 auto
@@ -587,15 +653,9 @@ tests() -> test_suite
         {},
         timeout::slow },
       { CASE(exponential_backoff_with_a_timeout_always_calls_the_operation), {}, timeout::slow },
-      { CASE(exponential_backoff_stops_at_the_attempt_limit), {}, timeout::slow },
-      { CASE(exponential_backoff_with_no_retries_still_calls_the_operation), {}, timeout::slow },
-      { CASE(exponential_backoff_never_retries_faster_than_the_capped_schedule),
-        {},
-        timeout::slow },
       { CASE(timed_exp_delay_fails_once_its_timeout_elapses), {}, timeout::slow },
       { CASE(timed_exp_delay_fails_once_its_retries_are_exhausted), {}, timeout::slow },
       { CASE(timed_exp_delay_waits_without_blocking_the_caller), {}, timeout::slow },
-      { CASE(constant_delay_throws_once_its_attempts_are_exhausted), {}, timeout::slow },
       { CASE(a_core_get_result_converts_to_the_public_one), {}, timeout::instant },
       { CASE(a_core_get_result_survives_a_round_trip_through_the_public_one),
         {},
@@ -607,6 +667,13 @@ tests() -> test_suite
       { CASE(parse_mutation_cas_decodes_the_kvengine_cas_macro), {}, timeout::instant },
       { CASE(async_exp_delay_clamps_high_retry_exponents_without_overflow), {}, timeout::slow },
       { CASE(async_exp_delay_caps_wait_at_optional_deadline), {}, timeout::slow },
+      { CASE(async_run_on_value_constructed_transactions_executes_on_single_io_thread),
+        {},
+        timeout::fast },
+      { CASE(async_run_keeps_shared_transactions_alive_until_completion), {}, timeout::fast },
+      { CASE(guarded_hook_reports_throw_before_callback_and_rethrows_after_callback),
+        {},
+        timeout::instant },
     },
   };
 }

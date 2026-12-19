@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "core/utils/movable_function.hxx"
 #include "error_list.hxx"
 #include "waitable_op_list.hxx"
 
@@ -74,6 +75,8 @@ class transactions;
 enum class forward_compat_stage : std::uint8_t;
 class staged_mutation_queue;
 class staged_mutation;
+struct async_constant_delay;
+struct async_exp_delay;
 struct async_timed_exp_delay;
 struct attempt_context_testing_hooks;
 
@@ -160,14 +163,15 @@ private:
                 const std::optional<std::string>& query_context,
                 QueryCallback&& cb);
   auto handle_query_error(const core::operations::query_response& resp) const -> std::exception_ptr;
-  void wrap_query(const std::string& statement,
-                  const couchbase::transactions::transaction_query_options& opts,
-                  std::vector<core::json_string> params,
-                  const tao::json::value& txdata,
-                  const std::string& hook_point,
-                  bool check_expiry,
-                  const std::optional<std::string>& query_context,
-                  std::function<void(std::exception_ptr, core::operations::query_response)>&& cb);
+  void wrap_query(
+    const std::string& statement,
+    const couchbase::transactions::transaction_query_options& opts,
+    std::vector<core::json_string> params,
+    const tao::json::value& txdata,
+    const std::string& hook_point,
+    bool check_expiry,
+    const std::optional<std::string>& query_context,
+    utils::movable_function<void(std::exception_ptr, core::operations::query_response)>&& cb);
 
   void handle_err_from_callback(const std::exception_ptr& e);
 
@@ -311,6 +315,56 @@ private:
     } catch (const std::exception& e) {
       op_completed_with_error(cb, transaction_operation_failed(FAIL_OTHER, e.what()));
     }
+  }
+
+  // Exception boundary for continuations resumed after cache_error_async() has returned (for
+  // example after waiting in op_list_.get_mode() or op_list_.set_query_mode()). The operation is
+  // already counted in op_list_, so this retains single-shot ownership of cb and routes any thrown
+  // exception through op_completed_with_error() without incrementing op_list_ again.
+  template<typename Handler, typename Func>
+  void run_op_continuation(Handler&& cb, Func&& func)
+  {
+    using handler_t = std::decay_t<Handler>;
+    auto shared_cb = std::make_shared<handler_t>(std::forward<Handler>(cb));
+    handler_t guarded_cb = [shared_cb](auto&&... args) mutable {
+      if (auto target = std::exchange(*shared_cb, {}); target) {
+        target(std::forward<decltype(args)>(args)...);
+      }
+    };
+    try {
+      std::forward<Func>(func)(std::move(guarded_cb));
+    } catch (const transaction_operation_failed& e) {
+      if (auto target = std::exchange(*shared_cb, {}); target) {
+        op_completed_with_error(std::move(target), e);
+      }
+    } catch (const op_exception& e) {
+      if (auto target = std::exchange(*shared_cb, {}); target) {
+        op_completed_with_error(std::move(target), e);
+      }
+    } catch (const std::exception& e) {
+      if (auto target = std::exchange(*shared_cb, {}); target) {
+        op_completed_with_error(std::move(target),
+                                transaction_operation_failed(FAIL_OTHER, e.what()));
+      }
+    } catch (...) {
+      if (auto target = std::exchange(*shared_cb, {}); target) {
+        op_completed_with_error(std::move(target),
+                                transaction_operation_failed(FAIL_OTHER, "unexpected error"));
+      }
+    }
+  }
+
+  template<typename Handler, typename Func>
+  void get_mode_in_op(Handler&& cb, Func&& func)
+  {
+    op_list_.get_mode([self = shared_from_this(),
+                       cb = std::forward<Handler>(cb),
+                       func = std::forward<Func>(func)](attempt_mode mode) mutable {
+      self->run_op_continuation(
+        std::move(cb), [mode = std::move(mode), func = std::move(func)](auto&& guarded_cb) mutable {
+          func(std::move(mode), std::move(guarded_cb));
+        });
+    });
   }
 
   explicit attempt_context_impl(const std::shared_ptr<transaction_context>& transaction_ctx);
@@ -497,15 +551,18 @@ private:
   template<typename Handler>
   void check_if_done(Handler& cb);
 
-  void atr_commit(bool ambiguity_resolution_mode);
+  void atr_commit(bool ambiguity_resolution_mode,
+                  std::shared_ptr<async_constant_delay> delay,
+                  VoidCallback&& cb);
 
-  void atr_commit_ambiguity_resolution();
+  void atr_commit_ambiguity_resolution(std::shared_ptr<async_constant_delay> delay,
+                                       VoidCallback&& cb);
 
-  void atr_complete();
+  void atr_complete(VoidCallback&& cb);
 
-  void atr_abort();
+  void atr_abort(std::shared_ptr<async_exp_delay> delay, VoidCallback&& cb);
 
-  void atr_rollback_complete();
+  void atr_rollback_complete(std::shared_ptr<async_exp_delay> delay, VoidCallback&& cb);
 
   void select_atr_if_needed_unlocked(
     const core::document_id& id,

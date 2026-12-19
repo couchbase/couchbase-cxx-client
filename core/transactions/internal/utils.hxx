@@ -36,6 +36,7 @@
 #include <string>
 #include <thread>
 
+#include <asio/post.hpp>
 #include <asio/steady_timer.hpp>
 #include <utility>
 
@@ -186,7 +187,6 @@ static constexpr std::chrono::milliseconds DEFAULT_RETRY_OP_EXP_DELAY{ 1 };
 static constexpr std::chrono::milliseconds DEFAULT_RETRY_OP_MAX_EXP_DELAY{ 100 };
 static constexpr std::size_t DEFAULT_RETRY_OP_MAX_RETRIES{ 100 };
 static constexpr double RETRY_OP_JITTER{ 0.1 }; // means +/- 10% for jitter.
-static constexpr std::size_t DEFAULT_RETRY_OP_EXPONENT_CAP{ 8 };
 
 static inline double
 jitter()
@@ -229,56 +229,6 @@ retry_op_exponential_backoff_timeout(std::chrono::duration<R1, P1> initial_delay
     }
   }
   throw retry_operation_timeout("timed out");
-}
-
-template<typename R, typename Rep, typename Period>
-R
-retry_op_exponential_backoff(std::chrono::duration<Rep, Period> delay,
-                             std::size_t max_retries,
-                             std::function<R()> func)
-{
-  for (std::size_t retries = 0; retries <= max_retries; retries++) {
-    try {
-      return func();
-    } catch (const retry_operation&) {
-      // 2^7 = 128, so max delay fixed at 128 * delay
-      std::this_thread::sleep_for(
-        delay * (jitter() * std::pow(2, std::fmin(DEFAULT_RETRY_OP_EXPONENT_CAP, retries))));
-    }
-  }
-  throw retry_operation_retries_exhausted("retry_op hit max retries!");
-}
-
-template<typename R>
-R
-retry_op_exp(std::function<R()> func)
-{
-  return retry_op_exponential_backoff<R>(
-    DEFAULT_RETRY_OP_EXP_DELAY, DEFAULT_RETRY_OP_MAX_RETRIES, func);
-}
-
-template<typename R, typename Rep, typename Period>
-R
-retry_op_constant_delay(std::chrono::duration<Rep, Period> delay,
-                        std::size_t max_retries,
-                        std::function<R()> func)
-{
-  for (std::size_t retries = 0; retries <= max_retries; retries++) {
-    try {
-      return func();
-    } catch (const retry_operation&) {
-      std::this_thread::sleep_for(delay);
-    }
-  }
-  throw retry_operation_retries_exhausted("retry_op hit max retries!");
-}
-
-template<typename R>
-R
-retry_op(std::function<R()> func)
-{
-  return retry_op_constant_delay<R>(
-    DEFAULT_RETRY_OP_DELAY, std::numeric_limits<std::size_t>::max(), func);
 }
 
 // Exponential backoff bounded by a timeout, waiting on a timer so that it is safe to call from a
@@ -337,27 +287,6 @@ struct async_timed_exp_delay {
   }
 };
 
-template<typename R, typename P>
-struct constant_delay {
-  std::chrono::duration<R, P> delay;
-  std::size_t max_retries;
-  std::size_t retries{ 0 };
-
-  constant_delay(std::chrono::duration<R, P> d = DEFAULT_RETRY_OP_DELAY,
-                 std::size_t max = DEFAULT_RETRY_OP_MAX_RETRIES)
-    : delay(d)
-    , max_retries(max)
-  {
-  }
-  void operator()()
-  {
-    if (retries++ >= max_retries) {
-      throw retry_operation_retries_exhausted("retries exhausted");
-    }
-    std::this_thread::sleep_for(delay);
-  }
-};
-
 struct async_exp_delay {
   std::shared_ptr<asio::steady_timer> timer;
   std::chrono::microseconds initial_delay;
@@ -407,7 +336,9 @@ struct async_exp_delay {
       const auto now = std::chrono::steady_clock::now();
       const auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(*deadline - now);
       if (remaining <= std::chrono::microseconds::zero()) {
-        callback({});
+        asio::post(timer->get_executor(), [callback = std::move(callback)]() mutable {
+          callback({});
+        });
         return;
       }
       if (delay >= remaining) {
