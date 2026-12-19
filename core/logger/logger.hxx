@@ -85,16 +85,16 @@ create_protocol_logger(const configuration& logger_settings) -> std::optional<st
  * included. The child has no logger until it creates one; a registered log callback stays
  * registered. A lock held inside a configuration::sink or a log callback at the fork stays locked
  * in the child. Calls into spdlog's registry that bypass the logger, such as spdlog::get() or
- * spdlog::set_level(), are not held across the fork. Code in a configuration::sink, in the sinks of
- * a logger passed to register_spdlog_logger(), or in a log callback must not call
- * create_file_logger(), create_protocol_logger(), create_console_logger(),
- * create_blackhole_logger(), reset(), shutdown(), register_spdlog_logger(),
- * unregister_spdlog_logger(), check_log_levels(), get_lowest_log_level() or set_log_levels().
- * Each takes a lock that the logger can hold while that code runs, on the same thread or on a
- * thread it joins, and the call then deadlocks. Nested with
- * couchbase::cluster::notify_fork(), the logger is the inner call: the cluster's prepare joins
- * threads that log, so it runs before the logger's prepare, and the cluster's parent or child runs
- * after the logger's.
+ * spdlog::set_level(), are not held across the fork. Code in a configuration::sink, or in the sinks
+ * of a logger passed to register_spdlog_logger(), must not call create_file_logger(),
+ * create_protocol_logger(), create_console_logger(), install_default_logger(),
+ * create_blackhole_logger(), reset(), shutdown(), register_log_callback(),
+ * unregister_log_callback(), register_spdlog_logger(), unregister_spdlog_logger(),
+ * check_log_levels(), get_lowest_log_level() or set_log_levels(). Each takes a lock that the logger
+ * can hold while that code runs, on the same thread or on a thread it joins, and the call then
+ * deadlocks. Nested with couchbase::cluster::notify_fork(), the logger is the inner call: the
+ * cluster's prepare joins threads that log, so it runs before the logger's prepare, and the
+ * cluster's parent or child runs after the logger's.
  */
 void
 notify_fork(couchbase::fork_event event);
@@ -126,6 +126,29 @@ void
 create_console_logger();
 
 /**
+ * Installs a console logger on stderr unless a logger or a log callback is installed, spdlog holds
+ * a logger under the SDK's name, or the process has chosen its logging. It has chosen it once any
+ * of these has returned: create_file_logger(), create_console_logger() or create_blackhole_logger()
+ * after installing its logger, set_log_levels(level::off), reset(), shutdown(),
+ * register_log_callback(), unregister_log_callback(), register_spdlog_logger(),
+ * unregister_spdlog_logger(), warn_if_logging_disabled() or suppress_logging_disabled_warning().
+ * create_protocol_logger() does not count.
+ *
+ * The level is the last one passed to set_log_levels() since the last reset(), else the one named
+ * by the environment variable COUCHBASE_CXX_CLIENT_LOG_LEVEL in any case (see level_from_str(); an
+ * unknown name means info), else info. Nothing is installed at level off, or when stderr is closed
+ * or a pipe that is full or has no reader. A log callback registered later removes this logger.
+ *
+ * couchbase::cluster::connect() calls this, then write_logging_disabled_warning() unless this
+ * returned true, also when this threw. A later connect() tries again. core::cluster does not call
+ * this.
+ *
+ * @return true when the level is off, so no warning is due
+ */
+auto
+install_default_logger() -> bool;
+
+/**
  * Get the underlying logger object
  *
  * See note about thread safety at the top of the file.
@@ -135,6 +158,7 @@ create_console_logger();
  * - create_file_logger()
  * - create_blackhole_logger()
  * - create_console_logger()
+ * - install_default_logger()
  */
 auto
 get() -> spdlog::logger*;
@@ -182,7 +206,9 @@ auto
 check_log_levels(level lvl) -> bool;
 
 /**
- * Set the log level of all registered spdLoggers
+ * Set the log level of all registered spdLoggers, and of the logger that a later
+ * install_default_logger() installs; reset() forgets the latter. After level off,
+ * install_default_logger() installs nothing, also after a later call with another level.
  * @param log severity level
  */
 void
@@ -299,18 +325,32 @@ is_initialized() -> bool;
 
 /**
  * Writes the message and a newline to stderr when neither a logger nor a log callback is installed.
- * Writes at most once per process, and not at all when stderr is a pipe that is full or has no
- * reader. The level is not considered, and the protocol logger does not count as a logger.
+ * Writes at most once per process, and not at all when stderr is closed or is a pipe that is full
+ * or has no reader; such a call does not count towards the once. The level is not considered, and
+ * neither the protocol logger nor an application's spdlog logger counts as a logger.
  *
- * couchbase::cluster::connect() calls this with advice for C++ applications. A wrapper that
- * connects through it calls this function first, with its own advice, or calls
- * suppress_logging_disabled_warning().
+ * couchbase::cluster::connect() calls this with advice for C++ applications after
+ * install_default_logger() returned false or threw. Unlike warn_if_logging_disabled(), it does not
+ * mark the process as having chosen its logging.
+ */
+void
+write_logging_disabled_warning(std::string_view message);
+
+/**
+ * Marks the process as having chosen its logging (see install_default_logger()), then does what
+ * write_logging_disabled_warning() does.
+ *
+ * A wrapper that connects through couchbase::cluster::connect() calls this first, with its own
+ * advice, or calls suppress_logging_disabled_warning(); either means connect() installs no logger
+ * and writes no advice of its own. core::cluster::open() calls this with
+ * core::cluster_options::logging_disabled_warning when that is not empty.
  */
 void
 warn_if_logging_disabled(std::string_view message);
 
 /**
- * Makes every later warn_if_logging_disabled() in this process, and in children it forks, a no-op.
+ * Makes every later warn_if_logging_disabled() and write_logging_disabled_warning() in this
+ * process, and in children it forks, a no-op.
  */
 void
 suppress_logging_disabled_warning();
