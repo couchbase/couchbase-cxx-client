@@ -170,6 +170,7 @@
 #include "core/protocol/hello_feature.hxx"
 #include "core/query_stream_component.hxx"
 #include "core/service_type.hxx"
+#include "core/stats/periodic_stats_collector.hxx"
 #include "core/tls_verify_mode.hxx"
 #include "core/topology/capabilities.hxx"
 #include "core/tracing/noop_tracer.hxx"
@@ -687,6 +688,19 @@ public:
       work_.reset();
       return handler(errc::common::invalid_argument);
     }
+    if (const auto& options = origin.options().periodic_stats; !stats::is_valid(options)) {
+      CB_LOG_ERROR("[{}]: invalid periodic statistics options: interval={}ms (minimum {}ms), "
+                   "sub_windows={} (each at least 1s)",
+                   id_,
+                   options.interval.count(),
+                   periodic_stats_options::minimum_interval.count(),
+                   options.sub_windows);
+      // Through close(), so that the handler runs on the io_context, which still has work then. The
+      // public cluster posts its own teardown from the handler.
+      return close([handler = std::move(handler)]() mutable {
+        handler(errc::common::invalid_argument);
+      });
+    }
 
     {
       const std::scoped_lock lock(origin_mutex_);
@@ -910,7 +924,8 @@ public:
                                                bucket_name,
                                                std::move(bucket_origin),
                                                std::move(known_features),
-                                               dns_srv_tracker_);
+                                               dns_srv_tracker_,
+                                               stats_collector_);
     new_bucket->on_configuration_update(cluster_label_listener_);
     new_bucket->on_configuration_update(app_telemetry_reporter_);
     new_bucket->on_configuration_update(std::make_shared<cluster_config_tracker>(weak_from_this()));
@@ -1817,7 +1832,8 @@ public:
         const std::scoped_lock lock(update_credentials_mutex_);
         ec = configure_tls_context(ctx);
         if (!ec) {
-          session_ = io::mcbp_session(id_, {}, ctx_, tls_, origin_, dns_srv_tracker_);
+          session_ = io::mcbp_session(
+            id_, {}, ctx_, tls_, origin_, dns_srv_tracker_, {}, {}, stats_collector_);
           initial_session = session_;
         }
       }
@@ -1832,7 +1848,8 @@ public:
       }
     } else {
       const std::scoped_lock lock(update_credentials_mutex_);
-      session_ = io::mcbp_session(id_, {}, ctx_, origin_, dns_srv_tracker_);
+      session_ =
+        io::mcbp_session(id_, {}, ctx_, origin_, dns_srv_tracker_, {}, {}, stats_collector_);
       initial_session = session_;
     }
     initial_session->bootstrap(
@@ -1899,8 +1916,10 @@ public:
       seed_origin.set_nodes(nodes);
       new_session_opt.emplace(
         seed_origin.options().enable_tls
-          ? io::mcbp_session(id_, {}, ctx_, tls_, seed_origin, dns_srv_tracker_)
-          : io::mcbp_session(id_, {}, ctx_, seed_origin, dns_srv_tracker_));
+          ? io::mcbp_session(
+              id_, {}, ctx_, tls_, seed_origin, dns_srv_tracker_, {}, {}, stats_collector_)
+          : io::mcbp_session(
+              id_, {}, ctx_, seed_origin, dns_srv_tracker_, {}, {}, stats_collector_));
       generation = ++rebootstrap_generation_;
       prev_rebootstrap = std::exchange(rebootstrap_session_, *new_session_opt);
       prev_gcccp_connecting = std::exchange(gcccp_connecting_session_, std::nullopt);
@@ -2414,8 +2433,10 @@ public:
       generation = rebootstrap_generation_;
       replacement_opt.emplace(
         base_origin.options().enable_tls
-          ? io::mcbp_session(id_, {}, ctx_, tls_, base_origin, dns_srv_tracker_)
-          : io::mcbp_session(id_, {}, ctx_, base_origin, dns_srv_tracker_));
+          ? io::mcbp_session(
+              id_, {}, ctx_, tls_, base_origin, dns_srv_tracker_, {}, {}, stats_collector_)
+          : io::mcbp_session(
+              id_, {}, ctx_, base_origin, dns_srv_tracker_, {}, {}, stats_collector_));
       gcccp_connecting_session_ = replacement_opt;
     }
 
@@ -2778,7 +2799,23 @@ public:
     if (orphan_reporter_) {
       orphan_reporter_->stop();
     }
+    // Reports the final interval, so it comes after everything above that completes requests.
+    if (stats_collector_) {
+      stats_collector_->stop();
+    }
     handler();
+  }
+
+  [[nodiscard]] auto stats_collector() const -> std::shared_ptr<stats::periodic_stats_collector>
+  {
+    return stats_collector_;
+  }
+
+  void silence_periodic_stats()
+  {
+    if (stats_collector_) {
+      stats_collector_->silence();
+    }
   }
 
   auto add_close_hook(std::weak_ptr<void> owner, utils::movable_function<void()>&& hook) -> bool
@@ -3032,6 +3069,13 @@ private:
       orphan_reporter_ = std::make_shared<orphan_reporter>(ctx_, origin_.options().orphan_options);
       orphan_reporter_->start();
     }
+
+    if (origin_.options().periodic_stats.mode != periodic_stats_mode::disabled &&
+        !origin_.uses_protostellar()) {
+      stats_collector_ = std::make_shared<stats::periodic_stats_collector>(
+        ctx_, id_, origin_.options().periodic_stats);
+      stats_collector_->start();
+    }
   }
 
   auto has_capella_host() const -> bool
@@ -3088,6 +3132,8 @@ private:
   std::shared_ptr<tracing::tracer_wrapper> tracer_{ nullptr };
   std::shared_ptr<metrics::meter_wrapper> meter_{ nullptr };
   std::shared_ptr<orphan_reporter> orphan_reporter_{ nullptr };
+  // Null when statistics are disabled.
+  std::shared_ptr<stats::periodic_stats_collector> stats_collector_{ nullptr };
   std::atomic_bool stopped_{ false };
   std::mutex close_hooks_mutex_{};
   std::vector<std::pair<std::weak_ptr<void>, utils::movable_function<void()>>> close_hooks_{};
@@ -3187,6 +3233,20 @@ cluster::close(utils::movable_function<void()>&& handler) const
 {
   if (impl_) {
     impl_->close(std::move(handler));
+  }
+}
+
+auto
+cluster::stats_collector() const -> std::shared_ptr<stats::periodic_stats_collector>
+{
+  return impl_ ? impl_->stats_collector() : nullptr;
+}
+
+void
+cluster::silence_periodic_stats() const
+{
+  if (impl_) {
+    impl_->silence_periodic_stats();
   }
 }
 

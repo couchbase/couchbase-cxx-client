@@ -83,6 +83,11 @@ namespace io
 class http_session_manager;
 } // namespace io
 
+namespace stats
+{
+class periodic_stats_collector;
+} // namespace stats
+
 namespace o = operations;
 namespace om = operations::management;
 template<typename T>
@@ -115,6 +120,11 @@ public:
   void open(core::origin origin, utils::movable_function<void(std::error_code)>&& handler) const;
 
   void close(utils::movable_function<void()>&& handler) const;
+
+  // Called in a forked child before close(), which would otherwise report the parent's statistics.
+  void silence_periodic_stats() const;
+  // Null when periodic statistics are disabled, and before open().
+  [[nodiscard]] auto stats_collector() const -> std::shared_ptr<stats::periodic_stats_collector>;
 
   void open_bucket(const std::string& bucket_name,
                    utils::movable_function<void(std::error_code)>&& handler) const;

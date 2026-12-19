@@ -1963,6 +1963,11 @@ public:
     return bucket_->app_telemetry_meter();
   }
 
+  [[nodiscard]] auto stats_collector() const -> couchbase::core::stats::periodic_stats_collector*
+  {
+    return bucket_->stats_collector();
+  }
+
   [[nodiscard]] auto default_retry_strategy() const
   {
     return bucket_->default_retry_strategy();

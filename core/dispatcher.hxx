@@ -27,11 +27,17 @@ namespace mcbp
 class queue_request;
 } // namespace mcbp
 
+namespace stats
+{
+class periodic_stats_collector;
+} // namespace stats
+
 class dispatcher
 {
 public:
   dispatcher(std::string bucket_name, core_sdk_shim shim);
 
+  [[nodiscard]] auto stats_collector() const -> std::shared_ptr<stats::periodic_stats_collector>;
   auto direct_dispatch(std::shared_ptr<mcbp::queue_request> req) const -> std::error_code;
   auto direct_re_queue(std::shared_ptr<mcbp::queue_request> req,
                        bool is_retry) const -> std::error_code;

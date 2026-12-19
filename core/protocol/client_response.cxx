@@ -27,10 +27,10 @@
 namespace couchbase::core::protocol
 {
 auto
-parse_server_duration_us(const io::mcbp_message& msg) -> double
+parse_server_duration(const io::mcbp_message& msg) -> std::optional<double>
 {
   if (msg.header.magic != static_cast<std::uint8_t>(magic::alt_client_response)) {
-    return 0;
+    return {};
   }
   // Byte 2 of the header, read as a byte. `keylen` holds the wire bytes untouched, so masking it
   // as a native integer reads byte 2 on a little-endian host and byte 3 -- the key length -- on a
@@ -41,7 +41,7 @@ parse_server_duration_us(const io::mcbp_message& msg) -> double
   // to framing_extras_size without consulting the body again, and the nibble mask was the only
   // thing that had been keeping it near the front of the buffer.
   if (framing_extras_size == 0 || std::size_t{ framing_extras_size } > msg.body.size()) {
-    return 0;
+    return {};
   }
   std::size_t offset = 0;
   while (offset < framing_extras_size) {
@@ -58,7 +58,13 @@ parse_server_duration_us(const io::mcbp_message& msg) -> double
     }
     offset += frame_size;
   }
-  return 0;
+  return {};
+}
+
+auto
+parse_server_duration_us(const io::mcbp_message& msg) -> double
+{
+  return parse_server_duration(msg).value_or(0);
 }
 
 auto

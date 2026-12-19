@@ -309,7 +309,7 @@ public:
         return cb({}, error);
       }
       if (response->extras_.size() != 4) {
-        if (request->internal_cancel()) {
+        if (request->internal_cancel(errc::network::protocol_error)) {
           cb({}, errc::network::protocol_error);
         }
         return;
@@ -318,7 +318,7 @@ public:
 
       if (auto ec = parse_range_scan_data(response->value_, request, std::move(item_cb), ids_only);
           ec) {
-        if (request->internal_cancel()) {
+        if (request->internal_cancel(ec)) {
           cb({}, ec);
         }
         return;

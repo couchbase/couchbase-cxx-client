@@ -315,6 +315,9 @@ public:
   auto dispatch(std::shared_ptr<mcbp::queue_request> request)
     -> tl::expected<std::shared_ptr<pending_operation>, std::error_code>
   {
+    // GetCollectionID requests do not pass through here either, and are not counted.
+    request->stats_collector_ = dispatcher_.stats_collector();
+
     // Give the KV response path a way to invalidate the cached collection id and re-resolve it
     // when the server reports unknown_collection (e.g. after a drop/recreate assigns a new id).
     // Capture weak pointers to both the manager and the request: storing a shared_ptr to the
@@ -335,6 +338,7 @@ public:
             request->scope_name_ == scope::default_name) // default collection
     ) {
       if (auto ec = dispatcher_.direct_dispatch(request); ec) {
+        request->count_failure(ec);
         return tl::unexpected(ec);
       }
       return request;
@@ -343,6 +347,7 @@ public:
     auto cache_entry =
       get_and_maybe_insert(request->scope_name_, request->collection_name_, unknown_collection_id);
     if (auto ec = cache_entry->dispatch(request); ec) {
+      request->count_failure(ec);
       return tl::unexpected(ec);
     }
     return request;

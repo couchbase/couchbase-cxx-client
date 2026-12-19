@@ -61,6 +61,11 @@ class bootstrap_state_listener;
 
 class app_telemetry_meter;
 
+namespace stats
+{
+class periodic_stats_collector;
+} // namespace stats
+
 class bucket_impl;
 class bucket_unit_test_api;
 struct origin;
@@ -80,7 +85,8 @@ public:
          std::string name,
          couchbase::core::origin origin,
          std::vector<protocol::hello_feature> known_features,
-         std::shared_ptr<impl::bootstrap_state_listener> state_listener);
+         std::shared_ptr<impl::bootstrap_state_listener> state_listener,
+         std::shared_ptr<stats::periodic_stats_collector> stats_collector = nullptr);
   ~bucket() override;
 
   template<typename Request, typename Handler>
@@ -326,6 +332,11 @@ public:
   [[nodiscard]] auto meter() const -> std::shared_ptr<metrics::meter_wrapper>;
   [[nodiscard]] auto orphan_reporter() const -> std::shared_ptr<orphan_reporter>;
   [[nodiscard]] auto app_telemetry_meter() const -> std::shared_ptr<app_telemetry_meter>;
+  // Null when periodic statistics are disabled.
+  [[nodiscard]] auto stats_collector() const -> stats::periodic_stats_collector*
+  {
+    return stats_collector_.get();
+  }
   [[nodiscard]] auto default_retry_strategy() const -> std::shared_ptr<couchbase::retry_strategy>;
   [[nodiscard]] auto is_closed() const -> bool;
   [[nodiscard]] auto is_configured() const -> bool;
@@ -358,6 +369,7 @@ private:
     -> std::pair<std::shared_ptr<topology::configuration>, std::uint32_t>;
 
   asio::io_context& ctx_;
+  const std::shared_ptr<stats::periodic_stats_collector> stats_collector_;
   std::shared_ptr<bucket_impl> impl_;
   std::shared_ptr<io::deadline_queue> deadlines_;
 };

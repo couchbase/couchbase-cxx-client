@@ -51,6 +51,8 @@
 #include "core/protocol/server_request.hxx"
 #include "core/sasl/client.h"
 #include "core/sasl/error_fmt.h"
+#include "core/stats/periodic_stats_collector.hxx"
+#include "core/stats/record_response.hxx"
 #include "core/topology/capabilities_fmt.hxx"
 #include "core/topology/configuration_fmt.hxx"
 #include "core/utils/byteswap.hxx"
@@ -1008,7 +1010,8 @@ public:
                     couchbase::core::origin origin,
                     std::shared_ptr<impl::bootstrap_state_listener> state_listener,
                     std::optional<std::string> bucket_name = {},
-                    std::vector<protocol::hello_feature> known_features = {})
+                    std::vector<protocol::hello_feature> known_features = {},
+                    std::shared_ptr<stats::periodic_stats_collector> stats_collector = nullptr)
     : client_id_(client_id)
     , node_uuid_(node_uuid)
     , ctx_(ctx)
@@ -1027,6 +1030,9 @@ public:
     , is_tls_{ stream_->is_tls() }
     , state_listener_{ std::move(state_listener) }
     , codec_{ { supported_features_.begin(), supported_features_.end() } }
+    , stats_collector_{ std::move(stats_collector) }
+    , stats_recorder_{ stats_collector_ ? stats_collector_->make_recorder(service_type::key_value)
+                                        : nullptr }
   {
     init_bootstrap_address();
     log_prefix_ = fmt::format(
@@ -1039,7 +1045,8 @@ public:
                     couchbase::core::origin origin,
                     std::shared_ptr<impl::bootstrap_state_listener> state_listener,
                     std::optional<std::string> bucket_name = {},
-                    std::vector<protocol::hello_feature> known_features = {})
+                    std::vector<protocol::hello_feature> known_features = {},
+                    std::shared_ptr<stats::periodic_stats_collector> stats_collector = nullptr)
     : mcbp_session_impl(client_id,
                         node_uuid,
                         ctx,
@@ -1047,7 +1054,8 @@ public:
                         std::move(origin),
                         std::move(state_listener),
                         std::move(bucket_name),
-                        std::move(known_features))
+                        std::move(known_features),
+                        std::move(stats_collector))
   {
   }
 
@@ -1058,7 +1066,8 @@ public:
                     couchbase::core::origin origin,
                     std::shared_ptr<impl::bootstrap_state_listener> state_listener,
                     std::optional<std::string> bucket_name = {},
-                    std::vector<protocol::hello_feature> known_features = {})
+                    std::vector<protocol::hello_feature> known_features = {},
+                    std::shared_ptr<stats::periodic_stats_collector> stats_collector = nullptr)
     : mcbp_session_impl(client_id,
                         node_uuid,
                         ctx,
@@ -1066,7 +1075,8 @@ public:
                         std::move(origin),
                         std::move(state_listener),
                         std::move(bucket_name),
-                        std::move(known_features))
+                        std::move(known_features),
+                        std::move(stats_collector))
   {
   }
 
@@ -1096,6 +1106,11 @@ public:
   {
     const std::scoped_lock lock(session_info_mutex_);
     return log_prefix_;
+  }
+
+  [[nodiscard]] auto stats_recorder() const -> const std::shared_ptr<stats::stats_recorder>&
+  {
+    return stats_recorder_;
   }
 
   auto remote_address() const -> std::string
@@ -1188,6 +1203,9 @@ public:
         const auto now = std::chrono::steady_clock::now();
         if (deadline <= now) {
           const std::error_code ec = errc::common::unambiguous_timeout;
+          if (self->stats_collector_) {
+            self->stats_collector_->count_error(service_type::key_value, ec);
+          }
           handler->report({
             service_type::key_value,
             self->id_,
@@ -1217,10 +1235,16 @@ public:
         self->write_and_subscribe(
           opaque,
           req.data(false),
-          [start, self, handler](std::error_code ec,
-                                 retry_reason reason,
-                                 io::mcbp_message&& /* msg */,
-                                 const std::optional<key_value_error_map_info>& /* error_info */) {
+          [start, sent = now, self, handler](
+            std::error_code ec,
+            retry_reason reason,
+            io::mcbp_message&& msg,
+            const std::optional<key_value_error_map_info>& /* error_info */) {
+            const auto completed = std::chrono::steady_clock::now();
+            if (self->stats_recorder_) {
+              stats::record_response(*self->stats_recorder_, msg, sent, completed);
+              self->stats_collector_->count_error(service_type::key_value, ec);
+            }
             diag::ping_state state = diag::ping_state::ok;
             std::optional<std::string> error{};
             if (ec) {
@@ -1236,8 +1260,7 @@ public:
             handler->report({
               service_type::key_value,
               self->id_,
-              std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::steady_clock::now() - start),
+              std::chrono::duration_cast<std::chrono::microseconds>(completed - start),
               self->remote_address(),
               self->local_address(),
               state,
@@ -1778,6 +1801,9 @@ public:
                                {},
                                {});
       return;
+    }
+    if (request->stats_collector_) {
+      request->begin_attempt(stats_recorder_);
     }
     enqueue_request(opaque, request, handler);
     if (bootstrapped_ && stream_->is_open()) {
@@ -2732,6 +2758,10 @@ private:
   std::chrono::time_point<std::chrono::steady_clock> last_active_{};
   std::atomic<diag::endpoint_state> state_{ diag::endpoint_state::disconnected };
   std::function<void(std::uint32_t)> before_subscribe_{};
+
+  // Both are null when periodic statistics are disabled.
+  const std::shared_ptr<stats::periodic_stats_collector> stats_collector_;
+  const std::shared_ptr<stats::stats_recorder> stats_recorder_;
 };
 
 mcbp_session::mcbp_session(const std::string& client_id,
@@ -2740,14 +2770,16 @@ mcbp_session::mcbp_session(const std::string& client_id,
                            core::origin origin,
                            std::shared_ptr<impl::bootstrap_state_listener> state_listener,
                            std::optional<std::string> bucket_name,
-                           std::vector<protocol::hello_feature> known_features)
+                           std::vector<protocol::hello_feature> known_features,
+                           std::shared_ptr<stats::periodic_stats_collector> stats_collector)
   : impl_{ std::make_shared<mcbp_session_impl>(client_id,
                                                node_uuid,
                                                ctx,
                                                std::move(origin),
                                                std::move(state_listener),
                                                std::move(bucket_name),
-                                               std::move(known_features)) }
+                                               std::move(known_features),
+                                               std::move(stats_collector)) }
 {
 }
 
@@ -2758,7 +2790,8 @@ mcbp_session::mcbp_session(const std::string& client_id,
                            core::origin origin,
                            std::shared_ptr<impl::bootstrap_state_listener> state_listener,
                            std::optional<std::string> bucket_name,
-                           std::vector<protocol::hello_feature> known_features)
+                           std::vector<protocol::hello_feature> known_features,
+                           std::shared_ptr<stats::periodic_stats_collector> stats_collector)
   : impl_{ std::make_shared<mcbp_session_impl>(client_id,
                                                node_uuid,
                                                ctx,
@@ -2766,7 +2799,8 @@ mcbp_session::mcbp_session(const std::string& client_id,
                                                std::move(origin),
                                                std::move(state_listener),
                                                std::move(bucket_name),
-                                               std::move(known_features)) }
+                                               std::move(known_features),
+                                               std::move(stats_collector)) }
 {
 }
 
@@ -2853,6 +2887,18 @@ auto
 mcbp_session::bootstrap_address() const -> const std::string&
 {
   return impl_->bootstrap_address();
+}
+
+auto
+mcbp_session::stats_recorder() const -> stats::stats_recorder*
+{
+  return impl_->stats_recorder().get();
+}
+
+auto
+mcbp_session::shared_stats_recorder() const -> std::shared_ptr<stats::stats_recorder>
+{
+  return impl_->stats_recorder();
 }
 
 auto

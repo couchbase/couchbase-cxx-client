@@ -279,6 +279,26 @@ parse_option(tls_verify_mode& receiver,
 }
 
 void
+parse_option(periodic_stats_mode& receiver,
+             const std::string& name,
+             const std::string& value,
+             std::vector<std::string>& warnings)
+{
+  if (value == "log") {
+    receiver = periodic_stats_mode::log;
+  } else if (value == "collect_only") {
+    receiver = periodic_stats_mode::collect_only;
+  } else if (value == "disabled") {
+    receiver = periodic_stats_mode::disabled;
+  } else {
+    warnings.push_back(fmt::format(
+      R"(unable to parse "{}" parameter in connection string (value "{}" is not a valid periodic statistics mode))",
+      name,
+      value));
+  }
+}
+
+void
 parse_option(std::size_t& receiver,
              const std::string& name,
              const std::string& value,
@@ -510,6 +530,16 @@ extract_options(connection_string& connstr)
       parse_option(connstr.options.enable_metrics, name, value, connstr.warnings);
     } else if (name == "enable_orphan_reporting") {
       parse_option(connstr.options.enable_orphan_reporting, name, value, connstr.warnings);
+    } else if (name == "periodic_stats_mode") {
+      /**
+       * Whether request statistics are collected and logged: "log", "collect_only" or "disabled"
+       */
+      parse_option(connstr.options.periodic_stats.mode, name, value, connstr.warnings);
+    } else if (name == "periodic_stats_interval") {
+      /**
+       * The period of time between two reports of request statistics
+       */
+      parse_option(connstr.options.periodic_stats.interval, name, value, connstr.warnings);
     } else if (name == "tls_verify") {
       parse_option(connstr.options.tls_verify, name, value, connstr.warnings);
     } else if (name == "tls_disable_deprecated_protocols") {

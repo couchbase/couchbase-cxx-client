@@ -26,6 +26,7 @@
 #include "core/metrics/meter_wrapper.hxx"
 #include "core/metrics/noop_meter.hxx"
 #include "core/protocol/client_opcode.hxx"
+#include "core/stats/stats_recorder.hxx"
 #include "core/topology/configuration.hxx"
 #include "core/tracing/constants.hxx"
 #include "core/tracing/threshold_logging_tracer.hxx"
@@ -140,6 +141,23 @@ tracer_wrapper_threshold(state& st)
       span->add_tag(core::tracing::attributes::op::service, core::tracing::service::key_value);
       span->end();
       do_not_optimize(span);
+    });
+  }
+}
+
+// Every thread records the same values in one recorder, so t8 measures the contention on its
+// counters. The completion time is read once: record_attempt() takes one the caller already has.
+void
+stats_recorder(state& st)
+{
+  core::stats::stats_recorder recorder{};
+  const auto completed = std::chrono::steady_clock::now();
+  constexpr std::chrono::microseconds app_latency{ 400 };
+  constexpr std::chrono::microseconds server_duration{ 100 };
+
+  for (const std::size_t threads : { std::size_t{ 1 }, std::size_t{ 8 } }) {
+    st.batched("t" + std::to_string(threads), threads, [&] {
+      recorder.record_attempt(app_latency, server_duration, completed);
     });
   }
 }
@@ -259,6 +277,10 @@ benchmarks() -> bench_suite
       { CASE(tracer_wrapper_threshold),
         {},
         "Creates and ends a KV span through tracer_wrapper and threshold_logging_tracer on 1 and 8 "
+        "threads." },
+      { CASE(stats_recorder),
+        {},
+        "Records the app and server latency of a KV attempt in one stats_recorder on 1 and 8 "
         "threads." },
       { CASE(kv_error_context_success),
         {},
