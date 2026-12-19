@@ -22,6 +22,7 @@
 #include <couchbase/retry_reason.hxx>
 
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <system_error>
@@ -61,6 +62,11 @@ public:
 
   [[nodiscard]] auto find_session_by_index(std::size_t index) const
     -> std::optional<io::mcbp_session>;
+
+  // Runs in defer_command() before the command is appended, so a test can drain the deferred queue
+  // between a site's configuration check and its append. Set before the bucket is used across
+  // threads.
+  void on_before_defer(std::function<void()> hook);
 
 private:
   friend class bucket;

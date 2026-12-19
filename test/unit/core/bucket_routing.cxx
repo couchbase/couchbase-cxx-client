@@ -26,15 +26,19 @@
 #include "core/cluster_options.hxx"
 #include "core/io/mcbp_command.hxx"
 #include "core/io/mcbp_message.hxx"
+#include "core/io/mcbp_session.hxx"
+#include "core/io/mcbp_session_unit_test_api.hxx"
 #include "core/mcbp/queue_request.hxx"
 #include "core/mcbp/queue_response.hxx"
 #include "core/metrics/meter_wrapper.hxx"
+#include "core/metrics/noop_meter.hxx"
 #include "core/operations/document_get.hxx"
 #include "core/operations/document_get_replica.hxx"
 #include "core/origin.hxx"
 #include "core/orphan_reporter.hxx"
 #include "core/protocol/client_opcode.hxx"
 #include "core/tls_context_provider.hxx"
+#include "core/tracing/noop_tracer.hxx"
 #include "core/tracing/tracer_wrapper.hxx"
 
 #include <couchbase/error_codes.hxx>
@@ -99,8 +103,10 @@ public:
       "client-id",
       ctx_,
       tls_,
-      couchbase::core::tracing::tracer_wrapper::create(nullptr, nullptr),
-      couchbase::core::metrics::meter_wrapper::create(nullptr, nullptr),
+      couchbase::core::tracing::tracer_wrapper::create(
+        std::make_shared<couchbase::core::tracing::noop_tracer>(), nullptr),
+      couchbase::core::metrics::meter_wrapper::create(
+        std::make_shared<couchbase::core::metrics::noop_meter>(), nullptr),
       std::make_shared<couchbase::core::orphan_reporter>(
         ctx_, couchbase::core::orphan_reporter_options{}),
       std::make_shared<couchbase::core::app_telemetry_meter>(),
@@ -623,6 +629,125 @@ a_retry_scheduled_after_close_is_canceled([[maybe_unused]] context& ctx)
   assert_error(completions.front(), errc::common::request_canceled, "the command was abandoned");
 }
 
+// CXXCBC-1290. Each site checks the bucket or session configuration and then defers. The hook runs
+// between the two and does what a bootstrap completion does: installs the configuration and
+// drains the deferred queue. No later drain is due, so the request reaches the session only if the
+// site notices that drain.
+[[nodiscard]] auto
+node_session(asio::io_context& io) -> couchbase::core::io::mcbp_session
+{
+  return { "client-id", "node-0",
+           io,          couchbase::core::origin{ {}, "127.0.0.1", key_value_port, lazy_options() },
+           nullptr,     "default",
+           {} };
+}
+
+void
+drain_before_defer(bucket_fixture& fixture,
+                   const couchbase::core::io::mcbp_session& session,
+                   bool bucket_configured)
+{
+  if (bucket_configured) {
+    fixture.install_config(1, /* rev = */ 1, /* with_key_value_port = */ true);
+    fixture.get()->unit_test_api().add_session(0, session);
+  }
+  fixture.get()->unit_test_api().on_before_defer(
+    [&fixture, session, bucket_configured, fired = false]() mutable {
+      if (std::exchange(fired, true)) {
+        return;
+      }
+      auto config = config_with_vbmap(vbucket_map{ { 0 } }, /* num_replicas = */ 0, 1);
+      config.nodes[0].hostname = "127.0.0.1";
+      config.nodes[0].services_plain.key_value = key_value_port;
+      session.unit_test_api().update_configuration(config);
+      fixture.install_config(1, /* rev = */ bucket_configured ? 2 : 1, true);
+      fixture.get()->unit_test_api().add_session(0, session);
+    });
+}
+
+void
+assert_sent(const couchbase::core::io::mcbp_session& session)
+{
+  assert_true(session.unit_test_api().pending_opcodes() ==
+                std::vector{ couchbase::core::protocol::client_opcode::get },
+              "the request was written to the session, not left in the deferred queue");
+}
+
+void
+execute_sees_a_drain_after_its_configuration_check([[maybe_unused]] context& ctx)
+{
+  bucket_fixture fixture{};
+  auto session = node_session(fixture.io());
+  drain_before_defer(fixture, session, /* bucket_configured = */ false);
+  fixture.get()->execute(default_collection_get(), [](const auto& /* response */) {
+  });
+  assert_sent(session);
+}
+
+void
+map_and_send_sees_a_drain_after_its_session_check([[maybe_unused]] context& ctx)
+{
+  bucket_fixture fixture{};
+  auto session = node_session(fixture.io());
+  drain_before_defer(fixture, session, /* bucket_configured = */ true);
+  fixture.get()->execute(default_collection_get(), [](const auto& /* response */) {
+  });
+  assert_sent(session);
+}
+
+void
+direct_dispatch_sees_a_drain_after_its_configuration_check([[maybe_unused]] context& ctx)
+{
+  std::error_code ec{};
+  auto completed{ false };
+  bucket_fixture fixture{};
+  auto session = node_session(fixture.io());
+  drain_before_defer(fixture, session, /* bucket_configured = */ false);
+  assert_success(fixture.get()->direct_dispatch(fail_fast_queue_request(ec, completed)),
+                 "dispatched");
+  assert_sent(session);
+}
+
+void
+direct_dispatch_sees_a_drain_after_its_session_check([[maybe_unused]] context& ctx)
+{
+  std::error_code ec{};
+  auto completed{ false };
+  bucket_fixture fixture{};
+  auto session = node_session(fixture.io());
+  drain_before_defer(fixture, session, /* bucket_configured = */ true);
+  assert_success(fixture.get()->direct_dispatch(fail_fast_queue_request(ec, completed)),
+                 "dispatched");
+  assert_sent(session);
+}
+
+void
+direct_re_queue_sees_a_drain_after_its_session_check([[maybe_unused]] context& ctx)
+{
+  std::error_code ec{};
+  auto completed{ false };
+  bucket_fixture fixture{};
+  auto session = node_session(fixture.io());
+  drain_before_defer(fixture, session, /* bucket_configured = */ true);
+  assert_success(fixture.get()->direct_re_queue(fail_fast_queue_request(ec, completed), false),
+                 "re-queued");
+  assert_sent(session);
+}
+
+void
+with_configuration_sees_a_drain_after_its_configuration_check([[maybe_unused]] context& ctx)
+{
+  std::shared_ptr<couchbase::core::topology::configuration> received{};
+  bucket_fixture fixture{};
+  drain_before_defer(fixture, node_session(fixture.io()), /* bucket_configured = */ false);
+  fixture.get()->with_configuration(
+    [&received](std::error_code /* ec */,
+                std::shared_ptr<couchbase::core::topology::configuration> config) {
+      received = std::move(config);
+    });
+  assert_true(received != nullptr, "the handler received the configuration before close()");
+}
+
 void
 next_session_index_cycles_sequentially_across_sessions([[maybe_unused]] context& ctx)
 {
@@ -709,6 +834,12 @@ tests() -> test_suite
       { CASE(a_command_backing_off_when_its_bucket_closes_is_canceled), {}, timeout::fast },
       { CASE(a_command_dispatched_after_close_is_canceled), {}, timeout::fast },
       { CASE(a_retry_scheduled_after_close_is_canceled), {}, timeout::fast },
+      { CASE(execute_sees_a_drain_after_its_configuration_check), {}, timeout::fast },
+      { CASE(map_and_send_sees_a_drain_after_its_session_check), {}, timeout::fast },
+      { CASE(direct_dispatch_sees_a_drain_after_its_configuration_check), {}, timeout::fast },
+      { CASE(direct_dispatch_sees_a_drain_after_its_session_check), {}, timeout::fast },
+      { CASE(direct_re_queue_sees_a_drain_after_its_session_check), {}, timeout::fast },
+      { CASE(with_configuration_sees_a_drain_after_its_configuration_check), {}, timeout::fast },
       { CASE(next_session_index_cycles_sequentially_across_sessions), {}, timeout::fast },
       { CASE(next_session_index_distributes_evenly_across_threads), {}, timeout::fast },
     },

@@ -112,10 +112,11 @@ public:
       auto ctx = make_key_value_error_context(ec, status_code, cmd, resp);
       handler(cmd->request.make_response(std::move(ctx), std::move(resp)));
     });
+    const auto drain_generation = deferred_drain_generation();
     if (is_configured()) {
       return map_and_send(cmd);
     }
-    return defer_command([self = shared_from_this(), cmd](std::error_code ec) {
+    return defer_command(drain_generation, [self = shared_from_this(), cmd](std::error_code ec) {
       if (ec == errc::common::request_canceled) {
         return cmd->cancel(retry_reason::do_not_retry, /* is_timeout = */ false);
       }
@@ -147,6 +148,7 @@ public:
     if (is_closed()) {
       return cmd->cancel(retry_reason::do_not_retry, /* is_timeout = */ false);
     }
+    const auto drain_generation = deferred_drain_generation();
     std::size_t index;
     if (cmd->request.id.use_any_session()) {
       // An explicit "any node" request is not subject to routing rules of any
@@ -250,7 +252,7 @@ public:
         return io::retry_orchestrator::maybe_retry(
           cmd->manager_, cmd, retry_reason::node_not_available, errc::common::request_canceled);
       }
-      return defer_command([self = shared_from_this(), cmd](std::error_code ec) {
+      return defer_command(drain_generation, [self = shared_from_this(), cmd](std::error_code ec) {
         if (ec == errc::common::request_canceled) {
           return cmd->cancel(retry_reason::do_not_retry, /* is_timeout = */ false);
         }
@@ -317,7 +319,12 @@ public:
   void export_diag_info(diag::diagnostics_result& res) const;
   void ping(const std::shared_ptr<diag::ping_collector>& collector,
             std::optional<std::chrono::milliseconds> timeout);
-  void defer_command(utils::movable_function<void(std::error_code)> command);
+  // Runs the command instead of deferring it when the deferred queue was drained after
+  // drain_generation was read from deferred_drain_generation(), and with request_canceled when the
+  // bucket is closed.
+  void defer_command(std::uint64_t drain_generation,
+                     utils::movable_function<void(std::error_code)> command);
+  [[nodiscard]] auto deferred_drain_generation() const -> std::uint64_t;
   void for_each_session(utils::movable_function<void(io::mcbp_session&)> handler);
 
   [[nodiscard]] auto name() const -> const std::string&;
