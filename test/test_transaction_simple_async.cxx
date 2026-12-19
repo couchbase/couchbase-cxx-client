@@ -21,6 +21,7 @@
 #include "core/transactions/attempt_context_impl.hxx"
 #include "simple_object.hxx"
 
+#include <chrono>
 #include <future>
 #include <list>
 #include <stdexcept>
@@ -1153,4 +1154,47 @@ TEST_CASE("transactions: rollback async KV remove", "[transactions]")
     REQUIRE_SUCCESS(resp.ctx.ec());
     REQUIRE(resp.value == async_content_json);
   }
+}
+
+// A KV insert queued behind a pending BEGIN WORK resumes on the I/O thread; rejecting binary
+// content must deliver the error to the insert callback and complete the transaction.
+TEST_CASE("transactions: binary insert queued behind BEGIN WORK fails the op", "[transactions]")
+{
+  test::utils::integration_test_guard integration;
+
+  if (!integration.cluster_version().supports_queries_in_transactions()) {
+    SKIP("the server does not support queries inside transactions");
+  }
+
+  auto txn = integration.transactions();
+  test::utils::open_bucket(integration.cluster, integration.ctx.bucket);
+  couchbase::core::document_id id{
+    integration.ctx.bucket, "_default", "_default", test::utils::uniq_id("txn")
+  };
+  auto barrier = std::make_shared<std::promise<void>>();
+  auto f = barrier->get_future();
+  auto insert_err = std::make_shared<std::promise<std::exception_ptr>>();
+  auto insert_f = insert_err->get_future();
+  txn->run(
+    [id, insert_err](std::shared_ptr<async_attempt_context> ctx) {
+      ctx->query(
+        "SELECT 1",
+        [](std::exception_ptr, std::optional<couchbase::core::operations::query_response>) {
+        });
+      ctx->insert(
+        id,
+        couchbase::codec::encoded_value{ { std::byte{ 'a' }, std::byte{ 'b' } },
+                                         couchbase::codec::codec_flags::binary_common_flags },
+        [insert_err](std::exception_ptr err, std::optional<transaction_get_result>) {
+          insert_err->set_value(err);
+        });
+    },
+    [barrier](std::optional<transaction_exception> err,
+              std::optional<couchbase::transactions::transaction_result> result) {
+      txn_completed(std::move(err), std::move(result), barrier);
+    });
+  REQUIRE(insert_f.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+  REQUIRE(insert_f.get() != nullptr);
+  REQUIRE(f.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+  REQUIRE_THROWS_AS(f.get(), transaction_exception);
 }
