@@ -528,29 +528,25 @@ public:
     return ctx_;
   }
 
-  void configure_tls_options(bool has_capella_host, const std::shared_ptr<asio::ssl::context>& ctx)
+  void configure_tls_options(const cluster_options& options,
+                             bool has_capella_host,
+                             const std::shared_ptr<asio::ssl::context>& ctx) const
   {
     asio::ssl::context::options tls_options =
       asio::ssl::context::default_workarounds | // various bug workarounds that should be rather
                                                 // harmless
       asio::ssl::context::no_sslv2 |            // published: 1995, deprecated: 2011
       asio::ssl::context::no_sslv3;             // published: 1996, deprecated: 2015
-    if (origin_.options().tls_disable_deprecated_protocols) {
+    if (options.tls_disable_deprecated_protocols) {
       tls_options |= asio::ssl::context::no_tlsv1 |  // published: 1999, deprecated: 2021
                      asio::ssl::context::no_tlsv1_1; // published: 2006, deprecated: 2021
     }
-    if (origin_.options().tls_disable_v1_2 || has_capella_host) {
+    if (options.tls_disable_v1_2 || has_capella_host) {
       tls_options |= asio::ssl::context::no_tlsv1_2; // published: 2008, still in use
     }
     ctx->set_options(tls_options);
-    const auto requested_verify = origin_.options().tls_verify;
-    const auto effective_verify = effective_tls_verify_mode(requested_verify, has_capella_host);
-    if (requested_verify == tls_verify_mode::none && effective_verify == tls_verify_mode::peer) {
-      CB_LOG_WARNING(
-        "[{}]: TLS certificate verification cannot be disabled when connecting to Couchbase "
-        "Capella; enforcing peer verification (ignoring tls_verify=none).",
-        id_);
-    } else if (effective_verify == tls_verify_mode::none) {
+    const auto effective_verify = effective_tls_verify_mode(options.tls_verify, has_capella_host);
+    if (effective_verify == tls_verify_mode::none) {
       CB_LOG_WARNING(
         "[{}]: TLS certificate verification is DISABLED (tls_verify=none). The server's "
         "identity will NOT be checked and the connection is vulnerable to interception. This "
@@ -581,12 +577,14 @@ public:
 #endif
   }
 
-  auto configure_tls_context(const std::shared_ptr<asio::ssl::context>& ctx) -> std::error_code
+  auto configure_tls_context(const std::shared_ptr<asio::ssl::context>& ctx,
+                             const cluster_options& options,
+                             const cluster_credentials& credentials,
+                             bool has_capella_host) const -> std::error_code
   {
-    configure_tls_options(has_capella_host(), ctx);
+    configure_tls_options(options, has_capella_host, ctx);
 
-    if (origin_.options().trust_certificate.empty() &&
-        origin_.options().trust_certificate_value.empty()) {
+    if (options.trust_certificate.empty() && options.trust_certificate_value.empty()) {
       // trust certificate is not explicitly specified
       CB_LOG_DEBUG(R"([{}]: use default CA for TLS verify)", id_);
       std::error_code ec{};
@@ -607,7 +605,7 @@ public:
       }
 
       if (const auto certificates = default_ca::mozilla_ca_certs();
-          !origin_.options().disable_mozilla_ca_certificates && !certificates.empty()) {
+          !options.disable_mozilla_ca_certificates && !certificates.empty()) {
         CB_LOG_DEBUG("[{}]: loading {} CA certificates from Mozilla bundle. Update date: \"{}\", "
                      "SHA256: \"{}\"",
                      id_,
@@ -629,46 +627,44 @@ public:
       std::error_code ec{};
       // load only the explicit certificate
       // system and default capella certificates are not loaded
-      if (!origin_.options().trust_certificate_value.empty()) {
+      if (!options.trust_certificate_value.empty()) {
         CB_LOG_DEBUG(R"([{}]: use TLS certificate passed through via options object)", id_);
-        ctx->add_certificate_authority(
-          asio::const_buffer(origin_.options().trust_certificate_value.data(),
-                             origin_.options().trust_certificate_value.size()),
-          ec);
+        ctx->add_certificate_authority(asio::const_buffer(options.trust_certificate_value.data(),
+                                                          options.trust_certificate_value.size()),
+                                       ec);
         if (ec) {
           CB_LOG_WARNING(
             "[{}]: unable to load CA passed via options object: {}", id_, ec.message());
         }
       }
-      if (!origin_.options().trust_certificate.empty()) {
-        CB_LOG_DEBUG(
-          R"([{}]: use TLS verify file: "{}")", id_, origin_.options().trust_certificate);
-        ctx->load_verify_file(origin_.options().trust_certificate, ec);
+      if (!options.trust_certificate.empty()) {
+        CB_LOG_DEBUG(R"([{}]: use TLS verify file: "{}")", id_, options.trust_certificate);
+        ctx->load_verify_file(options.trust_certificate, ec);
         if (ec) {
           CB_LOG_ERROR("[{}]: unable to load verify file \"{}\": {}",
                        id_,
-                       origin_.options().trust_certificate,
+                       options.trust_certificate,
                        ec.message());
           return ec;
         }
       }
     }
-    if (origin_.credentials().uses_certificate()) {
+    if (credentials.uses_certificate()) {
       std::error_code ec{};
-      CB_LOG_DEBUG(R"([{}]: use TLS certificate chain: "{}")", id_, origin_.certificate_path());
-      ctx->use_certificate_chain_file(origin_.certificate_path(), ec);
+      CB_LOG_DEBUG(R"([{}]: use TLS certificate chain: "{}")", id_, credentials.certificate_path);
+      ctx->use_certificate_chain_file(credentials.certificate_path, ec);
       if (ec) {
         CB_LOG_ERROR("[{}]: unable to load certificate chain \"{}\": {}",
                      id_,
-                     origin_.certificate_path(),
+                     credentials.certificate_path,
                      ec.message());
         return ec;
       }
-      CB_LOG_DEBUG(R"([{}]: use TLS private key: "{}")", id_, origin_.key_path());
-      ctx->use_private_key_file(origin_.key_path(), asio::ssl::context::file_format::pem, ec);
+      CB_LOG_DEBUG(R"([{}]: use TLS private key: "{}")", id_, credentials.key_path);
+      ctx->use_private_key_file(credentials.key_path, asio::ssl::context::file_format::pem, ec);
       if (ec) {
         CB_LOG_ERROR(
-          "[{}]: unable to load private key \"{}\": {}", id_, origin_.key_path(), ec.message());
+          "[{}]: unable to load private key \"{}\": {}", id_, credentials.key_path, ec.message());
 
         return ec;
       }
@@ -1005,68 +1001,100 @@ public:
 
   auto update_credentials(const cluster_credentials& auth) -> core::error
   {
-    // origin_mutex_ as well: while open() bootstraps, the IO thread writes origin_.
-    const std::scoped_lock lock(update_credentials_mutex_, origin_mutex_);
-    if (stopped_) {
-      return { errc::network::cluster_closed, {} };
-    }
+    cluster_options tls_options{};
+    bool capella_host{ false };
+    {
+      // origin_mutex_ as well: while open() bootstraps, the IO thread writes origin_.
+      const std::scoped_lock lock(update_credentials_mutex_, origin_mutex_);
+      if (stopped_) {
+        return { errc::network::cluster_closed, {} };
+      }
 
-    auto old_credentials = origin_.credentials();
-
-    if (!old_credentials.is_same_type(auth)) {
-      return { errc::common::invalid_argument,
-               "Cannot change authenticator type when updating credentials" };
-    }
+      const auto old_credentials = origin_.credentials();
+      if (!old_credentials.is_same_type(auth)) {
+        return { errc::common::invalid_argument,
+                 "Cannot change authenticator type when updating credentials" };
+      }
 
 #ifdef COUCHBASE_CXX_CLIENT_BUILD_COUCHBASE2
-    if (is_protostellar()) {
-      // gRPC binds mTLS client certificates to the channel at open time; only per-call
-      // authorization metadata (password and JWT) updates live.
-      if (auth.uses_certificate()) {
-        return { errc::common::feature_not_available,
-                 "Updating certificate credentials is not supported on couchbase2" };
+      if (is_protostellar()) {
+        // gRPC binds mTLS client certificates to the channel at open time; only per-call
+        // authorization metadata (password and JWT) updates live.
+        if (auth.uses_certificate()) {
+          return { errc::common::feature_not_available,
+                   "Updating certificate credentials is not supported on couchbase2" };
+        }
+        origin_.update_credentials(auth);
+        if (auto component = protostellar_component(); component) {
+          component->update_credentials(auth);
+        }
+        return {};
       }
-      origin_.update_credentials(auth);
-      if (auto component = protostellar_component(); component) {
-        component->update_credentials(auth);
-      }
-      return {};
-    }
 #endif
 
-    origin_.update_credentials(auth);
-    credentials_epoch_.fetch_add(1, std::memory_order_acq_rel);
-
-    // Separately update bucket and mcbp sessions as they have their own copies of the origin
-    for_each_bucket([&auth](const std::shared_ptr<bucket>& bucket) {
-      bucket->update_credentials(auth);
-    });
-    for_each_mcbp_session([&auth](auto& session) {
-      session.update_credentials(auth);
-    });
-
-    if (auth.requires_tls()) {
-      // Recreate and atomically swap the TLS context. KV sessions keep the one they connected with.
-      const auto new_ctx = std::make_shared<asio::ssl::context>(asio::ssl::context::tls_client);
-      auto ec = configure_tls_context(new_ctx);
-      if (ec) {
-        // Revert origin's credentials as these will not be synced to the active TLS context
-        origin_.update_credentials(old_credentials);
+      if (!auth.requires_tls()) {
+        origin_.update_credentials(auth);
         credentials_epoch_.fetch_add(1, std::memory_order_acq_rel);
+
+        // Separately update bucket and mcbp sessions as they have their own copies of the origin
+        for_each_bucket([&auth](const std::shared_ptr<bucket>& bucket) {
+          bucket->update_credentials(auth);
+        });
+        for_each_mcbp_session([&auth](auto& session) {
+          session.update_credentials(auth);
+        });
+        return {};
+      }
+
+      tls_options = origin_.options();
+      capella_host = has_capella_host();
+    }
+
+    std::vector<io::mcbp_session> sessions_to_reauth{};
+    for (;;) {
+      // Configure the TLS context unlocked so CA/cert loading and its log callbacks run outside
+      // update_credentials_mutex_ and origin_mutex_.
+      const auto new_ctx = std::make_shared<asio::ssl::context>(asio::ssl::context::tls_client);
+      if (const auto ec = configure_tls_context(new_ctx, tls_options, auth, capella_host); ec) {
         return { ec, {} };
       }
+
+      const std::scoped_lock lock(update_credentials_mutex_, origin_mutex_);
+      if (stopped_) {
+        return { errc::network::cluster_closed, {} };
+      }
+      if (const bool current_capella_host = has_capella_host();
+          current_capella_host != capella_host) {
+        capella_host = current_capella_host;
+        continue;
+      }
+
+      origin_.update_credentials(auth);
+      credentials_epoch_.fetch_add(1, std::memory_order_acq_rel);
+
+      // Separately update bucket and mcbp sessions as they have their own copies of the origin
+      for_each_bucket([&auth](const std::shared_ptr<bucket>& bucket) {
+        bucket->update_credentials(auth);
+      });
+      for_each_mcbp_session([&auth, &sessions_to_reauth](auto& session) {
+        session.update_credentials(auth);
+        if (auth.uses_jwt()) {
+          sessions_to_reauth.push_back(session);
+        }
+      });
+
+      // Atomically swap the TLS context. KV sessions keep the one they connected with.
       tls_.set_ctx(new_ctx);
       // A pooled HTTP connection presents the certificate it was opened with. A password or JWT is
       // sent with each request.
       if (auth.uses_certificate()) {
         session_manager_->retire_sessions();
       }
+      break;
     }
 
-    if (auth.uses_jwt()) {
-      for_each_mcbp_session([](auto& session) {
-        session.reauthenticate();
-      });
+    for (auto& session : sessions_to_reauth) {
+      session.reauthenticate();
     }
     return {};
   }
@@ -1793,6 +1821,15 @@ public:
                        id_);
       }
 
+      if (origin_.options().enable_tls && origin_.options().tls_verify == tls_verify_mode::none &&
+          effective_tls_verify_mode(origin_.options().tls_verify, has_capella_host) ==
+            tls_verify_mode::peer) {
+        CB_LOG_WARNING(
+          "[{}]: TLS certificate verification cannot be disabled when connecting to Couchbase "
+          "Capella; enforcing peer verification (ignoring tls_verify=none).",
+          id_);
+      }
+
       if (origin_.options().enable_tls /* TLS is enabled */
           && origin_.options()
                .trust_certificate.empty() /* No CA certificate (or other SDK-specific trust source) is specified */
@@ -1815,7 +1852,8 @@ public:
         // configure_tls_context() reads the credentials, which a forked child's
         // set_authenticator() can rewrite while its reopen runs.
         const std::scoped_lock lock(update_credentials_mutex_);
-        ec = configure_tls_context(ctx);
+        ec =
+          configure_tls_context(ctx, origin_.options(), origin_.credentials(), has_capella_host());
         if (!ec) {
           session_ = io::mcbp_session(id_, {}, ctx_, tls_, origin_, dns_srv_tracker_);
           initial_session = session_;
