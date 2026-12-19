@@ -183,6 +183,7 @@
 #include "core/tracing/tracer_wrapper.hxx"
 #include "core/utils/deadline.hxx"
 #include "core/utils/instance_id.hxx"
+#include "core/utils/jwt.hxx"
 #include "core/utils/movable_function.hxx"
 #include "crud_component.hxx"
 #include "dispatcher.hxx"
@@ -199,6 +200,8 @@
 #include <asio/executor_work_guard.hpp>
 #include <asio/post.hpp>
 #include <asio/ssl/verify_mode.hpp>
+
+#include <spdlog/fmt/bundled/chrono.h>
 
 #include <algorithm>
 #include <atomic>
@@ -1175,6 +1178,62 @@ public:
 
   auto update_credentials(const cluster_credentials& auth) -> core::error
   {
+    std::vector<io::mcbp_session> sessions_to_reauth{};
+    bool verification_turned_off{ false };
+    auto result = apply_credentials(auth, sessions_to_reauth, verification_turned_off);
+    if (!result.ec) {
+      // Before the reauthentication, so a line about its failure follows this one.
+      log_credentials_updated(auth);
+      if (verification_turned_off) {
+        warn_verification_disabled();
+      }
+      for (auto& session : sessions_to_reauth) {
+        session.reauthenticate();
+      }
+    }
+    return result;
+  }
+
+  static auto describe_jwt_expiry(const std::string& token) -> std::string
+  {
+    constexpr auto unknown = "expiry unknown";
+    const auto expiry = utils::jwt_expiry(token);
+    if (!expiry.has_value()) {
+      return unknown;
+    }
+    try {
+      return fmt::format("expires {:%Y-%m-%dT%H:%M:%SZ}",
+                         fmt::gmtime(std::chrono::system_clock::to_time_t(*expiry)));
+    } catch (const fmt::format_error&) {
+      // gmtime() fails for a time the platform cannot convert: on Windows, one before 1970 or after
+      // the year 3000.
+      return unknown;
+    }
+  }
+
+  // The caller holds neither update_credentials_mutex_ nor origin_mutex_.
+  void log_credentials_updated(const cluster_credentials& auth) const noexcept
+  {
+    try {
+      if (auth.uses_jwt()) {
+        CB_LOG_INFO(
+          "[{}]: Credentials updated: JWT ({})", id_, describe_jwt_expiry(auth.jwt_token));
+      } else if (auth.uses_certificate()) {
+        CB_LOG_INFO("[{}]: Credentials updated: client certificate", id_);
+      } else {
+        CB_LOG_INFO("[{}]: Credentials updated: user [{}]", id_, logger::user_data(auth.username));
+      }
+    } catch (...) { // NOLINT(bugprone-empty-catch)
+      // The update has been applied; a failure to describe it does not change its result.
+    }
+  }
+
+  // Adds the sessions that the caller must reauthenticate to `sessions_to_reauth`. Sets
+  // `verification_turned_off` when the caller must warn that verification is disabled.
+  auto apply_credentials(const cluster_credentials& auth,
+                         std::vector<io::mcbp_session>& sessions_to_reauth,
+                         bool& verification_turned_off) -> core::error
+  {
     cluster_options tls_options{};
     bool capella_host{ false };
     {
@@ -1224,8 +1283,6 @@ public:
       capella_host = has_capella_host();
     }
 
-    std::vector<io::mcbp_session> sessions_to_reauth{};
-    bool verification_turned_off{ false };
     for (;;) {
       // Configure the TLS context unlocked so CA/cert loading and its log callbacks run outside
       // update_credentials_mutex_ and origin_mutex_.
@@ -1270,16 +1327,8 @@ public:
       verification_turned_off =
         effective_tls_verify_mode(tls_options.tls_verify, capella_host) == tls_verify_mode::none &&
         verification_reported_enforced_.exchange(false);
-      break;
+      return {};
     }
-
-    if (verification_turned_off) {
-      warn_verification_disabled();
-    }
-    for (auto& session : sessions_to_reauth) {
-      session.reauthenticate();
-    }
-    return {};
   }
 
   void execute(

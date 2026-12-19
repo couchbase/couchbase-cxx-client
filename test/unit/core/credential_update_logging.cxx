@@ -373,6 +373,10 @@ capella_clamp_warning_logs_once_on_open_and_not_on_certificate_updates(
 
   assert_true(log.lines(couchbase::logger::log_level::warn, capella_clamp_warning).empty(),
               "certificate credential updates do not repeat the Capella clamp warning");
+  assert_eq(
+    log.lines(couchbase::logger::log_level::info, "Credentials updated: client certificate").size(),
+    std::size_t{ 2 },
+    "each update logs one line that names the kind of credential");
   assert_eq(cluster.core().origin().second.credentials().certificate_path,
             cert_a.certificate_path,
             "origin holds the latest certificate path");
