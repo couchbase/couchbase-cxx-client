@@ -177,6 +177,7 @@
 #include "core/tracing/tracer_wrapper.hxx"
 #include "core/utils/deadline.hxx"
 #include "core/utils/instance_id.hxx"
+#include "core/utils/jwt.hxx"
 #include "core/utils/movable_function.hxx"
 #include "crud_component.hxx"
 #include "dispatcher.hxx"
@@ -194,6 +195,8 @@
 #include <asio/post.hpp>
 #include <asio/ssl/verify_mode.hpp>
 
+#include <spdlog/fmt/bundled/chrono.h>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -206,10 +209,15 @@
 #include <set>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
+
+#ifndef _WIN32
+#include <sys/utsname.h>
+#endif
 
 namespace couchbase::core
 {
@@ -320,6 +328,26 @@ private:
 
 namespace
 {
+// Cluster objects open in this process. cluster_impl::open() adds one, and close() or a failed open
+// takes it away again.
+std::atomic_size_t open_cluster_count{ 0 };
+
+// The operating system the process runs on, for the startup line.
+auto
+runtime_platform() -> std::string
+{
+#ifdef _WIN32
+  // The system the SDK was built for: reading the running Windows version needs ntdll.
+  return meta::os();
+#else
+  utsname info{};
+  if (uname(&info) != 0) {
+    return "unknown";
+  }
+  return fmt::format("{} {} {}", info.sysname, info.release, info.machine);
+#endif
+}
+
 // A wait with an optional deadline, held by cluster_impl::defer_until_open() or
 // cluster_impl::wait_until(). complete() runs on the IO thread; the destructor runs `resume` on
 // whichever thread drops the last reference.
@@ -550,12 +578,6 @@ public:
         "[{}]: TLS certificate verification cannot be disabled when connecting to Couchbase "
         "Capella; enforcing peer verification (ignoring tls_verify=none).",
         id_);
-    } else if (effective_verify == tls_verify_mode::none) {
-      CB_LOG_WARNING(
-        "[{}]: TLS certificate verification is DISABLED (tls_verify=none). The server's "
-        "identity will NOT be checked and the connection is vulnerable to interception. This "
-        "is insecure and must not be used in production.",
-        id_);
     }
     switch (effective_verify) {
       case tls_verify_mode::none:
@@ -696,11 +718,50 @@ public:
     if (const auto& warning = origin_.options().logging_disabled_warning; !warning.empty()) {
       logger::warn_if_logging_disabled(warning);
     }
-    CB_LOG_DEBUG(R"(open cluster, id: "{}", core version: "{}", connection string: {}, {})",
-                 id_,
-                 couchbase::core::meta::sdk_semver(),
-                 logger::user_data(origin_.connection_string()),
-                 logger::user_data(origin_.to_json()));
+    const auto open_clusters = acquire_open_count();
+    // A close() since the stopped_ check above found nothing to release.
+    if (stopped_) {
+      release_open_count();
+      return handler(errc::network::cluster_closed);
+    }
+    // RFC 0087 "SDK startup": the instance is id_, as the client half of the HELLO connection ID.
+    const auto cpus = std::thread::hardware_concurrency();
+    CB_LOG_INFO(R"(SDK started: couchbase-cxx-client {} ({}), os="{}", cpus={}, instance={}, )"
+                R"(open_clusters={}, connection_string="{}", options={})",
+                meta::sdk_semver(),
+                meta::sdk_build_info_short(),
+                runtime_platform(),
+                cpus == 0 ? std::string{ "unknown" } : std::to_string(cpus),
+                id_,
+                open_clusters,
+                logger::system_data(origin_.connection_string()),
+                logger::system_data(origin_.to_json()));
+    if (const auto limit = origin_.options().max_allowed_instances; open_clusters > limit) {
+      CB_LOG_WARNING(
+        "[{}]: {} cluster objects are now open at once, above the warning limit of {}. "
+        "This may be a resource leak: reuse a single cluster object, and close each "
+        "one when it is no longer needed. If this many is intended, raise the limit "
+        "with behavior_options::max_allowed_instances() or the "
+        "max_allowed_instances connection string option.",
+        id_,
+        open_clusters,
+        limit);
+    }
+    // Logged here, once per open: configure_tls_context() runs again on each credential update.
+    if (origin_.options().enable_tls &&
+        effective_tls_verify_mode(origin_.options().tls_verify, has_capella_host()) ==
+          tls_verify_mode::none) {
+      CB_LOG_WARNING("[{}]: server certificate verification is disabled (tls_verify=none), so the "
+                     "SDK cannot detect a man-in-the-middle. Use this for testing only.",
+                     id_);
+    }
+    if (!origin_.options().enable_tls && has_capella_host()) {
+      CB_LOG_WARNING(
+        "[{}]: the connection string uses a Capella hostname, but TLS is not enabled "
+        "(couchbase:// scheme). Capella requires TLS, so connecting will fail. Use couchbases:// "
+        "to enable TLS.",
+        id_);
+    }
     // The scheme is recognised in every build; only the ability to serve it is conditional. The
     // parser stays identical either way, so no API or ABI depends on the build mode -- a build
     // without couchbase2 support answers with a named error instead of attempting an MCBP handshake
@@ -716,6 +777,7 @@ public:
         id_,
         logger::user_data(origin_.connection_string()));
       stopped_ = true;
+      release_open_count();
       work_.reset();
       return handler(errc::common::feature_not_available);
 #endif
@@ -1004,6 +1066,37 @@ public:
   }
 
   auto update_credentials(const cluster_credentials& auth) -> core::error
+  {
+    auto result = apply_credentials(auth);
+    if (!result.ec) {
+      log_credentials_updated(auth);
+    }
+    return result;
+  }
+
+  // The locks are released by the time update_credentials() logs.
+  void log_credentials_updated(const cluster_credentials& auth) const noexcept
+  {
+    try {
+      if (auth.uses_jwt()) {
+        if (const auto expiry = utils::jwt_expiry(auth.jwt_token); expiry.has_value()) {
+          CB_LOG_INFO("[{}]: Credentials updated: JWT (expires {:%Y-%m-%dT%H:%M:%SZ})",
+                      id_,
+                      fmt::gmtime(std::chrono::system_clock::to_time_t(*expiry)));
+        } else {
+          CB_LOG_INFO("[{}]: Credentials updated: JWT (expiry unknown)", id_);
+        }
+      } else if (auth.uses_certificate()) {
+        CB_LOG_INFO("[{}]: Credentials updated: client certificate", id_);
+      } else {
+        CB_LOG_INFO("[{}]: Credentials updated: {}", id_, logger::user_data(auth.username));
+      }
+    } catch (...) { // NOLINT(bugprone-empty-catch)
+      // The update has been applied; a failure to describe it does not change its result.
+    }
+  }
+
+  auto apply_credentials(const cluster_credentials& auth) -> core::error
   {
     // origin_mutex_ as well: while open() bootstraps, the IO thread writes origin_.
     const std::scoped_lock lock(update_credentials_mutex_, origin_mutex_);
@@ -1373,9 +1466,8 @@ public:
                      id_,
                      logger::system_data(hostname));
     }
-    // The "verification is disabled" warning is not repeated here: make_channel_credentials() is
-    // the one point every couchbase2 channel passes through and warns there, so it also covers
-    // callers that build a component directly. Only the Capella clamp is specific to this path.
+    // open() has already logged the "verification is disabled" warning. Only the Capella clamp is
+    // specific to this path.
 
     // Build the channel before starting observability. The two sibling failure paths in open()
     // (an origin with no nodes) latch stopped_ and release the work guard while nothing has been
@@ -1387,6 +1479,7 @@ public:
     } catch (const std::exception& e) {
       CB_LOG_ERROR(R"([{}]: failed to establish couchbase2 channel: {})", id_, e.what());
       stopped_ = true;
+      release_open_count();
       work_.reset();
       return handler(errc::common::invalid_argument);
     }
@@ -1783,16 +1876,8 @@ public:
                   id_);
     }
 
-    // Warn users if they attempt to use Capella without TLS being enabled.
     {
       auto has_capella_host = this->has_capella_host();
-      if (has_capella_host && !origin_.options().enable_tls) {
-        CB_LOG_WARNING("[{}]: TLS is required when connecting to Couchbase Capella. Please enable "
-                       "TLS by prefixing "
-                       "the connection string with \"couchbases://\" (note the final 's').",
-                       id_);
-      }
-
       if (origin_.options().enable_tls /* TLS is enabled */
           && origin_.options()
                .trust_certificate.empty() /* No CA certificate (or other SDK-specific trust source) is specified */
@@ -2653,6 +2738,7 @@ public:
       return handler();
     }
     stopped_ = true;
+    release_open_count();
     asio::post(ctx_, [self = shared_from_this(), handler = std::move(handler)]() mutable {
       // Re-issued after stopped_ is set, so each deferred request completes with cluster_closed.
       self->run_deferred_until_open();
@@ -3034,6 +3120,23 @@ private:
     }
   }
 
+  // Counts this cluster in open_cluster_count, once until release_open_count(), and returns the
+  // count including it.
+  auto acquire_open_count() -> std::size_t
+  {
+    if (counted_.exchange(true)) {
+      return open_cluster_count.load();
+    }
+    return open_cluster_count.fetch_add(1) + 1;
+  }
+
+  void release_open_count()
+  {
+    if (counted_.exchange(false)) {
+      open_cluster_count.fetch_sub(1);
+    }
+  }
+
   auto has_capella_host() const -> bool
   {
     auto hostnames = origin_.get_hostnames();
@@ -3089,6 +3192,8 @@ private:
   std::shared_ptr<metrics::meter_wrapper> meter_{ nullptr };
   std::shared_ptr<orphan_reporter> orphan_reporter_{ nullptr };
   std::atomic_bool stopped_{ false };
+  // Whether open_cluster_count includes this cluster.
+  std::atomic_bool counted_{ false };
   std::mutex close_hooks_mutex_{};
   std::vector<std::pair<std::weak_ptr<void>, utils::movable_function<void()>>> close_hooks_{};
   std::mutex deferred_until_open_mutex_{};

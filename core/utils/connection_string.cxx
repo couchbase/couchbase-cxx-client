@@ -528,6 +528,8 @@ extract_options(connection_string& connstr)
       parse_option(connstr.options.allow_enterprise_analytics, name, value, connstr.warnings);
     } else if (name == "enable_lazy_connections") {
       parse_option(connstr.options.enable_lazy_connections, name, value, connstr.warnings);
+    } else if (name == "max_allowed_instances") {
+      parse_option(connstr.options.max_allowed_instances, name, value, connstr.warnings);
     } else if (name == "log_redaction") {
       parse_option(connstr.options.log_redaction, name, value, connstr.warnings);
     } else {
