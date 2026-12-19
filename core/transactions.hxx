@@ -127,7 +127,7 @@ using txn_complete_callback =
 /** @brief Main class for creating a transaction
  *
  */
-class transactions
+class transactions : public std::enable_shared_from_this<transactions>
 {
 public:
   /**
@@ -179,8 +179,8 @@ public:
    */
   auto run(logic&& code) -> couchbase::transactions::transaction_result;
 
-  auto run(const couchbase::transactions::transaction_options& config,
-           logic&& code) -> couchbase::transactions::transaction_result;
+  auto run(const couchbase::transactions::transaction_options& config, logic&& code)
+    -> couchbase::transactions::transaction_result;
 
   /**
    * @brief Run a transaction

@@ -179,19 +179,119 @@ transactions::run(logic&& code) -> ::couchbase::transactions::transaction_result
   return run({}, std::move(code));
 }
 
+namespace
+{
+class async_run_state : public std::enable_shared_from_this<async_run_state>
+{
+public:
+  async_run_state(std::shared_ptr<transactions> owner,
+                  std::shared_ptr<transaction_context> overall,
+                  async_logic&& code,
+                  txn_complete_callback&& cb,
+                  std::size_t max_attempts)
+    : owner_{ std::move(owner) }
+    , overall_{ std::move(overall) }
+    , code_{ std::move(code) }
+    , cb_{ std::move(cb) }
+    , max_attempts_{ max_attempts }
+  {
+  }
+
+  void next_attempt()
+  {
+    if (attempts_++ >= max_attempts_) {
+      return complete(std::nullopt, overall_->get_transaction_result());
+    }
+    overall_->new_attempt_context([self =
+                                     shared_from_this()](const std::exception_ptr& err) mutable {
+      if (err) {
+        return self->complete(self->map_new_attempt_error(err), std::nullopt);
+      }
+      auto finalize_handler =
+        [self](std::optional<transaction_exception> exc,
+               std::optional<couchbase::transactions::transaction_result> result) mutable {
+          if (result) {
+            return self->complete(std::nullopt, std::move(result));
+          }
+          if (exc) {
+            return self->complete(std::move(exc), std::nullopt);
+          }
+          self->next_attempt();
+        };
+      try {
+        self->code_(self->overall_->current_attempt_context());
+      } catch (...) {
+        return self->overall_->handle_error(std::current_exception(), std::move(finalize_handler));
+      }
+      self->overall_->finalize(std::move(finalize_handler));
+    });
+  }
+
+private:
+  auto map_new_attempt_error(const std::exception_ptr& err) -> transaction_exception
+  {
+    try {
+      std::rethrow_exception(err);
+    } catch (const transaction_exception& e) {
+      return e;
+    } catch (const transaction_operation_failed& e) {
+      if (auto final = e.get_final_exception(*overall_); final) {
+        return *final;
+      }
+      return transaction_operation_failed(FAIL_OTHER, e.what())
+        .no_rollback()
+        .get_final_exception(*overall_)
+        .value();
+    } catch (const retry_operation_timeout& e) {
+      return transaction_operation_failed(FAIL_EXPIRY, e.what())
+        .no_rollback()
+        .expired()
+        .get_final_exception(*overall_)
+        .value();
+    } catch (const std::exception& e) {
+      return transaction_operation_failed(FAIL_OTHER, e.what())
+        .no_rollback()
+        .get_final_exception(*overall_)
+        .value();
+    } catch (...) {
+      return transaction_operation_failed(FAIL_OTHER, "unexpected error starting attempt")
+        .no_rollback()
+        .get_final_exception(*overall_)
+        .value();
+    }
+  }
+
+  void complete(std::optional<transaction_exception> exc,
+                std::optional<couchbase::transactions::transaction_result> result)
+  {
+    auto callback = std::move(cb_);
+    // Release owner_ before signalling completion so any caller holding transactions across the run
+    // owns the last reference and runs ~transactions on its own thread rather than the I/O thread.
+    owner_.reset();
+    if (callback) {
+      callback(std::move(exc), std::move(result));
+    }
+  }
+
+  std::shared_ptr<transactions> owner_;
+  std::shared_ptr<transaction_context> overall_;
+  async_logic code_;
+  txn_complete_callback cb_;
+  std::size_t max_attempts_;
+  std::size_t attempts_{ 0 };
+};
+} // namespace
+
 void
 transactions::run(const couchbase::transactions::transaction_options& config,
                   async_logic&& code,
                   txn_complete_callback&& cb)
 {
-  std::thread([this, config, code = std::move(code), cb = std::move(cb)]() {
-    try {
-      auto result = wrap_run(*this, config, max_attempts_, code);
-      return cb({}, result);
-    } catch (const transaction_exception& e) {
-      return cb(e, std::nullopt);
-    }
-  }).detach();
+  auto owner = weak_from_this().lock();
+  auto overall = transaction_context::create(*this, config);
+  auto state = std::make_shared<async_run_state>(
+    std::move(owner), std::move(overall), std::move(code), std::move(cb), max_attempts_);
+  state->next_attempt();
 }
 
 void
