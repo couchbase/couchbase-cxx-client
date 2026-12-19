@@ -15,7 +15,10 @@
  */
 #pragma once
 
+#include "core/utils/movable_function.hxx"
 #include "internal/exceptions_internal.hxx"
+
+#include <asio/io_context.hpp>
 
 #include <cstdint>
 #include <optional>
@@ -90,4 +93,10 @@ class transaction_operation_failed;
 auto
 check_forward_compat(forward_compat_stage stage, std::optional<tao::json::value> json)
   -> std::optional<transaction_operation_failed>;
+
+void
+check_forward_compat(asio::io_context& io,
+                     forward_compat_stage stage,
+                     std::optional<tao::json::value> json,
+                     utils::movable_function<void(std::optional<transaction_operation_failed>)> cb);
 } // namespace couchbase::core::transactions

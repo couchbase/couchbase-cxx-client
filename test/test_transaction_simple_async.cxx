@@ -21,9 +21,15 @@
 #include "core/transactions/attempt_context_impl.hxx"
 #include "simple_object.hxx"
 
+#include <asio/post.hpp>
+
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <future>
 #include <list>
 #include <stdexcept>
+#include <thread>
 
 using namespace couchbase::core::transactions;
 
@@ -1153,4 +1159,142 @@ TEST_CASE("transactions: rollback async KV remove", "[transactions]")
     REQUIRE_SUCCESS(resp.ctx.ec());
     REQUIRE(resp.value == async_content_json);
   }
+}
+
+// A KV insert queued behind a pending BEGIN WORK resumes on the I/O thread; rejecting binary
+// content must deliver the error to the insert callback and complete the transaction.
+TEST_CASE("transactions: binary insert queued behind BEGIN WORK fails the op", "[transactions]")
+{
+  test::utils::integration_test_guard integration;
+
+  if (!integration.cluster_version().supports_queries_in_transactions()) {
+    SKIP("the server does not support queries inside transactions");
+  }
+
+  auto txn = integration.transactions();
+  test::utils::open_bucket(integration.cluster, integration.ctx.bucket);
+  couchbase::core::document_id id{
+    integration.ctx.bucket, "_default", "_default", test::utils::uniq_id("txn")
+  };
+  auto barrier = std::make_shared<std::promise<void>>();
+  auto f = barrier->get_future();
+  auto insert_err = std::make_shared<std::promise<std::exception_ptr>>();
+  auto insert_f = insert_err->get_future();
+  txn->run(
+    [id, insert_err](std::shared_ptr<async_attempt_context> ctx) {
+      ctx->query(
+        "SELECT 1",
+        [](std::exception_ptr, std::optional<couchbase::core::operations::query_response>) {
+        });
+      ctx->insert(
+        id,
+        couchbase::codec::encoded_value{ { std::byte{ 'a' }, std::byte{ 'b' } },
+                                         couchbase::codec::codec_flags::binary_common_flags },
+        [insert_err](std::exception_ptr err, std::optional<transaction_get_result>) {
+          insert_err->set_value(err);
+        });
+    },
+    [barrier](std::optional<transaction_exception> err,
+              std::optional<couchbase::transactions::transaction_result> result) {
+      txn_completed(std::move(err), std::move(result), barrier);
+    });
+  REQUIRE(insert_f.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+  REQUIRE(insert_f.get() != nullptr);
+  REQUIRE(f.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+  REQUIRE_THROWS_AS(f.get(), transaction_exception);
+}
+
+// Releasing a closed transactions instance when the last reference drops on the I/O thread must
+// not block that thread.
+TEST_CASE("transactions: releasing closed transactions on the I/O thread does not block it",
+          "[transactions]")
+{
+  test::utils::integration_test_guard integration;
+  test::utils::open_bucket(integration.cluster, integration.ctx.bucket);
+
+  auto txn = integration.transactions();
+  std::weak_ptr<couchbase::core::transactions::transactions> weak_txn = txn;
+  couchbase::core::document_id id{
+    integration.ctx.bucket, "_default", "_default", test::utils::uniq_id("txn")
+  };
+
+  auto barrier = std::make_shared<std::promise<void>>();
+  auto f = barrier->get_future();
+  txn->run(
+    [id](std::shared_ptr<async_attempt_context> ctx) {
+      ctx->insert(id,
+                  couchbase::codec::default_json_transcoder::encode(async_content),
+                  [](std::exception_ptr, std::optional<transaction_get_result>) {
+                  });
+    },
+    [barrier](std::optional<transaction_exception> err,
+              std::optional<couchbase::transactions::transaction_result> res) {
+      txn_completed(std::move(err), std::move(res), barrier);
+    });
+  txn->close();
+  txn.reset();
+
+  REQUIRE(f.wait_for(std::chrono::seconds(30)) == std::future_status::ready);
+  REQUIRE_NOTHROW(f.get());
+
+  auto probe = std::make_shared<std::promise<void>>();
+  auto probe_f = probe->get_future();
+  asio::post(integration.cluster.io_context(), [probe]() {
+    probe->set_value();
+  });
+  if (probe_f.wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
+    // Unwinding would hang in ~integration_test_guard, which needs the I/O thread to close.
+    std::fprintf(stderr, "I/O thread blocked after releasing a closed transactions instance\n");
+    std::fflush(stderr);
+    std::_Exit(EXIT_FAILURE);
+  }
+  REQUIRE(weak_txn.expired());
+}
+
+// A caller that waits for completion and then drops its transactions reference owns the final
+// release on its own thread rather than running ~transactions on the I/O thread.
+TEST_CASE(
+  "transactions: releasing transactions after async completion does not block the I/O thread",
+  "[transactions]")
+{
+  test::utils::integration_test_guard integration;
+  test::utils::open_bucket(integration.cluster, integration.ctx.bucket);
+
+  auto txn = integration.transactions();
+  std::weak_ptr<couchbase::core::transactions::transactions> weak_txn = txn;
+  couchbase::core::document_id id{
+    integration.ctx.bucket, "_default", "_default", test::utils::uniq_id("txn")
+  };
+
+  auto barrier = std::make_shared<std::promise<void>>();
+  auto f = barrier->get_future();
+  txn->run(
+    [id](std::shared_ptr<async_attempt_context> ctx) {
+      ctx->insert(id,
+                  couchbase::codec::default_json_transcoder::encode(async_content),
+                  [](std::exception_ptr, std::optional<transaction_get_result>) {
+                  });
+    },
+    [barrier](std::optional<transaction_exception> err,
+              std::optional<couchbase::transactions::transaction_result> res) {
+      txn_completed(std::move(err), std::move(res), barrier);
+      // Keep the callback running until the caller below releases its reference.
+      std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    });
+
+  REQUIRE(f.wait_for(std::chrono::seconds(30)) == std::future_status::ready);
+  REQUIRE_NOTHROW(f.get());
+  txn.reset();
+
+  auto probe = std::make_shared<std::promise<void>>();
+  auto probe_f = probe->get_future();
+  asio::post(integration.cluster.io_context(), [probe]() {
+    probe->set_value();
+  });
+  if (probe_f.wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
+    std::fprintf(stderr, "I/O thread blocked after caller released transactions on completion\n");
+    std::fflush(stderr);
+    std::_Exit(EXIT_FAILURE);
+  }
+  REQUIRE(weak_txn.expired());
 }

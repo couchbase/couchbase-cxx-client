@@ -278,19 +278,32 @@ public:
     return false;
   }
 
-  auto run_forward_compat_check(forward_compat_stage stage,
-                                const std::optional<tao::json::value>& fc)
-    -> std::optional<std::exception_ptr>
+  void run_forward_compat_check(forward_compat_stage stage,
+                                const std::optional<tao::json::value>& fc,
+                                utils::movable_function<void(std::optional<std::exception_ptr>)> cb)
   {
     try {
-      if (auto fc_err = check_forward_compat(stage, fc); fc_err) {
-        return std::make_exception_ptr(fc_err.value());
-      }
-      return std::nullopt;
+      check_forward_compat(
+        attempt_->cluster_ref().io_context(),
+        stage,
+        fc,
+        [self = shared_from_this(),
+         cb = std::move(cb)](std::optional<transaction_operation_failed> fc_err) mutable {
+          asio::post(self->strand_,
+                     [self, cb = std::move(cb), fc_err = std::move(fc_err)]() mutable {
+                       if (!self->callback_) {
+                         return;
+                       }
+                       if (fc_err) {
+                         return cb(std::make_exception_ptr(std::move(fc_err).value()));
+                       }
+                       return cb(std::nullopt);
+                     });
+        });
     } catch (const transaction_operation_failed&) {
-      return std::current_exception();
+      cb(std::current_exception());
     } catch (const std::exception& ex) {
-      return std::make_exception_ptr(transaction_operation_failed(FAIL_OTHER, ex.what()));
+      cb(std::make_exception_ptr(transaction_operation_failed(FAIL_OTHER, ex.what())));
     }
   }
 
@@ -509,64 +522,78 @@ public:
           if (attempt) {
             // Reading T1's ATR entry must run the GETS_READING_ATR forward-compatibility
             // check, matching the standard MAV get path.
-            if (auto fc_err = self->run_forward_compat_check(forward_compat_stage::GETS_READING_ATR,
-                                                             attempt->forward_compat());
-                fc_err) {
-              return self->invoke_callback(*fc_err);
-            }
-            auto state = attempt->state();
-
-            if (state == attempt_state::PENDING || state == attempt_state::ABORTED) {
-              for (auto& result : fetched_in_t1) {
-                result->apply_uncommitted_staged_operation();
-              }
-              return self->completed();
-            }
-
-            if (state == attempt_state::COMMITTED ||
-                (self->specs_.size() == 1 && state == attempt_state::COMPLETED)) {
-              if (self->phase_ == get_multi_phase::subsequent_to_first_doc_fetch) {
-                // Read-skew victims are documents fetched without T1's metadata (or
-                // absent before T1 inserted them) that T1's ATR entry records as
-                // mutated.
-                std::vector<get_multi_result> were_in_t1;
+            auto fc = attempt->forward_compat();
+            return self->run_forward_compat_check(
+              forward_compat_stage::GETS_READING_ATR,
+              fc,
+              [self, other_attempt_id, attempt = std::move(*attempt)](
+                std::optional<std::exception_ptr> fc_err) mutable {
+                if (fc_err) {
+                  return self->invoke_callback(*fc_err);
+                }
+                std::vector<get_multi_result*> fetched_in_t1;
                 for (auto& result : self->results_) {
-                  if (is_read_skew_victim(result.doc_exists(),
-                                          result.extract_transaction_id(),
-                                          other_attempt_id,
-                                          result.spec.id,
-                                          attempt->inserted_ids(),
-                                          attempt->replaced_ids(),
-                                          attempt->removed_ids())) {
-                    were_in_t1.emplace_back(result);
+                  if (result.fetched) {
+                    const auto txn_id = result.extract_transaction_id();
+                    if (txn_id && txn_id->attempt == other_attempt_id) {
+                      fetched_in_t1.push_back(&result);
+                    }
                   }
                 }
+                auto state = attempt.state();
 
-                if (were_in_t1.empty()) {
+                if (state == attempt_state::PENDING || state == attempt_state::ABORTED) {
                   for (auto& result : fetched_in_t1) {
-                    result->apply_committed_staged_operation();
+                    result->apply_uncommitted_staged_operation();
                   }
                   return self->completed();
                 }
 
-                self->phase_ = get_multi_phase::discovered_docs_in_t1;
+                if (state == attempt_state::COMMITTED ||
+                    (self->specs_.size() == 1 && state == attempt_state::COMPLETED)) {
+                  if (self->phase_ == get_multi_phase::subsequent_to_first_doc_fetch) {
+                    // Read-skew victims are documents fetched without T1's metadata (or
+                    // absent before T1 inserted them) that T1's ATR entry records as
+                    // mutated.
+                    std::vector<get_multi_result> were_in_t1;
+                    for (auto& result : self->results_) {
+                      if (is_read_skew_victim(result.doc_exists(),
+                                              result.extract_transaction_id(),
+                                              other_attempt_id,
+                                              result.spec.id,
+                                              attempt.inserted_ids(),
+                                              attempt.replaced_ids(),
+                                              attempt.removed_ids())) {
+                        were_in_t1.emplace_back(result);
+                      }
+                    }
 
-                std::vector<get_multi_spec> to_fetch;
-                to_fetch.reserve(were_in_t1.size());
-                for (const auto& result : were_in_t1) {
-                  to_fetch.emplace_back(result.spec);
-                }
-                return self->retry(std::move(to_fetch));
-              }
-              if (self->phase_ == get_multi_phase::discovered_docs_in_t1) {
-                for (auto& result : fetched_in_t1) {
-                  result->apply_committed_staged_operation();
-                }
-                return self->completed();
-              }
-            }
+                    if (were_in_t1.empty()) {
+                      for (auto& result : fetched_in_t1) {
+                        result->apply_committed_staged_operation();
+                      }
+                      return self->completed();
+                    }
 
-            return self->reset_and_retry();
+                    self->phase_ = get_multi_phase::discovered_docs_in_t1;
+
+                    std::vector<get_multi_spec> to_fetch;
+                    to_fetch.reserve(were_in_t1.size());
+                    for (const auto& result : were_in_t1) {
+                      to_fetch.emplace_back(result.spec);
+                    }
+                    return self->retry(std::move(to_fetch));
+                  }
+                  if (self->phase_ == get_multi_phase::discovered_docs_in_t1) {
+                    for (auto& result : fetched_in_t1) {
+                      result->apply_committed_staged_operation();
+                    }
+                    return self->completed();
+                  }
+                }
+
+                return self->reset_and_retry();
+              });
           }
 
           // No ATR record for T1: either the ATR document holds no entry for T1, or the
@@ -693,23 +720,33 @@ public:
             if (res) {
               // Run the two forward-compatibility checks required by the spec in order:
               // GET_MULTI_GET ("GM_G") then GETS ("G").
-              for (const auto stage :
-                   { forward_compat_stage::GET_MULTI_GET, forward_compat_stage::GETS }) {
-                if (auto fc_err =
-                      self->run_forward_compat_check(stage, res->links().forward_compat());
-                    fc_err) {
-                  self->invoke_callback(*fc_err);
-                  return;
-                }
-              }
-              if (!res->links().is_document_in_transaction() && res->links().is_deleted()) {
-                // Non-transactional tombstones returned by access_deleted lookups represent absent
-                // documents.
-                self->handle_individual_document_absent(spec);
-                return self->advance_after_fetch();
-              }
-              self->handle_individual_document_success(spec, std::move(res));
-              return self->advance_after_fetch();
+              auto fc = res->links().forward_compat();
+              return self->run_forward_compat_check(
+                forward_compat_stage::GET_MULTI_GET,
+                fc,
+                [self, spec, res = std::move(res), fc](
+                  std::optional<std::exception_ptr> fc_err) mutable {
+                  if (fc_err) {
+                    return self->invoke_callback(*fc_err);
+                  }
+                  self->run_forward_compat_check(
+                    forward_compat_stage::GETS,
+                    fc,
+                    [self, spec, res = std::move(res)](
+                      std::optional<std::exception_ptr> fc_err2) mutable {
+                      if (fc_err2) {
+                        return self->invoke_callback(*fc_err2);
+                      }
+                      if (!res->links().is_document_in_transaction() && res->links().is_deleted()) {
+                        // Non-transactional tombstones returned by access_deleted lookups represent
+                        // absent documents.
+                        self->handle_individual_document_absent(spec);
+                        return self->advance_after_fetch();
+                      }
+                      self->handle_individual_document_success(spec, std::move(res));
+                      return self->advance_after_fetch();
+                    });
+                });
             }
 
             // No document: classify the failure per the spec's "Fetching an individual document /

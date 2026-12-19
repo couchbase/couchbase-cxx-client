@@ -202,6 +202,73 @@ a_query_auto_rollback_failing_with_a_non_standard_exception_raises_the_original_
   assert_eq(raised.value(), failure_type::FAIL, "the transaction raised the original FAIL");
 }
 
+// A testing hook that throws on the I/O thread must report FAIL_OTHER through its callback rather
+// than escaping the Asio handler and terminating the process.
+void
+a_hook_throwing_on_the_io_thread_does_not_terminate([[maybe_unused]] context& ctx)
+{
+  ::test::utils::integration_test_guard integration;
+  ::test::utils::open_bucket(integration.cluster, integration.ctx.bucket);
+  const couchbase::core::document_id id{
+    integration.ctx.bucket, "_default", "_default", ::test::utils::uniq_id("txn")
+  };
+  auto hooks = std::make_shared<attempt_context_testing_hooks>();
+  hooks->before_atr_complete =
+    [](std::shared_ptr<attempt_context>,
+       couchbase::core::utils::movable_function<void(std::optional<error_class>)>&&) {
+      throw std::runtime_error("hook failure");
+    };
+  couchbase::transactions::transactions_config cfg{};
+  cfg.test_factories(hooks, std::make_shared<cleanup_testing_hooks>());
+  auto [ec, txns] =
+    couchbase::core::transactions::transactions::create(integration.cluster, cfg).get();
+  assert_success(ec, "transactions are created");
+
+  bool succeeded{ false };
+  try {
+    txns->run([&](const std::shared_ptr<attempt_context>& attempt) {
+      attempt->insert(id, initial_content());
+    });
+    succeeded = true;
+  } catch (const transaction_exception&) {
+    succeeded = false;
+  }
+  assert_true(succeeded, "SetATRComplete ignores FAIL_OTHER and run() succeeds");
+}
+
+void
+a_staged_insert_hook_throwing_on_the_io_thread_does_not_terminate([[maybe_unused]] context& ctx)
+{
+  ::test::utils::integration_test_guard integration;
+  ::test::utils::open_bucket(integration.cluster, integration.ctx.bucket);
+  const couchbase::core::document_id id{
+    integration.ctx.bucket, "_default", "_default", ::test::utils::uniq_id("txn")
+  };
+  auto hooks = std::make_shared<attempt_context_testing_hooks>();
+  hooks->after_staged_insert_complete =
+    [](std::shared_ptr<attempt_context>,
+       const std::string&,
+       couchbase::core::utils::movable_function<void(std::optional<error_class>)>&&) {
+      throw std::runtime_error("hook failure");
+    };
+  couchbase::transactions::transactions_config cfg{};
+  cfg.test_factories(hooks, std::make_shared<cleanup_testing_hooks>());
+  auto [ec, txns] =
+    couchbase::core::transactions::transactions::create(integration.cluster, cfg).get();
+  assert_success(ec, "transactions are created");
+
+  bool returned{ false };
+  try {
+    txns->run([&](const std::shared_ptr<attempt_context>& attempt) {
+      attempt->insert(id, initial_content());
+    });
+    returned = true;
+  } catch (const transaction_exception&) {
+    returned = true;
+  }
+  assert_true(returned, "run() returns without terminating");
+}
+
 void
 query_expiry_before_begin_work_raises_expiry([[maybe_unused]] context& ctx)
 {
@@ -285,6 +352,12 @@ tests() -> test_suite
         timeout::integration },
       { CASE(
           a_query_auto_rollback_failing_with_a_non_standard_exception_raises_the_original_failure),
+        query_txn,
+        timeout::integration },
+      { CASE(a_hook_throwing_on_the_io_thread_does_not_terminate),
+        query_txn,
+        timeout::integration },
+      { CASE(a_staged_insert_hook_throwing_on_the_io_thread_does_not_terminate),
         query_txn,
         timeout::integration },
       { CASE(query_expiry_before_begin_work_raises_expiry), query_txn, timeout::integration },
