@@ -217,6 +217,8 @@ options_to_origin(const std::string& connection_string, couchbase::cluster_optio
   user_options.orphan_options.sample_size =
     opts.orphan_reporting.sample_size.value_or(opts.tracing.orphaned_sample_size);
 
+  user_options.periodic_stats = opts.periodic_stats;
+
   user_options.transactions = opts.transactions;
 
   user_options.enable_app_telemetry = opts.application_telemetry.enabled;
@@ -631,6 +633,9 @@ public:
       //
       // close() comes before the fixup. It sets stopped_, so if the fixup throws, ~cluster_impl
       // still completes without a runner.
+      //
+      // The statistics collected so far are the parent's, so the child does not report them.
+      core_.silence_periodic_stats();
       std::promise<void> closed;
       auto closed_future = closed.get_future();
       core_.close([closed = std::move(closed)]() mutable {

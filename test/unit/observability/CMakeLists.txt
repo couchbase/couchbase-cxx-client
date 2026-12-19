@@ -20,5 +20,7 @@ if(COUCHBASE_CXX_CLIENT_BUILD_OPENTELEMETRY)
     unit_observability_otel_span_clock SYSTEM
     PRIVATE $<TARGET_PROPERTY:opentelemetry_api,INTERFACE_INCLUDE_DIRECTORIES>)
 endif()
+couchbase_add_test(unit/observability/periodic_stats LABEL unit LINK_CLIENT LIBS benchmark_fake_server)
 couchbase_add_test(unit/observability/recorder LABEL unit LINK_CLIENT)
 couchbase_add_test(unit/observability/request_span LABEL unit LINK_CLIENT)
+couchbase_add_test(unit/observability/stats_recorder LABEL unit LINK_CLIENT)

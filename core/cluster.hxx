@@ -116,6 +116,9 @@ public:
 
   void close(utils::movable_function<void()>&& handler) const;
 
+  // Called in a forked child before close(), which would otherwise report the parent's statistics.
+  void silence_periodic_stats() const;
+
   void open_bucket(const std::string& bucket_name,
                    utils::movable_function<void(std::error_code)>&& handler) const;
 
