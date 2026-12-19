@@ -33,14 +33,18 @@ namespace couchbase::test::bench
 // - SELECT_BUCKET
 // - GET_CLUSTER_CONFIG
 // - GET, SET, DELETE and NOOP
+// - LOOKUP_IN, only for a missing key
 //
 // SET stores the value and its datatype as sent, compressed or not, and GET returns both. DELETE
 // removes the document; GET and DELETE answer not_found for a missing key, which the KV cases'
-// cleanup relies on. Every other opcode is answered with unknown_command. The cluster config names
-// one node at this server's own port, maps every vbucket to it and never changes its rev.
+// cleanup relies on. LOOKUP_IN answers not_found for a missing key and unknown_command otherwise.
+// Every other opcode is answered with unknown_command. The cluster config
+// names one node at this server's own port, maps every vbucket to it and never changes its rev.
 //
 // With nodes::with_refusing_node, the config names a second node at a loopback port with no
-// listener and maps every odd vbucket to it, so connections to it are refused.
+// listener and maps every odd vbucket to it, so connections to it are refused. With
+// nodes::with_unreachable_replica, the bucket has one replica, and every vbucket has its active
+// copy on this server and its replica on that refusing node.
 //
 // Frames are encoded by hand and nothing is shared with core/io or core/protocol, so the server's
 // own cost does not move with the SDK under measurement.
@@ -49,7 +53,8 @@ class fake_server
 public:
   enum class nodes {
     one,
-    with_refusing_node
+    with_refusing_node,
+    with_unreachable_replica
   };
 
   explicit fake_server(nodes n = nodes::one);

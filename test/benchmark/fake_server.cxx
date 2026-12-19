@@ -62,6 +62,7 @@ constexpr std::uint8_t sasl_auth = 0x21;
 constexpr std::uint8_t sasl_step = 0x22;
 constexpr std::uint8_t select_bucket = 0x89;
 constexpr std::uint8_t get_cluster_config = 0xb5;
+constexpr std::uint8_t subdoc_multi_lookup = 0xd0;
 constexpr std::uint8_t get_error_map = 0xfe;
 } // namespace opcode
 
@@ -505,6 +506,11 @@ private:
         }
         return respond(req, status::success, extras, {}, 0, ++server_.last_cas);
       }
+      case opcode::subdoc_multi_lookup:
+        return respond(req,
+                       server_.documents.count(std::string{ req.key }) == 0
+                         ? status::not_found
+                         : status::unknown_command);
       case opcode::noop:
         return respond(req, status::success);
       default:
@@ -552,7 +558,8 @@ fake_server::impl::impl(nodes n)
     std::to_string(port) + "}}";
   std::string server_list = R"(")" + std::string{ "127.0.0.1:" } + std::to_string(port) + R"(")";
   const bool refusing_node = n == nodes::with_refusing_node;
-  if (refusing_node) {
+  const bool unreachable_replica = n == nodes::with_unreachable_replica;
+  if (refusing_node || unreachable_replica) {
     // A port the kernel just handed out and that nothing listens on once the acceptor closes.
     asio::ip::tcp::acceptor probe{ ctx, { asio::ip::make_address("127.0.0.1"), 0 } };
     const auto refusing_port = std::to_string(probe.local_endpoint().port());
@@ -565,13 +572,18 @@ fake_server::impl::impl(nodes n)
   std::string vbucket_map;
   for (std::uint16_t i = 0; i < vbuckets; ++i) {
     vbucket_map += i == 0 ? "" : ",";
-    vbucket_map += refusing_node && i % 2 == 1 ? "[1]" : "[0]";
+    if (unreachable_replica) {
+      vbucket_map += "[0,1]";
+    } else {
+      vbucket_map += refusing_node && i % 2 == 1 ? "[1]" : "[0]";
+    }
   }
   bucket_config = R"({"rev":1,"name":")" + bucket +
                   R"(","nodeLocator":"vbucket",)"
                   R"("bucketCapabilities":["collections","xattr","cccp","subdoc.ReplicaRead"],)" +
-                  nodes_ext + R"(,"vBucketServerMap":{"hashAlgorithm":"CRC","numReplicas":0,)" +
-                  R"("serverList":[)" + server_list + R"(],"vBucketMap":[)" + vbucket_map + "]}}";
+                  nodes_ext + R"(,"vBucketServerMap":{"hashAlgorithm":"CRC","numReplicas":)" +
+                  (unreachable_replica ? "1" : "0") + "," + R"("serverList":[)" + server_list +
+                  R"(],"vBucketMap":[)" + vbucket_map + "]}}";
 }
 
 void

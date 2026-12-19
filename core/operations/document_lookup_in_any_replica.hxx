@@ -77,6 +77,8 @@ struct lookup_in_any_replica_request {
   std::shared_ptr<couchbase::tracing::request_span> parent_span{ nullptr };
   couchbase::read_preference read_preference{ couchbase::read_preference::no_preference };
   bool access_deleted{ false };
+  // Complete as soon as the active copy reports document_not_found, without waiting for replicas.
+  bool complete_on_missing_from_active{ false };
 
   template<typename Core, typename Handler>
   void execute(Core core, Handler handler)
@@ -93,6 +95,7 @@ struct lookup_in_any_replica_request {
        parent_span = parent_span,
        read_preference = read_preference,
        access_deleted = access_deleted,
+       complete_on_missing_from_active = complete_on_missing_from_active,
        h = std::forward<Handler>(handler)](
         std::error_code ec, std::shared_ptr<topology::configuration> config) mutable {
         if (ec) {
@@ -169,6 +172,7 @@ struct lookup_in_any_replica_request {
 
           handler_type handler_;
           std::size_t expected_responses_;
+          bool complete_on_missing_from_active_{ false };
           bool copy_timed_out_{ false };
           bool missing_from_active_{ false };
           bool done_{ false };
@@ -177,6 +181,7 @@ struct lookup_in_any_replica_request {
           std::mutex cancel_tokens_mutex_{};
         };
         auto ctx = std::make_shared<replica_context>(std::move(h), nodes.size());
+        ctx->complete_on_missing_from_active_ = complete_on_missing_from_active;
 
         for (const auto& node : nodes) {
           auto subop_span =
@@ -303,7 +308,8 @@ struct lookup_in_any_replica_request {
                   // use fields.empty() to distinguish this from successful multi-lookups
                   // (including those with per-path failures), which still return fields
                   ctx->record_failure(resp.ctx.ec(), /* is_active = */ true);
-                  if (ctx->expected_responses_ > 0) {
+                  if (ctx->expected_responses_ > 0 &&
+                      !(ctx->complete_on_missing_from_active_ && ctx->missing_from_active_)) {
                     // just ignore the response
                     return;
                   }
