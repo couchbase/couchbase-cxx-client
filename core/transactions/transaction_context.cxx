@@ -66,12 +66,6 @@ transaction_context::transaction_context(transactions& txns,
       std::chrono::milliseconds(100),
       2 * config_.timeout))
 {
-  // add metadata_collection to cleanup, if present
-  if (config_.metadata_collection) {
-    transactions_.cleanup().add_collection({ config_.metadata_collection->bucket,
-                                             config_.metadata_collection->scope,
-                                             config_.metadata_collection->collection });
-  }
 }
 
 transaction_context::~transaction_context() = default;

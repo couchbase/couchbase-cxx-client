@@ -130,18 +130,42 @@ open_hands_sole_ownership_to_caller_with_custom_metadata_collection([[maybe_unus
 }
 
 void
-connect_with_missing_metadata_collection_fails_without_deadlock([[maybe_unused]] context& ctx)
+connect_with_missing_metadata_collection_succeeds_and_tears_down_cleanly(
+  [[maybe_unused]] context& ctx)
 {
   bench::fake_server server{};
   auto options = make_options(server, std::string{ "nonexistent_bucket" });
   options.timeouts().bootstrap_timeout(scaled_budget(1s));
+  options.transactions().cleanup_config().cleanup_lost_attempts(true);
 
   auto connect_future = couchbase::cluster::connect(server.connection_string(), options);
   assert_eq(connect_future.wait_for(scaled_budget(5s)),
             std::future_status::ready,
-            "cluster::connect() fails cleanly when metadata bucket cannot be opened");
+            "cluster::connect() succeeds without opening the global metadata bucket");
+  auto [err, cluster] = connect_future.get();
+  assert_success(err, "missing global metadata bucket does not fail cluster::connect()");
+
+  auto close_future = cluster.close();
+  // Unscaled bound well below the 3 s backoff regression even when CB_TEST_TIMEOUT_MULTIPLIER > 1.
+  assert_eq(close_future.wait_for(800ms),
+            std::future_status::ready,
+            "cluster::close() tears down lost-attempt cleanup promptly on a missing bucket");
+}
+
+void
+connect_failure_tears_down_without_deadlock([[maybe_unused]] context& ctx)
+{
+  bench::fake_server server{};
+  couchbase::cluster_options options{ server.username(), "wrong-password" };
+  options.timeouts().bootstrap_timeout(scaled_budget(1s));
+  options.timeouts().connect_timeout(scaled_budget(1s));
+
+  auto connect_future = couchbase::cluster::connect(server.connection_string(), options);
+  assert_eq(connect_future.wait_for(scaled_budget(5s)),
+            std::future_status::ready,
+            "cluster::connect() fails cleanly on authentication error");
   const auto err = connect_future.get().first;
-  assert_true(static_cast<bool>(err), "missing metadata bucket reports a connect error");
+  assert_true(static_cast<bool>(err), "wrong credentials report a connect error");
 }
 
 void
@@ -185,9 +209,10 @@ tests() -> test_suite
       { CASE(open_hands_sole_ownership_to_caller_with_custom_metadata_collection),
         {},
         timeout::network },
-      { CASE(connect_with_missing_metadata_collection_fails_without_deadlock),
+      { CASE(connect_with_missing_metadata_collection_succeeds_and_tears_down_cleanly),
         {},
         timeout::network },
+      { CASE(connect_failure_tears_down_without_deadlock), {}, timeout::network },
       { CASE(connect_and_immediate_destroy_completes_in_flight_operations), {}, timeout::network },
     },
   };

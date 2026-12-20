@@ -2145,4 +2145,23 @@ TEST_CASE("integration: fork child notification does not wait on inherited timer
   CHECK(WEXITSTATUS(child.status) == 0);
 }
 
+TEST_CASE("integration: close() removes the client record after a slow removal hook",
+          "[integration]")
+{
+  skip_if_mock();
+  const auto ctx = test::utils::test_context::load_from_environment();
+  auto hooks = std::make_shared<couchbase::core::transactions::cleanup_testing_hooks>();
+  hooks->client_record_before_remove_client =
+    [](const std::string&,
+       couchbase::core::utils::movable_function<void(
+         std::optional<couchbase::core::transactions::error_class>)>&& handler) {
+      // Work before the request that outlasts the 500 ms removal retry budget.
+      std::this_thread::sleep_for(std::chrono::milliseconds{ 600 });
+      handler({});
+    };
+  auto [cluster, uuid] = connect_registered(ctx, hooks);
+  cluster.close().get();
+  check_closed_cleanly(ctx, uuid, {});
+}
+
 #endif // _WIN32

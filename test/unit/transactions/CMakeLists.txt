@@ -2,6 +2,7 @@ couchbase_add_test(unit/transactions/async_callbacks LABEL unit LINK_CLIENT LIBS
 couchbase_add_test(unit/transactions/atr_entry LABEL unit LINK_CLIENT)
 couchbase_add_test(unit/transactions/atr_pending_locking LABEL unit LINK_CLIENT LIBS benchmark_fake_server)
 couchbase_add_test(unit/transactions/content_as LABEL unit LINK_CLIENT)
+couchbase_add_test(unit/transactions/custom_metadata_collection LABEL unit LINK_CLIENT LIBS benchmark_fake_server)
 couchbase_add_test(unit/transactions/forward_compat LABEL unit LINK_CLIENT)
 couchbase_add_test(unit/transactions/get_multi_fetch LABEL unit LINK_CLIENT)
 couchbase_add_test(unit/transactions/get_multi_timeout LABEL unit LINK_CLIENT LIBS benchmark_fake_server)

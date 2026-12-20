@@ -398,9 +398,6 @@ struct async_constant_delay {
   }
 };
 
-std::list<std::string>
-get_and_open_buckets(std::shared_ptr<core::cluster> c);
-
 core::document_id
 atr_id_from_bucket_and_key(const couchbase::transactions::transactions_config::built& cfg,
                            const std::string& bucket,

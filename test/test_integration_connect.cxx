@@ -23,6 +23,7 @@
 #include "utils/move_only_context.hxx"
 
 #include "couchbase/cluster.hxx"
+#include "couchbase/codec/tao_json_serializer.hxx"
 
 #include "core/analytics_stream.hxx"
 #include "core/metrics/meter_wrapper.hxx"
@@ -258,8 +259,20 @@ TEST_CASE("integration: connecting with a custom transactions metadata collectio
   });
 
   auto [err, cluster] = couchbase::cluster::connect(ctx.connection_string, opts).get();
+  REQUIRE_FALSE(err);
 
-  REQUIRE(err.ec() == couchbase::errc::common::bucket_not_found);
+  auto collection = cluster.bucket(ctx.bucket).default_collection();
+  auto key = test::utils::uniq_id("txn");
+  auto [txn_err, txn_res] = cluster.transactions()->run(
+    [&collection,
+     &key](std::shared_ptr<couchbase::transactions::attempt_context> attempt) -> couchbase::error {
+      auto [ins_err, ins_res] = attempt->insert(collection, key, tao::json::value{ { "a", 1 } });
+      return ins_err;
+    });
+  REQUIRE(txn_err.ec() == couchbase::errc::transaction::failed);
+  auto [get_err, get_res] = collection.get(key).get();
+  REQUIRE(get_err.ec() == couchbase::errc::key_value::document_not_found);
+  cluster.close().get();
 }
 
 TEST_CASE("integration: reopen bucket after changing to incorrect credentials", "[integration]")

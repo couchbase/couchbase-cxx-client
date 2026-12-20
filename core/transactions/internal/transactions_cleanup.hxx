@@ -125,6 +125,11 @@ public:
     std::scoped_lock<std::mutex> lock(mutex_);
     return collections_;
   }
+  auto client_record_collections() -> std::list<couchbase::transactions::transaction_keyspace>
+  {
+    const std::scoped_lock<std::mutex> lock(mutex_);
+    return client_record_collections_;
+  }
 
   // only used for testing.
   void force_cleanup_attempts(std::vector<transactions_cleanup_attempt>& results);
@@ -171,6 +176,9 @@ private:
   // The process that registered client_uuid_. A forked child inherits the uuid but not the record.
   const std::int64_t client_record_owner_pid_;
   std::list<couchbase::transactions::transaction_keyspace> collections_;
+  // Keyspaces where this client has issued a client-record update, so close() skips removal on
+  // keyspaces that never reached the client record (for example missing buckets or collections).
+  std::list<couchbase::transactions::transaction_keyspace> client_record_collections_;
   // close() stops cleanup workers and removes the client record once; idempotence keeps a later
   // ~transactions_cleanup() call from re-entering blocking cleanup on an I/O thread.
   std::atomic<bool> closed_{ false };
