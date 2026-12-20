@@ -107,7 +107,7 @@ void
 active_transaction_record::get_atr(
   const core::cluster& cluster,
   const core::document_id& atr_id,
-  std::function<void(std::error_code, std::optional<active_transaction_record>)>&& cb)
+  utils::movable_function<void(std::error_code, std::optional<active_transaction_record>)>&& cb)
 {
   get_atr(cluster, atr_id, std::nullopt, std::move(cb));
 }
@@ -117,7 +117,7 @@ active_transaction_record::get_atr(
   const core::cluster& cluster,
   const core::document_id& atr_id,
   std::optional<std::chrono::milliseconds> timeout,
-  std::function<void(std::error_code, std::optional<active_transaction_record>)>&& cb)
+  utils::movable_function<void(std::error_code, std::optional<active_transaction_record>)>&& cb)
 {
   core::operations::lookup_in_request req{ atr_id };
   req.timeout = timeout;

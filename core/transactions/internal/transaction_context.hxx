@@ -17,6 +17,7 @@
 #pragma once
 
 #include "core/transactions/async_attempt_context.hxx"
+#include "core/utils/movable_function.hxx"
 #include "couchbase/transactions/transaction_options.hxx"
 #include "couchbase/transactions/transaction_result.hxx"
 #include "couchbase/transactions/transactions_config.hxx"
@@ -73,7 +74,7 @@ public:
 
   [[nodiscard]] auto has_expired_client_side() -> bool;
 
-  void after_delay(std::chrono::milliseconds delay, const std::function<void()>& fn);
+  void after_delay(std::chrono::milliseconds delay, utils::movable_function<void()>&& fn);
 
   [[nodiscard]] auto start_time_client() const
     -> std::chrono::time_point<std::chrono::steady_clock>;
@@ -104,14 +105,11 @@ public:
   void get_multi_replicas_from_preferred_server_group(
     const std::vector<core::document_id>& ids,
     transaction_get_multi_replicas_from_preferred_server_group_mode mode,
-    std::function<
-      void(std::exception_ptr,
-           std::optional<transaction_get_multi_replicas_from_preferred_server_group_result>)>&& cb);
+    async_attempt_context::GetMultiReplicasCallback&& cb);
 
-  void get_multi(
-    const std::vector<core::document_id>& ids,
-    transaction_get_multi_mode mode,
-    std::function<void(std::exception_ptr, std::optional<transaction_get_multi_result>)>&& cb);
+  void get_multi(const std::vector<core::document_id>& ids,
+                 transaction_get_multi_mode mode,
+                 async_attempt_context::GetMultiCallback&& cb);
 
   void get_optional(const core::document_id& id, async_attempt_context::Callback&& cb);
 

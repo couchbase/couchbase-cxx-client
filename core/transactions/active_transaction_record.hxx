@@ -15,11 +15,11 @@
  */
 #pragma once
 
+#include "core/utils/movable_function.hxx"
 #include "internal/atr_entry.hxx"
 
 #include <chrono>
 #include <cstdint>
-#include <functional>
 #include <optional>
 
 namespace couchbase::core
@@ -33,13 +33,13 @@ public:
   static void get_atr(
     const core::cluster& cluster,
     const core::document_id& atr_id,
-    std::function<void(std::error_code, std::optional<active_transaction_record>)>&& cb);
+    utils::movable_function<void(std::error_code, std::optional<active_transaction_record>)>&& cb);
 
   static void get_atr(
     const core::cluster& cluster,
     const core::document_id& atr_id,
     std::optional<std::chrono::milliseconds> timeout,
-    std::function<void(std::error_code, std::optional<active_transaction_record>)>&& cb);
+    utils::movable_function<void(std::error_code, std::optional<active_transaction_record>)>&& cb);
 
   static auto get_atr(const core::cluster& cluster, const core::document_id& atr_id)
     -> std::optional<active_transaction_record>;

@@ -16,6 +16,7 @@
 #pragma once
 
 #include "core/operations/document_query.hxx"
+#include "core/utils/movable_function.hxx"
 #include "transaction_get_multi_mode.hxx"
 #include "transaction_get_multi_replicas_from_preferred_server_group_mode.hxx"
 #include "transaction_get_multi_replicas_from_preferred_server_group_result.hxx"
@@ -40,10 +41,17 @@ class transaction_operation_failed;
 class async_attempt_context
 {
 public:
-  using Callback = std::function<void(std::exception_ptr, std::optional<transaction_get_result>)>;
-  using VoidCallback = std::function<void(std::exception_ptr)>;
+  using Callback =
+    utils::movable_function<void(std::exception_ptr, std::optional<transaction_get_result>)>;
+  using VoidCallback = utils::movable_function<void(std::exception_ptr)>;
   using QueryCallback =
-    std::function<void(std::exception_ptr, std::optional<core::operations::query_response>)>;
+    utils::movable_function<void(std::exception_ptr,
+                                 std::optional<core::operations::query_response>)>;
+  using GetMultiCallback =
+    utils::movable_function<void(std::exception_ptr, std::optional<transaction_get_multi_result>)>;
+  using GetMultiReplicasCallback = utils::movable_function<void(
+    std::exception_ptr,
+    std::optional<transaction_get_multi_replicas_from_preferred_server_group_result>)>;
 
   async_attempt_context() = default;
   async_attempt_context(async_attempt_context&&) = default;
@@ -82,21 +90,17 @@ public:
    * @see network_options::preferred_server_group
    * @see https://docs.couchbase.com/server/current/manage/manage-groups/manage-groups.html
    */
-  virtual void get_replica_from_preferred_server_group(
-    const core::document_id& id,
-    std::function<void(std::exception_ptr, std::optional<transaction_get_result>)>&& cb) = 0;
+  virtual void get_replica_from_preferred_server_group(const core::document_id& id,
+                                                       Callback&& cb) = 0;
 
-  virtual void get_multi(
-    const std::vector<core::document_id>& ids,
-    transaction_get_multi_mode mode,
-    std::function<void(std::exception_ptr, std::optional<transaction_get_multi_result>)>&& cb) = 0;
+  virtual void get_multi(const std::vector<core::document_id>& ids,
+                         transaction_get_multi_mode mode,
+                         GetMultiCallback&& cb) = 0;
 
   virtual void get_multi_replicas_from_preferred_server_group(
     const std::vector<core::document_id>& ids,
     transaction_get_multi_replicas_from_preferred_server_group_mode mode,
-    std::function<void(
-      std::exception_ptr,
-      std::optional<transaction_get_multi_replicas_from_preferred_server_group_result>)>&& cb) = 0;
+    GetMultiReplicasCallback&& cb) = 0;
 
   /**
    * Mutates the specified document with new content, using the document's last
