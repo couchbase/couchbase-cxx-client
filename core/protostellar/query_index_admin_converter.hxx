@@ -29,6 +29,7 @@
 #include "core/operations/management/query_index_create.hxx"
 #include "core/operations/management/query_index_drop.hxx"
 #include "core/operations/management/query_index_get_all.hxx"
+#include "core/utils/name_codec.hxx"
 #include "couchbase/management/query_index.hxx"
 
 #include <couchbase/admin/query/v1/query.pb.h>
@@ -41,75 +42,19 @@ namespace couchbase::core::protostellar::query_index_admin
 namespace v1 = ::couchbase::admin::query::v1;
 namespace om = ::couchbase::core::operations::management;
 
-// Whether the key is already one complete escaped identifier: an opening backtick, a body in which
-// every backslash escapes the character after it and every backtick is escaped or doubled, and the
-// closing backtick at the very end of the key.
-//
-// Ending exactly at the end is the whole question. A key whose identifier closes early -- "`a`,`b`"
-// -- leaves the remainder as loose statement text, and a key ending in a lone backslash -- "`a\" --
-// escapes its own closing backtick and swallows what follows it.
 [[nodiscard]] inline auto
 is_escaped_identifier(const std::string& key) -> bool
 {
-  if (key.size() < 2 || key.front() != '`' || key.back() != '`') {
-    return false;
-  }
-  const auto last = key.size() - 1;
-  for (std::size_t i = 1; i < last;) {
-    if (key[i] == '\\') {
-      if (i + 1 >= last) {
-        return false;
-      }
-      i += 2;
-      continue;
-    }
-    if (key[i] == '`') {
-      if (i + 1 < last && key[i + 1] == '`') {
-        i += 2;
-        continue;
-      }
-      return false;
-    }
-    i += 1;
-  }
-  return true;
+  return utils::query::is_quoted_identifier(key);
 }
 
-// Escapes one index key into exactly one N1QL identifier token.
-//
-// This is the transport's only client-supplied statement text. The gateway builds the statement
-// itself and joins the field list with commas verbatim (gocbcorex cbqueryx), so whatever arrives in
-// `fields` is spliced between the parentheses of CREATE INDEX unchanged. A key that closed its own
-// quoting would add terms to the index -- or change the statement -- rather than name a field.
-//
-// The escape is the one the query parser reads back: a backslash escapes the character after it
-// (parser/n1ql/util.go), so a backtick and a backslash each arrive prefixed by one. Doubling the
-// backtick instead would parse, but reads back as two backticks in the name rather than one, and
-// leaving the backslash bare makes the parser reject the whole statement. Anything else inside the
-// quotes -- spaces, commas, parentheses, newlines -- is part of the identifier and needs no escape,
-// which is why "two words" is a key and not a syntax error.
-//
-// A key that is already one complete identifier is passed through, because that is the form
-// GetAllIndexes reports keys in and the classic query path accepts. "Already" is verified rather
-// than assumed: is_escaped_identifier() is what separates a caller's pre-quoted key from a key
-// carrying quotes that end early.
+// Escapes one index key into a Query SQL++ delimited identifier or dotted identifier path. The
+// gateway joins `fields` verbatim with commas inside CREATE INDEX, so pre-quoted keys are passed
+// through only when they satisfy is_quoted_identifier_path().
 [[nodiscard]] inline auto
 encode_index_key(const std::string& key) -> std::string
 {
-  if (is_escaped_identifier(key)) {
-    return key;
-  }
-  std::string escaped;
-  escaped.reserve(key.size() + 2);
-  escaped.push_back('`');
-  for (const auto c : key) {
-    if (c == '\\' || c == '`') {
-      escaped.push_back('\\');
-    }
-    escaped.push_back(c);
-  }
-  escaped.push_back('`');
-  return escaped;
+  return utils::query::quote_index_key(key);
 }
 
 // Copies the keyspace onto a request whose scope/collection fields are `optional string`. An empty

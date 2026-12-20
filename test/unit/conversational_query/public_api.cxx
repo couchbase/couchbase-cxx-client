@@ -487,6 +487,10 @@ couchbase2_accessor_refuses_every_operation([[maybe_unused]] context& ctx)
 
   auto query = cq_api.query("p", {}, conversational_query_options{}.timeout(10s));
   assert_error(ready(query).first, expected, "query");
+  auto query_backtick = cq_api.query("p",
+                                     { conversational_keyspace{ "`travel-sample`", "s", "c" } },
+                                     conversational_query_options{}.timeout(10s));
+  assert_error(ready(query_backtick).first, expected, "query with backtick on couchbase2");
   auto query_stream = cq_api.query_stream("p", {}, conversational_query_options{}.timeout(10s));
   assert_error(ready(query_stream).first, expected, "query_stream");
   auto begin = cq_api.begin_chat({}, conversational_begin_chat_options{}.timeout(10s));
@@ -524,6 +528,53 @@ an_empty_keyspace_list_fails_before_the_open([[maybe_unused]] context& ctx)
   assert_error(ready(query_stream).first, expected, "query_stream");
   auto begin = cq_api.begin_chat({}, conversational_begin_chat_options{}.timeout(10s));
   assert_error(ready(begin).first, expected, "begin_chat");
+}
+
+void
+invalid_keyspace_names_fail_before_the_open([[maybe_unused]] context& ctx)
+{
+  unopened u{};
+  const couchbase::conversational_query cq_api{ u.impl() };
+  const auto expected = errc::common::invalid_argument;
+  const std::vector<conversational_keyspace> invalid{
+    conversational_keyspace{ "b`k", "s", "c" },
+    conversational_keyspace{ "b", "s`1", "c" },
+    conversational_keyspace{ "b", "s", "c`1" },
+    conversational_keyspace{ "`travel-sample`", "inventory", "hotel" },
+    conversational_keyspace{ "", "s", "c" },
+    conversational_keyspace{ "b", "", "c" },
+    conversational_keyspace{ "b", "s", "" },
+  };
+  for (const auto& ks : invalid) {
+    auto query = cq_api.query("p", { ks }, conversational_query_options{}.timeout(10s));
+    assert_error(ready(query).first, expected, "query");
+    auto query_stream =
+      cq_api.query_stream("p", { ks }, conversational_query_options{}.timeout(10s));
+    assert_error(ready(query_stream).first, expected, "query_stream");
+    auto begin = cq_api.begin_chat({ ks }, conversational_begin_chat_options{}.timeout(10s));
+    assert_error(ready(begin).first, expected, "begin_chat");
+  }
+}
+
+void
+scoped_query_rejects_backticks_before_the_open([[maybe_unused]] context& ctx)
+{
+  auto cluster = couchbase::make_unopened_cluster("couchbase://127.0.0.1");
+  const auto expected = errc::common::invalid_argument;
+  for (const auto& [bucket, scope] : std::vector<std::pair<std::string, std::string>>{
+         { "b`1", "s" },
+         { "b", "s`1" },
+         { "`travel-sample`", "inventory" },
+         { "", "s" },
+         { "b", "" },
+       }) {
+    auto query =
+      cluster.bucket(bucket).scope(scope).query("SELECT 1", query_options{}.timeout(10s));
+    assert_error(ready(query).first, expected, "scope.query");
+    auto stream =
+      cluster.bucket(bucket).scope(scope).query_stream("SELECT 1", query_options{}.timeout(10s));
+    assert_error(ready(stream).first, expected, "scope.query_stream");
+  }
 }
 
 void
@@ -697,6 +748,8 @@ tests() -> test_suite
       // Starts and stops a public cluster's I/O thread.
       { CASE(couchbase2_accessor_refuses_every_operation), {}, timeout::network },
       { CASE(an_empty_keyspace_list_fails_before_the_open), {}, timeout::fast },
+      { CASE(invalid_keyspace_names_fail_before_the_open), {}, timeout::fast },
+      { CASE(scoped_query_rejects_backticks_before_the_open), {}, timeout::network },
       { CASE(keyspace_from_names_and_from_collection_encode_alike), {}, timeout::network },
       { CASE(attach_chat_rejects_an_empty_handle), {}, timeout::fast },
       { CASE(local_rejections_record_a_span), {}, timeout::fast },

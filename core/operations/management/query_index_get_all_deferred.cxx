@@ -30,6 +30,10 @@ query_index_get_all_deferred_request::encode_to(encoded_request_type& encoded,
   -> std::error_code
 {
 
+  if (query_ctx.has_value() && !query_ctx.is_valid()) {
+    return errc::common::invalid_argument;
+  }
+
   // essentially same as query_index_get_all_request::encode_to, except for the state condition. If
   // you change this, you probably need to change that as well.
   const std::string bucket_cond = "bucket_id = $bucket_name";

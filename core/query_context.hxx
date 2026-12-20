@@ -16,7 +16,7 @@
  */
 #pragma once
 
-#include <spdlog/fmt/bundled/core.h>
+#include "core/utils/name_codec.hxx"
 
 #include <optional>
 #include <string>
@@ -48,10 +48,17 @@ public:
            !scope_name_->empty();
   }
 
+  [[nodiscard]] auto is_valid() const -> bool
+  {
+    return has_value() && utils::query::is_valid_namespace(namespace_id_) &&
+           utils::query::all_path_components_valid({ bucket_name_.value(), scope_name_.value() });
+  }
+
   [[nodiscard]] auto value() const -> std::string
   {
     if (has_value()) {
-      return fmt::format("{}:`{}`.`{}`", namespace_id_, bucket_name_.value(), scope_name_.value());
+      return utils::query::quote_query_context(
+        namespace_id_, bucket_name_.value(), scope_name_.value());
     }
     return {};
   }

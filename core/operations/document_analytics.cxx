@@ -68,8 +68,11 @@ encode_analytics_options(tao::json::value& body, const analytics_request& reques
     if (request.scope_qualifier) {
       body["query_context"] = request.scope_qualifier.value();
     } else if (request.scope_name && request.bucket_name) {
-      // The query context is parsed as SQL++, so its two names are quoted through the same encoder
-      // the management statements use rather than wrapped in bare backticks.
+      if (!utils::analytics::all_quotable({ *request.bucket_name, *request.scope_name })) {
+        return errc::common::invalid_argument;
+      }
+      // Analytics parses query_context with SQLPP.jj, so both names follow the same rules as
+      // management statements.
       body["query_context"] = fmt::format("default:{}.{}",
                                           utils::analytics::quote_identifier(*request.bucket_name),
                                           utils::analytics::quote_identifier(*request.scope_name));

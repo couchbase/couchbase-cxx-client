@@ -18,7 +18,9 @@
 #include "analytics.hxx"
 #include "core/cluster.hxx"
 #include "core/tracing/constants.hxx"
+#include "core/tracing/noop_tracer.hxx"
 #include "core/tracing/tracer_wrapper.hxx"
+#include "core/utils/name_codec.hxx"
 #include "error.hxx"
 #include "internal_search_error_context.hxx"
 #include "internal_search_meta_data.hxx"
@@ -32,9 +34,8 @@
 
 #include <couchbase/bucket.hxx>
 #include <couchbase/collection.hxx>
+#include <couchbase/error_codes.hxx>
 #include <couchbase/scope.hxx>
-
-#include <spdlog/fmt/bundled/core.h>
 
 #include <memory>
 #include <utility>
@@ -51,7 +52,9 @@ public:
     : core_{ std::move(core) }
     , bucket_name_{ bucket_name }
     , name_{ name }
-    , query_context_{ fmt::format("default:`{}`.`{}`", bucket_name_, name_) }
+    , query_context_{ core::utils::query::all_path_components_valid({ bucket_name_, name_ })
+                        ? core::utils::query::quote_query_context("default", bucket_name_, name_)
+                        : std::string{} }
     , crypto_manager_{ std::move(crypto_manager) }
   {
   }
@@ -81,6 +84,10 @@ public:
     auto obs_rec = create_observability_recorder(
       core::tracing::operation::query, core::service_type::query, options.parent_span);
     obs_rec->with_query_statement(statement, options);
+    if (!core::utils::query::all_path_components_valid({ bucket_name_, name_ })) {
+      obs_rec->finish(errc::common::invalid_argument);
+      return handler(error{ errc::common::invalid_argument }, {});
+    }
 
     auto request = core::impl::build_query_request(
       std::move(statement), query_context_, std::move(options), obs_rec->operation_span());
@@ -102,6 +109,10 @@ public:
     auto obs_rec = create_observability_recorder(
       core::tracing::operation::query, core::service_type::query, options.parent_span);
     obs_rec->with_query_statement(statement, options);
+    if (!core::utils::query::all_path_components_valid({ bucket_name_, name_ })) {
+      obs_rec->finish(errc::common::invalid_argument);
+      return handler(error{ errc::common::invalid_argument }, {});
+    }
     auto request = core::impl::build_query_request(
       std::move(statement), query_context_, std::move(options), obs_rec->operation_span());
     core::impl::dispatch_query_stream(
@@ -171,8 +182,14 @@ private:
     const std::shared_ptr<tracing::request_span>& parent_span) const
     -> std::unique_ptr<core::impl::observability_recorder>
   {
+    auto tracer = core_.tracer();
+    if (!tracer) {
+      static const auto noop = core::tracing::tracer_wrapper::create(
+        std::make_shared<core::tracing::noop_tracer>(), nullptr);
+      tracer = noop;
+    }
     auto rec = core::impl::observability_recorder::create(
-      operation_name, parent_span, core_.tracer(), core_.meter());
+      operation_name, parent_span, tracer, core_.meter());
 
     rec->with_service(core::tracing::service_name_for_http_service(service));
     rec->with_bucket_name(bucket_name_);

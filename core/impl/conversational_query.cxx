@@ -25,6 +25,7 @@
 #include "core/tracing/noop_tracer.hxx"
 #include "core/tracing/tracer_wrapper.hxx"
 #include "core/utils/binary.hxx"
+#include "core/utils/name_codec.hxx"
 #include "internal_conversational_stream_result.hxx"
 #include "internal_error_context.hxx"
 #include "observability_recorder.hxx"
@@ -401,10 +402,19 @@ check_locally(const conversational_query_impl& impl,
               const std::vector<conversational_keyspace>& keyspaces,
               const cq::model_inputs& inputs) -> std::error_code
 {
-  if (!impl.couchbase2() && keyspaces.empty()) {
+  if (impl.couchbase2()) {
+    return errc::common::feature_not_available;
+  }
+  if (keyspaces.empty()) {
     return errc::common::invalid_argument;
   }
-  return check_locally(impl, inputs);
+  for (const auto& k : keyspaces) {
+    if (!core::utils::query::all_path_components_valid(
+          { k.bucket_name(), k.scope_name(), k.collection_name() })) {
+      return errc::common::invalid_argument;
+    }
+  }
+  return cq::validate(inputs);
 }
 } // namespace
 
