@@ -127,12 +127,13 @@ transaction_context::has_expired_client_side() -> bool
 }
 
 void
-transaction_context::after_delay(std::chrono::milliseconds delay, const std::function<void()>& fn)
+transaction_context::after_delay(std::chrono::milliseconds delay,
+                                 utils::movable_function<void()>&& fn)
 {
   auto timer = std::make_shared<asio::steady_timer>(this->transactions_.cluster_ref().io_context());
   timer->expires_after(delay);
-  timer->async_wait([timer, fn](std::error_code) {
-    // have to always call the function, even if timer was canceled.
+  timer->async_wait([timer, fn = std::move(fn)](std::error_code) mutable {
+    // Always invoke the callback, even if the timer was canceled.
     fn();
   });
 }
@@ -192,9 +193,7 @@ void
 transaction_context::get_multi_replicas_from_preferred_server_group(
   const std::vector<core::document_id>& ids,
   transaction_get_multi_replicas_from_preferred_server_group_mode mode,
-  std::function<
-    void(std::exception_ptr,
-         std::optional<transaction_get_multi_replicas_from_preferred_server_group_result>)>&& cb)
+  async_attempt_context::GetMultiReplicasCallback&& cb)
 {
   if (current_attempt_context_) {
     return current_attempt_context_->get_multi_replicas_from_preferred_server_group(
@@ -204,10 +203,9 @@ transaction_context::get_multi_replicas_from_preferred_server_group(
 }
 
 void
-transaction_context::get_multi(
-  const std::vector<core::document_id>& ids,
-  transaction_get_multi_mode mode,
-  std::function<void(std::exception_ptr, std::optional<transaction_get_multi_result>)>&& cb)
+transaction_context::get_multi(const std::vector<core::document_id>& ids,
+                               transaction_get_multi_mode mode,
+                               async_attempt_context::GetMultiCallback&& cb)
 {
   if (current_attempt_context_) {
     return current_attempt_context_->get_multi(ids, mode, std::move(cb));

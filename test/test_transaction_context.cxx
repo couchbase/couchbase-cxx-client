@@ -28,6 +28,7 @@
 #include "core/transactions/internal/utils.hxx"
 #include "core/utils/movable_function.hxx"
 
+#include <atomic>
 #include <exception>
 #include <spdlog/spdlog.h>
 
@@ -657,4 +658,122 @@ TEST_CASE("transactions: auto-rollback that expires raises the original failure,
 
   REQUIRE(raised.has_value());
   REQUIRE(raised.value() == failure_type::FAIL);
+}
+
+TEST_CASE("transactions: a hook throwing in remove_staged_insert completes the remove callback",
+          "[transactions]")
+{
+  test::utils::integration_test_guard integration;
+  test::utils::open_bucket(integration.cluster, integration.ctx.bucket);
+
+  auto hooks = std::make_shared<attempt_context_testing_hooks>();
+  hooks->has_expired_client_side = [](std::shared_ptr<attempt_context>,
+                                      const std::string& place,
+                                      std::optional<const std::string>) -> bool {
+    if (place == STAGE_REMOVE_STAGED_INSERT) {
+      throw std::runtime_error("injected remove_staged_insert failure");
+    }
+    return false;
+  };
+  couchbase::transactions::transactions_config cfg{};
+  cfg.timeout(std::chrono::seconds(10));
+  cfg.test_factories(hooks, std::make_shared<cleanup_testing_hooks>());
+  auto [ec, txns] =
+    couchbase::core::transactions::transactions::create(integration.cluster, cfg).get();
+  REQUIRE_FALSE(ec);
+
+  couchbase::core::document_id id{
+    integration.ctx.bucket, "_default", "_default", test::utils::uniq_id("txn")
+  };
+  auto tx = transaction_context::create(*txns);
+  tx->new_attempt_context();
+
+  auto inserted = std::make_shared<std::promise<std::optional<transaction_get_result>>>();
+  tx->insert(id,
+             tx_content_json,
+             [inserted](std::exception_ptr err, std::optional<transaction_get_result> res) {
+               inserted->set_value(err ? std::nullopt : std::move(res));
+             });
+  auto doc = inserted->get_future().get();
+  REQUIRE(doc.has_value());
+
+  auto removed = std::make_shared<std::promise<std::exception_ptr>>();
+  tx->remove(*doc, [removed](std::exception_ptr err) {
+    removed->set_value(std::move(err));
+  });
+  auto remove_future = removed->get_future();
+  REQUIRE(remove_future.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+  REQUIRE(remove_future.get() != nullptr);
+
+  auto rolled_back = std::make_shared<std::promise<std::exception_ptr>>();
+  tx->rollback([rolled_back](std::exception_ptr err) {
+    rolled_back->set_value(std::move(err));
+  });
+  auto rollback_future = rolled_back->get_future();
+  REQUIRE(rollback_future.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+  REQUIRE(rollback_future.get() == nullptr);
+}
+
+TEST_CASE("transactions: a hook throwing in create_staged_insert completes the insert callback",
+          "[transactions]")
+{
+  test::utils::integration_test_guard integration;
+  test::utils::open_bucket(integration.cluster, integration.ctx.bucket);
+
+  auto hooks = std::make_shared<attempt_context_testing_hooks>();
+  auto armed = std::make_shared<std::atomic_bool>(false);
+  hooks->has_expired_client_side = [armed](std::shared_ptr<attempt_context>,
+                                           const std::string& place,
+                                           std::optional<const std::string>) -> bool {
+    if (armed->load(std::memory_order_acquire) && place == STAGE_CREATE_STAGED_INSERT) {
+      throw std::runtime_error("injected create_staged_insert failure");
+    }
+    return false;
+  };
+  couchbase::transactions::transactions_config cfg{};
+  cfg.timeout(std::chrono::seconds(10));
+  cfg.test_factories(hooks, std::make_shared<cleanup_testing_hooks>());
+  auto [ec, txns] =
+    couchbase::core::transactions::transactions::create(integration.cluster, cfg).get();
+  REQUIRE_FALSE(ec);
+
+  auto make_id = [&] {
+    return couchbase::core::document_id{
+      integration.ctx.bucket, "_default", "_default", test::utils::uniq_id("txn")
+    };
+  };
+  auto tx = transaction_context::create(*txns);
+  tx->new_attempt_context();
+
+  // The first insert selects the ATR so the second invokes create_staged_insert() inline inside
+  // select_atr_if_needed_unlocked().
+  auto first = std::make_shared<std::promise<std::exception_ptr>>();
+  tx->insert(make_id(), tx_content_json, [first](std::exception_ptr err, auto) {
+    first->set_value(std::move(err));
+  });
+  REQUIRE(first->get_future().get() == nullptr);
+
+  armed->store(true, std::memory_order_release);
+  auto second = std::make_shared<std::promise<std::exception_ptr>>();
+  tx->insert(make_id(), tx_content_json, [second](std::exception_ptr err, auto) {
+    second->set_value(std::move(err));
+  });
+  auto second_future = second->get_future();
+  REQUIRE(second_future.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+  auto second_err = second_future.get();
+  REQUIRE(second_err != nullptr);
+  try {
+    std::rethrow_exception(second_err);
+  } catch (const transaction_operation_failed& ex) {
+    REQUIRE(ex.ec() == FAIL_OTHER);
+  }
+
+  armed->store(false, std::memory_order_release);
+  auto rolled_back = std::make_shared<std::promise<std::exception_ptr>>();
+  tx->rollback([rolled_back](std::exception_ptr err) {
+    rolled_back->set_value(std::move(err));
+  });
+  auto rollback_future = rolled_back->get_future();
+  REQUIRE(rollback_future.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+  REQUIRE(rollback_future.get() == nullptr);
 }
