@@ -516,15 +516,15 @@ staged_mutation_queue::commit(const std::shared_ptr<attempt_context_impl>& ctx,
     [this, ctx](std::size_t idx, utils::movable_function<void(std::exception_ptr)> done) {
       auto& item = queue_[idx];
       auto timer = std::make_shared<asio::steady_timer>(ctx->cluster_ref().io_context());
-      async_constant_delay delay(timer);
+      auto delay = std::make_shared<async_constant_delay>(std::move(timer));
 
       switch (item.type()) {
         case staged_mutation_type::REMOVE:
-          remove_doc(ctx, item, delay, std::move(done));
+          remove_doc(ctx, item, std::move(delay), std::move(done));
           break;
         case staged_mutation_type::INSERT:
         case staged_mutation_type::REPLACE:
-          commit_doc(ctx, item, delay, std::move(done));
+          commit_doc(ctx, item, std::move(delay), std::move(done));
           break;
       }
     },
@@ -555,15 +555,15 @@ staged_mutation_queue::rollback(const std::shared_ptr<attempt_context_impl>& ctx
     [this, ctx](std::size_t idx, utils::movable_function<void(std::exception_ptr)> done) {
       auto& item = queue_[idx];
       auto timer = std::make_shared<asio::steady_timer>(ctx->cluster_ref().io_context());
-      async_exp_delay delay(timer);
+      auto delay = std::make_shared<async_exp_delay>(std::move(timer));
 
       switch (item.type()) {
         case staged_mutation_type::INSERT:
-          rollback_insert(ctx, item, delay, std::move(done));
+          rollback_insert(ctx, item, std::move(delay), std::move(done));
           break;
         case staged_mutation_type::REMOVE:
         case staged_mutation_type::REPLACE:
-          rollback_remove_or_replace(ctx, item, delay, std::move(done));
+          rollback_remove_or_replace(ctx, item, std::move(delay), std::move(done));
           break;
       }
     },
@@ -577,7 +577,7 @@ staged_mutation_queue::rollback(const std::shared_ptr<attempt_context_impl>& ctx
 void
 staged_mutation_queue::rollback_insert(const std::shared_ptr<attempt_context_impl>& ctx,
                                        const staged_mutation& item,
-                                       async_exp_delay& delay,
+                                       std::shared_ptr<async_exp_delay> delay,
                                        utils::movable_function<void(std::exception_ptr)> callback)
 {
   CB_ATTEMPT_CTX_LOG_TRACE(
@@ -585,11 +585,12 @@ staged_mutation_queue::rollback_insert(const std::shared_ptr<attempt_context_imp
 
   asio::post(
     ctx->cluster_ref().io_context(),
-    [this, callback = std::move(callback), ctx, &item, delay]() mutable {
-      auto handler = [this, callback = std::move(callback), ctx, &item, delay](
+    [this, callback = std::move(callback), ctx, &item, delay = std::move(delay)]() mutable {
+      auto handler = [this, callback = std::move(callback), ctx, &item, delay = std::move(delay)](
                        const std::optional<client_error>& e) mutable {
         if (e) {
-          return handle_rollback_insert_error(e.value(), ctx, item, delay, std::move(callback));
+          return handle_rollback_insert_error(
+            e.value(), ctx, item, std::move(delay), std::move(callback));
         }
         return callback({});
       };
@@ -602,7 +603,7 @@ staged_mutation_queue::rollback_insert(const std::shared_ptr<attempt_context_imp
       return ctx->hooks_.before_rollback_delete_inserted(
         ctx,
         item.id().key(),
-        [handler = std::move(handler), ctx, &item, delay](std::optional<error_class> ec) mutable {
+        [handler = std::move(handler), ctx, &item](std::optional<error_class> ec) mutable {
           if (ec) {
             return handler(client_error(*ec, "before_rollback_delete_insert hook threw error"));
           }
@@ -617,7 +618,7 @@ staged_mutation_queue::rollback_insert(const std::shared_ptr<attempt_context_imp
           wrap_durable_request(req, ctx->overall()->config());
           return ctx->cluster_ref().execute(
             req,
-            [handler = std::move(handler), ctx, &item, delay](
+            [handler = std::move(handler), ctx, &item](
               const core::operations::mutate_in_response& resp) mutable {
               CB_ATTEMPT_CTX_LOG_TRACE(
                 ctx, "mutate_in for {} with cas {}", item.id(), item.cas().value());
@@ -633,7 +634,7 @@ void
 staged_mutation_queue::rollback_remove_or_replace(
   const std::shared_ptr<attempt_context_impl>& ctx,
   const staged_mutation& item,
-  async_exp_delay& delay,
+  std::shared_ptr<async_exp_delay> delay,
   utils::movable_function<void(std::exception_ptr)> callback)
 {
   CB_ATTEMPT_CTX_LOG_TRACE(
@@ -641,12 +642,12 @@ staged_mutation_queue::rollback_remove_or_replace(
 
   asio::post(
     ctx->cluster_ref().io_context(),
-    [this, callback = std::move(callback), ctx, &item, delay]() mutable {
-      auto handler = [this, callback = std::move(callback), ctx, &item, delay](
+    [this, callback = std::move(callback), ctx, &item, delay = std::move(delay)]() mutable {
+      auto handler = [this, callback = std::move(callback), ctx, &item, delay = std::move(delay)](
                        const std::optional<client_error>& e) mutable {
         if (e) {
           return handle_rollback_remove_or_replace_error(
-            e.value(), ctx, item, delay, std::move(callback));
+            e.value(), ctx, item, std::move(delay), std::move(callback));
         }
         return callback({});
       };
@@ -658,7 +659,7 @@ staged_mutation_queue::rollback_remove_or_replace(
       ctx->hooks_.before_doc_rolled_back(
         ctx,
         item.id().key(),
-        [handler = std::move(handler), ctx, &item, delay](std::optional<error_class> ec) mutable {
+        [handler = std::move(handler), ctx, &item](std::optional<error_class> ec) mutable {
           if (ec) {
             return handler(client_error(*ec, "before_doc_rolled_back hook threw error"));
           }
@@ -673,7 +674,7 @@ staged_mutation_queue::rollback_remove_or_replace(
           wrap_durable_request(req, ctx->overall()->config());
           return ctx->cluster_ref().execute(
             req,
-            [handler = std::move(handler), ctx, &item, delay](
+            [handler = std::move(handler), ctx, &item](
               const core::operations::mutate_in_response& resp) mutable {
               auto res = result::create_from_subdoc_response(resp);
               return validate_rollback_remove_or_replace_result(ctx, res, item, std::move(handler));
@@ -685,7 +686,7 @@ staged_mutation_queue::rollback_remove_or_replace(
 void
 staged_mutation_queue::commit_doc(const std::shared_ptr<attempt_context_impl>& ctx,
                                   staged_mutation& item,
-                                  async_constant_delay& delay,
+                                  std::shared_ptr<async_constant_delay> delay,
                                   utils::movable_function<void(std::exception_ptr)> callback,
                                   bool ambiguity_resolution_mode,
                                   bool cas_zero_mode)
@@ -702,13 +703,13 @@ staged_mutation_queue::commit_doc(const std::shared_ptr<attempt_context_impl>& c
      callback = std::move(callback),
      ctx,
      &item,
-     delay,
+     delay = std::move(delay),
      cas_zero_mode,
      ambiguity_resolution_mode]() mutable {
       ctx->check_expiry_during_commit_or_rollback(
         STAGE_COMMIT_DOC, std::optional<const std::string>(item.id().key()));
 
-      auto handler = [this, callback = std::move(callback), ctx, &item, delay](
+      auto handler = [this, callback = std::move(callback), ctx, &item, delay = std::move(delay)](
                        const std::optional<client_error>& e,
                        bool ambiguity_resolution_mode,
                        bool cas_zero_mode) mutable {
@@ -716,7 +717,7 @@ staged_mutation_queue::commit_doc(const std::shared_ptr<attempt_context_impl>& c
           return handle_commit_doc_error(e.value(),
                                          ctx,
                                          item,
-                                         delay,
+                                         std::move(delay),
                                          ambiguity_resolution_mode,
                                          cas_zero_mode,
                                          std::move(callback));
@@ -727,7 +728,7 @@ staged_mutation_queue::commit_doc(const std::shared_ptr<attempt_context_impl>& c
       ctx->hooks_.before_doc_committed(
         ctx,
         item.id().key(),
-        [handler = std::move(handler), ctx, &item, delay, ambiguity_resolution_mode, cas_zero_mode](
+        [handler = std::move(handler), ctx, &item, ambiguity_resolution_mode, cas_zero_mode](
           const std::optional<error_class> ec) mutable {
           if (ec) {
             return handler(client_error(*ec, "before_doc_committed hook threw error"),
@@ -749,7 +750,6 @@ staged_mutation_queue::commit_doc(const std::shared_ptr<attempt_context_impl>& c
                 [handler = std::move(handler),
                  ctx,
                  &item,
-                 delay,
                  ambiguity_resolution_mode,
                  cas_zero_mode](const core::operations::insert_response& resp) mutable {
                   auto res = result::create_from_mutation_response(resp);
@@ -794,12 +794,8 @@ staged_mutation_queue::commit_doc(const std::shared_ptr<attempt_context_impl>& c
 
             return ctx->cluster_ref().execute(
               req,
-              [handler = std::move(handler),
-               ctx,
-               &item,
-               delay,
-               ambiguity_resolution_mode,
-               cas_zero_mode](const operations::mutate_in_response& resp) mutable {
+              [handler = std::move(handler), ctx, &item, ambiguity_resolution_mode, cas_zero_mode](
+                const operations::mutate_in_response& resp) mutable {
                 auto res = result::create_from_mutation_response(resp);
                 return validate_commit_doc_result(
                   ctx,
@@ -840,12 +836,8 @@ staged_mutation_queue::commit_doc(const std::shared_ptr<attempt_context_impl>& c
             wrap_durable_request(req, ctx->overall()->config());
             return ctx->cluster_ref().execute(
               req,
-              [handler = std::move(handler),
-               ctx,
-               &item,
-               delay,
-               ambiguity_resolution_mode,
-               cas_zero_mode](const core::operations::mutate_in_response& resp) mutable {
+              [handler = std::move(handler), ctx, &item, ambiguity_resolution_mode, cas_zero_mode](
+                const core::operations::mutate_in_response& resp) mutable {
                 auto res = result::create_from_subdoc_response(resp);
                 return validate_commit_doc_result(
                   ctx,
@@ -887,12 +879,8 @@ staged_mutation_queue::commit_doc(const std::shared_ptr<attempt_context_impl>& c
 
           return ctx->cluster_ref().execute(
             req,
-            [handler = std::move(handler),
-             ctx,
-             &item,
-             delay,
-             ambiguity_resolution_mode,
-             cas_zero_mode](const operations::mutate_in_response& resp) mutable {
+            [handler = std::move(handler), ctx, &item, ambiguity_resolution_mode, cas_zero_mode](
+              const operations::mutate_in_response& resp) mutable {
               auto res = result::create_from_mutation_response(resp);
               return validate_commit_doc_result(
                 ctx,
@@ -914,18 +902,19 @@ staged_mutation_queue::commit_doc(const std::shared_ptr<attempt_context_impl>& c
 void
 staged_mutation_queue::remove_doc(const std::shared_ptr<attempt_context_impl>& ctx,
                                   const staged_mutation& item,
-                                  async_constant_delay& delay,
+                                  std::shared_ptr<async_constant_delay> delay,
                                   utils::movable_function<void(std::exception_ptr)> callback)
 {
   CB_ATTEMPT_CTX_LOG_TRACE(ctx, "remove doc {}", item.id());
 
   asio::post(
     ctx->cluster_ref().io_context(),
-    [this, callback = std::move(callback), ctx, &item, delay]() mutable {
-      auto handler = [this, ctx, &item, delay, callback = std::move(callback)](
+    [this, callback = std::move(callback), ctx, &item, delay = std::move(delay)]() mutable {
+      auto handler = [this, ctx, &item, delay = std::move(delay), callback = std::move(callback)](
                        const std::optional<client_error>& e) mutable {
         if (e) {
-          return handle_remove_doc_error(e.value(), ctx, item, delay, std::move(callback));
+          return handle_remove_doc_error(
+            e.value(), ctx, item, std::move(delay), std::move(callback));
         }
         return callback({});
       };
@@ -933,7 +922,7 @@ staged_mutation_queue::remove_doc(const std::shared_ptr<attempt_context_impl>& c
       ctx->check_expiry_during_commit_or_rollback(
         STAGE_REMOVE_DOC, std::optional<const std::string>(item.id().key()));
       return ctx->hooks_.before_doc_removed(
-        ctx, item.id().key(), [ctx, &item, delay, handler = std::move(handler)](auto ec) mutable {
+        ctx, item.id().key(), [ctx, &item, handler = std::move(handler)](auto ec) mutable {
           if (ec) {
             return handler(client_error(*ec, "before_doc_removed hook threw error"));
           }
@@ -941,7 +930,7 @@ staged_mutation_queue::remove_doc(const std::shared_ptr<attempt_context_impl>& c
           wrap_durable_request(req, ctx->overall()->config());
           return ctx->cluster_ref().execute(
             req,
-            [handler = std::move(handler), ctx, &item, delay](
+            [handler = std::move(handler), ctx, &item](
               const core::operations::remove_response& resp) mutable {
               auto res = result::create_from_mutation_response(resp);
               return validate_remove_doc_result(ctx, res, item, std::move(handler));
@@ -1050,7 +1039,7 @@ staged_mutation_queue::handle_commit_doc_error(
   const client_error& e,
   const std::shared_ptr<attempt_context_impl>& ctx,
   staged_mutation& item,
-  async_constant_delay& delay,
+  std::shared_ptr<async_constant_delay> delay,
   bool ambiguity_resolution_mode,
   bool cas_zero_mode,
   utils::movable_function<void(std::exception_ptr)> callback)
@@ -1086,19 +1075,20 @@ staged_mutation_queue::handle_commit_doc_error(
         throw transaction_operation_failed(ec, e.what()).no_rollback().failed_post_commit();
     }
   } catch (const retry_operation&) {
-    delay([this,
-           callback = std::move(callback),
-           ctx,
-           &item,
-           delay,
-           ambiguity_resolution_mode,
-           cas_zero_mode](const std::exception_ptr& exc) mutable {
+    (*delay)([this,
+              callback = std::move(callback),
+              ctx,
+              &item,
+              delay,
+              ambiguity_resolution_mode,
+              cas_zero_mode](const std::exception_ptr& exc) mutable {
       if (exc) {
         callback(exc);
         return;
       }
       CB_ATTEMPT_CTX_LOG_TRACE(ctx, "retrying commit_doc");
-      commit_doc(ctx, item, delay, std::move(callback), ambiguity_resolution_mode, cas_zero_mode);
+      commit_doc(
+        ctx, item, std::move(delay), std::move(callback), ambiguity_resolution_mode, cas_zero_mode);
     });
   } catch (const transaction_operation_failed&) {
     callback(std::current_exception());
@@ -1110,7 +1100,7 @@ staged_mutation_queue::handle_remove_doc_error(
   const client_error& e,
   const std::shared_ptr<attempt_context_impl>& ctx,
   const staged_mutation& item,
-  async_constant_delay& delay,
+  std::shared_ptr<async_constant_delay> delay,
   utils::movable_function<void(std::exception_ptr)> callback)
 {
   try {
@@ -1128,14 +1118,14 @@ staged_mutation_queue::handle_remove_doc_error(
         throw transaction_operation_failed(ec, e.what()).no_rollback().failed_post_commit();
     }
   } catch (const retry_operation&) {
-    delay([this, callback = std::move(callback), ctx, &item, delay](
-            const std::exception_ptr& exc) mutable {
+    (*delay)([this, callback = std::move(callback), ctx, &item, delay](
+               const std::exception_ptr& exc) mutable {
       if (exc) {
         callback(exc);
         return;
       }
       CB_ATTEMPT_CTX_LOG_TRACE(ctx, "retrying remove_doc");
-      remove_doc(ctx, item, delay, std::move(callback));
+      remove_doc(ctx, item, std::move(delay), std::move(callback));
     });
   } catch (const transaction_operation_failed&) {
     callback(std::current_exception());
@@ -1147,7 +1137,7 @@ staged_mutation_queue::handle_rollback_insert_error(
   const client_error& e,
   const std::shared_ptr<attempt_context_impl>& ctx,
   const staged_mutation& item,
-  async_exp_delay& delay,
+  std::shared_ptr<async_exp_delay> delay,
   utils::movable_function<void(std::exception_ptr)> callback)
 {
   try {
@@ -1177,14 +1167,14 @@ staged_mutation_queue::handle_rollback_insert_error(
         throw retry_operation("retry rollback insert");
     }
   } catch (const retry_operation&) {
-    delay([this, callback = std::move(callback), ctx, &item, delay](
-            const std::exception_ptr& exc) mutable {
+    (*delay)([this, callback = std::move(callback), ctx, &item, delay](
+               const std::exception_ptr& exc) mutable {
       if (exc) {
         callback(exc);
         return;
       }
       CB_ATTEMPT_CTX_LOG_TRACE(ctx, "retrying rollback_insert");
-      rollback_insert(ctx, item, delay, std::move(callback));
+      rollback_insert(ctx, item, std::move(delay), std::move(callback));
     });
   } catch (const transaction_operation_failed&) {
     callback(std::current_exception());
@@ -1196,7 +1186,7 @@ staged_mutation_queue::handle_rollback_remove_or_replace_error(
   const client_error& e,
   const std::shared_ptr<attempt_context_impl>& ctx,
   const staged_mutation& item,
-  async_exp_delay& delay,
+  std::shared_ptr<async_exp_delay> delay,
   utils::movable_function<void(std::exception_ptr)> callback)
 {
   try {
@@ -1229,14 +1219,14 @@ staged_mutation_queue::handle_rollback_remove_or_replace_error(
         throw retry_operation("retry rollback_remove_or_replace");
     }
   } catch (const retry_operation&) {
-    delay([this, callback = std::move(callback), ctx, &item, delay](
-            const std::exception_ptr& exc) mutable {
+    (*delay)([this, callback = std::move(callback), ctx, &item, delay](
+               const std::exception_ptr& exc) mutable {
       if (exc) {
         callback(exc);
         return;
       }
       CB_ATTEMPT_CTX_LOG_TRACE(ctx, "retrying rollback_remove_or_replace");
-      rollback_remove_or_replace(ctx, item, delay, std::move(callback));
+      rollback_remove_or_replace(ctx, item, std::move(delay), std::move(callback));
     });
   } catch (const transaction_operation_failed&) {
     callback(std::current_exception());

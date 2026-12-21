@@ -256,6 +256,11 @@ struct async_timed_exp_delay {
     , timeout(std::chrono::duration_cast<std::chrono::nanoseconds>(limit))
   {
   }
+  ~async_timed_exp_delay() = default;
+  async_timed_exp_delay(const async_timed_exp_delay&) = delete;
+  auto operator=(const async_timed_exp_delay&) -> async_timed_exp_delay& = delete;
+  async_timed_exp_delay(async_timed_exp_delay&&) = delete;
+  auto operator=(async_timed_exp_delay&&) -> async_timed_exp_delay& = delete;
   void operator()(utils::movable_function<void(std::exception_ptr)> callback) const
   {
     auto now = std::chrono::steady_clock::now();
@@ -314,6 +319,11 @@ struct async_exp_delay {
                       DEFAULT_RETRY_OP_MAX_RETRIES)
   {
   }
+  ~async_exp_delay() = default;
+  async_exp_delay(const async_exp_delay&) = delete;
+  auto operator=(const async_exp_delay&) -> async_exp_delay& = delete;
+  async_exp_delay(async_exp_delay&&) = delete;
+  auto operator=(async_exp_delay&&) -> async_exp_delay& = delete;
 
   void operator()(
     utils::movable_function<void(std::exception_ptr)> callback,
@@ -380,6 +390,11 @@ struct async_constant_delay {
     : async_constant_delay(std::move(timer), DEFAULT_RETRY_OP_DELAY, DEFAULT_RETRY_OP_MAX_RETRIES)
   {
   }
+  ~async_constant_delay() = default;
+  async_constant_delay(const async_constant_delay&) = delete;
+  auto operator=(const async_constant_delay&) -> async_constant_delay& = delete;
+  async_constant_delay(async_constant_delay&&) = delete;
+  auto operator=(async_constant_delay&&) -> async_constant_delay& = delete;
 
   void operator()(utils::movable_function<void(std::exception_ptr)> callback)
   {
