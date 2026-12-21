@@ -79,6 +79,7 @@
 #include "core/operations/management/search_index_upsert.hxx"
 #include "core/protostellar/compression_settings.hxx"
 #include "core/protostellar/dispatcher.hxx"
+#include "core/protostellar/error_utils.hxx"
 #include "core/timeout_defaults.hxx"
 #include "core/utils/movable_function.hxx"
 
@@ -88,6 +89,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <type_traits>
 
 namespace couchbase::core::protostellar
 {
@@ -201,6 +203,54 @@ requested_durability(const Request& request) -> couchbase::durability_level
   } else {
     static_cast<void>(request);
     return couchbase::durability_level::none;
+  }
+}
+
+// Classifies a non-KV couchbase2 request by whether it can mutate server state (RFC 77). Shared by
+// component::execute() for DEADLINE_EXCEEDED mapping and cluster_impl's retry loop for
+// post-dispatch budget expiry so both timeout exits agree on every request type.
+template<class Request>
+[[nodiscard]] auto
+operation_kind_for(const Request& request) -> operation_kind
+{
+  if constexpr (std::is_same_v<Request, operations::query_request> ||
+                std::is_same_v<Request, operations::analytics_request>) {
+    return request.readonly ? operation_kind::read_only : operation_kind::mutating;
+  } else if constexpr (
+    std::is_same_v<Request, operations::search_request> ||
+    std::is_same_v<Request, operations::document_view_request> ||
+    std::is_same_v<Request, operations::management::bucket_get_all_request> ||
+    std::is_same_v<Request, operations::management::bucket_get_request> ||
+    std::is_same_v<Request, operations::management::scope_get_all_request> ||
+    std::is_same_v<Request, operations::management::query_index_get_all_request> ||
+    std::is_same_v<Request, operations::management::search_index_get_request> ||
+    std::is_same_v<Request, operations::management::search_index_get_all_request> ||
+    std::is_same_v<Request, operations::management::search_index_analyze_document_request> ||
+    std::is_same_v<Request, operations::management::search_index_get_documents_count_request>) {
+    static_cast<void>(request);
+    return operation_kind::read_only;
+  } else if constexpr (
+    std::is_same_v<Request, operations::management::bucket_create_request> ||
+    std::is_same_v<Request, operations::management::bucket_update_request> ||
+    std::is_same_v<Request, operations::management::bucket_drop_request> ||
+    std::is_same_v<Request, operations::management::bucket_flush_request> ||
+    std::is_same_v<Request, operations::management::scope_create_request> ||
+    std::is_same_v<Request, operations::management::scope_drop_request> ||
+    std::is_same_v<Request, operations::management::collection_create_request> ||
+    std::is_same_v<Request, operations::management::collection_update_request> ||
+    std::is_same_v<Request, operations::management::collection_drop_request> ||
+    std::is_same_v<Request, operations::management::query_index_create_request> ||
+    std::is_same_v<Request, operations::management::query_index_drop_request> ||
+    std::is_same_v<Request, operations::management::query_index_build_deferred_request> ||
+    std::is_same_v<Request, operations::management::search_index_upsert_request> ||
+    std::is_same_v<Request, operations::management::search_index_drop_request> ||
+    std::is_same_v<Request, operations::management::search_index_control_ingest_request> ||
+    std::is_same_v<Request, operations::management::search_index_control_query_request> ||
+    std::is_same_v<Request, operations::management::search_index_control_plan_freeze_request>) {
+    static_cast<void>(request);
+    return operation_kind::mutating;
+  } else {
+    static_assert(!std::is_same_v<Request, Request>, "unclassified non-KV protostellar request");
   }
 }
 

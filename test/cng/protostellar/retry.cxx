@@ -36,10 +36,12 @@
 
 #include "core/cluster_credentials.hxx"
 #include "core/origin.hxx"
+#include "core/protostellar/component.hxx"
 #include "core/protostellar/query_proto.hxx"
 #include "core/utils/connection_string.hxx"
 #include "core/utils/json_stream_control.hxx"
 
+#include <couchbase/admin/bucket/v1/bucket.grpc.pb.h>
 #include <couchbase/best_effort_retry_strategy.hxx>
 
 #include <asio/executor_work_guard.hpp>
@@ -60,7 +62,9 @@ namespace couchbase::test
 namespace
 {
 namespace ops = ::couchbase::core::operations;
+namespace bucket_admin_v1 = ::couchbase::admin::bucket::v1;
 namespace query_v1 = ::couchbase::query::v1;
+namespace ps = ::couchbase::core::protostellar;
 using ::couchbase::core::cluster_credentials;
 using ::couchbase::core::origin;
 using ::couchbase::core::utils::parse_connection_string;
@@ -68,12 +72,14 @@ using ::couchbase::core::utils::json::stream_control;
 using namespace std::chrono_literals;
 
 // Statements steer the server's behavior so the test can assert exact dispatch counts:
-//  "retry"           - UNAVAILABLE (→ service_not_available) once, then a success. Retryable.
+//  "retry"           - UNAVAILABLE (-> service_not_available) once, then a success. Retryable.
 //  "fatal"           - always INVALID_ARGUMENT. Non-retryable.
 //  "stream-then-fail" - streams one row, then fails with UNAVAILABLE. A row_callback consumer marks
 //                       the op delivered, so CXXCBC-910 rewrites the error to request_canceled,
 //                       which is NOT retryable -- a partially-delivered stream must never be
 //                       replayed.
+//  "stall-on-retry"  - UNAVAILABLE on the first call, then stalls until cancelled on the second
+//                       so the in-flight RPC deterministically hits DEADLINE_EXCEEDED.
 class retry_query_service final : public query_v1::QueryService::Service
 {
 public:
@@ -81,14 +87,27 @@ public:
   std::atomic<int> fatal_calls{ 0 };
   std::atomic<int> stream_calls{ 0 };
   std::atomic<int> always_fail_calls{ 0 };
+  std::atomic<int> stall_calls{ 0 };
+  std::atomic<bool> stopping{ false };
 
-  auto Query(grpc::ServerContext* /* context */,
+  auto Query(grpc::ServerContext* context,
              const query_v1::QueryRequest* request,
              grpc::ServerWriter<query_v1::QueryResponse>* writer) -> grpc::Status override
   {
     if (request->statement() == "always-fail") {
       ++always_fail_calls;
       return { grpc::StatusCode::UNAVAILABLE, "temporary failure" };
+    }
+    if (request->statement() == "stall-on-retry") {
+      if (++stall_calls == 1) {
+        return { grpc::StatusCode::UNAVAILABLE, "try again" };
+      }
+      const auto give_up_by = std::chrono::steady_clock::now() + 5s;
+      while (!context->IsCancelled() && !stopping.load() &&
+             std::chrono::steady_clock::now() < give_up_by) {
+        std::this_thread::sleep_for(5ms);
+      }
+      return { grpc::StatusCode::UNAVAILABLE, "still unavailable" };
     }
     if (request->statement() == "fatal") {
       ++fatal_calls;
@@ -110,6 +129,29 @@ public:
     meta->set_status(query_v1::QueryResponse_MetaData_Status_STATUS_SUCCESS);
     writer->Write(tail);
     return grpc::Status::OK;
+  }
+};
+
+class unavailable_bucket_admin_service final : public bucket_admin_v1::BucketAdminService::Service
+{
+public:
+  std::atomic<int> list_calls{ 0 };
+  std::atomic<int> delete_calls{ 0 };
+
+  auto ListBuckets(grpc::ServerContext* /* context */,
+                   const bucket_admin_v1::ListBucketsRequest* /* request */,
+                   bucket_admin_v1::ListBucketsResponse* /* response */) -> grpc::Status override
+  {
+    ++list_calls;
+    return { grpc::StatusCode::UNAVAILABLE, "temporary failure" };
+  }
+
+  auto DeleteBucket(grpc::ServerContext* /* context */,
+                    const bucket_admin_v1::DeleteBucketRequest* /* request */,
+                    bucket_admin_v1::DeleteBucketResponse* /* response */) -> grpc::Status override
+  {
+    ++delete_calls;
+    return { grpc::StatusCode::UNAVAILABLE, "temporary failure" };
   }
 };
 
@@ -226,7 +268,7 @@ non_kv_retry_budget_exhaustion([[maybe_unused]] context& ctx)
   cluster_origin.options().enable_tls = false;
   cluster_origin.options().default_retry_strategy_ =
     couchbase::make_best_effort_retry_strategy([](std::size_t) {
-      return 1ms;
+      return 5ms;
     });
 
   asio::io_context io;
@@ -244,7 +286,7 @@ non_kv_retry_budget_exhaustion([[maybe_unused]] context& ctx)
 
   ops::query_request req;
   req.statement = "always-fail";
-  req.timeout = 50ms;
+  req.timeout = 200ms;
   std::promise<ops::query_response> done;
   cluster.execute(std::move(req), [&done](ops::query_response r) {
     done.set_value(std::move(r));
@@ -263,18 +305,452 @@ non_kv_retry_budget_exhaustion([[maybe_unused]] context& ctx)
   server->Wait();
 
   assert_false(static_cast<bool>(open_ec), "open(couchbase2://) succeeds");
-  // assert_eq rather than assert_true on a comparison: both operands are std::error_code so the
-  // failure names the code that came back. This case has failed intermittently under TSan, and the
-  // boolean form left nothing in the log to diagnose it with.
   assert_eq(res.ctx.ec,
-            std::error_code{ couchbase::errc::common::unambiguous_timeout },
-            "always-failing query fails with unambiguous_timeout when budget is exhausted");
+            std::error_code{ couchbase::errc::common::ambiguous_timeout },
+            "always-failing mutating query fails with ambiguous_timeout when budget is exhausted");
   assert_true(service.always_fail_calls.load() > 1,
               "multiple attempts occurred before budget exhaustion");
   assert_true(res.ctx.retry_attempts > 0,
               "retry_attempts is non-zero after exhausted budget (CXXCBC-921)");
   assert_true(res.ctx.retry_reasons.count(couchbase::retry_reason::service_not_available) > 0,
               "retry_reasons records service_not_available after budget exhaustion (CXXCBC-921)");
+}
+
+// Backoff exceeds the remaining budget so the retry timer caps at the deadline and re-enters with
+// a non-positive timeout (between attempts, zero second RPC).
+void
+non_kv_budget_exhaustion_between_attempts([[maybe_unused]] context& ctx)
+{
+  int port = 0;
+  retry_query_service service;
+  pin_callback_queue();
+
+  grpc::ServerBuilder builder;
+  builder.RegisterService(&service);
+  builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+  auto server = builder.BuildAndStart();
+
+  auto parsed = parse_connection_string("couchbase2://127.0.0.1:" + std::to_string(port));
+  origin cluster_origin{ cluster_credentials{}, parsed };
+  cluster_origin.options().enable_tls = false;
+  cluster_origin.options().default_retry_strategy_ =
+    couchbase::make_best_effort_retry_strategy([](std::size_t) {
+      return 500ms;
+    });
+
+  asio::io_context io;
+  auto guard = asio::make_work_guard(io);
+  std::thread io_thread([&io]() {
+    io.run();
+  });
+  couchbase::core::cluster cluster{ io };
+
+  std::promise<std::error_code> opened;
+  cluster.open(cluster_origin, [&opened](std::error_code ec) {
+    opened.set_value(ec);
+  });
+  const auto open_ec = opened.get_future().get();
+
+  ops::query_request mutating_req;
+  mutating_req.statement = "always-fail";
+  mutating_req.client_context_id = "ctx-mutating";
+  mutating_req.readonly = false;
+  mutating_req.timeout = 100ms;
+  std::promise<ops::query_response> mutating_done;
+  cluster.execute(std::move(mutating_req), [&mutating_done](ops::query_response r) {
+    mutating_done.set_value(std::move(r));
+  });
+  const auto mutating_res = mutating_done.get_future().get();
+  const auto calls_after_mutating = service.always_fail_calls.load();
+
+  ops::query_request readonly_req;
+  readonly_req.statement = "always-fail";
+  readonly_req.client_context_id = "ctx-readonly";
+  readonly_req.readonly = true;
+  readonly_req.timeout = 100ms;
+  std::promise<ops::query_response> readonly_done;
+  cluster.execute(std::move(readonly_req), [&readonly_done](ops::query_response r) {
+    readonly_done.set_value(std::move(r));
+  });
+  const auto readonly_res = readonly_done.get_future().get();
+  const auto calls_after_readonly = service.always_fail_calls.load();
+
+  std::promise<void> closed;
+  cluster.close([&closed]() {
+    closed.set_value();
+  });
+  closed.get_future().get();
+  guard.reset();
+  io_thread.join();
+  server->Shutdown();
+  server->Wait();
+
+  assert_false(static_cast<bool>(open_ec), "open(couchbase2://) succeeds");
+  assert_eq(mutating_res.ctx.ec,
+            std::error_code{ couchbase::errc::common::ambiguous_timeout },
+            "mutating query expiring between attempts reports ambiguous_timeout");
+  assert_eq(calls_after_mutating, 1, "only the first attempt reached the server before expiry");
+  assert_eq(mutating_res.ctx.retry_attempts, std::size_t{ 1 }, "one retry was scheduled");
+  assert_true(mutating_res.ctx.retry_reasons.count(couchbase::retry_reason::service_not_available) >
+                0,
+              "service_not_available is recorded on mutating expiry");
+  assert_eq(mutating_res.ctx.statement, std::string{ "always-fail" }, "statement is preserved");
+  assert_eq(mutating_res.ctx.client_context_id,
+            std::string{ "ctx-mutating" },
+            "client_context_id is preserved");
+
+  assert_eq(readonly_res.ctx.ec,
+            std::error_code{ couchbase::errc::common::unambiguous_timeout },
+            "read-only query expiring between attempts reports unambiguous_timeout");
+  assert_eq(calls_after_readonly - calls_after_mutating,
+            1,
+            "only the first read-only attempt reached the server before expiry");
+  assert_eq(readonly_res.ctx.retry_attempts, std::size_t{ 1 }, "one read-only retry was scheduled");
+}
+
+// Attempt 1 fails with UNAVAILABLE and attempt 2 stalls until gRPC raises DEADLINE_EXCEEDED
+// while the call is in flight.
+void
+non_kv_budget_exhaustion_in_flight([[maybe_unused]] context& ctx)
+{
+  int port = 0;
+  retry_query_service service;
+  pin_callback_queue();
+
+  grpc::ServerBuilder builder;
+  builder.RegisterService(&service);
+  builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+  auto server = builder.BuildAndStart();
+
+  auto parsed = parse_connection_string("couchbase2://127.0.0.1:" + std::to_string(port));
+  origin cluster_origin{ cluster_credentials{}, parsed };
+  cluster_origin.options().enable_tls = false;
+  cluster_origin.options().default_retry_strategy_ =
+    couchbase::make_best_effort_retry_strategy([](std::size_t) {
+      return 5ms;
+    });
+
+  asio::io_context io;
+  auto guard = asio::make_work_guard(io);
+  std::thread io_thread([&io]() {
+    io.run();
+  });
+  couchbase::core::cluster cluster{ io };
+
+  std::promise<std::error_code> opened;
+  cluster.open(cluster_origin, [&opened](std::error_code ec) {
+    opened.set_value(ec);
+  });
+  const auto open_ec = opened.get_future().get();
+
+  ops::query_request mutating_req;
+  mutating_req.statement = "stall-on-retry";
+  mutating_req.readonly = false;
+  mutating_req.timeout = 200ms;
+  std::promise<ops::query_response> mutating_done;
+  cluster.execute(std::move(mutating_req), [&mutating_done](ops::query_response r) {
+    mutating_done.set_value(std::move(r));
+  });
+  const auto mutating_res = mutating_done.get_future().get();
+  const auto mutating_calls = service.stall_calls.exchange(0);
+
+  ops::query_request readonly_req;
+  readonly_req.statement = "stall-on-retry";
+  readonly_req.readonly = true;
+  readonly_req.timeout = 200ms;
+  std::promise<ops::query_response> readonly_done;
+  cluster.execute(std::move(readonly_req), [&readonly_done](ops::query_response r) {
+    readonly_done.set_value(std::move(r));
+  });
+  const auto readonly_res = readonly_done.get_future().get();
+  const auto readonly_calls = service.stall_calls.load();
+
+  std::promise<void> closed;
+  cluster.close([&closed]() {
+    closed.set_value();
+  });
+  closed.get_future().get();
+  guard.reset();
+  io_thread.join();
+  service.stopping.store(true);
+  server->Shutdown();
+  server->Wait();
+
+  assert_false(static_cast<bool>(open_ec), "open(couchbase2://) succeeds");
+  assert_eq(mutating_res.ctx.ec,
+            std::error_code{ couchbase::errc::common::ambiguous_timeout },
+            "mutating query expiring in flight reports ambiguous_timeout");
+  assert_eq(mutating_calls, 2, "mutating query reached the stalled second attempt");
+  assert_eq(
+    mutating_res.ctx.retry_attempts, std::size_t{ 1 }, "one retry preceded in-flight expiry");
+
+  assert_eq(readonly_res.ctx.ec,
+            std::error_code{ couchbase::errc::common::unambiguous_timeout },
+            "read-only query expiring in flight reports unambiguous_timeout");
+  assert_eq(readonly_calls, 2, "read-only query reached the stalled second attempt");
+  assert_eq(readonly_res.ctx.retry_attempts,
+            std::size_t{ 1 },
+            "one read-only retry preceded in-flight expiry");
+}
+
+void
+non_kv_pre_dispatch_expired_budget_is_unambiguous([[maybe_unused]] context& ctx)
+{
+  int port = 0;
+  retry_query_service query_service;
+  unavailable_bucket_admin_service bucket_service;
+  pin_callback_queue();
+
+  grpc::ServerBuilder builder;
+  builder.RegisterService(&query_service);
+  builder.RegisterService(&bucket_service);
+  builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+  auto server = builder.BuildAndStart();
+
+  auto parsed = parse_connection_string("couchbase2://127.0.0.1:" + std::to_string(port));
+  origin cluster_origin{ cluster_credentials{}, parsed };
+  cluster_origin.options().enable_tls = false;
+
+  asio::io_context io;
+  auto guard = asio::make_work_guard(io);
+  std::thread io_thread([&io]() {
+    io.run();
+  });
+  couchbase::core::cluster cluster{ io };
+
+  std::promise<std::error_code> opened;
+  cluster.open(cluster_origin, [&opened](std::error_code ec) {
+    opened.set_value(ec);
+  });
+  const auto open_ec = opened.get_future().get();
+
+  ops::query_request query_req;
+  query_req.statement = "always-fail";
+  query_req.readonly = false;
+  query_req.timeout = 0ms;
+  std::promise<ops::query_response> query_done;
+  cluster.execute(std::move(query_req), [&query_done](ops::query_response r) {
+    query_done.set_value(std::move(r));
+  });
+  const auto query_res = query_done.get_future().get();
+
+  ops::management::bucket_drop_request drop_req;
+  drop_req.name = "default";
+  drop_req.timeout = 0ms;
+  std::promise<ops::management::bucket_drop_response> drop_done;
+  cluster.execute(std::move(drop_req), [&drop_done](ops::management::bucket_drop_response r) {
+    drop_done.set_value(std::move(r));
+  });
+  const auto drop_res = drop_done.get_future().get();
+
+  std::promise<void> closed;
+  cluster.close([&closed]() {
+    closed.set_value();
+  });
+  closed.get_future().get();
+  guard.reset();
+  io_thread.join();
+  server->Shutdown();
+  server->Wait();
+
+  assert_false(static_cast<bool>(open_ec), "open(couchbase2://) succeeds");
+  assert_eq(query_res.ctx.ec,
+            std::error_code{ couchbase::errc::common::unambiguous_timeout },
+            "mutating query with zero budget reports unambiguous_timeout");
+  assert_eq(query_service.always_fail_calls.load(), 0, "zero-budget query is never dispatched");
+  assert_eq(query_res.ctx.retry_attempts, std::size_t{ 0 }, "zero-budget query has 0 retries");
+
+  assert_eq(drop_res.ctx.ec,
+            std::error_code{ couchbase::errc::common::unambiguous_timeout },
+            "mutating management op with zero budget reports unambiguous_timeout");
+  assert_eq(bucket_service.delete_calls.load(), 0, "zero-budget drop is never dispatched");
+  assert_eq(drop_res.ctx.retry_attempts, std::size_t{ 0 }, "zero-budget drop has 0 retries");
+}
+
+void
+non_kv_management_budget_exhaustion([[maybe_unused]] context& ctx)
+{
+  int port = 0;
+  unavailable_bucket_admin_service bucket_service;
+  pin_callback_queue();
+
+  grpc::ServerBuilder builder;
+  builder.RegisterService(&bucket_service);
+  builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+  auto server = builder.BuildAndStart();
+
+  auto parsed = parse_connection_string("couchbase2://127.0.0.1:" + std::to_string(port));
+  origin cluster_origin{ cluster_credentials{}, parsed };
+  cluster_origin.options().enable_tls = false;
+  cluster_origin.options().default_retry_strategy_ =
+    couchbase::make_best_effort_retry_strategy([](std::size_t) {
+      return 500ms;
+    });
+
+  asio::io_context io;
+  auto guard = asio::make_work_guard(io);
+  std::thread io_thread([&io]() {
+    io.run();
+  });
+  couchbase::core::cluster cluster{ io };
+
+  std::promise<std::error_code> opened;
+  cluster.open(cluster_origin, [&opened](std::error_code ec) {
+    opened.set_value(ec);
+  });
+  const auto open_ec = opened.get_future().get();
+
+  ops::management::bucket_drop_request drop_req;
+  drop_req.name = "default";
+  drop_req.client_context_id = "ctx-drop";
+  drop_req.timeout = 100ms;
+  std::promise<ops::management::bucket_drop_response> drop_done;
+  cluster.execute(std::move(drop_req), [&drop_done](ops::management::bucket_drop_response r) {
+    drop_done.set_value(std::move(r));
+  });
+  const auto drop_res = drop_done.get_future().get();
+
+  ops::management::bucket_get_all_request list_req;
+  list_req.client_context_id = "ctx-list";
+  list_req.timeout = 100ms;
+  std::promise<ops::management::bucket_get_all_response> list_done;
+  cluster.execute(std::move(list_req), [&list_done](ops::management::bucket_get_all_response r) {
+    list_done.set_value(std::move(r));
+  });
+  const auto list_res = list_done.get_future().get();
+
+  std::promise<void> closed;
+  cluster.close([&closed]() {
+    closed.set_value();
+  });
+  closed.get_future().get();
+  guard.reset();
+  io_thread.join();
+  server->Shutdown();
+  server->Wait();
+
+  assert_false(static_cast<bool>(open_ec), "open(couchbase2://) succeeds");
+  assert_eq(drop_res.ctx.ec,
+            std::error_code{ couchbase::errc::common::ambiguous_timeout },
+            "mutating management op expiring between attempts reports ambiguous_timeout");
+  assert_eq(bucket_service.delete_calls.load(), 1, "one DeleteBucket attempt was dispatched");
+  assert_eq(drop_res.ctx.retry_attempts, std::size_t{ 1 }, "one DeleteBucket retry was scheduled");
+  assert_eq(drop_res.ctx.client_context_id,
+            std::string{ "ctx-drop" },
+            "mutating management client_context_id is preserved");
+
+  assert_eq(list_res.ctx.ec,
+            std::error_code{ couchbase::errc::common::unambiguous_timeout },
+            "read-only management op expiring between attempts reports unambiguous_timeout");
+  assert_eq(bucket_service.list_calls.load(), 1, "one ListBuckets attempt was dispatched");
+  assert_eq(list_res.ctx.retry_attempts, std::size_t{ 1 }, "one ListBuckets retry was scheduled");
+  assert_eq(list_res.ctx.client_context_id,
+            std::string{ "ctx-list" },
+            "read-only management client_context_id is preserved");
+}
+
+void
+operation_kind_for_classifies_all_non_kv_requests([[maybe_unused]] context& ctx)
+{
+  ops::query_request mutating_query{};
+  mutating_query.readonly = false;
+  assert_true(ps::operation_kind_for(mutating_query) == ps::operation_kind::mutating,
+              "non-readonly query is mutating");
+  ops::query_request readonly_query{};
+  readonly_query.readonly = true;
+  assert_true(ps::operation_kind_for(readonly_query) == ps::operation_kind::read_only,
+              "readonly query is read_only");
+
+  ops::analytics_request mutating_analytics{};
+  mutating_analytics.readonly = false;
+  assert_true(ps::operation_kind_for(mutating_analytics) == ps::operation_kind::mutating,
+              "non-readonly analytics is mutating");
+  ops::analytics_request readonly_analytics{};
+  readonly_analytics.readonly = true;
+  assert_true(ps::operation_kind_for(readonly_analytics) == ps::operation_kind::read_only,
+              "readonly analytics is read_only");
+
+  assert_true(ps::operation_kind_for(ops::search_request{}) == ps::operation_kind::read_only,
+              "search is read_only");
+  assert_true(ps::operation_kind_for(ops::document_view_request{}) == ps::operation_kind::read_only,
+              "document_view is read_only");
+
+  assert_true(ps::operation_kind_for(ops::management::bucket_get_all_request{}) ==
+                ps::operation_kind::read_only,
+              "bucket_get_all is read_only");
+  assert_true(ps::operation_kind_for(ops::management::bucket_get_request{}) ==
+                ps::operation_kind::read_only,
+              "bucket_get is read_only");
+  assert_true(ps::operation_kind_for(ops::management::scope_get_all_request{}) ==
+                ps::operation_kind::read_only,
+              "scope_get_all is read_only");
+  assert_true(ps::operation_kind_for(ops::management::query_index_get_all_request{}) ==
+                ps::operation_kind::read_only,
+              "query_index_get_all is read_only");
+  assert_true(ps::operation_kind_for(ops::management::search_index_get_request{}) ==
+                ps::operation_kind::read_only,
+              "search_index_get is read_only");
+  assert_true(ps::operation_kind_for(ops::management::search_index_get_all_request{}) ==
+                ps::operation_kind::read_only,
+              "search_index_get_all is read_only");
+  assert_true(ps::operation_kind_for(ops::management::search_index_analyze_document_request{}) ==
+                ps::operation_kind::read_only,
+              "search_index_analyze_document is read_only");
+  assert_true(ps::operation_kind_for(ops::management::search_index_get_documents_count_request{}) ==
+                ps::operation_kind::read_only,
+              "search_index_get_documents_count is read_only");
+
+  assert_true(ps::operation_kind_for(ops::management::bucket_create_request{}) ==
+                ps::operation_kind::mutating,
+              "bucket_create is mutating");
+  assert_true(ps::operation_kind_for(ops::management::bucket_update_request{}) ==
+                ps::operation_kind::mutating,
+              "bucket_update is mutating");
+  assert_true(ps::operation_kind_for(ops::management::bucket_drop_request{}) ==
+                ps::operation_kind::mutating,
+              "bucket_drop is mutating");
+  assert_true(ps::operation_kind_for(ops::management::bucket_flush_request{}) ==
+                ps::operation_kind::mutating,
+              "bucket_flush is mutating");
+  assert_true(ps::operation_kind_for(ops::management::scope_create_request{}) ==
+                ps::operation_kind::mutating,
+              "scope_create is mutating");
+  assert_true(ps::operation_kind_for(ops::management::scope_drop_request{}) ==
+                ps::operation_kind::mutating,
+              "scope_drop is mutating");
+  assert_true(ps::operation_kind_for(ops::management::collection_create_request{}) ==
+                ps::operation_kind::mutating,
+              "collection_create is mutating");
+  assert_true(ps::operation_kind_for(ops::management::collection_update_request{}) ==
+                ps::operation_kind::mutating,
+              "collection_update is mutating");
+  assert_true(ps::operation_kind_for(ops::management::collection_drop_request{}) ==
+                ps::operation_kind::mutating,
+              "collection_drop is mutating");
+  assert_true(ps::operation_kind_for(ops::management::query_index_create_request{}) ==
+                ps::operation_kind::mutating,
+              "query_index_create is mutating");
+  assert_true(ps::operation_kind_for(ops::management::query_index_drop_request{}) ==
+                ps::operation_kind::mutating,
+              "query_index_drop is mutating");
+  assert_true(ps::operation_kind_for(ops::management::query_index_build_deferred_request{}) ==
+                ps::operation_kind::mutating,
+              "query_index_build_deferred is mutating");
+  assert_true(ps::operation_kind_for(ops::management::search_index_upsert_request{}) ==
+                ps::operation_kind::mutating,
+              "search_index_upsert is mutating");
+  assert_true(ps::operation_kind_for(ops::management::search_index_drop_request{}) ==
+                ps::operation_kind::mutating,
+              "search_index_drop is mutating");
+  assert_true(ps::operation_kind_for(ops::management::search_index_control_ingest_request{}) ==
+                ps::operation_kind::mutating,
+              "search_index_control_ingest is mutating");
+  assert_true(ps::operation_kind_for(ops::management::search_index_control_query_request{}) ==
+                ps::operation_kind::mutating,
+              "search_index_control_query is mutating");
+  assert_true(ps::operation_kind_for(ops::management::search_index_control_plan_freeze_request{}) ==
+                ps::operation_kind::mutating,
+              "search_index_control_plan_freeze is mutating");
 }
 
 // Closing the cluster while a non-KV operation sits in its backoff must answer the caller, and must
@@ -465,6 +941,11 @@ tests() -> test_suite
       { CASE(non_kv_retry_dispatch_semantics), {}, timeout::integration },
       { CASE(closing_the_cluster_during_a_non_kv_backoff_still_answers), {}, timeout::slow },
       { CASE(non_kv_retry_budget_exhaustion), {}, timeout::integration },
+      { CASE(non_kv_budget_exhaustion_between_attempts), {}, timeout::integration },
+      { CASE(non_kv_budget_exhaustion_in_flight), {}, timeout::integration },
+      { CASE(non_kv_pre_dispatch_expired_budget_is_unambiguous), {}, timeout::integration },
+      { CASE(non_kv_management_budget_exhaustion), {}, timeout::integration },
+      { CASE(operation_kind_for_classifies_all_non_kv_requests) },
       { CASE(custom_retry_strategy_rejects_non_kv), {}, timeout::integration },
     },
   };
