@@ -49,19 +49,38 @@ cluster_map_change_notification_request_body::parse(const header_buffer& header,
   if (ext_size == 4) {
     memcpy(&protocol_revision_, body.data(), sizeof(protocol_revision_));
     protocol_revision_ = utils::network_to_host(protocol_revision_);
+  } else if (ext_size == 16) {
+    std::uint64_t field = 0;
+    memcpy(&field, body.data(), sizeof(field));
+    const auto epoch = static_cast<std::int64_t>(utils::network_to_host(field));
+    memcpy(&field, body.data() + sizeof(field), sizeof(field));
+    const auto rev = static_cast<std::int64_t>(utils::network_to_host(field));
+    // A negative epoch is uninitialised: kept absent, as for a configuration without revEpoch.
+    revision_ =
+      topology::configuration::revision_id{ epoch < 0 ? std::nullopt : std::optional{ epoch },
+                                            rev };
   }
   const auto* data_ptr = reinterpret_cast<const char*>(body.data());
   bucket_.assign(data_ptr + offset, data_ptr + offset + key_size);
   offset += key_size;
   if (body.size() > offset) {
-    const std::string_view config_text{ data_ptr + offset, body.size() - offset };
-    try {
-      config_ = parse_config(config_text, info.endpoint_address, info.endpoint_port);
-      config_text_.emplace(config_text);
-    } catch (const std::exception&) {
-      return false;
-    }
+    config_text_.emplace(data_ptr + offset, body.size() - offset);
   }
+  info_ = info;
   return true;
+}
+
+auto
+cluster_map_change_notification_request_body::config() const
+  -> std::optional<topology::configuration>
+{
+  if (!config_text_) {
+    return std::nullopt;
+  }
+  try {
+    return parse_config(config_text_.value(), info_.endpoint_address, info_.endpoint_port);
+  } catch (const std::exception&) {
+    return std::nullopt;
+  }
 }
 } // namespace couchbase::core::protocol

@@ -346,7 +346,7 @@ get_cluster_config_rejects_malformed_or_schema_invalid_json_without_throwing(
 }
 
 void
-cluster_map_change_notification_rejects_truncated_headers_or_invalid_config_json(
+cluster_map_change_notification_rejects_truncated_headers_and_defers_config_json(
   [[maybe_unused]] context& ctx)
 {
   using couchbase::core::protocol::cluster_map_change_notification_request_body;
@@ -361,9 +361,71 @@ cluster_map_change_notification_rejects_truncated_headers_or_invalid_config_json
                "notification shorter than extras and key prefix is rejected");
 
   hdr[4] = std::byte{ 0 };
+  // config() reads the body through a view, so the bytes must outlive it.
+  const auto bad_json_body = bytes_from_string(R"({"nodesExt":"not-an-array"})");
   cluster_map_change_notification_request_body bad_json{};
-  assert_false(bad_json.parse(hdr, bytes_from_string(R"({"nodesExt":"not-an-array"})"), {}),
-               "notification with invalid config JSON returns false without throwing");
+  assert_true(bad_json.parse(hdr, bad_json_body, {}), "parse() leaves the config text unparsed");
+  assert_false(bad_json.config().has_value(),
+               "notification with invalid config JSON yields no config without throwing");
+
+  const auto valid_body = bytes_from_string(R"({"name":"default","rev":42,"nodesExt":[]})");
+  cluster_map_change_notification_request_body valid{};
+  assert_true(valid.parse(hdr, valid_body, {}), "valid notification parses");
+  const auto config = valid.config();
+  assert_true(config.has_value(), "config() parses a valid deferred configuration");
+  assert_eq(config->bucket.value_or(""), std::string{ "default" }, "bucket");
+  assert_eq(config->rev.value_or(-1), std::int64_t{ 42 }, "rev");
+}
+
+void
+cluster_map_change_notification_takes_a_revision_only_from_sixteen_byte_extras(
+  [[maybe_unused]] context& ctx)
+{
+  using couchbase::core::protocol::cluster_map_change_notification_request_body;
+
+  couchbase::core::protocol::header_buffer hdr{};
+  hdr[0] = static_cast<std::byte>(couchbase::core::protocol::magic::server_request);
+  hdr[1] = static_cast<std::byte>(cluster_map_change_notification_request_body::opcode);
+  hdr[3] = std::byte{ 7 }; // key_size = 7
+  hdr[4] = std::byte{ 16 };
+
+  auto body = [](std::uint64_t epoch, std::uint64_t rev) {
+    std::vector<std::byte> bytes{};
+    for (const auto field : { epoch, rev }) {
+      for (std::size_t i = 0; i < 8; ++i) {
+        bytes.push_back(static_cast<std::byte>(field >> ((7U - i) * 8U)));
+      }
+    }
+    for (const auto c : std::string_view{ "default" }) {
+      bytes.push_back(static_cast<std::byte>(c));
+    }
+    return bytes;
+  };
+
+  cluster_map_change_notification_request_body initialised{};
+  assert_true(initialised.parse(hdr, body(0x0102030405060708, 0x1112131415161718), {}),
+              "16-byte extras parse");
+  assert_true(initialised.revision().has_value(), "16-byte extras carry a revision");
+  assert_eq(
+    initialised.revision()->epoch.value_or(-1), std::int64_t{ 0x0102030405060708 }, "epoch");
+  assert_eq(initialised.revision()->rev.value_or(-1), std::int64_t{ 0x1112131415161718 }, "rev");
+  assert_eq(initialised.bucket(), std::string{ "default" }, "key follows the extras");
+
+  cluster_map_change_notification_request_body uninitialised{};
+  assert_true(uninitialised.parse(hdr, body(~std::uint64_t{ 0 }, 42), {}), "negative epoch parses");
+  assert_false(uninitialised.revision()->epoch.has_value(),
+               "a negative epoch compares as a configuration without revEpoch");
+  assert_eq(uninitialised.revision()->rev.value_or(-1), std::int64_t{ 42 }, "rev");
+
+  hdr[3] = std::byte{ 0 };
+  hdr[4] = std::byte{ 4 };
+  cluster_map_change_notification_request_body four_byte{};
+  assert_true(
+    four_byte.parse(hdr, { std::byte{ 0 }, std::byte{ 0 }, std::byte{ 0 }, std::byte{ 9 } }, {}),
+    "4-byte extras parse");
+  assert_eq(four_byte.protocol_revision(), std::uint32_t{ 9 }, "4-byte revision");
+  assert_false(four_byte.revision().has_value(),
+               "4-byte extras carry no epoch, so the gate parses the configuration");
 }
 
 void
@@ -668,7 +730,10 @@ tests() -> test_suite
       { CASE(get_cluster_config_rejects_malformed_or_schema_invalid_json_without_throwing),
         {},
         timeout::instant },
-      { CASE(cluster_map_change_notification_rejects_truncated_headers_or_invalid_config_json),
+      { CASE(cluster_map_change_notification_rejects_truncated_headers_and_defers_config_json),
+        {},
+        timeout::instant },
+      { CASE(cluster_map_change_notification_takes_a_revision_only_from_sixteen_byte_extras),
         {},
         timeout::instant },
       { CASE(parse_config_handles_null_optional_fields_legacy_nodes_and_rejects_invalid_types),

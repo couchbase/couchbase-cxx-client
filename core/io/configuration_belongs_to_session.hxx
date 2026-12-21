@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include "core/topology/configuration.hxx"
+
 #include <optional>
 #include <string>
 
@@ -62,5 +64,35 @@ configuration_belongs_to_session(const std::optional<std::string>& config_bucket
   // Stage 3 — both sides name a bucket: accept only if it is the *same* bucket.
   // Guards against applying another bucket's map to this session.
   return config_bucket == session_bucket;
+}
+
+/**
+ * Decide, from a cluster_map_change_notification's key and extras alone, whether its
+ * configuration could replace the session's current one and is therefore worth parsing.
+ *
+ * Decides from the key and extras, which the server keeps consistent with the body. Rejects
+ * what the handler or update_configuration() would discard after the parse: a bucket other
+ * than the session's (an empty key is the global configuration), and a revision no newer
+ * than the current one. A notification without a revision is parsed if its key matches.
+ *
+ * @param notification_bucket   the notification's key
+ * @param notification_revision (epoch, revision) from the extras, if they carry one
+ * @param session_bucket        bucket this session is bound to (std::nullopt => cluster-level)
+ * @param current               the session's configuration, or nullptr before it has one
+ */
+[[nodiscard]] inline auto
+pushed_configuration_may_apply(
+  const std::string& notification_bucket,
+  const std::optional<topology::configuration::revision_id>& notification_revision,
+  const std::optional<std::string>& session_bucket,
+  const topology::configuration* current) -> bool
+{
+  const auto bucket = notification_bucket.empty() ? std::optional<std::string>{}
+                                                  : std::optional{ notification_bucket };
+  if (!configuration_belongs_to_session(bucket, session_bucket)) {
+    return false;
+  }
+  return current == nullptr || !notification_revision.has_value() ||
+         current->revision() < notification_revision.value();
 }
 } // namespace couchbase::core::io
