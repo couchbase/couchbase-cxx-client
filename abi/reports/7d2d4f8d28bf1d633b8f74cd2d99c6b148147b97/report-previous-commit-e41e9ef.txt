@@ -1,0 +1,13 @@
+libcouchbase_cxx_client.so.1.6 against previous commit e41e9ef: no ABI change
+
+Leaf changes summary: 0 artifact changed
+Changed leaf types summary: 0 leaf type changed
+Removed/Changed/Added functions summary: 0 Removed, 0 Changed, 0 Added function
+Removed/Changed/Added variables summary: 0 Removed, 0 Changed, 0 Added variable
+Unreachable types summary: 2 removed, 0 changed, 0 added types
+
+2 removed types unreachable from any public interface:
+
+  [D] 'class std::reverse_iterator<__gnu_cxx::__normal_iterator<constcouchbase::core::io::mcbp_session*,std::vector<couchbase::core::io::mcbp_session,std::allocator<couchbase::core::io::mcbp_session>>>>'
+  [D] 'class std::reverse_iterator<__gnu_cxx::__normal_iterator<couchbase::core::io::mcbp_session*,std::vector<couchbase::core::io::mcbp_session,std::allocator<couchbase::core::io::mcbp_session>>>>'
+
