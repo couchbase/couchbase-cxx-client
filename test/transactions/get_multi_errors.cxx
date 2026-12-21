@@ -21,6 +21,7 @@
 #include "framework/errors.hxx"
 #include "framework/test_registry.hxx"
 
+#include "utils/integration_test_guard.hxx"
 #include "utils/test_context.hxx"
 #include "utils/test_data.hxx"
 
@@ -124,6 +125,7 @@ connect(const ::test::utils::test_context& env,
   }
   auto [err, cluster] = couchbase::cluster::connect(env.connection_string, options).get();
   assert_success(err, "connect to the cluster");
+  ::test::utils::wait_for_bucket_kv_ready(cluster, env.bucket);
   return std::move(cluster);
 }
 
@@ -133,7 +135,6 @@ auto
 staged_document(const couchbase::collection& collection, const std::string& txn_id) -> std::string
 {
   auto id = ::test::utils::uniq_id("get_multi");
-  // The first operation also opens the bucket.
   const auto upserted = collection
                           .upsert(id,
                                   tao::json::value{ { "version", 1 } },

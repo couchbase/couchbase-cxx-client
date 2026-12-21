@@ -945,9 +945,11 @@ TEST_CASE("integration: enable external tracer - HTTP operations", "[integration
   test::utils::integration_test_guard integration;
 
   auto tracer = std::make_shared<test_tracer>();
-  auto cluster = integration.public_cluster([tracer](couchbase::cluster_options& opts) {
-    opts.tracing().tracer(tracer);
-  });
+  auto cluster = integration.public_cluster(
+    [tracer](couchbase::cluster_options& opts) {
+      opts.tracing().tracer(tracer);
+    },
+    test::utils::public_cluster_readiness::do_not_open_bucket);
 
   auto scope = cluster.bucket(integration.ctx.bucket).default_scope();
 

@@ -962,7 +962,8 @@ handle_round_trip_into_second_cluster(context& ctx)
   assert_success(handle_err, "a live chat has a handle");
   const auto json = handle.to_json();
 
-  const auto second = f.integration.public_cluster();
+  const auto second =
+    f.integration.public_cluster(::test::utils::public_cluster_readiness::do_not_open_bucket);
   auto [parse_err, parsed] = conversational_query_chat_handle::from_json(json);
   assert_success(parse_err, "the handle parses");
   auto [attach_err, attached] = second.conversational_query().attach_chat(
@@ -1070,7 +1071,8 @@ void
 chat_operations_fail_before_8_5([[maybe_unused]] context& ctx)
 {
   ::test::utils::integration_test_guard integration;
-  const auto cluster = integration.public_cluster();
+  const auto cluster =
+    integration.public_cluster(::test::utils::public_cluster_readiness::do_not_open_bucket);
   auto [err, chat] =
     cluster.conversational_query()
       .begin_chat({ conversational_keyspace{ integration.ctx.bucket, "_default", "_default" } })

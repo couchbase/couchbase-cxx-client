@@ -719,7 +719,8 @@ TEST_CASE("integration: public API analytics query using both named and position
     SKIP("cluster does not have analytics service");
   }
 
-  auto cluster = integration.public_cluster();
+  auto cluster =
+    integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
   auto opts = couchbase::analytics_options().positional_parameters(20, "foo").named_parameters(
     std::pair{ "x", 10 });
@@ -763,7 +764,8 @@ TEST_CASE("integration: streaming analytics yields rows lazily", "[integration]"
     SKIP("cluster does not have analytics service");
   }
 
-  auto cluster = integration.public_cluster();
+  auto cluster =
+    integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
   constexpr std::size_t total_rows = 2000;
   auto [err, result] =
@@ -797,7 +799,8 @@ TEST_CASE("integration: streaming analytics matches buffered analytics", "[integ
     SKIP("cluster does not have analytics service");
   }
 
-  auto cluster = integration.public_cluster();
+  auto cluster =
+    integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
   constexpr std::size_t total_rows = 1000;
   const auto statement = streaming_analytics_statement(total_rows);
@@ -849,7 +852,8 @@ TEST_CASE("integration: cancelling a streaming analytics query mid-stream is cle
   if (!integration.has_analytics_service()) {
     SKIP("cluster does not have analytics service");
   }
-  auto cluster = integration.public_cluster();
+  auto cluster =
+    integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
   auto [err, result] = cluster.analytics_query_stream(streaming_analytics_statement(2000)).get();
   REQUIRE_SUCCESS(err.ec());
@@ -877,7 +881,8 @@ TEST_CASE(
   if (!integration.has_analytics_service()) {
     SKIP("cluster does not have analytics service");
   }
-  auto cluster = integration.public_cluster();
+  auto cluster =
+    integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
   auto [err, result] = cluster.analytics_query_stream(streaming_analytics_statement(2000)).get();
   REQUIRE_SUCCESS(err.ec());
@@ -906,7 +911,8 @@ TEST_CASE("integration: streaming analytics surfaces a query error", "[integrati
   if (!integration.has_analytics_service()) {
     SKIP("cluster does not have analytics service");
   }
-  auto cluster = integration.public_cluster();
+  auto cluster =
+    integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
   // References a dataset that does not exist, so the analytics engine rejects it.
   const std::string error_statement =
@@ -1233,7 +1239,8 @@ TEST_CASE("integration: streaming analytics reports the same error context as bu
     SKIP("cluster does not have analytics service");
   }
 
-  auto cluster = integration.public_cluster();
+  auto cluster =
+    integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
   // Regression: a streaming failure used to arrive with an empty error context, losing the
   // service's own error code and message exactly when they were needed. Compare against the

@@ -237,7 +237,8 @@ TEST_CASE("integration: bucket management", "[integration]")
     }
     SECTION("public API")
     {
-      auto c = integration.public_cluster();
+      auto c =
+        integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
       couchbase::management::cluster::bucket_settings bucket_settings;
       bucket_settings.name = bucket_name;
@@ -390,7 +391,7 @@ TEST_CASE("integration: bucket management", "[integration]")
 
         REQUIRE(test::utils::wait_until_bucket_healthy(integration.cluster, bucket_name));
 
-        test::utils::open_bucket(integration.cluster, bucket_name);
+        test::utils::wait_for_bucket_kv_ready(integration.cluster, bucket_name);
 
         {
           const tao::json::value value = {
@@ -450,7 +451,8 @@ TEST_CASE("integration: bucket management", "[integration]")
     }
     SECTION("public API")
     {
-      auto c = integration.public_cluster();
+      auto c =
+        integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
       SECTION("flush item")
       {
@@ -466,7 +468,7 @@ TEST_CASE("integration: bucket management", "[integration]")
 
         REQUIRE(test::utils::wait_until_bucket_healthy(integration.cluster, bucket_name));
 
-        test::utils::open_bucket(integration.cluster, bucket_name);
+        test::utils::wait_for_bucket_kv_ready(c, bucket_name);
 
         auto default_coll = c.bucket(bucket_name).default_collection();
         {
@@ -546,7 +548,8 @@ TEST_CASE("integration: bucket management", "[integration]")
     }
     SECTION("public api")
     {
-      auto c = integration.public_cluster();
+      auto c =
+        integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
       {
         couchbase::management::cluster::bucket_settings bucket_settings;
@@ -645,7 +648,8 @@ TEST_CASE("integration: bucket management", "[integration]")
     }
     SECTION("public api")
     {
-      auto c = integration.public_cluster();
+      auto c =
+        integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
       couchbase::management::cluster::bucket_settings bucket_settings;
       bucket_settings.name = bucket_name;
@@ -815,7 +819,8 @@ TEST_CASE("integration: bucket management", "[integration]")
     }
     SECTION("public api")
     {
-      auto c = integration.public_cluster();
+      auto c =
+        integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
       couchbase::management::cluster::bucket_settings bucket_settings;
       bucket_settings.name = bucket_name;
@@ -924,7 +929,8 @@ TEST_CASE("integration: bucket management", "[integration]")
     }
     SECTION("public api")
     {
-      auto c = integration.public_cluster();
+      auto c =
+        integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
       couchbase::management::cluster::bucket_settings bucket_settings;
       bucket_settings.name = bucket_name;
@@ -981,7 +987,8 @@ TEST_CASE("integration: bucket management", "[integration]")
       }
       SECTION("public api")
       {
-        auto c = integration.public_cluster();
+        auto c =
+          integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
         couchbase::management::cluster::bucket_settings bucket_settings;
         bucket_settings.name = bucket_name;
@@ -1348,7 +1355,7 @@ TEST_CASE("integration: collection management", "[integration]")
   }
   SECTION("public API")
   {
-    auto c = integration.public_cluster();
+    auto c = integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
     auto manager = c.bucket(integration.ctx.bucket).collections();
     {
@@ -1457,7 +1464,7 @@ TEST_CASE("integration: collection management create collection with max expiry"
       integration.ctx.bucket, scope_name, collection_name },
   };
 
-  auto c = integration.public_cluster();
+  auto c = integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
   auto manager = c.bucket(integration.ctx.bucket).collections();
 
@@ -1619,7 +1626,7 @@ TEST_CASE("integration: collection management update collection with max expiry"
     REQUIRE_SUCCESS(ec);
   }
 
-  auto c = integration.public_cluster();
+  auto c = integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
   auto manager = c.bucket(integration.ctx.bucket).collections();
 
@@ -1790,7 +1797,8 @@ TEST_CASE("integration: collection management history retention not supported in
 
     SECTION("public API")
     {
-      auto cluster = integration.public_cluster();
+      auto cluster =
+        integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
       auto manager = cluster.bucket(integration.ctx.bucket).collections();
 
@@ -1824,7 +1832,8 @@ TEST_CASE("integration: collection management history retention not supported in
 
     SECTION("public API")
     {
-      auto cluster = integration.public_cluster();
+      auto cluster =
+        integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
       auto manager = cluster.bucket(integration.ctx.bucket).collections();
 
@@ -2516,7 +2525,8 @@ TEST_CASE("integration: query index management", "[integration]")
       }
       SECTION("public api")
       {
-        auto c = integration.public_cluster();
+        auto c =
+          integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
         {
           std::error_code ec;
@@ -2641,7 +2651,8 @@ TEST_CASE("integration: query index management", "[integration]")
     }
     SECTION("public API")
     {
-      auto c = integration.public_cluster();
+      auto c =
+        integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
       auto index_name = test::utils::uniq_id("index");
       couchbase::core::operations::management::query_index_drop_request drop_index_req{};
@@ -2740,7 +2751,8 @@ TEST_CASE("integration: query index management", "[integration]")
   {
     SECTION("public API")
     {
-      auto c = integration.public_cluster();
+      auto c =
+        integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
       auto index_name = test::utils::uniq_id("index");
       couchbase::core::operations::management::query_index_drop_request drop_index_req{};
@@ -2780,7 +2792,8 @@ TEST_CASE("integration: query index management", "[integration]")
       }
 
       {
-        auto cluster = integration.public_cluster();
+        auto cluster =
+          integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
         auto manager = cluster.query_indexes();
         auto error = manager.build_deferred_indexes(integration.ctx.bucket, {}).get();
@@ -2877,7 +2890,8 @@ TEST_CASE("integration: query index management", "[integration]")
     }
     SECTION("public API")
     {
-      auto c = integration.public_cluster();
+      auto c =
+        integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
       auto error = c.query_indexes().create_primary_index("missing_bucket", {}).get();
       REQUIRE(error.ec() == couchbase::errc::common::bucket_not_found);
@@ -2896,7 +2910,8 @@ TEST_CASE("integration: query index management", "[integration]")
     }
     SECTION("public API")
     {
-      auto c = integration.public_cluster();
+      auto c =
+        integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
       auto [error, indexes] = c.query_indexes().get_all_indexes("missing_bucket", {}).get();
       REQUIRE_SUCCESS(error.ec());
@@ -2916,7 +2931,8 @@ TEST_CASE("integration: query index management", "[integration]")
     }
     SECTION("public API")
     {
-      auto c = integration.public_cluster();
+      auto c =
+        integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
       auto error = c.query_indexes().drop_primary_index("missing_bucket", {}).get();
       REQUIRE(error.ec() == couchbase::errc::common::bucket_not_found);
@@ -2927,7 +2943,8 @@ TEST_CASE("integration: query index management", "[integration]")
   {
     SECTION("public API")
     {
-      auto c = integration.public_cluster();
+      auto c =
+        integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
       auto error = c.query_indexes()
                      .watch_indexes(integration.ctx.bucket,
@@ -2943,7 +2960,8 @@ TEST_CASE("integration: query index management", "[integration]")
   {
     SECTION("public API")
     {
-      auto c = integration.public_cluster();
+      auto c =
+        integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
       auto error = c.query_indexes()
                      .watch_indexes("missing_buckeet",
@@ -3010,7 +3028,8 @@ TEST_CASE("integration: collections query index management", "[integration]")
     REQUIRE(created);
   }
 
-  auto cluster = integration.public_cluster();
+  auto cluster =
+    integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
   auto manager = cluster.bucket(integration.ctx.bucket)
                    .scope(scope_name)
@@ -3427,7 +3446,8 @@ TEST_CASE("integration: collections query index management", "[integration]")
     }
     SECTION("public API")
     {
-      auto c = integration.public_cluster();
+      auto c =
+        integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
       auto coll =
         c.bucket(integration.ctx.bucket).scope(scope_name).collection("missing_collection");
@@ -3450,7 +3470,8 @@ TEST_CASE("integration: collections query index management", "[integration]")
     }
     SECTION("public API")
     {
-      auto c = integration.public_cluster();
+      auto c =
+        integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
       auto coll =
         c.bucket(integration.ctx.bucket).scope("missing scope").collection(collection_name);
@@ -3473,7 +3494,8 @@ TEST_CASE("integration: collections query index management", "[integration]")
     }
     SECTION("public API")
     {
-      auto c = integration.public_cluster();
+      auto c =
+        integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
       auto coll =
         c.bucket(integration.ctx.bucket).scope(scope_name).collection("missing_collection");
@@ -3496,7 +3518,8 @@ TEST_CASE("integration: collections query index management", "[integration]")
     }
     SECTION("public API")
     {
-      auto c = integration.public_cluster();
+      auto c =
+        integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
       auto coll =
         c.bucket(integration.ctx.bucket).scope("missing_scope").collection(collection_name);
@@ -3520,7 +3543,8 @@ TEST_CASE("integration: collections query index management", "[integration]")
     }
     SECTION("public API")
     {
-      auto c = integration.public_cluster();
+      auto c =
+        integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
       auto coll =
         c.bucket(integration.ctx.bucket).scope(scope_name).collection("missing_collection");
@@ -3542,7 +3566,8 @@ TEST_CASE("integration: collections query index management", "[integration]")
     }
     SECTION("public API")
     {
-      auto c = integration.public_cluster();
+      auto c =
+        integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
       auto coll =
         c.bucket(integration.ctx.bucket).scope("missing_scope").collection(collection_name);
@@ -3554,7 +3579,8 @@ TEST_CASE("integration: collections query index management", "[integration]")
   {
     SECTION("public API")
     {
-      auto c = integration.public_cluster();
+      auto c =
+        integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
       auto coll =
         c.bucket(integration.ctx.bucket).scope("missing_scope").collection(collection_name);
@@ -3570,7 +3596,8 @@ TEST_CASE("integration: collections query index management", "[integration]")
   {
     SECTION("public API")
     {
-      auto c = integration.public_cluster();
+      auto c =
+        integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
       auto coll =
         c.bucket(integration.ctx.bucket).scope(scope_name).collection("missing_collection");
@@ -4339,7 +4366,8 @@ TEST_CASE("integration: analytics index management with public API", "[integrati
     SKIP("analytics does not work with magma storage backend, see MB-47718");
   }
 
-  auto cluster = integration.public_cluster();
+  auto cluster =
+    integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
   auto mgr = cluster.analytics_indexes();
 
@@ -4630,7 +4658,8 @@ run_s3_link_test_public_api(test::utils::integration_test_guard& integration,
                             const std::string& dataverse_name,
                             const std::string& link_name)
 {
-  auto cluster = integration.public_cluster();
+  auto cluster =
+    integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
   auto mgr = cluster.analytics_indexes();
 
@@ -4765,7 +4794,8 @@ run_azure_link_test_public_api(test::utils::integration_test_guard& integration,
                                const std::string& dataverse_name,
                                const std::string& link_name)
 {
-  auto cluster = integration.public_cluster();
+  auto cluster =
+    integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
   auto mgr = cluster.analytics_indexes();
 
@@ -4904,7 +4934,8 @@ TEST_CASE("integration: analytics external link management with public API", "[i
          "MB-40198");
   }
 
-  auto cluster = integration.public_cluster();
+  auto cluster =
+    integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
   auto mgr = cluster.analytics_indexes();
 

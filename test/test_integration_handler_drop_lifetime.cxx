@@ -61,7 +61,8 @@ TEST_CASE("integration: a scan future completes when the cluster is closed mid-b
 
   std::future<std::pair<couchbase::error, couchbase::scan_result>> pending;
   {
-    auto cluster = integration.public_cluster();
+    auto cluster =
+      integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
     // A scan of a bucket that never becomes reachable parks its bucket-config wait in the
     // bootstrap window: the bucket never opens, so the wait never resolves on its own. The future
@@ -109,7 +110,8 @@ TEST_CASE("integration: a node_ids future completes when the cluster is closed m
 
   std::future<std::pair<couchbase::error, std::vector<couchbase::node_id>>> pending;
   {
-    auto cluster = integration.public_cluster();
+    auto cluster =
+      integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
     pending = cluster.bucket("this_bucket_does_not_exist").default_collection().node_ids();
 
@@ -143,7 +145,8 @@ TEST_CASE("integration: a get future completes when the cluster is closed mid-bo
 
   std::future<std::pair<couchbase::error, couchbase::get_result>> pending;
   {
-    auto cluster = integration.public_cluster();
+    auto cluster =
+      integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
     pending = cluster.bucket("this_bucket_does_not_exist")
                 .default_collection()
