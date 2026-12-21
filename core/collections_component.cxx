@@ -106,16 +106,9 @@ public:
     id_ = id;
   }
 
-  [[nodiscard]] auto get_id() -> std::uint32_t
+  [[nodiscard]] static auto assign_collection_id(const std::shared_ptr<mcbp::queue_request>& req,
+                                                 std::uint32_t collection_id) -> std::error_code
   {
-    const std::scoped_lock lock(mutex_);
-    return id_;
-  }
-
-  [[nodiscard]] auto assign_collection_id(const std::shared_ptr<mcbp::queue_request>& req)
-    -> std::error_code
-  {
-    auto collection_id = get_id();
     if (req->command_ == protocol::client_opcode::range_scan_create) {
       tao::json::value body;
       try {
@@ -186,6 +179,20 @@ public:
   {
     const std::scoped_lock lock(cache_mutex_);
     cache_.erase(build_key(scope_name, collection_name));
+  }
+
+  void reset_id(std::string_view scope_name, std::string_view collection_name)
+  {
+    std::shared_ptr<collection_id_cache_entry_impl> entry;
+    {
+      const std::scoped_lock lock(cache_mutex_);
+      if (auto it = cache_.find(build_key(scope_name, collection_name)); it != cache_.end()) {
+        entry = it->second;
+      }
+    }
+    if (entry) {
+      entry->reset_id();
+    }
   }
 
   void upsert(std::string scope_name, std::string collection_name, std::uint32_t id)
@@ -385,31 +392,37 @@ collection_id_cache_entry_impl::dispatch(std::shared_ptr<mcbp::queue_request> re
    * if it is pending then queue request
    * otherwise send the request
    */
-  switch (const std::scoped_lock lock(mutex_); id_) {
-    case unknown_collection_id:
-      CB_LOG_DEBUG("collection {}.{} unknown. refreshing id",
-                   logger::metadata(req->scope_name_),
-                   logger::metadata(req->collection_name_));
-      id_ = pending_collection_id;
+  std::uint32_t collection_id = unknown_collection_id;
+  {
+    const std::scoped_lock lock(mutex_);
+    switch (id_) {
+      case unknown_collection_id:
+        CB_LOG_DEBUG("collection {}.{} unknown. refreshing id",
+                     logger::metadata(req->scope_name_),
+                     logger::metadata(req->collection_name_));
+        id_ = pending_collection_id;
 
-      if (auto ec = refresh_collection_id(req); ec) {
-        id_ = unknown_collection_id;
-        return ec;
-      }
-      return {};
+        if (auto ec = refresh_collection_id(req); ec) {
+          id_ = unknown_collection_id;
+          return ec;
+        }
+        return {};
 
-    case pending_collection_id:
-      CB_LOG_DEBUG("collection {}.{} pending. queueing request OP={}",
-                   logger::metadata(req->scope_name_),
-                   logger::metadata(req->collection_name_),
-                   req->command_);
-      return queue_->push(req, max_queue_size_);
+      case pending_collection_id:
+        CB_LOG_DEBUG("collection {}.{} pending. queueing request OP={}",
+                     logger::metadata(req->scope_name_),
+                     logger::metadata(req->collection_name_),
+                     req->command_);
+        return queue_->push(req, max_queue_size_);
 
-    default:
-      break;
+      default:
+        // Capture the resolved id under the same lock that validated the cache state.
+        collection_id = id_;
+        break;
+    }
   }
 
-  if (auto ec = assign_collection_id(req); ec) {
+  if (auto ec = assign_collection_id(req, collection_id); ec) {
     CB_LOG_DEBUG("failed to set collection ID \"{}.{}\" on request (OP={}): {}",
                  logger::metadata(req->scope_name_),
                  logger::metadata(req->collection_name_),
@@ -468,16 +481,16 @@ collection_id_cache_entry_impl::refresh_collection_id(
         });
       }
 
-      // We successfully got the cid, the GetCollectionID itself will have handled setting the ID on
-      // this cache, so lets reset the op queue and requeue all of our requests.
+      // Assign res.collection_id directly to every drained request so a concurrent invalidation
+      // cannot substitute a sentinel id during drain.
       CB_LOG_DEBUG("collection \"{}.{}\" refresh succeeded cid={}, re-queuing requests",
                    logger::metadata(req->scope_name_),
                    logger::metadata(req->collection_name_),
                    res.collection_id);
       auto queue = self->swap_queue();
       queue->close();
-      return queue->drain([self](const auto& r) {
-        if (auto ec = self->assign_collection_id(r); ec) {
+      return queue->drain([self, collection_id = res.collection_id](const auto& r) {
+        if (auto ec = assign_collection_id(r, collection_id); ec) {
           CB_LOG_DEBUG("failed to set collection ID \"{}.{}\" on request (OP={}): {}",
                        logger::metadata(r->scope_name_),
                        logger::metadata(r->collection_name_),
@@ -540,6 +553,13 @@ collections_component_unit_test_api::remove_collection_from_cache(std::string_vi
                                                                   std::string_view collection_name)
 {
   impl_->remove(scope_name, collection_name);
+}
+
+void
+collections_component_unit_test_api::reset_collection_id(std::string_view scope_name,
+                                                         std::string_view collection_name)
+{
+  impl_->reset_id(scope_name, collection_name);
 }
 
 void

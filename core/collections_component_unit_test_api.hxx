@@ -32,6 +32,9 @@ class collections_component_unit_test_api
 public:
   void remove_collection_from_cache(std::string_view scope_name, std::string_view collection_name);
 
+  // Calls reset_id() on the cached entry, if there is one. A pending or unknown id is unchanged.
+  void reset_collection_id(std::string_view scope_name, std::string_view collection_name);
+
   // Hands every collection id lookup to `interceptor` instead of the dispatcher, so that a test
   // can hold the lookup and complete it with an answer of its choosing. Set it before dispatching.
   void intercept_collection_id_lookups(
