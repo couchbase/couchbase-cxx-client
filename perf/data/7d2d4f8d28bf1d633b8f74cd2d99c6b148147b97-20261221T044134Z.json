@@ -1,0 +1,677 @@
+{
+  "sha": "7d2d4f8d28bf1d633b8f74cd2d99c6b148147b97",
+  "date": "2026-12-20T19:49:37-08:00",
+  "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+  "rows": {
+    "json_generate_binary/escaped": {
+      "median": 7739.94921875,
+      "lower": 7591.39453125,
+      "upper": 7909.3046875,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 7870.844993781095,
+      "max_rss_bytes": 35340288
+    },
+    "json_generate_binary/large": {
+      "median": 23254.453125,
+      "lower": 23106.3046875,
+      "upper": 25296.96875,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 23519.58084391337,
+      "max_rss_bytes": 35340288
+    },
+    "json_generate_binary/small": {
+      "median": 207.8895263671875,
+      "lower": 204.87799072265625,
+      "upper": 223.3939208984375,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 211.27923411391387,
+      "max_rss_bytes": 35340288
+    },
+    "json_streaming_lexer/metadata_no_header": {
+      "median": 3157.126953125,
+      "lower": 3126.5693359375,
+      "upper": 3238.720703125,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 3218.8616071428573,
+      "max_rss_bytes": 35340288
+    },
+    "json_streaming_lexer/rows_10": {
+      "median": 2661.271484375,
+      "lower": 2637.828125,
+      "upper": 2680.15625,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 2717.462774464039,
+      "max_rss_bytes": 35340288
+    },
+    "json_streaming_lexer/rows_1000": {
+      "median": 173398.4375,
+      "lower": 166698.0,
+      "upper": 188046.75,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 175585.6868898187,
+      "max_rss_bytes": 35340288
+    },
+    "kv_error_context_success/t1": {
+      "median": 133.6981201171875,
+      "lower": 132.32330322265625,
+      "upper": 142.04296875,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 135.45088946950884,
+      "max_rss_bytes": 35340288
+    },
+    "kv_get/cluster/bare/q64": {
+      "median": 4350.71484375,
+      "lower": 4239.853515625,
+      "upper": 4596.66796875,
+      "cpu_model": "AMD EPYC 9V45 96-Core Processor",
+      "cpu_ns_per_op": 6616.7621894820295,
+      "max_rss_bytes": 35442688,
+      "server_version": "8.0.4"
+    },
+    "kv_get/cluster/bare/t1": {
+      "median": 50304.0,
+      "lower": 48000.0,
+      "upper": 57472.0,
+      "cpu_model": "AMD EPYC 9V45 96-Core Processor",
+      "cpu_ns_per_op": 32754.90568083261,
+      "max_rss_bytes": 35442688,
+      "ops_per_second": 18435.673420205905,
+      "server_version": "8.0.4"
+    },
+    "kv_get/cluster/q64": {
+      "median": 5413.80078125,
+      "lower": 4945.921875,
+      "upper": 5851.7421875,
+      "cpu_model": "AMD EPYC 9V45 96-Core Processor",
+      "cpu_ns_per_op": 8161.4791538540385,
+      "max_rss_bytes": 35442688,
+      "server_version": "8.0.4"
+    },
+    "kv_get/cluster/t1": {
+      "median": 50560.0,
+      "lower": 49536.0,
+      "upper": 63360.0,
+      "cpu_model": "AMD EPYC 9V45 96-Core Processor",
+      "cpu_ns_per_op": 32909.72849476648,
+      "max_rss_bytes": 35442688,
+      "ops_per_second": 18730.758185199797,
+      "server_version": "8.0.4"
+    },
+    "kv_get/cluster/t8": {
+      "median": 101120.0,
+      "lower": 97024.0,
+      "upper": 129792.0,
+      "cpu_model": "AMD EPYC 9V45 96-Core Processor",
+      "cpu_ns_per_op": 19328.330535272424,
+      "max_rss_bytes": 35442688,
+      "ops_per_second": 73937.56689757189,
+      "server_version": "8.0.4"
+    },
+    "kv_get/fake/bare/q64": {
+      "median": 8151.87109375,
+      "lower": 7713.0048828125,
+      "upper": 8276.0283203125,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 11336.283101663961,
+      "max_rss_bytes": 35471360
+    },
+    "kv_get/fake/bare/t1": {
+      "median": 61568.0,
+      "lower": 58496.0,
+      "upper": 63360.0,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 52647.1652791945,
+      "max_rss_bytes": 35471360,
+      "ops_per_second": 15154.132094489662
+    },
+    "kv_get/fake/q64": {
+      "median": 10615.48828125,
+      "lower": 10180.00390625,
+      "upper": 11002.41796875,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 14508.056031795511,
+      "max_rss_bytes": 35471360
+    },
+    "kv_get/fake/t1": {
+      "median": 62336.0,
+      "lower": 59520.0,
+      "upper": 67328.0,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 54496.31806273455,
+      "max_rss_bytes": 35471360,
+      "ops_per_second": 14712.052213795247
+    },
+    "kv_get/fake/t8": {
+      "median": 113920.0,
+      "lower": 111360.0,
+      "upper": 116992.0,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 23782.579504024834,
+      "max_rss_bytes": 35471360,
+      "ops_per_second": 69100.27059175081
+    },
+    "kv_get_node_down/t1/idle": {
+      "median": 63616.0,
+      "lower": 59776.0,
+      "upper": 66304.0,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 54469.32995701863,
+      "max_rss_bytes": 86990848,
+      "ops_per_second": 14673.217599792873
+    },
+    "kv_get_node_down/t1/retrying": {
+      "median": 62592.0,
+      "lower": 59776.0,
+      "upper": 66816.0,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 53036.8397842532,
+      "max_rss_bytes": 86990848,
+      "ops_per_second": 14496.855402800322
+    },
+    "kv_get_node_down/t1/retrying/short_bootstrap": {
+      "median": 65792.0,
+      "lower": 61312.0,
+      "upper": 67328.0,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 60308.9430894309,
+      "max_rss_bytes": 116219904,
+      "ops_per_second": 13354.186491267388
+    },
+    "kv_get_node_down/t8/idle": {
+      "median": 113408.0,
+      "lower": 109824.0,
+      "upper": 114944.0,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 23866.512558153016,
+      "max_rss_bytes": 86990848,
+      "ops_per_second": 68839.74534146997
+    },
+    "kv_get_node_down/t8/retrying": {
+      "median": 112896.0,
+      "lower": 110336.0,
+      "upper": 113920.0,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 23203.54361955426,
+      "max_rss_bytes": 86990848,
+      "ops_per_second": 69757.05077182775
+    },
+    "kv_get_node_down/t8/retrying/short_bootstrap": {
+      "median": 112384.0,
+      "lower": 111360.0,
+      "upper": 116480.0,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 24865.06384177255,
+      "max_rss_bytes": 121077760,
+      "ops_per_second": 64136.28699133217
+    },
+    "kv_upsert/cluster/bare/q64": {
+      "median": 23226.796875,
+      "lower": 15126.33203125,
+      "upper": 24988.21875,
+      "cpu_model": "AMD EPYC 9V45 96-Core Processor",
+      "cpu_ns_per_op": 10087.947577186964,
+      "max_rss_bytes": 35442688,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert/cluster/bare/t1": {
+      "median": 122624.0,
+      "lower": 114432.0,
+      "upper": 141824.0,
+      "cpu_model": "AMD EPYC 9V45 96-Core Processor",
+      "cpu_ns_per_op": 56985.87844385989,
+      "max_rss_bytes": 35442688,
+      "ops_per_second": 6869.83038071121,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert/cluster/q64": {
+      "median": 22710.68359375,
+      "lower": 19351.9765625,
+      "upper": 23843.3203125,
+      "cpu_model": "AMD EPYC 9V45 96-Core Processor",
+      "cpu_ns_per_op": 11313.537057522124,
+      "max_rss_bytes": 35442688,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert/cluster/t1": {
+      "median": 134656.0,
+      "lower": 115968.0,
+      "upper": 159232.0,
+      "cpu_model": "AMD EPYC 9V45 96-Core Processor",
+      "cpu_ns_per_op": 61244.8384373321,
+      "max_rss_bytes": 35442688,
+      "ops_per_second": 6235.754287795648,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert/cluster/t8": {
+      "median": 437248.0,
+      "lower": 394240.0,
+      "upper": 595968.0,
+      "cpu_model": "AMD EPYC 9V45 96-Core Processor",
+      "cpu_ns_per_op": 32845.1054053215,
+      "max_rss_bytes": 35442688,
+      "ops_per_second": 15983.514544839438,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert/fake/bare/q64": {
+      "median": 7274.4208984375,
+      "lower": 7079.580078125,
+      "upper": 7669.240234375,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 12623.741016986063,
+      "max_rss_bytes": 35471360
+    },
+    "kv_upsert/fake/bare/t1": {
+      "median": 65408.0,
+      "lower": 61056.0,
+      "upper": 71936.0,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 55128.16950329976,
+      "max_rss_bytes": 35471360,
+      "ops_per_second": 14382.097209354357
+    },
+    "kv_upsert/fake/q64": {
+      "median": 10478.22265625,
+      "lower": 10080.90234375,
+      "upper": 10873.013671875,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 16125.284006257449,
+      "max_rss_bytes": 35471360
+    },
+    "kv_upsert/fake/t1": {
+      "median": 66304.0,
+      "lower": 63616.0,
+      "upper": 70912.0,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 56518.613513117394,
+      "max_rss_bytes": 35471360,
+      "ops_per_second": 14008.913265476962
+    },
+    "kv_upsert/fake/t8": {
+      "median": 110336.0,
+      "lower": 108800.0,
+      "upper": 116992.0,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 25966.74850144435,
+      "max_rss_bytes": 35471360,
+      "ops_per_second": 71679.84215313567
+    },
+    "kv_upsert_get/cluster/c20": {
+      "median": 1699840.0,
+      "lower": 1486848.0,
+      "upper": 2105344.0,
+      "cpu_model": "AMD EPYC 9V45 96-Core Processor",
+      "cpu_ns_per_op": 105203.82360829087,
+      "max_rss_bytes": 67895296,
+      "ops_per_second": 10634.087128578036,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert_get/cluster/c20/mixed": {
+      "median": 1716224.0,
+      "lower": 1544192.0,
+      "upper": 2416640.0,
+      "cpu_model": "AMD EPYC 9V45 96-Core Processor",
+      "cpu_ns_per_op": 103445.32101520734,
+      "max_rss_bytes": 68517888,
+      "ops_per_second": 10561.889178974348,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert_get/cluster/t20": {
+      "median": 1273856.0,
+      "lower": 1093632.0,
+      "upper": 1470464.0,
+      "cpu_model": "AMD EPYC 9V45 96-Core Processor",
+      "cpu_ns_per_op": 51737.034820265464,
+      "max_rss_bytes": 35442688,
+      "ops_per_second": 14802.055119238072,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert_get/cluster/t20/mixed": {
+      "median": 1159168.0,
+      "lower": 1052672.0,
+      "upper": 1273856.0,
+      "cpu_model": "AMD EPYC 9V45 96-Core Processor",
+      "cpu_ns_per_op": 48807.85914774177,
+      "max_rss_bytes": 35442688,
+      "ops_per_second": 16014.322037030439,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert_get/cluster/t20/mixed/bare": {
+      "median": 1110016.0,
+      "lower": 1009664.0,
+      "upper": 1208320.0,
+      "cpu_model": "AMD EPYC 9V45 96-Core Processor",
+      "cpu_ns_per_op": 45090.58975781105,
+      "max_rss_bytes": 35442688,
+      "ops_per_second": 16089.688385390456,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert_get/cluster/t20/mixed/trace": {
+      "median": 1355776.0,
+      "lower": 1282048.0,
+      "upper": 1683456.0,
+      "cpu_model": "AMD EPYC 9V45 96-Core Processor",
+      "cpu_ns_per_op": 71212.45642740272,
+      "max_rss_bytes": 68517888,
+      "ops_per_second": 13398.47096859128,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert_get/cluster/t20/raw": {
+      "median": 1142784.0,
+      "lower": 1060864.0,
+      "upper": 1208320.0,
+      "cpu_model": "AMD EPYC 9V45 96-Core Processor",
+      "cpu_ns_per_op": 46408.03168161288,
+      "max_rss_bytes": 35442688,
+      "ops_per_second": 15672.738845289485,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert_get/fake/c20": {
+      "median": 455680.0,
+      "lower": 437248.0,
+      "upper": 470016.0,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 79202.98205181926,
+      "max_rss_bytes": 86761472,
+      "ops_per_second": 42688.68256955359
+    },
+    "kv_upsert_get/fake/c20/mixed": {
+      "median": 429056.0,
+      "lower": 418816.0,
+      "upper": 465920.0,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 73599.96330037563,
+      "max_rss_bytes": 86990848,
+      "ops_per_second": 45641.86967686314
+    },
+    "kv_upsert_get/fake/t20": {
+      "median": 463872.0,
+      "lower": 451584.0,
+      "upper": 486400.0,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 48579.39844760673,
+      "max_rss_bytes": 62791680,
+      "ops_per_second": 43036.99768543412
+    },
+    "kv_upsert_get/fake/t20/mixed": {
+      "median": 467968.0,
+      "lower": 463872.0,
+      "upper": 490496.0,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 46671.587490379905,
+      "max_rss_bytes": 62803968,
+      "ops_per_second": 42642.01221986174
+    },
+    "kv_upsert_get/fake/t20/mixed/bare": {
+      "median": 416768.0,
+      "lower": 414720.0,
+      "upper": 435200.0,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 42788.144781285184,
+      "max_rss_bytes": 63365120,
+      "ops_per_second": 48093.27621418475
+    },
+    "kv_upsert_get/fake/t20/mixed/trace": {
+      "median": 600064.0,
+      "lower": 587776.0,
+      "upper": 636928.0,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 75820.71609690526,
+      "max_rss_bytes": 86990848,
+      "ops_per_second": 32466.382962571788
+    },
+    "kv_upsert_get/fake/t20/raw": {
+      "median": 461824.0,
+      "lower": 457728.0,
+      "upper": 490496.0,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 43031.735022229295,
+      "max_rss_bytes": 62803968,
+      "ops_per_second": 43626.126634927445
+    },
+    "mcbp_command_upsert/kib_1": {
+      "median": 82.83773803710938,
+      "lower": 81.3612060546875,
+      "upper": 92.32745361328125,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 83.34011501736111,
+      "max_rss_bytes": 35340288
+    },
+    "mcbp_command_upsert/kib_64": {
+      "median": 81.30828857421875,
+      "lower": 81.06964111328125,
+      "upper": 82.39358520507812,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 82.40466562395204,
+      "max_rss_bytes": 35340288
+    },
+    "mcbp_get_make_response/kib_1": {
+      "median": 61.560150146484375,
+      "lower": 61.31968688964844,
+      "upper": 62.279541015625,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 62.532099281869286,
+      "max_rss_bytes": 35340288
+    },
+    "mcbp_get_make_response/kib_64": {
+      "median": 1514.7587890625,
+      "lower": 1506.33837890625,
+      "upper": 1527.9111328125,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 1520.7973043246905,
+      "max_rss_bytes": 35340288
+    },
+    "mcbp_parser_next/plain": {
+      "median": 24.495079040527344,
+      "lower": 24.427268981933594,
+      "upper": 25.203941345214844,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 24.723515644609687,
+      "max_rss_bytes": 35340288
+    },
+    "mcbp_parser_next/small": {
+      "median": 6.3259735107421875,
+      "lower": 6.304239273071289,
+      "upper": 6.494029998779297,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 6.476024653287542,
+      "max_rss_bytes": 35340288
+    },
+    "mcbp_parser_next/snappy": {
+      "median": 102.11373901367188,
+      "lower": 101.42935180664062,
+      "upper": 104.40423583984375,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 103.19250672306846,
+      "max_rss_bytes": 35340288
+    },
+    "mcbp_protocol_key/default_collection": {
+      "median": 55.94683837890625,
+      "lower": 55.48783874511719,
+      "upper": 57.6158447265625,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 56.52404729109274,
+      "max_rss_bytes": 35340288
+    },
+    "mcbp_protocol_key/named_collection": {
+      "median": 55.89567565917969,
+      "lower": 55.62760925292969,
+      "upper": 57.049835205078125,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 56.33268757319755,
+      "max_rss_bytes": 35340288
+    },
+    "mcbp_session_dispatch_lookups/t1": {
+      "median": 7.400856018066406,
+      "lower": 7.255805969238281,
+      "upper": 7.629062652587891,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 7.530041038990021,
+      "max_rss_bytes": 35340288
+    },
+    "mcbp_session_dispatch_lookups/t8": {
+      "median": 10.418468475341797,
+      "lower": 10.299079895019531,
+      "upper": 11.227836608886719,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 10.382924531500148,
+      "max_rss_bytes": 35340288
+    },
+    "meter_wrapper_logging/t1": {
+      "median": 81.11602783203125,
+      "lower": 80.0703125,
+      "upper": 86.21575927734375,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 83.23802702638372,
+      "max_rss_bytes": 35340288
+    },
+    "meter_wrapper_logging/t8": {
+      "median": 510.5068359375,
+      "lower": 489.210205078125,
+      "upper": 529.263671875,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 502.9823721138535,
+      "max_rss_bytes": 35340288
+    },
+    "meter_wrapper_noop/t1": {
+      "median": 33.35224914550781,
+      "lower": 33.240081787109375,
+      "upper": 34.304443359375,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 34.24475649117227,
+      "max_rss_bytes": 35340288
+    },
+    "query_stream_sync_wrapper/batch_16": {
+      "median": 2045224.0,
+      "lower": 2028458.0,
+      "upper": 2125462.5,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 1726786.2068965517,
+      "max_rss_bytes": 35471360
+    },
+    "query_stream_sync_wrapper/batch_64": {
+      "median": 954456.5,
+      "lower": 867413.25,
+      "upper": 990515.25,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 989017.0333569908,
+      "max_rss_bytes": 35471360
+    },
+    "query_stream_sync_wrapper/next_row": {
+      "median": 22985020.0,
+      "lower": 20332554.0,
+      "upper": 23334127.0,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 16403165.562913908,
+      "max_rss_bytes": 35471360
+    },
+    "row_streamer_drain/batch_16": {
+      "median": 443551.5,
+      "lower": 438261.25,
+      "upper": 450744.5,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 448480.6666666667,
+      "max_rss_bytes": 35471360
+    },
+    "row_streamer_drain/batch_64": {
+      "median": 452928.5,
+      "lower": 446736.75,
+      "upper": 458569.25,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 456819.23076923075,
+      "max_rss_bytes": 35471360
+    },
+    "row_streamer_drain/next_row": {
+      "median": 691476.0,
+      "lower": 687680.75,
+      "upper": 703618.5,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 697230.1313061507,
+      "max_rss_bytes": 35471360
+    },
+    "tracer_wrapper_threshold/t1": {
+      "median": 114.4361572265625,
+      "lower": 114.21990966796875,
+      "upper": 115.85992431640625,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 115.51109056794242,
+      "max_rss_bytes": 35340288
+    },
+    "tracer_wrapper_threshold/t8": {
+      "median": 387.364990234375,
+      "lower": 342.20458984375,
+      "upper": 478.9306640625,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 385.2842271712068,
+      "max_rss_bytes": 35340288
+    },
+    "vbucket_hash/crc32_64b_t1": {
+      "median": 16.35687255859375,
+      "lower": 16.310401916503906,
+      "upper": 17.68866729736328,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 16.5079834640667,
+      "max_rss_bytes": 35340288
+    },
+    "vbucket_hash/crc32_t1": {
+      "median": 4.234466552734375,
+      "lower": 4.225675582885742,
+      "upper": 4.333110809326172,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 4.283919947107411,
+      "max_rss_bytes": 35340288
+    },
+    "vbucket_hash/map_key_64b_t1": {
+      "median": 25.228187561035156,
+      "lower": 24.969268798828125,
+      "upper": 27.113739013671875,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 25.553010373245908,
+      "max_rss_bytes": 35340288
+    },
+    "vbucket_hash/map_key_64b_t8": {
+      "median": 39.53636169433594,
+      "lower": 38.80291748046875,
+      "upper": 42.1962890625,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 39.45397812718401,
+      "max_rss_bytes": 35340288
+    },
+    "vbucket_hash/map_key_t1": {
+      "median": 10.280715942382812,
+      "lower": 9.745391845703125,
+      "upper": 10.617515563964844,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 10.211214106133644,
+      "max_rss_bytes": 35340288
+    },
+    "vbucket_hash/map_key_t8": {
+      "median": 17.433441162109375,
+      "lower": 17.128570556640625,
+      "upper": 18.437225341796875,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 17.813483540470106,
+      "max_rss_bytes": 35340288
+    }
+  },
+  "descriptions": {
+    "json_generate_binary": "Serialises a small JSON document and an 80-item nested document with core::utils::json::generate_binary.",
+    "json_streaming_lexer": "Parses a query response of 10 or 1,000 rows with core::utils::json::streaming_lexer, fed in 4 KiB chunks.",
+    "kv_error_context_success": "Builds key_value_error_context for a successful KV response.",
+    "kv_get": "Gets one of 1,000 small JSON documents per operation, blocking on 1 or 8 threads, or 64 in flight.",
+    "kv_get_node_down": "Gets one of 1,000 small JSON documents on a live node, blocking on 1 or 8 threads, while a second node refuses connections: idle, or with 1,024 gets to that node retrying in the background; short_bootstrap keeps 16,384 such gets with a 500 ms bootstrap_timeout.",
+    "kv_upsert": "Upserts one of 1,000 small JSON documents per operation, blocking on 1 or 8 threads, or 64 in flight.",
+    "kv_upsert_get": "Upserts, then gets, one of 100,000 512-byte JSON documents per operation on 20 threads, sharing one cluster or with one each, with and without trace logging.",
+    "mcbp_command_upsert": "Constructs an mcbp_command for an upsert_request carrying a 1 KiB or 64 KiB value.",
+    "mcbp_get_make_response": "Decodes a 1 KiB or 64 KiB GET response frame and builds get_response with get_request::make_response.",
+    "mcbp_parser_next": "Decodes one GET response frame per iteration with mcbp_parser::next, plain and Snappy-compressed.",
+    "mcbp_protocol_key": "Constructs a document_id and encodes its MCBP protocol key for the default and a named collection.",
+    "mcbp_session_dispatch_lookups": "Performs the four session lookups of one KV dispatch per iteration on 1 and 8 threads.",
+    "meter_wrapper_logging": "Records a cached KV metric through meter_wrapper and logging_meter on 1 and 8 threads.",
+    "meter_wrapper_noop": "Records a KV metric through meter_wrapper when metrics use noop_meter.",
+    "query_stream_sync_wrapper": "Drains a 1,000-row query response through core::query_stream from a synchronous caller thread waiting on a background io_context thread with next_row() vs next_rows(16/64).",
+    "row_streamer_drain": "Drains a 1,000-row query response through core::row_streamer on one io_context thread with next_row() vs next_rows(16/64).",
+    "tracer_wrapper_threshold": "Creates and ends a KV span through tracer_wrapper and threshold_logging_tracer on 1 and 8 threads.",
+    "vbucket_hash": "Hashes a key with CRC32, and maps it to its vBucket and node in a 1,024-vBucket map."
+  },
+  "run": "2026-12-21T04:41:34Z"
+}
