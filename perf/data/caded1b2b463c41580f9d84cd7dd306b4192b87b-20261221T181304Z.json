@@ -1,0 +1,677 @@
+{
+  "sha": "caded1b2b463c41580f9d84cd7dd306b4192b87b",
+  "date": "2026-12-21T09:17:28-08:00",
+  "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+  "rows": {
+    "json_generate_binary/escaped": {
+      "median": 8956.4296875,
+      "lower": 8941.046875,
+      "upper": 9048.25,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 8989.236607142857,
+      "max_rss_bytes": 35942400
+    },
+    "json_generate_binary/large": {
+      "median": 29688.0234375,
+      "lower": 29606.671875,
+      "upper": 30086.34375,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 29841.209829867676,
+      "max_rss_bytes": 35942400
+    },
+    "json_generate_binary/small": {
+      "median": 278.50390625,
+      "lower": 277.0262451171875,
+      "upper": 279.12939453125,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 278.9220636541193,
+      "max_rss_bytes": 35942400
+    },
+    "json_streaming_lexer/metadata_no_header": {
+      "median": 3935.251953125,
+      "lower": 3926.01171875,
+      "upper": 3985.326171875,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 3957.1135280842527,
+      "max_rss_bytes": 35942400
+    },
+    "json_streaming_lexer/rows_10": {
+      "median": 3359.50390625,
+      "lower": 3342.03515625,
+      "upper": 3378.7216796875,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 3384.3719848842197,
+      "max_rss_bytes": 35942400
+    },
+    "json_streaming_lexer/rows_1000": {
+      "median": 208462.25,
+      "lower": 206390.125,
+      "upper": 217234.8125,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 208844.86329743164,
+      "max_rss_bytes": 35942400
+    },
+    "kv_error_context_success/t1": {
+      "median": 183.7982177734375,
+      "lower": 183.720703125,
+      "upper": 184.1597900390625,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 184.43482084424085,
+      "max_rss_bytes": 35942400
+    },
+    "kv_get/cluster/bare/q64": {
+      "median": 6695.498046875,
+      "lower": 6602.021484375,
+      "upper": 7002.16796875,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 9626.706380208334,
+      "max_rss_bytes": 35504128,
+      "server_version": "8.0.4"
+    },
+    "kv_get/cluster/bare/t1": {
+      "median": 95488.0,
+      "lower": 89344.0,
+      "upper": 108288.0,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 46532.450854489776,
+      "max_rss_bytes": 35504128,
+      "ops_per_second": 10394.794318176351,
+      "server_version": "8.0.4"
+    },
+    "kv_get/cluster/q64": {
+      "median": 9063.703125,
+      "lower": 8951.859375,
+      "upper": 9595.345703125,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 12549.49061161821,
+      "max_rss_bytes": 35504128,
+      "server_version": "8.0.4"
+    },
+    "kv_get/cluster/t1": {
+      "median": 83200.0,
+      "lower": 72448.0,
+      "upper": 97024.0,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 48640.2457002457,
+      "max_rss_bytes": 35504128,
+      "ops_per_second": 10296.490262125932,
+      "server_version": "8.0.4"
+    },
+    "kv_get/cluster/t8": {
+      "median": 124160.0,
+      "lower": 118016.0,
+      "upper": 132608.0,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 24562.822787305344,
+      "max_rss_bytes": 35504128,
+      "ops_per_second": 60452.091845635376,
+      "server_version": "8.0.4"
+    },
+    "kv_get/fake/bare/q64": {
+      "median": 7190.86328125,
+      "lower": 6770.96875,
+      "upper": 7740.03125,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 11476.324484767025,
+      "max_rss_bytes": 35942400
+    },
+    "kv_get/fake/bare/t1": {
+      "median": 59264.0,
+      "lower": 56704.0,
+      "upper": 59776.0,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 58287.76642153808,
+      "max_rss_bytes": 35942400,
+      "ops_per_second": 16113.063524904457
+    },
+    "kv_get/fake/q64": {
+      "median": 9191.779296875,
+      "lower": 8836.541015625,
+      "upper": 9662.1484375,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 14286.821882301401,
+      "max_rss_bytes": 35942400
+    },
+    "kv_get/fake/t1": {
+      "median": 60800.0,
+      "lower": 60032.0,
+      "upper": 61056.0,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 61246.44292732725,
+      "max_rss_bytes": 35942400,
+      "ops_per_second": 15662.004474096955
+    },
+    "kv_get/fake/t8": {
+      "median": 122624.0,
+      "lower": 116992.0,
+      "upper": 126720.0,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 27023.40524277438,
+      "max_rss_bytes": 35942400,
+      "ops_per_second": 63785.57522200291
+    },
+    "kv_get_node_down/t1/idle": {
+      "median": 60800.0,
+      "lower": 60288.0,
+      "upper": 66304.0,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 61301.30838758612,
+      "max_rss_bytes": 87289856,
+      "ops_per_second": 15663.374385085714
+    },
+    "kv_get_node_down/t1/retrying": {
+      "median": 58752.0,
+      "lower": 57728.0,
+      "upper": 60544.0,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 57683.568016485064,
+      "max_rss_bytes": 87289856,
+      "ops_per_second": 15987.941199801538
+    },
+    "kv_get_node_down/t1/retrying/short_bootstrap": {
+      "median": 60032.0,
+      "lower": 59264.0,
+      "upper": 62336.0,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 67387.72325299116,
+      "max_rss_bytes": 119128064,
+      "ops_per_second": 14043.950423518883
+    },
+    "kv_get_node_down/t8/idle": {
+      "median": 119552.0,
+      "lower": 118528.0,
+      "upper": 129280.0,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 26363.347743332484,
+      "max_rss_bytes": 87289856,
+      "ops_per_second": 65632.73887896398
+    },
+    "kv_get_node_down/t8/retrying": {
+      "median": 121600.0,
+      "lower": 117504.0,
+      "upper": 125184.0,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 26873.500647314813,
+      "max_rss_bytes": 87289856,
+      "ops_per_second": 63989.33515736778
+    },
+    "kv_get_node_down/t8/retrying/short_bootstrap": {
+      "median": 123136.0,
+      "lower": 119552.0,
+      "upper": 127232.0,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 29330.80653598248,
+      "max_rss_bytes": 123109376,
+      "ops_per_second": 56696.10375121111
+    },
+    "kv_upsert/cluster/bare/q64": {
+      "median": 22489.546875,
+      "lower": 20450.140625,
+      "upper": 25086.06640625,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 12104.904090716405,
+      "max_rss_bytes": 35504128,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert/cluster/bare/t1": {
+      "median": 140800.0,
+      "lower": 120064.0,
+      "upper": 144896.0,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 66196.74225487065,
+      "max_rss_bytes": 35504128,
+      "ops_per_second": 5975.345469836034,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert/cluster/q64": {
+      "median": 23365.1171875,
+      "lower": 22383.0703125,
+      "upper": 26333.4921875,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 14469.89015930113,
+      "max_rss_bytes": 35504128,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert/cluster/t1": {
+      "median": 147968.0,
+      "lower": 133632.0,
+      "upper": 159232.0,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 71251.44634075789,
+      "max_rss_bytes": 35504128,
+      "ops_per_second": 5846.031679395677,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert/cluster/t8": {
+      "median": 437248.0,
+      "lower": 402432.0,
+      "upper": 455680.0,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 38080.647496597456,
+      "max_rss_bytes": 35504128,
+      "ops_per_second": 16371.457211343413,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert/fake/bare/q64": {
+      "median": 7157.248046875,
+      "lower": 7056.08203125,
+      "upper": 7386.8984375,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 13459.066951976103,
+      "max_rss_bytes": 35942400
+    },
+    "kv_upsert/fake/bare/t1": {
+      "median": 61312.0,
+      "lower": 59776.0,
+      "upper": 63872.0,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 60348.084205121624,
+      "max_rss_bytes": 35942400,
+      "ops_per_second": 15568.955396820835
+    },
+    "kv_upsert/fake/q64": {
+      "median": 9364.859375,
+      "lower": 9245.130859375,
+      "upper": 9817.33984375,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 16324.006453804348,
+      "max_rss_bytes": 35942400
+    },
+    "kv_upsert/fake/t1": {
+      "median": 63616.0,
+      "lower": 61824.0,
+      "upper": 64896.0,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 64032.01500284652,
+      "max_rss_bytes": 35942400,
+      "ops_per_second": 14927.597942536057
+    },
+    "kv_upsert/fake/t8": {
+      "median": 117504.0,
+      "lower": 116992.0,
+      "upper": 119552.0,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 29267.805203273478,
+      "max_rss_bytes": 35942400,
+      "ops_per_second": 67659.4539055723
+    },
+    "kv_upsert_get/cluster/c20": {
+      "median": 1658880.0,
+      "lower": 1626112.0,
+      "upper": 1888256.0,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 113667.69352638297,
+      "max_rss_bytes": 68726784,
+      "ops_per_second": 11049.678883544255,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert_get/cluster/c20/mixed": {
+      "median": 1724416.0,
+      "lower": 1609728.0,
+      "upper": 1912832.0,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 111061.82237600922,
+      "max_rss_bytes": 69279744,
+      "ops_per_second": 10661.227338215773,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert_get/cluster/t20": {
+      "median": 1363968.0,
+      "lower": 1224704.0,
+      "upper": 1552384.0,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 61208.88363230173,
+      "max_rss_bytes": 35504128,
+      "ops_per_second": 13812.692017771958,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert_get/cluster/t20/mixed": {
+      "median": 1200128.0,
+      "lower": 1093632.0,
+      "upper": 1257472.0,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 55880.61402120589,
+      "max_rss_bytes": 35504128,
+      "ops_per_second": 15523.968577717158,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert_get/cluster/t20/mixed/bare": {
+      "median": 1110016.0,
+      "lower": 1069056.0,
+      "upper": 1150976.0,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 50439.94743758213,
+      "max_rss_bytes": 35504128,
+      "ops_per_second": 16877.289188909384,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert_get/cluster/t20/mixed/trace": {
+      "median": 1388544.0,
+      "lower": 1298432.0,
+      "upper": 1470464.0,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 76919.12047359115,
+      "max_rss_bytes": 69279744,
+      "ops_per_second": 12849.084374512311,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert_get/cluster/t20/raw": {
+      "median": 1142784.0,
+      "lower": 1093632.0,
+      "upper": 1282048.0,
+      "cpu_model": "Intel(R) Xeon(R) 6973P-C",
+      "cpu_ns_per_op": 51042.659974905895,
+      "max_rss_bytes": 35504128,
+      "ops_per_second": 16217.845737734131,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert_get/fake/c20": {
+      "median": 718848.0,
+      "lower": 706560.0,
+      "upper": 743424.0,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 126076.23837609003,
+      "max_rss_bytes": 87035904,
+      "ops_per_second": 27424.03563463532
+    },
+    "kv_upsert_get/fake/c20/mixed": {
+      "median": 702464.0,
+      "lower": 694272.0,
+      "upper": 731136.0,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 122129.50897822977,
+      "max_rss_bytes": 87289856,
+      "ops_per_second": 28032.073048570786
+    },
+    "kv_upsert_get/fake/t20": {
+      "median": 494592.0,
+      "lower": 490496.0,
+      "upper": 504832.0,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 54723.22749940927,
+      "max_rss_bytes": 62849024,
+      "ops_per_second": 39984.07244281617
+    },
+    "kv_upsert_get/fake/t20/mixed": {
+      "median": 496640.0,
+      "lower": 492544.0,
+      "upper": 508928.0,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 52167.36183524505,
+      "max_rss_bytes": 63012864,
+      "ops_per_second": 40026.76074861479
+    },
+    "kv_upsert_get/fake/t20/mixed/bare": {
+      "median": 447488.0,
+      "lower": 443392.0,
+      "upper": 457728.0,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 47945.79183796924,
+      "max_rss_bytes": 63537152,
+      "ops_per_second": 44375.85551354671
+    },
+    "kv_upsert_get/fake/t20/mixed/trace": {
+      "median": 673792.0,
+      "lower": 665600.0,
+      "upper": 686080.0,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 89427.06052117817,
+      "max_rss_bytes": 87289856,
+      "ops_per_second": 29133.409402048997
+    },
+    "kv_upsert_get/fake/t20/raw": {
+      "median": 490496.0,
+      "lower": 484352.0,
+      "upper": 502784.0,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 48481.47020867321,
+      "max_rss_bytes": 62918656,
+      "ops_per_second": 40553.97812751533
+    },
+    "mcbp_command_upsert/kib_1": {
+      "median": 116.74423217773438,
+      "lower": 116.55645751953125,
+      "upper": 117.7347412109375,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 116.98297464622641,
+      "max_rss_bytes": 35942400
+    },
+    "mcbp_command_upsert/kib_64": {
+      "median": 116.71322631835938,
+      "lower": 116.58193969726562,
+      "upper": 117.75531005859375,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 117.04262787441037,
+      "max_rss_bytes": 35942400
+    },
+    "mcbp_get_make_response/kib_1": {
+      "median": 91.48226928710938,
+      "lower": 91.415283203125,
+      "upper": 91.5684814453125,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 91.6206877592515,
+      "max_rss_bytes": 35942400
+    },
+    "mcbp_get_make_response/kib_64": {
+      "median": 1587.48828125,
+      "lower": 1586.0263671875,
+      "upper": 1588.2275390625,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 1588.5605374396134,
+      "max_rss_bytes": 35942400
+    },
+    "mcbp_parser_next/plain": {
+      "median": 38.831329345703125,
+      "lower": 36.6727294921875,
+      "upper": 40.58659362792969,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 38.93754994136914,
+      "max_rss_bytes": 35942400
+    },
+    "mcbp_parser_next/small": {
+      "median": 9.012496948242188,
+      "lower": 8.960800170898438,
+      "upper": 9.145545959472656,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 8.959213568239797,
+      "max_rss_bytes": 35942400
+    },
+    "mcbp_parser_next/snappy": {
+      "median": 154.8104248046875,
+      "lower": 153.52197265625,
+      "upper": 155.9805908203125,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 155.52577803192332,
+      "max_rss_bytes": 35942400
+    },
+    "mcbp_protocol_key/default_collection": {
+      "median": 70.88287353515625,
+      "lower": 70.8326416015625,
+      "upper": 70.91326904296875,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 71.16688591618906,
+      "max_rss_bytes": 35942400
+    },
+    "mcbp_protocol_key/named_collection": {
+      "median": 72.21405029296875,
+      "lower": 72.1600341796875,
+      "upper": 72.30584716796875,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 72.49523515763111,
+      "max_rss_bytes": 35942400
+    },
+    "mcbp_session_dispatch_lookups/t1": {
+      "median": 9.272720336914062,
+      "lower": 9.196846008300781,
+      "upper": 9.353607177734375,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 9.297365718225386,
+      "max_rss_bytes": 35942400
+    },
+    "mcbp_session_dispatch_lookups/t8": {
+      "median": 16.231807708740234,
+      "lower": 16.20848846435547,
+      "upper": 16.25627899169922,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 16.222826289103544,
+      "max_rss_bytes": 35942400
+    },
+    "meter_wrapper_logging/t1": {
+      "median": 91.2576904296875,
+      "lower": 91.21218872070312,
+      "upper": 95.95257568359375,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 91.57610081914646,
+      "max_rss_bytes": 35942400
+    },
+    "meter_wrapper_logging/t8": {
+      "median": 357.2919921875,
+      "lower": 340.218994140625,
+      "upper": 393.64892578125,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 355.82413620868704,
+      "max_rss_bytes": 35942400
+    },
+    "meter_wrapper_noop/t1": {
+      "median": 34.353515625,
+      "lower": 34.325408935546875,
+      "upper": 34.91973876953125,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 34.5426372789827,
+      "max_rss_bytes": 35942400
+    },
+    "query_stream_sync_wrapper/batch_16": {
+      "median": 1962033.0,
+      "lower": 1934232.0,
+      "upper": 2055047.0,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 1795008.8408644402,
+      "max_rss_bytes": 35942400
+    },
+    "query_stream_sync_wrapper/batch_64": {
+      "median": 1015969.0,
+      "lower": 1008160.0,
+      "upper": 1028050.5,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 1139942.7987742594,
+      "max_rss_bytes": 35942400
+    },
+    "query_stream_sync_wrapper/next_row": {
+      "median": 19391630.0,
+      "lower": 19098606.0,
+      "upper": 20800852.0,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 14433355.140186915,
+      "max_rss_bytes": 35942400
+    },
+    "row_streamer_drain/batch_16": {
+      "median": 600678.25,
+      "lower": 596542.5,
+      "upper": 606584.5,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 604477.8310365488,
+      "max_rss_bytes": 35942400
+    },
+    "row_streamer_drain/batch_64": {
+      "median": 618763.0,
+      "lower": 615344.0,
+      "upper": 621430.5,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 624178.7484510533,
+      "max_rss_bytes": 35942400
+    },
+    "row_streamer_drain/next_row": {
+      "median": 927480.0,
+      "lower": 925429.25,
+      "upper": 929107.5,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 932168.5185185185,
+      "max_rss_bytes": 35942400
+    },
+    "tracer_wrapper_threshold/t1": {
+      "median": 141.993408203125,
+      "lower": 141.8330078125,
+      "upper": 142.85693359375,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 142.6002937645518,
+      "max_rss_bytes": 35942400
+    },
+    "tracer_wrapper_threshold/t8": {
+      "median": 377.7962646484375,
+      "lower": 344.418212890625,
+      "upper": 424.3958740234375,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 376.8511823115458,
+      "max_rss_bytes": 35942400
+    },
+    "vbucket_hash/crc32_64b_t1": {
+      "median": 24.25811767578125,
+      "lower": 24.249404907226562,
+      "upper": 24.269088745117188,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 24.33413550967262,
+      "max_rss_bytes": 35942400
+    },
+    "vbucket_hash/crc32_t1": {
+      "median": 7.117889404296875,
+      "lower": 7.097543716430664,
+      "upper": 7.201934814453125,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 7.195630327326243,
+      "max_rss_bytes": 35942400
+    },
+    "vbucket_hash/map_key_64b_t1": {
+      "median": 37.99346923828125,
+      "lower": 37.949981689453125,
+      "upper": 38.71830749511719,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 38.1805325440209,
+      "max_rss_bytes": 35942400
+    },
+    "vbucket_hash/map_key_64b_t8": {
+      "median": 60.20042419433594,
+      "lower": 59.478118896484375,
+      "upper": 61.544525146484375,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 59.99264924422555,
+      "max_rss_bytes": 35942400
+    },
+    "vbucket_hash/map_key_t1": {
+      "median": 16.73542022705078,
+      "lower": 16.585670471191406,
+      "upper": 17.014610290527344,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 16.694651075493912,
+      "max_rss_bytes": 35942400
+    },
+    "vbucket_hash/map_key_t8": {
+      "median": 32.136878967285156,
+      "lower": 31.958099365234375,
+      "upper": 33.91979217529297,
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+      "cpu_ns_per_op": 32.06266945859324,
+      "max_rss_bytes": 35942400
+    }
+  },
+  "descriptions": {
+    "json_generate_binary": "Serialises a small JSON document and an 80-item nested document with core::utils::json::generate_binary.",
+    "json_streaming_lexer": "Parses a query response of 10 or 1,000 rows with core::utils::json::streaming_lexer, fed in 4 KiB chunks.",
+    "kv_error_context_success": "Builds key_value_error_context for a successful KV response.",
+    "kv_get": "Gets one of 1,000 small JSON documents per operation, blocking on 1 or 8 threads, or 64 in flight.",
+    "kv_get_node_down": "Gets one of 1,000 small JSON documents on a live node, blocking on 1 or 8 threads, while a second node refuses connections: idle, or with 1,024 gets to that node retrying in the background; short_bootstrap keeps 16,384 such gets with a 500 ms bootstrap_timeout.",
+    "kv_upsert": "Upserts one of 1,000 small JSON documents per operation, blocking on 1 or 8 threads, or 64 in flight.",
+    "kv_upsert_get": "Upserts, then gets, one of 100,000 512-byte JSON documents per operation on 20 threads, sharing one cluster or with one each, with and without trace logging.",
+    "mcbp_command_upsert": "Constructs an mcbp_command for an upsert_request carrying a 1 KiB or 64 KiB value.",
+    "mcbp_get_make_response": "Decodes a 1 KiB or 64 KiB GET response frame and builds get_response with get_request::make_response.",
+    "mcbp_parser_next": "Decodes one GET response frame per iteration with mcbp_parser::next, plain and Snappy-compressed.",
+    "mcbp_protocol_key": "Constructs a document_id and encodes its MCBP protocol key for the default and a named collection.",
+    "mcbp_session_dispatch_lookups": "Performs the four session lookups of one KV dispatch per iteration on 1 and 8 threads.",
+    "meter_wrapper_logging": "Records a cached KV metric through meter_wrapper and logging_meter on 1 and 8 threads.",
+    "meter_wrapper_noop": "Records a KV metric through meter_wrapper when metrics use noop_meter.",
+    "query_stream_sync_wrapper": "Drains a 1,000-row query response through core::query_stream from a synchronous caller thread waiting on a background io_context thread with next_row() vs next_rows(16/64).",
+    "row_streamer_drain": "Drains a 1,000-row query response through core::row_streamer on one io_context thread with next_row() vs next_rows(16/64).",
+    "tracer_wrapper_threshold": "Creates and ends a KV span through tracer_wrapper and threshold_logging_tracer on 1 and 8 threads.",
+    "vbucket_hash": "Hashes a key with CRC32, and maps it to its vBucket and node in a 1,024-vBucket map."
+  },
+  "run": "2026-12-21T18:13:04Z"
+}
