@@ -1,0 +1,13 @@
+libcouchbase_cxx_client.so.1.6 against previous commit 3aee012: no ABI change
+
+Leaf changes summary: 0 artifact changed
+Changed leaf types summary: 0 leaf type changed
+Removed/Changed/Added functions summary: 0 Removed, 0 Changed, 0 Added function
+Removed/Changed/Added variables summary: 0 Removed, 0 Changed, 0 Added variable
+Unreachable types summary: 0 removed, 0 changed, 2 added types
+
+2 added types unreachable from any public interface:
+
+  [A] 'struct std::_Enable_copy_move<true,true,true,true,std::optional<couchbase::core::logger::level>>' at enable_special_members.h:89:1
+  [A] 'struct std::_Optional_payload_base<couchbase::core::logger::level>::_Empty_byte' at optional:203:1
+
