@@ -64,21 +64,38 @@ private:
 
 using log_callback = std::function<void(std::string_view, log_level, log_location)>;
 
+/**
+ * Sends every SDK log line to @p callback, which filters by level itself. It replaces the logger
+ * that @ref cluster::connect() installs when no logging is configured.
+ */
 void
 register_log_callback(const log_callback& callback);
 
 void
 unregister_log_callback();
 
+/**
+ * Sets the level of the installed loggers, and of the logger that @ref cluster::connect() installs
+ * when no logger is installed, also when called before connect. This level takes precedence over
+ * the environment variable `COUCHBASE_CXX_CLIENT_LOG_LEVEL`. Once a call with @ref log_level::off
+ * has returned, @ref cluster::connect() installs no logger. While the level is off it writes no
+ * warning; after a later call with another level it writes the warning instead.
+ */
 void
 set_level(log_level level);
 
 /**
  * Logs to standard error, at @ref log_level::info and above.
  *
- * @note @ref cluster::connect() writes a warning to standard error, at most once per process, when
- * no console logger, file logger or log callback is installed. To run without SDK logging and
- * without the warning, call this function and then @ref set_level() with @ref log_level::off.
+ * @note When no logger or log callback is installed, @ref cluster::connect() installs this logger,
+ * unless @ref set_level() with @ref log_level::off, @ref unregister_log_callback() or
+ * @ref shutdown_all_loggers() has returned before. A protocol logger does not count as a logger.
+ * Its level is the one passed to @ref set_level(), else the one named by the environment variable
+ * `COUCHBASE_CXX_CLIENT_LOG_LEVEL` (`trace`, `debug`, `info`, `warning` or `warn`, `error` or
+ * `err`, `critical` or `off`, in any case), else @ref log_level::info. When it installs no logger
+ * and that level is not off, it writes a warning to standard error, once per process, unless
+ * standard error is closed or is a pipe that is full or has no reader. To run without SDK logging
+ * and without the warning, call @ref set_level() with @ref log_level::off.
  */
 void
 initialize_console_logger();

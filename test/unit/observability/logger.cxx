@@ -46,6 +46,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <memory>
 #include <mutex>
@@ -936,7 +937,7 @@ a_logger_that_cannot_open_its_file_throws([[maybe_unused]] context& ctx)
   assert_contains(file_failure, "blocker", "the error names the log file");
   assert_contains(protocol_failure, "blocker", "the error names the protocol log file");
   assert_contains(empty_protocol_failure, "File name is missing", "an empty name is an error");
-  assert_false(initialized_after_failure, "no logger is installed, so connect() still warns");
+  assert_false(initialized_after_failure, "no logger is installed after the failure");
   assert_contains(second_file_failure, "blocker", "the second file logger is not created");
   assert_contains(second_protocol_failure, "blocker", "the second protocol logger is not created");
   assert_contains(sdk_logs, "after the failure", "the earlier file logger still writes");
@@ -1073,6 +1074,67 @@ a_concurrent_shutdown_returns_after_the_queued_messages_are_written([[maybe_unus
   assert_true(written_on_return, "the concurrent shutdown() returns after the message is written");
 }
 
+// Runs `on_destroy` when the callback that owns it is destroyed.
+class destruction_probe
+{
+public:
+  explicit destruction_probe(std::function<void()> on_destroy)
+    : on_destroy_{ std::move(on_destroy) }
+  {
+  }
+  destruction_probe(const destruction_probe&) = delete;
+  destruction_probe(destruction_probe&&) = delete;
+  auto operator=(const destruction_probe&) -> destruction_probe& = delete;
+  auto operator=(destruction_probe&&) -> destruction_probe& = delete;
+  ~destruction_probe()
+  {
+    on_destroy_();
+  }
+
+private:
+  std::function<void()> on_destroy_;
+};
+
+// Catches a thread that has logged keeping an unregistered callback alive, and the callback being
+// destroyed under the logger's locks, which deadlocks until the case budget ends.
+void
+unregistering_a_callback_after_logging_destroys_it([[maybe_unused]] context& ctx)
+{
+  const logger_state_guard guard;
+  bool destroyed{ false };
+  auto owner = std::make_shared<destruction_probe>([&destroyed] {
+    couchbase::logger::set_level(couchbase::logger::log_level::off);
+    destroyed = true;
+  });
+  couchbase::logger::register_log_callback([owner](auto, auto, const auto&) {
+  });
+  owner.reset();
+  CB_LOG_INFO("caches the callback on this thread");
+  couchbase::logger::unregister_log_callback();
+  assert_true(destroyed, "unregistering destroys the callback");
+}
+
+// Catches a replaced callback being destroyed under log_callback_mutex by the next log line, which
+// deadlocks until the case budget ends when its destructor calls into the logger.
+void
+replacing_a_callback_whose_destructor_unregisters_returns([[maybe_unused]] context& ctx)
+{
+  const logger_state_guard guard;
+  bool destroyed{ false };
+  auto owner = std::make_shared<destruction_probe>([&destroyed] {
+    couchbase::logger::unregister_log_callback();
+    destroyed = true;
+  });
+  couchbase::logger::register_log_callback([owner](auto, auto, const auto&) {
+  });
+  owner.reset();
+  CB_LOG_INFO("caches the first callback on this thread");
+  couchbase::logger::register_log_callback([](auto, auto, const auto&) {
+  });
+  CB_LOG_INFO("refreshes the cache");
+  assert_true(destroyed, "replacing destroys the first callback");
+}
+
 #ifdef __linux__
 // Points the descriptor that holds `file` at /dev/full, so every later flush of it fails.
 void
@@ -1139,6 +1201,8 @@ tests() -> test_suite
       { CASE(the_file_logger_keeps_writing_after_a_protocol_logger_is_created) },
       { CASE(the_sdk_loggers_keep_writing_after_the_application_replaces_the_spdlog_pool) },
       { CASE(a_concurrent_shutdown_returns_after_the_queued_messages_are_written) },
+      { CASE(unregistering_a_callback_after_logging_destroys_it) },
+      { CASE(replacing_a_callback_whose_destructor_unregisters_returns) },
 #ifdef __linux__
       { CASE(a_closing_line_write_error_does_not_terminate) },
 #endif
