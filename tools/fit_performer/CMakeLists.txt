@@ -63,6 +63,7 @@ grpc_generate_cpp(
   GRPC_HEADERS
   ${PROTO_SRC_DIR}
   ${PROTO_FILES})
+add_custom_target(fit_performer_proto_headers DEPENDS ${PROTO_HEADERS} ${GRPC_HEADERS})
 
 if(MSVC)
   set_source_files_properties(${PROTO_SOURCES} ${GRPC_SOURCES} PROPERTIES COMPILE_OPTIONS "/W0;/FS")

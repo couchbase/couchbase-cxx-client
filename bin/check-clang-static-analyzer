@@ -1,6 +1,7 @@
-#!/usr/bin/env bash
+#!/usr/bin/env ruby
+# frozen_string_literal: true
 
-#  Copyright 2020-2021 Couchbase, Inc.
+#  Copyright 2020-Present Couchbase, Inc.
 #
 #  Licensed under the Apache License, Version 2.0 (the "License");
 #  you may not use this file except in compliance with the License.
@@ -14,55 +15,430 @@
 #  See the License for the specific language governing permissions and
 #  limitations under the License.
 
-PROJECT_ROOT="$( cd "$(dirname "$0"/..)" >/dev/null 2>&1 ; pwd -P )"
+require "English"
+require "cgi"
+require "fileutils"
+require "json"
+require "open3"
+require "pathname"
+require "shellwords"
 
-CB_DEFAULT_CMAKE=$(which cmake)
-CB_DEFAULT_CC=$(which clang)
-CB_DEFAULT_CXX=$(which clang++)
-CB_DEFAULT_SCAN_BUILD=$(which scan-build)
+PROJECT_ROOT = File.realpath(File.expand_path("..", __dir__))
 
-if [[ "$(uname)" == "Darwin" ]]
-then
-    CB_LLVM_PREFIX=$(brew --prefix llvm 2>/dev/null)
-    if [ -d ${CB_LLVM_PREFIX} ]
-    then
-        CB_DEFAULT_CC="${CB_LLVM_PREFIX}/bin/clang"
-        CB_DEFAULT_CXX="${CB_LLVM_PREFIX}/bin/clang++"
-        CB_DEFAULT_SCAN_BUILD="${CB_LLVM_PREFIX}/bin/scan-build"
-    fi
-fi
+STRIP_ZERO_ARG_FLAGS = %w[-c -MD -MMD -M -MM -MP -MG -save-temps].freeze
+STRIP_ONE_ARG_FLAGS = %w[-o -MT -MQ -MF].freeze
 
-CB_CMAKE=${CB_CMAKE:-${CB_DEFAULT_CMAKE}}
-CB_CC=${CB_CC:-${CB_DEFAULT_CC}}
-CB_CXX=${CB_CXX:-${CB_DEFAULT_CXX}}
-CB_SCAN_BUILD=${CB_SCAN_BUILD:-${CB_DEFAULT_SCAN_BUILD}}
-CB_NUMBER_OF_JOBS=${CB_NUMBER_OF_JOBS:-2}
+def which(name)
+  ENV.fetch("PATH", "").split(File::PATH_SEPARATOR).each do |dir|
+    candidate = File.join(dir, name)
+    return candidate if File.file?(candidate) && File.executable?(candidate)
+  end
+  nil
+end
 
-echo "CB_CC=${CB_CC}"
-echo "CB_CXX=${CB_CXX}"
-echo "CB_SCAN_BUILD=${CB_SCAN_BUILD}"
-echo "CB_CMAKE=${CB_CMAKE}"
+def run!(*cmd)
+  $stdout.puts "+ #{Shellwords.join(cmd)}"
+  $stdout.flush
+  return if system(*cmd)
 
-set -exuo pipefail
+  status = $CHILD_STATUS ? $CHILD_STATUS.exitstatus : 1
+  abort "command failed (exit #{status}): #{Shellwords.join(cmd)}"
+end
 
-${CB_CXX} --version
-${CB_CMAKE} --version
-ls -l ${CB_SCAN_BUILD}
+def under_dir?(path, prefix)
+  path == prefix || path.start_with?("#{prefix}#{File::SEPARATOR}")
+end
 
-BUILD_DIR="${PROJECT_ROOT}/cmake-build-clang-analyzer"
-REPORT_DIR="${PROJECT_ROOT}/cmake-build-report"
+def resolve_tool(env_key, default_path)
+  val = ENV[env_key]
+  return val if val && !val.empty?
 
-rm -rf "${BUILD_DIR}" "${REPORT_DIR}"
-mkdir -p "${BUILD_DIR}"
-cd "${BUILD_DIR}"
+  default_path
+end
 
-SCAN_BUILD_ARGS="--exclude third_party --exclude _deps -o ${REPORT_DIR} --use-analyzer=${CB_CC} --use-c++=${CB_CXX} --use-cc=${CB_CC} --status-bugs"
+def detect_defaults
+  cmake = which("cmake")
+  cc = which("clang")
+  cxx = which("clang++")
 
-${CB_SCAN_BUILD} ${SCAN_BUILD_ARGS} ${CB_CMAKE} -DENABLE_CACHE=OFF  ..
-set +e
-${CB_SCAN_BUILD} ${SCAN_BUILD_ARGS} ${CB_CMAKE} --build . --parallel ${CB_NUMBER_OF_JOBS} --verbose
-STATUS=$?
-set -e
+  if RUBY_PLATFORM.include?("darwin")
+    prefix, status = Open3.capture2("brew", "--prefix", "llvm")
+    prefix = prefix.strip
+    if status.success? && !prefix.empty? && File.directory?(prefix)
+      cc = File.join(prefix, "bin", "clang")
+      cxx = File.join(prefix, "bin", "clang++")
+    end
+  end
 
-tar zcvf ${REPORT_DIR}.tar.gz -C ${REPORT_DIR} .
-exit ${STATUS}
+  [cmake, cc, cxx]
+end
+
+def resolve_entry_file(entry)
+  raw_file = entry.fetch("file")
+  abs_file = Pathname.new(raw_file).absolute? ? raw_file : File.expand_path(raw_file, entry.fetch("directory"))
+  File.exist?(abs_file) ? File.realpath(abs_file) : File.expand_path(abs_file)
+end
+
+def select_translation_units(input_path, project_root, build_dir)
+  real_root = File.realpath(project_root)
+  real_build = File.realpath(build_dir)
+  third_party_dir = File.join(real_root, "third_party")
+
+  shard_index = Integer(ENV.fetch("CB_ANALYZER_SHARD_INDEX", "0").then { |v| v.empty? ? "0" : v })
+  shard_total = Integer(ENV.fetch("CB_ANALYZER_SHARD_TOTAL", "0").then { |v| v.empty? ? "0" : v })
+
+  entries = JSON.parse(File.read(input_path))
+  seen = {}
+  kept = []
+  skipped_outside = 0
+  skipped_third_party = 0
+  skipped_build = 0
+  skipped_dup = 0
+
+  entries.each do |entry|
+    resolved = resolve_entry_file(entry)
+
+    unless under_dir?(resolved, real_root)
+      skipped_outside += 1
+      next
+    end
+    if under_dir?(resolved, third_party_dir)
+      skipped_third_party += 1
+      next
+    end
+    if under_dir?(resolved, real_build)
+      skipped_build += 1
+      next
+    end
+
+    real_dir = File.exist?(entry.fetch("directory")) ? File.realpath(entry.fetch("directory")) : entry.fetch("directory")
+    key = [resolved, real_dir]
+    if seen.key?(key)
+      skipped_dup += 1
+      next
+    end
+    seen[key] = true
+    rel = Pathname.new(resolved).relative_path_from(Pathname.new(real_root)).to_s
+    kept << entry.merge("resolved_file" => resolved, "rel_file" => rel)
+  end
+
+  # Sort deterministically by relative path so stride sharding balances every subtree evenly.
+  kept.sort_by! { |e| e.fetch("rel_file") }
+  total_repo = kept.size
+
+  if shard_index.positive? && shard_total.positive?
+    abort "invalid shard #{shard_index}/#{shard_total}" if shard_index > shard_total
+
+    kept = kept.each_with_index.select { |_e, idx| (idx % shard_total) + 1 == shard_index }.map(&:first)
+  end
+
+  abort "error: no translation units selected from compile_commands.json" if kept.empty?
+
+  by_tree = Hash.new(0)
+  kept.each { |e| by_tree[e.fetch("rel_file").split(File::SEPARATOR, 2).first] += 1 }
+
+  shard_desc = shard_total.positive? ? " (shard #{shard_index}/#{shard_total} of #{total_repo})" : ""
+  $stdout.puts "compile_commands entries: total=#{entries.size}, selected=#{kept.size}#{shard_desc}, " \
+               "skipped_build=#{skipped_build}, skipped_third_party=#{skipped_third_party}, " \
+               "skipped_outside=#{skipped_outside}, skipped_dup=#{skipped_dup}"
+  by_tree.keys.sort.each { |tree| $stdout.puts "  #{tree}: #{by_tree[tree]}" }
+  $stdout.flush
+
+  kept
+end
+
+def build_analyze_command(entry, tu_report_dir)
+  raw_args = entry["arguments"] || Shellwords.split(entry.fetch("command"))
+  compiler = raw_args.first
+  source_raw = entry.fetch("file")
+  source_resolved = entry.fetch("resolved_file")
+  dir = entry.fetch("directory")
+
+  flags = []
+  idx = 1
+  while idx < raw_args.size
+    arg = raw_args[idx]
+    if STRIP_ZERO_ARG_FLAGS.include?(arg)
+      idx += 1
+      next
+    end
+    if STRIP_ONE_ARG_FLAGS.include?(arg)
+      idx += 2
+      next
+    end
+    if arg == source_raw
+      idx += 1
+      next
+    end
+    if !arg.start_with?("-")
+      candidate = Pathname.new(arg).absolute? ? arg : File.expand_path(arg, dir)
+      if File.exist?(candidate) && File.realpath(candidate) == source_resolved
+        idx += 1
+        next
+      end
+    end
+    flags << arg
+    idx += 1
+  end
+
+  [
+    compiler,
+    "--analyze",
+    "-Xclang",
+    "-analyzer-output=html",
+    *flags,
+    "-o",
+    tu_report_dir,
+    source_resolved
+  ]
+end
+
+def report_in_repo?(report_path, real_root, real_build, third_party_dir)
+  content = File.read(report_path, 4096)
+  match = content.match(/<!-- BUGFILE (.*?) -->/)
+  return true unless match
+
+  bug_file = match[1].strip
+  resolved = File.exist?(bug_file) ? File.realpath(bug_file) : File.expand_path(bug_file)
+  under_dir?(resolved, real_root) &&
+    !under_dir?(resolved, real_build) &&
+    !under_dir?(resolved, third_party_dir)
+end
+
+def extract_report_meta(report_path, real_root)
+  header = File.read(report_path, 8192)
+  meta = {
+    file: File.basename(report_path),
+    type: header[/<!-- BUGTYPE (.*?) -->/, 1]&.strip || "Unknown",
+    category: header[/<!-- BUGCATEGORY (.*?) -->/, 1]&.strip || "",
+    bug_file: header[/<!-- BUGFILE (.*?) -->/, 1]&.strip || "",
+    line: header[/<!-- BUGLINE (.*?) -->/, 1]&.strip || "",
+    path_length: header[/<!-- BUGPATHLENGTH (.*?) -->/, 1]&.strip || "",
+    desc: header[/<!-- BUGDESC (.*?) -->/, 1]&.strip || ""
+  }
+  if !meta[:bug_file].empty? && File.exist?(meta[:bug_file])
+    resolved = File.realpath(meta[:bug_file])
+    if under_dir?(resolved, real_root)
+      meta[:bug_file] = Pathname.new(resolved).relative_path_from(Pathname.new(real_root)).to_s
+    end
+  end
+  meta
+end
+
+def write_index_html(report_dir, report_paths, real_root)
+  return if report_paths.empty?
+
+  rows = report_paths.sort.map do |path|
+    m = extract_report_meta(path, real_root)
+    "<tr>" \
+      "<td>#{CGI.escapeHTML(m[:category])}</td>" \
+      "<td>#{CGI.escapeHTML(m[:type])}</td>" \
+      "<td><code>#{CGI.escapeHTML(m[:bug_file])}</code></td>" \
+      "<td>#{CGI.escapeHTML(m[:line])}</td>" \
+      "<td>#{CGI.escapeHTML(m[:path_length])}</td>" \
+      "<td>#{CGI.escapeHTML(m[:desc])}</td>" \
+      "<td><a href=\"#{CGI.escapeHTML(m[:file])}\">View Report</a></td>" \
+      "</tr>"
+  end
+
+  html = <<~HTML
+    <!DOCTYPE html>
+    <html lang="en">
+    <head>
+      <meta charset="utf-8">
+      <title>Clang Static Analyzer Results (#{report_paths.size})</title>
+      <style>
+        body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; margin: 24px; }
+        table { border-collapse: collapse; width: 100%; }
+        th, td { border: 1px solid #d0d7de; padding: 6px 10px; text-align: left; }
+        th { background: #f6f8fa; }
+      </style>
+    </head>
+    <body>
+      <h1>Clang Static Analyzer Results (#{report_paths.size} bug#{'s' unless report_paths.size == 1})</h1>
+      <table>
+        <thead>
+          <tr><th>Category</th><th>Bug Type</th><th>File</th><th>Line</th><th>Path</th><th>Description</th><th>Report</th></tr>
+        </thead>
+        <tbody>
+          #{rows.join("\n      ")}
+        </tbody>
+      </table>
+    </body>
+    </html>
+  HTML
+  File.write(File.join(report_dir, "index.html"), html)
+end
+
+def analyze_translation_units(units, report_dir, jobs, project_root, build_dir)
+  real_root = File.realpath(project_root)
+  real_build = File.realpath(build_dir)
+  third_party_dir = File.join(real_root, "third_party")
+
+  total = units.size
+  worker_count = [jobs, total].min
+  $stdout.puts "Running clang static analyzer on #{total} files with #{worker_count} workers..."
+  $stdout.flush
+
+  queue = Queue.new
+  units.each_with_index { |unit, idx| queue << [unit, idx] }
+
+  mutex = Mutex.new
+  completed = 0
+  total_bugs = 0
+  total_errors = 0
+  all_reports = []
+  timings = []
+  width = total.to_s.size
+  start_all = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
+  workers = Array.new(worker_count) do
+    Thread.new do
+      loop do
+        item = begin
+          queue.pop(true)
+        rescue ThreadError
+          break
+        end
+
+        unit, idx = item
+        tu_dir = File.join(report_dir, format("tu_%04d", idx))
+        FileUtils.mkdir_p(tu_dir)
+
+        cmd = build_analyze_command(unit, tu_dir)
+        t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        out, proc_status = Open3.capture2e(*cmd, chdir: unit.fetch("directory"))
+        elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0
+
+        reports = Dir.glob(File.join(tu_dir, "report-*.html")).sort
+        kept_reports = []
+        reports.each do |rep|
+          if report_in_repo?(rep, real_root, real_build, third_party_dir)
+            dest = File.join(report_dir, "#{format('%04d', idx)}_#{File.basename(rep)}")
+            FileUtils.mv(rep, dest)
+            kept_reports << dest
+          else
+            FileUtils.rm_f(rep)
+          end
+        end
+        FileUtils.rm_rf(tu_dir)
+
+        failed = !proc_status.success?
+        bugs = kept_reports.size
+
+        mutex.synchronize do
+          completed += 1
+          left = total - completed
+          pct = (completed * 100) / total
+          timings << [elapsed, unit.fetch("rel_file")]
+          all_reports.concat(kept_reports)
+          total_bugs += bugs
+          total_errors += 1 if failed
+
+          tag = if failed
+                  "  [ERROR: exit #{proc_status.exitstatus}]"
+                elsif bugs.positive?
+                  "  [BUGS: #{bugs}]"
+                else
+                  ""
+                end
+
+          $stdout.puts format(
+            "[%*d/%d | %*d left | %3d%%] %5.1fs  %s%s",
+            width, completed, total, width, left, pct, elapsed, unit.fetch("rel_file"), tag
+          )
+          if (failed || bugs.positive?) && !out.strip.empty?
+            $stdout.puts out
+          end
+          $stdout.flush
+        end
+      end
+    end
+  end
+
+  workers.each(&:join)
+  write_index_html(report_dir, all_reports, real_root)
+  total_elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - start_all
+
+  $stdout.puts "Slowest 10 translation units:"
+  timings.sort_by { |t, _| -t }.first(10).each do |sec, rel|
+    $stdout.puts format("  %6.1fs  %s", sec, rel)
+  end
+
+  mins = (total_elapsed / 60).to_i
+  secs = (total_elapsed % 60).to_i
+  $stdout.puts "clang static analyzer finished in #{mins}m #{secs}s: " \
+               "#{completed} files analyzed, #{total_bugs} bugs, #{total_errors} errors"
+  $stdout.flush
+
+  (total_bugs.zero? && total_errors.zero?) ? 0 : 1
+end
+
+def log_memory_stats
+  cgroup_peak = "/sys/fs/cgroup/memory.peak"
+  if File.readable?(cgroup_peak)
+    peak_bytes = File.read(cgroup_peak).strip.to_i
+    $stdout.puts "cgroup memory.peak: #{peak_bytes / (1024 * 1024)} MiB"
+  end
+  system("free", "-m") if which("free")
+  $stdout.flush
+end
+
+default_cmake, default_cc, default_cxx = detect_defaults
+cb_cmake = resolve_tool("CB_CMAKE", default_cmake)
+cb_cc = resolve_tool("CB_CC", default_cc)
+cb_cxx = resolve_tool("CB_CXX", default_cxx)
+cb_jobs = Integer(resolve_tool("CB_NUMBER_OF_JOBS", "4"))
+cb_cmake_extras = Shellwords.split(ENV.fetch("CB_CMAKE_EXTRAS", ""))
+
+abort "cmake not found" unless cb_cmake
+abort "clang not found" unless cb_cc
+abort "clang++ not found" unless cb_cxx
+abort "CB_NUMBER_OF_JOBS must be >= 1" unless cb_jobs >= 1
+
+$stdout.puts "CB_CC=#{cb_cc}"
+$stdout.puts "CB_CXX=#{cb_cxx}"
+$stdout.puts "CB_CMAKE=#{cb_cmake}"
+$stdout.puts "CB_NUMBER_OF_JOBS=#{cb_jobs}"
+$stdout.flush
+
+run!(cb_cxx, "--version")
+run!(cb_cmake, "--version")
+
+build_dir = File.join(PROJECT_ROOT, "cmake-build-clang-analyzer")
+report_dir = File.join(PROJECT_ROOT, "cmake-build-report")
+
+FileUtils.rm_rf([build_dir, report_dir])
+FileUtils.mkdir_p([build_dir, report_dir])
+
+# Configure uncached with plain clang to emit compile_commands.json without wrapping
+# the build in scan-build (which compiles and links every target and runs the analyzer
+# over _deps/ and generated protobuf stubs before discarding their reports).
+run!(
+  cb_cmake,
+  "-S", PROJECT_ROOT,
+  "-B", build_dir,
+  "-DENABLE_CACHE=OFF",
+  "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
+  "-DCMAKE_C_COMPILER=#{cb_cc}",
+  "-DCMAKE_CXX_COMPILER=#{cb_cxx}",
+  *cb_cmake_extras
+)
+
+# Generate build-time protobuf/gRPC headers needed when analyzing handwritten tool sources.
+targets_out, targets_status = Open3.capture2(cb_cmake, "--build", build_dir, "--target", "help")
+if targets_status.success? && targets_out.include?("fit_performer_proto_headers")
+  run!(cb_cmake, "--build", build_dir, "--target", "fit_performer_proto_headers", "--parallel", cb_jobs.to_s)
+end
+
+units = select_translation_units(
+  File.join(build_dir, "compile_commands.json"),
+  PROJECT_ROOT,
+  build_dir
+)
+
+status = analyze_translation_units(units, report_dir, cb_jobs, PROJECT_ROOT, build_dir)
+
+log_memory_stats
+run!("tar", "zcvf", "#{report_dir}.tar.gz", "-C", report_dir, ".")
+exit status
