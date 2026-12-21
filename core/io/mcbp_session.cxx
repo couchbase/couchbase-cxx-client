@@ -76,6 +76,7 @@
 #include <asio/ssl/error.hpp>
 #include <asio/steady_timer.hpp>
 #include <spdlog/fmt/bin_to_hex.h>
+#include <spdlog/fmt/bundled/ranges.h>
 #include <spdlog/fmt/chrono.h>
 
 #include <algorithm>
@@ -646,18 +647,32 @@ class mcbp_session_impl
                 if (!resp.body().config_text().has_value()) {
                   return complete(errc::network::protocol_error);
                 }
+                const auto& cfg = resp.body().config();
                 // MB-60405 fixes this for 7.6.2, but for earlier versions we need to protect
                 // against using a config that has an empty vbucket map.  Ideally we don't timeout
                 // if we retry here, but a timeout would be more acceptable than a crash and if we
                 // do timeout, we have a clear indication of the problem (i.e. it is a server bug
                 // and we cannot use a config w/ an empty vbucket map).
-                if (const auto vbmap = resp.body().config().vbmap;
-                    vbmap.has_value() && vbmap->empty()) {
+                if (const auto vbmap = cfg.vbmap; vbmap.has_value() && vbmap->empty()) {
                   CB_LOG_WARNING("{} received a configuration with an empty vbucket map, retrying",
                                  session_->log_prefix_);
                   return complete(errc::network::configuration_not_available);
                 }
-                session_->update_configuration(resp.body().config());
+                if (!session_->has_usable_network_address(cfg)) {
+                  auto error_msg = fmt::format(
+                    R"(bootstrap configuration rev={} has no usable address on network "{}", available networks: [{}])",
+                    cfg.rev_str(),
+                    session_->network(),
+                    fmt::join(cfg.network_names(), ", "));
+                  last_bootstrap_error_ = { errc::network::configuration_not_available,
+                                            std::move(error_msg),
+                                            session_->bootstrap_hostname(),
+                                            session_->bootstrap_port() };
+                  CB_LOG_ERROR(
+                    "{} {}, retrying", session_->log_prefix_, last_bootstrap_error_.error_message);
+                  return complete(errc::network::configuration_not_available);
+                }
+                session_->update_configuration(cfg);
                 complete({});
               } else if (resp.status() == key_value_status_code::not_found) {
                 auto error_msg =
@@ -679,8 +694,10 @@ class mcbp_session_impl
                 CB_LOG_WARNING("{} this server does not support GCCCP, open bucket before making "
                                "any cluster-level command",
                                session_->log_prefix_);
-                session_->update_configuration(topology::make_blank_configuration(
-                  session_->bootstrap_hostname_, session_->bootstrap_port_number_, 0));
+                session_->update_configuration(
+                  topology::make_blank_configuration(
+                    session_->bootstrap_hostname_, session_->bootstrap_port_number_, 0),
+                  /* allow_blank_network */ true);
                 complete({});
               } else {
                 auto error_msg =
@@ -825,6 +842,7 @@ class mcbp_session_impl
                 }
               }
               bool valid_config{ false };
+              bool missing_network{ false };
               if (resp.status() == key_value_status_code::success) {
                 if (session_ != nullptr && resp.body().config_text().has_value()) {
                   const auto& cfg = resp.body().config();
@@ -834,7 +852,12 @@ class mcbp_session_impl
                     (!cfg.vbmap || cfg.vbmap->empty());
                   const bool empty_vbmap = cfg.vbmap && cfg.vbmap->empty();
                   if (!missing_bucket_vbmap && !empty_vbmap) {
-                    valid_config = true;
+                    if (!session_->bucket_name_.has_value() ||
+                        session_->has_usable_network_address(cfg)) {
+                      valid_config = true;
+                    } else {
+                      missing_network = true;
+                    }
                     session_->update_configuration(cfg);
                   }
                 }
@@ -863,10 +886,15 @@ class mcbp_session_impl
                                resp.opaque());
               }
               if (session_ != nullptr) {
-                const auto effective_status =
-                  (resp.status() == key_value_status_code::success && !valid_config)
-                    ? static_cast<std::uint16_t>(key_value_status_code::not_found)
-                    : status;
+                // Report missing active-network endpoints as temporary_failure so the bucket
+                // poller tries the next candidate session without tightening the next round to
+                // config_poll_floor.
+                auto effective_status = status;
+                if (resp.status() == key_value_status_code::success && !valid_config) {
+                  effective_status = static_cast<std::uint16_t>(
+                    missing_network ? key_value_status_code::temporary_failure
+                                    : key_value_status_code::not_found);
+                }
                 static_cast<void>(
                   session_->handle_request(opcode, effective_status, opaque, std::move(reply_msg)));
               }
@@ -1382,6 +1410,24 @@ public:
   void update_credentials(cluster_credentials credentials)
   {
     origin_.update_credentials(std::move(credentials));
+  }
+
+  void set_network(std::string network)
+  {
+    const std::scoped_lock lock(config_mutex_);
+    origin_.options().network = std::move(network);
+  }
+
+  [[nodiscard]] auto network() const -> std::string
+  {
+    const std::scoped_lock lock(config_mutex_);
+    return origin_.options().network;
+  }
+
+  [[nodiscard]] auto has_usable_network_address(const topology::configuration& config) const -> bool
+  {
+    const std::scoped_lock lock(config_mutex_);
+    return has_usable_network_address_locked(config);
   }
 
   void bootstrap(utils::movable_function<void(std::error_code, topology::configuration)>&& callback,
@@ -2070,7 +2116,7 @@ public:
     return may_apply;
   }
 
-  void update_configuration(topology::configuration config)
+  void update_configuration(topology::configuration config, bool allow_blank_network = false)
   {
     if (stopped_) {
       return;
@@ -2106,6 +2152,24 @@ public:
         return;
       }
     }
+    if (!allow_blank_network && !has_usable_network_address_locked(config)) {
+      const auto rev = config.revision();
+      if (last_rejected_network_rev_ != rev) {
+        last_rejected_network_rev_ = rev;
+        CB_LOG_ERROR(
+          R"({} ignoring configuration rev={} because no node has a usable address on network "{}")",
+          log_prefix_,
+          config.rev_str(),
+          origin_.options().network);
+      } else {
+        CB_LOG_DEBUG(
+          R"({} ignoring configuration rev={} because no node has a usable address on network "{}")",
+          log_prefix_,
+          config.rev_str(),
+          origin_.options().network);
+      }
+      return;
+    }
     bool this_node_found = false;
     for (auto& node : config.nodes) {
       if (node.hostname.empty()) {
@@ -2133,6 +2197,7 @@ public:
       }
     }
     config_ = std::make_shared<const topology::configuration>(std::move(config));
+    last_rejected_network_rev_.reset();
     configured_ = true;
     {
       const std::scoped_lock listeners_lock(session_info_mutex_);
@@ -2239,6 +2304,16 @@ public:
   }
 
 private:
+  [[nodiscard]] auto has_usable_network_address_locked(const topology::configuration& config) const
+    -> bool
+  {
+    const auto& net = origin_.options().network;
+    if (bucket_name_.has_value()) {
+      return config.has_endpoint_for(net, service_type::key_value, is_tls_);
+    }
+    return config.has_address_for(net);
+  }
+
   /**
    * The bucket name for the log prefix, or an untagged "-" when the session is not bound to a
    * bucket.
@@ -2278,9 +2353,11 @@ private:
     }
 
     std::shared_ptr<const topology::configuration> cfg{};
+    std::string network{};
     {
       const std::scoped_lock lock(config_mutex_);
       cfg = config_;
+      network = origin_.options().network;
     }
 
     if (!bootstrapped_) {
@@ -2290,8 +2367,7 @@ private:
           std::vector<std::string> endpoints;
           endpoints.reserve(cfg->nodes.size());
           for (const auto& node : cfg->nodes) {
-            if (auto endpoint =
-                  node.endpoint(origin_.options().network, service_type::key_value, is_tls_);
+            if (auto endpoint = node.endpoint(network, service_type::key_value, is_tls_);
                 endpoint) {
               endpoints.push_back(endpoint.value());
             }
@@ -2786,6 +2862,7 @@ private:
   std::string log_prefix_{};
   std::chrono::time_point<std::chrono::steady_clock> last_active_{};
   std::atomic<diag::endpoint_state> state_{ diag::endpoint_state::disconnected };
+  std::optional<topology::configuration::revision_id> last_rejected_network_rev_{};
   std::function<void(std::uint32_t)> before_subscribe_{};
 };
 
@@ -2990,6 +3067,12 @@ void
 mcbp_session::update_credentials(cluster_credentials credentials)
 {
   return impl_->update_credentials(std::move(credentials));
+}
+
+void
+mcbp_session::set_network(std::string network)
+{
+  return impl_->set_network(std::move(network));
 }
 
 void

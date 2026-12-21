@@ -605,6 +605,16 @@ public:
     return { 0, std::nullopt };
   }
 
+  // A node occupies a vBucket slot when it serves KV on either its default ports or the active
+  // network, so an unreachable node on a non-default network keeps its slot index without shifting
+  // subsequent nodes.
+  [[nodiscard]] auto is_kv_node(const topology::configuration::node& node) const -> bool
+  {
+    const bool tls = origin_.options().enable_tls;
+    return node.port_or(service_type::key_value, tls, 0) != 0 ||
+           node.port_or(origin_.options().network, service_type::key_value, tls, 0) != 0;
+  }
+
   /**
    * A command deferred for this index is only ever dispatched or completed by
    * one of two events: a bootstrap finishing, or the bucket closing.
@@ -634,9 +644,7 @@ public:
     const topology::configuration::node* target_node{ nullptr };
     std::size_t kv_node_index{ 0 };
     for (const auto& candidate : config_->nodes) {
-      const auto candidate_port = candidate.port_or(
-        origin_.options().network, service_type::key_value, origin_.options().enable_tls, 0);
-      if (candidate_port == 0) {
+      if (!is_kv_node(candidate)) {
         continue;
       }
       if (kv_node_index == index) {
@@ -656,7 +664,7 @@ public:
     const auto& hostname = node.hostname_for(origin_.options().network);
     auto port = node.port_or(
       origin_.options().network, service_type::key_value, origin_.options().enable_tls, 0);
-    if (port == 0) {
+    if (hostname.empty() || port == 0) {
       return false;
     }
 
@@ -739,11 +747,15 @@ public:
     std::size_t kv_node_index{ 0 };
     for (std::size_t index = 0; index < config_->nodes.size(); ++index) {
       const auto& node = config_->nodes[index];
+      if (!is_kv_node(node)) {
+        continue;
+      }
 
       const auto& hostname = node.hostname_for(origin_.options().network);
       auto port = node.port_or(
         origin_.options().network, service_type::key_value, origin_.options().enable_tls, 0);
-      if (port == 0) {
+      if (hostname.empty() || port == 0) {
+        ++kv_node_index;
         continue;
       }
 
@@ -928,6 +940,26 @@ public:
             self->bootstrapping_session_.reset();
             new_session.stop(retry_reason::do_not_retry);
           }
+          if (self->state_listener_ != nullptr) {
+            self->state_listener_->unregister_config_listener(self);
+          }
+          return h(errc::network::configuration_not_available, cfg);
+        }
+        // Defence in depth behind mcbp_session's bootstrap filter for configs that omit active
+        // network KV endpoints.
+        if (!cfg.has_endpoint_for(self->origin_.options().network,
+                                  service_type::key_value,
+                                  self->origin_.options().enable_tls)) {
+          CB_LOG_ERROR(
+            R"({} will not initialize configuration rev={} because no node has a KV endpoint on network "{}")",
+            self->log_prefix_,
+            cfg.rev_str(),
+            self->origin_.options().network);
+          {
+            const std::scoped_lock lock(self->sessions_mutex_);
+            self->bootstrapping_session_.reset();
+          }
+          new_session.stop(retry_reason::do_not_retry);
           if (self->state_listener_ != nullptr) {
             self->state_listener_->unregister_config_listener(self);
           }
@@ -1288,27 +1320,30 @@ public:
       }
     }
     std::vector<io::mcbp_session> candidates{};
+    bool no_sessions{ false };
     {
       const std::shared_lock lock(sessions_mutex_);
-      if (sessions_.empty()) {
-        CB_LOG_DEBUG(R"({} unable to find connected session (sessions_ is empty), retry in {})",
-                     log_prefix_,
-                     heartbeat_interval_);
-        return;
-      }
-
-      candidates.reserve(sessions_.size());
-      for (const auto& [index, session] : sessions_) {
-        if (session.is_bootstrapped() && !session.is_stopped()) {
-          candidates.push_back(session);
+      no_sessions = sessions_.empty();
+      if (!no_sessions) {
+        candidates.reserve(sessions_.size());
+        for (const auto& [index, session] : sessions_) {
+          if (session.is_bootstrapped() && !session.is_stopped()) {
+            candidates.push_back(session);
+          }
+        }
+        if (!candidates.empty()) {
+          const std::size_t start = heartbeat_next_index_.fetch_add(1) % candidates.size();
+          std::rotate(candidates.begin(),
+                      candidates.begin() + static_cast<std::ptrdiff_t>(start),
+                      candidates.end());
         }
       }
-      if (!candidates.empty()) {
-        const std::size_t start = heartbeat_next_index_.fetch_add(1) % candidates.size();
-        std::rotate(candidates.begin(),
-                    candidates.begin() + static_cast<std::ptrdiff_t>(start),
-                    candidates.end());
-      }
+    }
+    if (no_sessions) {
+      CB_LOG_DEBUG(R"({} unable to find connected session (sessions_ is empty), connecting a slot)",
+                   log_prefix_);
+      static_cast<void>(connect_session(next_session_index()));
+      return;
     }
     if (candidates.empty()) {
       CB_LOG_DEBUG(R"({} unable to find bootstrapped session for config poll, retry in {})",
@@ -1499,6 +1534,7 @@ public:
     std::vector<topology::configuration::node> removed{};
     bool sequence_changed = false;
     bool missing_vbmap = false;
+    bool missing_network = false;
     bool superseded = false;
     std::shared_ptr<topology::configuration> published_config{};
     std::vector<io::mcbp_session> dropped_sessions{};
@@ -1529,7 +1565,31 @@ public:
         }
         missing_vbmap = true;
       }
-      if (!superseded && !missing_vbmap) {
+      const auto& network = origin_.options().network;
+      if (!superseded && !missing_vbmap &&
+          !config.has_endpoint_for(
+            network, service_type::key_value, origin_.options().enable_tls)) {
+        if (!config_) {
+          CB_LOG_ERROR(
+            R"({} will not initialize configuration rev={} because no node has a KV endpoint on network "{}")",
+            log_prefix_,
+            config.rev_str(),
+            network);
+        } else {
+          CB_LOG_ERROR(
+            R"({} will not update the configuration old={} -> new={}, because no node has a KV endpoint on network "{}")",
+            log_prefix_,
+            config_->rev_str(),
+            config.rev_str(),
+            network);
+        }
+        if (recovered_session) {
+          dropped_sessions.push_back(std::move(*recovered_session));
+          recovered_session.reset();
+        }
+        missing_network = true;
+      }
+      if (!superseded && !missing_vbmap && !missing_network) {
         if (!config_) {
           CB_LOG_DEBUG("{} initialize configuration rev={}", log_prefix_, config.rev_str());
         } else if (config.force) {
@@ -1548,6 +1608,25 @@ public:
         }
 
         if (!superseded) {
+          if (network != "default" && network != "auto" && !network.empty()) {
+            std::vector<std::string> unreachable_nodes{};
+            for (const auto& node : config.nodes) {
+              const auto kv_port =
+                node.port_or(network, service_type::key_value, origin_.options().enable_tls, 0);
+              if (!node.has_address_for(network) || (is_kv_node(node) && kv_port == 0)) {
+                unreachable_nodes.push_back(
+                  node.hostname.empty() ? fmt::format("node#{}", node.index) : node.hostname);
+              }
+            }
+            if (!unreachable_nodes.empty()) {
+              CB_LOG_ERROR(
+                R"({} rev={}, nodes [{}] have no usable address on network "{}", leaving them unconnected)",
+                log_prefix_,
+                config.rev_str(),
+                logger::system_data_list(unreachable_nodes, logger::list_entries::quoted, ", "),
+                network);
+            }
+          }
           if (config_) {
             diff_nodes(config_->nodes, config.nodes, added);
             diff_nodes(config.nodes, config_->nodes, removed);
@@ -1580,12 +1659,16 @@ public:
 
             std::size_t next_index{ 0 };
             for (const auto& node : config.nodes) {
+              if (!is_kv_node(node)) {
+                continue;
+              }
               const auto& hostname = node.hostname_for(origin_.options().network);
               auto port = node.port_or(origin_.options().network,
                                        service_type::key_value,
                                        origin_.options().enable_tls,
                                        0);
-              if (port == 0) {
+              if (hostname.empty() || port == 0) {
+                ++next_index;
                 continue;
               }
 
@@ -1718,7 +1801,7 @@ public:
     for (auto& session : dropped_sessions) {
       session.stop(retry_reason::do_not_retry);
     }
-    if (superseded) {
+    if (superseded || missing_network) {
       return false;
     }
     if (missing_vbmap) {
@@ -1770,11 +1853,38 @@ public:
 
   [[nodiscard]] auto next_session_index() -> std::size_t
   {
-    const std::shared_lock lock(sessions_mutex_);
-    if (sessions_.empty()) {
+    {
+      const std::shared_lock lock(sessions_mutex_);
+      if (!sessions_.empty()) {
+        const auto offset = static_cast<std::ptrdiff_t>(
+          round_robin_next_.fetch_add(1, std::memory_order_relaxed) % sessions_.size());
+        return std::next(sessions_.begin(), offset)->first;
+      }
+    }
+    const std::shared_lock config_lock(config_mutex_);
+    if (!config_) {
       return 0;
     }
-    return round_robin_next_.fetch_add(1, std::memory_order_relaxed) % sessions_.size();
+    std::vector<std::size_t> reachable_indices{};
+    std::size_t kv_node_index{ 0 };
+    const auto& network = origin_.options().network;
+    const bool tls = origin_.options().enable_tls;
+    for (const auto& node : config_->nodes) {
+      if (!is_kv_node(node)) {
+        continue;
+      }
+      if (!node.hostname_for(network).empty() &&
+          node.port_or(network, service_type::key_value, tls, 0) != 0) {
+        reachable_indices.push_back(kv_node_index);
+      }
+      ++kv_node_index;
+    }
+    if (reachable_indices.empty()) {
+      return 0;
+    }
+    const auto offset =
+      round_robin_next_.fetch_add(1, std::memory_order_relaxed) % reachable_indices.size();
+    return reachable_indices[offset];
   }
 
   [[nodiscard]] auto default_timeout() const -> std::chrono::milliseconds
@@ -1853,15 +1963,19 @@ public:
     if (config != nullptr) {
       std::size_t kv_node_index{ 0 };
       for (const auto& node : config->nodes) {
+        if (!is_kv_node(node)) {
+          continue;
+        }
+        const auto& hostname = node.hostname_for(origin_.options().network);
         const auto port = node.port_or(
           origin_.options().network, service_type::key_value, origin_.options().enable_tls, 0);
-        if (port == 0) {
+        if (hostname.empty() || port == 0) {
+          ++kv_node_index;
           continue;
         }
         if (sessions.find(kv_node_index) == sessions.end()) {
           missing_reporters.push_back(collector->build_reporter());
-          missing_remotes.push_back(
-            fmt::format("{}:{}", node.hostname_for(origin_.options().network), port));
+          missing_remotes.push_back(fmt::format("{}:{}", hostname, port));
           missing_indices.push_back(kv_node_index);
         }
         ++kv_node_index;

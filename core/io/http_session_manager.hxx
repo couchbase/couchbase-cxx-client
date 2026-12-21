@@ -98,6 +98,14 @@ public:
     std::vector<std::shared_ptr<http_session>> evicted;
     {
       std::scoped_lock config_lock(config_mutex_, sessions_mutex_, next_index_mutex_);
+      if (!config.has_address_for(options_.network)) {
+        CB_LOG_ERROR(
+          R"([{}] ignoring HTTP configuration rev={} because no node has an address on network "{}")",
+          client_id_,
+          config.rev_str(),
+          options_.network);
+        return;
+      }
       if (!revision_tracker_.accept(config)) {
         return;
       }
@@ -140,6 +148,14 @@ public:
     {
       std::scoped_lock lock(config_mutex_, next_index_mutex_);
       options_ = options;
+      if (!config.has_address_for(options_.network)) {
+        CB_LOG_ERROR(
+          R"([{}] ignoring initial HTTP configuration rev={} because no node has an address on network "{}")",
+          client_id_,
+          config.rev_str(),
+          options_.network);
+        return;
+      }
       if (!revision_tracker_.accept(config)) {
         return;
       }
@@ -916,8 +932,12 @@ private:
   {
     const std::scoped_lock lock(config_mutex_);
     auto [hostname, port] = split_host_port(preferred_node_address);
+    if (hostname.empty() || port == 0) {
+      return {};
+    }
     for (const auto& node : config_.nodes) {
-      if (node.hostname_for(options_.network) == hostname &&
+      if (node.has_address_for(options_.network) &&
+          node.hostname_for(options_.network) == hostname &&
           node.port_or(options_.network, type, options_.enable_tls, 0) == port) {
         return {
           hostname, port, node.node_uuid, node.hostname, node.port_or(type, options_.enable_tls, 0),

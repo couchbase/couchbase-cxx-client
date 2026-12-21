@@ -913,6 +913,13 @@ public:
       if (websocket_state_ == connection_state::stopped) {
         return;
       }
+      if (!config.has_address_for(origin_.options().network)) {
+        CB_LOG_ERROR(
+          R"(ignoring app telemetry configuration rev={} because no node has an address on network "{}")",
+          config.rev_str(),
+          origin_.options().network);
+        return;
+      }
       if (!revision_tracker_.accept(config)) {
         return;
       }

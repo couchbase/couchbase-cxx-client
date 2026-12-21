@@ -168,11 +168,14 @@ struct traits<couchbase::core::topology::configuration> {
               couchbase::core::topology::configuration::alternate_address addr;
               addr.name = entry.first;
               addr.hostname = entry.second.at("hostname").get_string();
-              addr.services_plain = n.services_plain;
-              addr.services_tls = n.services_tls;
               if (const auto* ports = entry.second.find("ports");
-                  ports != nullptr && !ports->is_null()) {
+                  ports != nullptr && !ports->is_null() && ports->is_object() &&
+                  !ports->get_object().empty()) {
                 read_service_ports(*ports, addr.services_plain, addr.services_tls);
+              } else {
+                // An alternate address that lists no ports uses the ports of the default network.
+                addr.services_plain = n.services_plain;
+                addr.services_tls = n.services_tls;
               }
               n.alt.emplace(entry.first, addr);
             }

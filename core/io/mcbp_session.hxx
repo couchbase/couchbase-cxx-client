@@ -148,6 +148,7 @@ public:
                  bool retry_on_bucket_not_found = false);
   void reauthenticate();
   void update_credentials(cluster_credentials credentials);
+  void set_network(std::string network);
   void on_stop(utils::movable_function<void()> handler);
   void stop(retry_reason reason);
   [[nodiscard]] auto index() const -> std::size_t;

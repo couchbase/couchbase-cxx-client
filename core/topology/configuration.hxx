@@ -46,6 +46,8 @@ enum class transport {
   tls,
 };
 
+using endpoint = std::pair<std::string, std::string>;
+
 struct configuration {
   enum class node_locator_type {
     unknown,
@@ -116,6 +118,8 @@ struct configuration {
       return !(*this == other);
     }
 
+    [[nodiscard]] auto has_address_for(const std::string& network) const -> bool;
+
     [[nodiscard]] auto port_or(service_type type, bool is_tls, std::uint16_t default_value) const
       -> std::uint16_t;
 
@@ -148,7 +152,16 @@ struct configuration {
     [[nodiscard]] auto effective_node_id(transport t) const -> couchbase::node_id;
   };
 
-  [[nodiscard]] auto select_network(const std::string& bootstrap_hostname) const -> std::string;
+  [[nodiscard]] auto select_network(const std::vector<endpoint>& seeds, bool is_tls) const
+    -> std::string;
+
+  [[nodiscard]] auto has_address_for(const std::string& network) const -> bool;
+
+  [[nodiscard]] auto has_endpoint_for(const std::string& network,
+                                      service_type type,
+                                      bool is_tls) const -> bool;
+
+  [[nodiscard]] auto network_names() const -> std::set<std::string>;
 
   /**
    * Returns one node_id per cluster node that currently serves the
@@ -277,8 +290,6 @@ struct configuration {
   auto server_by_vbucket_with_forward(std::uint16_t vbucket, std::size_t index) const
     -> std::optional<std::size_t>;
 };
-
-using endpoint = std::pair<std::string, std::string>;
 
 auto
 make_blank_configuration(const std::string& hostname,
