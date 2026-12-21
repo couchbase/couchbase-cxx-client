@@ -80,6 +80,10 @@ jobs:
 
   clang_static_analyzer:
     if: ${{ github.ref_type != 'tag' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard_index: [1, 2, 3, 4]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -89,17 +93,19 @@ jobs:
       - name: Install dependencies
         timeout-minutes: 20
         run: ./bin/install-packages --llvm ${LLVM_VERSION} libssl-dev cmake libcurl4-openssl-dev libprotobuf-dev libgrpc-dev libgrpc++-dev gdb protobuf-compiler protobuf-compiler-grpc clang-${LLVM_VERSION} clang-tools-${LLVM_VERSION}
-      - name: Run scan build
+      - name: Run clang static analyzer (shard ${{ matrix.shard_index }}/4)
         run: ./bin/check-clang-static-analyzer
         env:
           CB_CC: /usr/bin/clang-${{ env.LLVM_VERSION }}
           CB_CXX: /usr/bin/clang++-${{ env.LLVM_VERSION }}
-          CB_SCAN_BUILD: /usr/bin/scan-build-${{ env.LLVM_VERSION }}
+          CB_NUMBER_OF_JOBS: 4
+          CB_ANALYZER_SHARD_INDEX: ${{ matrix.shard_index }}
+          CB_ANALYZER_SHARD_TOTAL: 4
       - name: Upload scan-build report
         if: ${{ failure() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: report
+          name: report-shard-${{ matrix.shard_index }}
           path: cmake-build-report.tar.gz
 
   cppcheck:
