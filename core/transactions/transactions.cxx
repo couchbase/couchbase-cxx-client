@@ -28,6 +28,7 @@
 #include "internal/transactions_cleanup.hxx"
 #include "internal/utils.hxx"
 
+#include <asio/post.hpp>
 #include <couchbase/error.hxx>
 #include <couchbase/fmt/error.hxx>
 
@@ -94,6 +95,44 @@ transactions::create(core::cluster cluster,
   return create(std::move(cluster), config.build());
 }
 
+namespace
+{
+auto
+map_new_attempt_error(const transaction_context& overall, const std::exception_ptr& err)
+  -> transaction_exception
+{
+  try {
+    std::rethrow_exception(err);
+  } catch (const transaction_exception& e) {
+    return e;
+  } catch (const transaction_operation_failed& e) {
+    if (auto final = e.get_final_exception(overall); final) {
+      return *final;
+    }
+    const auto fallback = transaction_operation_failed(FAIL_OTHER, e.what()).no_rollback();
+    return transaction_exception{ fallback, overall, failure_type::FAIL };
+  } catch (const retry_operation_timeout& e) {
+    const auto cause = transaction_operation_failed(FAIL_EXPIRY, e.what()).no_rollback().expired();
+    return transaction_exception{ cause, overall, failure_type::EXPIRY };
+  } catch (const std::exception& e) {
+    const auto cause = transaction_operation_failed(FAIL_OTHER, e.what()).no_rollback();
+    return transaction_exception{ cause, overall, failure_type::FAIL };
+  } catch (...) {
+    const auto cause =
+      transaction_operation_failed(FAIL_OTHER, "unexpected error starting attempt").no_rollback();
+    return transaction_exception{ cause, overall, failure_type::FAIL };
+  }
+}
+
+auto
+max_attempts_exceeded_exception(const transaction_context& overall) -> transaction_exception
+{
+  const auto cause =
+    transaction_operation_failed(FAIL_OTHER, "exceeded maximum number of attempts").no_rollback();
+  return transaction_exception{ cause, overall, failure_type::FAIL };
+}
+} // namespace
+
 template<typename Handler>
 auto
 wrap_run(transactions& txns,
@@ -106,12 +145,11 @@ wrap_run(transactions& txns,
   auto overall = transaction_context::create(txns, config);
   std::size_t attempts{ 0 };
   while (attempts++ < max_attempts) {
-    // NOTE: new_attempt_context has the exponential backoff built in.  So, after
-    // the first time it is called, it has a 1ms delay, then 2ms, etc... capped at 100ms
-    // until (for now) a timeout is reached (2x the timeout).   Soon, will build in
-    // a max attempts instead.  In any case, the timeout occurs in the logic - adding
-    // a max attempts or timeout is just in case a bug prevents timeout, etc...
-    overall->new_attempt_context();
+    try {
+      overall->new_attempt_context();
+    } catch (...) {
+      throw map_new_attempt_error(*overall, std::current_exception());
+    }
     auto barrier =
       std::make_shared<std::promise<std::optional<couchbase::transactions::transaction_result>>>();
     auto f = barrier->get_future();
@@ -141,15 +179,14 @@ wrap_run(transactions& txns,
       return *retval;
     }
   }
-  // only thing to do here is return, but we really exceeded the max attempts
-  return overall->get_transaction_result();
+  throw max_attempts_exceeded_exception(*overall);
 }
 
 auto
 transactions::run(const couchbase::transactions::transaction_options& config, logic&& code)
   -> ::couchbase::transactions::transaction_result
 {
-  return wrap_run(*this, config, max_attempts_, std::move(code));
+  return wrap_run(*this, config, max_attempts_.load(std::memory_order_relaxed), std::move(code));
 }
 
 auto
@@ -179,12 +216,18 @@ public:
   void next_attempt()
   {
     if (attempts_++ >= max_attempts_) {
-      return complete(std::nullopt, overall_->get_transaction_result());
+      if (attempts_ == 1) {
+        asio::post(overall_->cluster_ref().io_context(), [self = shared_from_this()]() mutable {
+          self->complete(max_attempts_exceeded_exception(*self->overall_), std::nullopt);
+        });
+        return;
+      }
+      return complete(max_attempts_exceeded_exception(*overall_), std::nullopt);
     }
     overall_->new_attempt_context([self =
                                      shared_from_this()](const std::exception_ptr& err) mutable {
       if (err) {
-        return self->complete(self->map_new_attempt_error(err), std::nullopt);
+        return self->complete(map_new_attempt_error(*self->overall_, err), std::nullopt);
       }
       auto finalize_handler =
         [self](std::optional<transaction_exception> exc,
@@ -207,39 +250,6 @@ public:
   }
 
 private:
-  auto map_new_attempt_error(const std::exception_ptr& err) -> transaction_exception
-  {
-    try {
-      std::rethrow_exception(err);
-    } catch (const transaction_exception& e) {
-      return e;
-    } catch (const transaction_operation_failed& e) {
-      if (auto final = e.get_final_exception(*overall_); final) {
-        return *final;
-      }
-      return transaction_operation_failed(FAIL_OTHER, e.what())
-        .no_rollback()
-        .get_final_exception(*overall_)
-        .value();
-    } catch (const retry_operation_timeout& e) {
-      return transaction_operation_failed(FAIL_EXPIRY, e.what())
-        .no_rollback()
-        .expired()
-        .get_final_exception(*overall_)
-        .value();
-    } catch (const std::exception& e) {
-      return transaction_operation_failed(FAIL_OTHER, e.what())
-        .no_rollback()
-        .get_final_exception(*overall_)
-        .value();
-    } catch (...) {
-      return transaction_operation_failed(FAIL_OTHER, "unexpected error starting attempt")
-        .no_rollback()
-        .get_final_exception(*overall_)
-        .value();
-    }
-  }
-
   void complete(std::optional<transaction_exception> exc,
                 std::optional<couchbase::transactions::transaction_result> result)
   {
@@ -268,8 +278,11 @@ transactions::run(const couchbase::transactions::transaction_options& config,
 {
   auto owner = weak_from_this().lock();
   auto overall = transaction_context::create(*this, config);
-  auto state = std::make_shared<async_run_state>(
-    std::move(owner), std::move(overall), std::move(code), std::move(cb), max_attempts_);
+  auto state = std::make_shared<async_run_state>(std::move(owner),
+                                                 std::move(overall),
+                                                 std::move(code),
+                                                 std::move(cb),
+                                                 max_attempts_.load(std::memory_order_relaxed));
   state->next_attempt();
 }
 

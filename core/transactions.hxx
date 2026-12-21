@@ -31,6 +31,7 @@
 #include "core/logger/logger.hxx"
 #include "core/utils/movable_function.hxx"
 
+#include <atomic>
 #include <functional>
 #include <system_error>
 
@@ -269,6 +270,14 @@ public:
   /**
    * @internal
    */
+  void max_attempts(std::size_t max_attempts)
+  {
+    max_attempts_.store(max_attempts, std::memory_order_relaxed);
+  }
+
+  /**
+   * @internal
+   */
   transactions(core::cluster cluster, couchbase::transactions::transactions_config::built config);
   transactions(core::cluster cluster, const couchbase::transactions::transactions_config& config);
 
@@ -278,7 +287,7 @@ private:
   core::cluster cluster_;
   couchbase::transactions::transactions_config::built config_;
   std::unique_ptr<transactions_cleanup> cleanup_;
-  const std::size_t max_attempts_{ 1000 };
+  std::atomic<std::size_t> max_attempts_{ 1000 };
   const std::chrono::milliseconds min_retry_delay_{ 1 };
 };
 

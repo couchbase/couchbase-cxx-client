@@ -646,6 +646,10 @@ transactions_cleanup::add_attempt(const std::shared_ptr<attempt_context>& ctx)
 {
   auto ctx_impl = std::dynamic_pointer_cast<attempt_context_impl>(ctx);
   Expects(ctx_impl != nullptr);
+  if (ctx_impl->in_query_mode()) {
+    CB_ATTEMPT_CLEANUP_LOG_TRACE("attempt {} in query mode, not adding to cleanup", ctx_impl->id());
+    return;
+  }
   switch (ctx_impl->state()) {
     case attempt_state::NOT_STARTED:
     case attempt_state::COMPLETED:

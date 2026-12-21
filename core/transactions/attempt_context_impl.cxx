@@ -3091,6 +3091,7 @@ attempt_context_impl::atr_commit_ambiguity_resolution(std::shared_ptr<async_cons
           const auto atr_status = attempt_state_value(atr_status_raw);
           switch (atr_status) {
             case attempt_state::COMMITTED:
+              self->state(attempt_state::COMMITTED);
               return cb({});
             case attempt_state::ABORTED:
               return cb(std::make_exception_ptr(
