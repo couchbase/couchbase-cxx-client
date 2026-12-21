@@ -202,6 +202,22 @@ public:
     return result;
   }
 
+  // When each session sent its first HELLO, per client. A session's attempts share its
+  // "<client id>/<session id>", so this counts sessions rather than connection attempts.
+  [[nodiscard]] auto session_starts_by_client() const
+    -> std::map<std::string, std::vector<clock::time_point>>
+  {
+    const std::scoped_lock lock(mutex_);
+    std::set<std::string> seen;
+    std::map<std::string, std::vector<clock::time_point>> result;
+    for (const auto& event : hellos_) {
+      if (seen.insert(event.connection_id).second) {
+        result[event.client_id].push_back(event.time);
+      }
+    }
+    return result;
+  }
+
 private:
   class connection : public std::enable_shared_from_this<connection>
   {

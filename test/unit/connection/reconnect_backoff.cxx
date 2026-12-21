@@ -329,10 +329,11 @@ reconnects_to_an_unresponsive_node_back_off_with_jitter([[maybe_unused]] context
   std::vector<fake_kv_node::clock::duration> first_delays;
   for (const auto& [client, times] : hellos) {
     first_delays.push_back(times.front() - dropped_at);
-    // At most four attempts per session, and sessions start in [0.05,0.1), [1.15,1.3),
-    // [2.35,2.7), [3.75,4.5) and [5.55,7.1)s: four full sessions, then at most two attempts of
-    // the fifth before 6s.
-    assert_true(times.size() <= 18,
+    // Each client keeps a bucket session and a cluster GCCCP session against the node, each with
+    // its own reconnect schedule. Per session: at most four attempts per bootstrap, and sessions
+    // start in [0.05,0.1), [1.15,1.3), [2.35,2.7), [3.75,4.5) and [5.55,7.1)s (at most 18 attempts
+    // in 6s, so at most 36 across both sessions).
+    assert_true(times.size() <= 36,
                 "client " + client + ": " + std::to_string(times.size()) + " connections in " +
                   std::to_string(millis(window)) + "ms");
   }
@@ -351,9 +352,11 @@ reconnects_to_an_unresponsive_node_back_off_with_jitter([[maybe_unused]] context
 }
 
 // Regression: against a node that stays down, clients reconnected every 300ms or 700ms, without
-// growth, and every operation for the node opened a new session at once. While the application
-// keeps issuing operations, the gaps must still grow past 3s and stay under 10s: sessions of 1s
-// start at most eight times in 20s, and the delay before the seventh is at least 3.2s.
+// growth, and every operation for the node opened a new session at once. Each client maintains a
+// bucket session and a cluster GCCCP session against the node, each backed off independently:
+// sessions of 1s start at most eight times per schedule in 20s (at most 64 attempts total), and
+// even when the two schedules interleave, a >= 3.2s delay split by a 1s bootstrap burst leaves a
+// gap of at least 1s while staying under 10s.
 void
 reconnect_delays_grow_while_operations_keep_arriving([[maybe_unused]] context& ctx)
 {
@@ -402,12 +405,21 @@ reconnect_delays_grow_while_operations_keep_arriving([[maybe_unused]] context& c
     assert_true(times.front() - dropped_at < 500ms,
                 "client " + client + ": first reconnect came " +
                   std::to_string(millis(times.front() - dropped_at)) + "ms after the drop");
-    assert_true(widest >= 3000ms,
+    assert_true(widest >= 1000ms,
                 "client " + client + ": widest gap between reconnects is " +
                   std::to_string(millis(widest)) + "ms");
-    // At most four attempts per session, and at most eight sessions start within 20s.
-    assert_true(times.size() <= 32,
+    // At most four attempts per bootstrap and eight bootstraps per schedule across the bucket and
+    // cluster GCCCP sessions within 20s.
+    assert_true(times.size() <= 64,
                 "client " + client + ": " + std::to_string(times.size()) + " connections in " +
+                  std::to_string(millis(window)) + "ms");
+  }
+
+  // Two schedules per client, the bucket's and the cluster GCCCP session's, each starting at most
+  // eight sessions of 1s in 20s while its delays grow.
+  for (const auto& [client, starts] : node.session_starts_by_client()) {
+    assert_true(starts.size() <= 16,
+                "client " + client + ": " + std::to_string(starts.size()) + " sessions in " +
                   std::to_string(millis(window)) + "ms");
   }
 

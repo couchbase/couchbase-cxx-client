@@ -230,6 +230,11 @@ public:
     return polls_.load(std::memory_order_acquire);
   }
 
+  [[nodiscard]] auto closed_count() const -> std::size_t
+  {
+    return closed_.load(std::memory_order_acquire);
+  }
+
   void start()
   {
     do_accept();
@@ -297,6 +302,9 @@ private:
       [this, sock, conn = std::move(conn), hdr](std::error_code ec, std::size_t) mutable {
         if (ec || stopped_.load(std::memory_order_acquire) ||
             silent_.load(std::memory_order_acquire)) {
+          if (ec && !stopped_.load(std::memory_order_acquire)) {
+            closed_.fetch_add(1, std::memory_order_acq_rel);
+          }
           return;
         }
         const std::uint8_t opcode = (*hdr)[1];
@@ -398,6 +406,7 @@ private:
   std::atomic_bool silent_{ false };
   std::atomic<std::size_t> accepted_{ 0 };
   std::atomic<std::size_t> polls_{ 0 };
+  std::atomic<std::size_t> closed_{ 0 };
   std::atomic<std::size_t> bootstrap_waiting_{ 0 };
   std::mutex mutex_{};
   std::string bootstrap_json_{};
@@ -1065,11 +1074,16 @@ open_bucket_uses_cluster_config_when_gcccp_session_is_absent([[maybe_unused]] co
               }),
               "cluster_config_ updated to migrated topology listing node1");
 
-  // Shut down the original seed node0. Because bucket_a is open, the lost GCCCP session is not
-  // replaced, leaving session_ empty while origin_ still only knows node0.
+  // Hold node1's GCCCP bootstrap while shutting down node0 so session_ stays absent while
+  // bucket_b opens; bucket_b still bootstraps via cluster_config_ even without a live GCCCP
+  // session.
+  node1.hold_bootstrap_config(true);
   node0.stop();
   const auto node0_remote = fmt::format("127.0.0.1:{}", node0.port());
   assert_true(wait_until([&]() {
+                if (node1.bootstrap_waiting() < 1) {
+                  return false;
+                }
                 std::promise<couchbase::core::diag::diagnostics_result> diag_p;
                 cluster.diagnostics({}, [&](couchbase::core::diag::diagnostics_result&& res) {
                   diag_p.set_value(std::move(res));
@@ -1086,7 +1100,7 @@ open_bucket_uses_cluster_config_when_gcccp_session_is_absent([[maybe_unused]] co
                 }
                 return true;
               }),
-              "lost GCCCP session on dead seed node0 is removed while bucket_a is open");
+              "lost GCCCP session on dead seed node0 is removed and failover dials node1");
 
   {
     std::promise<std::error_code> bucket_b_promise;
@@ -1097,6 +1111,27 @@ open_bucket_uses_cluster_config_when_gcccp_session_is_absent([[maybe_unused]] co
       bucket_b_promise.get_future().get(),
       "second bucket opens via cluster_config_ even with dead seed and no GCCCP session");
   }
+
+  node1.release_bootstrap_config();
+  const auto node1_remote = fmt::format("127.0.0.1:{}", node1.port());
+  assert_true(wait_until([&]() {
+                std::promise<couchbase::core::diag::diagnostics_result> diag_p;
+                cluster.diagnostics({}, [&](couchbase::core::diag::diagnostics_result&& res) {
+                  diag_p.set_value(std::move(res));
+                });
+                const auto diag = diag_p.get_future().get();
+                const auto kv_it = diag.services.find(service_type::key_value);
+                if (kv_it == diag.services.end()) {
+                  return false;
+                }
+                for (const auto& ep : kv_it->second) {
+                  if (!ep.bucket.has_value() && ep.remote == node1_remote) {
+                    return true;
+                  }
+                }
+                return false;
+              }),
+              "replacement GCCCP session attaches to node1 once bootstrap completes");
 
   io_guard.close_now();
   node1.stop();
@@ -1173,6 +1208,553 @@ concurrent_open_bucket_and_update_credentials_do_not_deadlock([[maybe_unused]] c
   io_guard.close_now();
   node0.stop();
 }
+
+auto
+make_external_gcccp_config_json(std::int64_t rev,
+                                const std::vector<std::uint16_t>& external_kv_ports,
+                                std::uint16_t external_query_port,
+                                bool with_read_from_replica) -> std::string
+{
+  std::string nodes_json;
+  for (std::size_t i = 0; i < external_kv_ports.size(); ++i) {
+    if (i > 0) {
+      nodes_json += ",";
+    }
+    nodes_json += fmt::format(
+      R"({{"hostname":"node{}.internal","services":{{"kv":11210,"n1ql":8093}},)"
+      R"("alternateAddresses":{{"external":{{"hostname":"127.0.0.1","ports":{{"kv":{},"n1ql":{}}}}}}}}})",
+      i,
+      external_kv_ports[i],
+      external_query_port);
+  }
+  const std::string caps_json =
+    with_read_from_replica ? R"(,"clusterCapabilities":{"n1ql":["readFromReplica"]})" : "";
+  return fmt::format(
+    R"({{"revEpoch":1,"rev":{},"clusterName":"ext","clusterUUID":"ext-{}","nodesExt":[{}]{}}})",
+    rev,
+    rev,
+    nodes_json,
+    caps_json);
+}
+
+void
+gcccp_polling_and_failover_continue_while_bucket_is_open([[maybe_unused]] context& ctx)
+{
+  gcccp_loopback_node node0{};
+  gcccp_loopback_node node1{};
+  const std::vector<std::uint16_t> ports{ node0.port(), node1.port() };
+  node0.set_bootstrap_config(make_gcccp_config_json(1, ports, 0, 8093, "c1", false));
+  node0.set_bucket_config(make_bucket_config_json(1, ports, 0, "default"));
+  node0.set_bucket_poll_config(make_bucket_config_json(1, ports, 0, "default"));
+
+  node1.set_bootstrap_config(make_gcccp_config_json(3, ports, 1, 28093, "c3", true));
+  node1.set_bucket_config(make_bucket_config_json(1, ports, 1, "default"));
+  node1.set_bucket_poll_config(make_bucket_config_json(1, ports, 1, "default"));
+  node0.start();
+  node1.start();
+
+  asio::io_context io{};
+  couchbase::core::cluster cluster{ io };
+  std::thread io_thread([&io]() {
+    io.run();
+  });
+  cluster_io_guard io_guard{ cluster, io_thread };
+
+  couchbase::core::cluster_options options{};
+  options.enable_tls = false;
+  options.enable_dns_srv = false;
+  options.config_poll_interval = 60ms;
+  options.config_poll_floor = 50ms;
+  options.key_value_timeout = 5s;
+  options.connect_timeout = 5s;
+
+  std::promise<std::error_code> open_promise;
+  cluster.open(couchbase::core::origin{ make_credentials(), "127.0.0.1", node0.port(), options },
+               [&](std::error_code ec) {
+                 open_promise.set_value(ec);
+               });
+  assert_success(open_promise.get_future().get(), "cluster opens on node0");
+
+  {
+    std::promise<std::error_code> bucket_promise;
+    cluster.open_bucket("default", [&](std::error_code ec) {
+      bucket_promise.set_value(ec);
+    });
+    assert_success(bucket_promise.get_future().get(), "bucket opens");
+  }
+
+  const auto mgr_result = cluster.http_session_manager();
+  assert_success(mgr_result.first, "http_session_manager is available");
+  const auto mgr = mgr_result.second;
+
+  // Publish rev 2 only after the bucket is open so a pre-bucket poll cannot satisfy the assertion.
+  node0.set_poll_config(make_gcccp_config_json(2, ports, 0, 18093, "c2", true));
+
+  // Bucket configs stay pinned at rev 1, so rev 2 can arrive only through cluster GCCCP polling.
+  const bool polled_with_bucket_open = wait_until([&]() {
+    const auto nodes = mgr->configuration().config.nodes;
+    return !nodes.empty() && nodes.at(0).services_plain.query.value_or(0) == 18093 &&
+           mgr->configuration_capabilities().supports_read_from_replica();
+  });
+  assert_true(
+    polled_with_bucket_open,
+    "GCCCP periodic polling updates HTTP endpoints and capabilities while bucket is open");
+
+  // Shut down node0 while the bucket remains open; cluster GCCCP must fail over to node1.
+  node0.stop();
+  const auto node1_remote = fmt::format("127.0.0.1:{}", node1.port());
+  const bool failed_over_with_bucket_open = wait_until([&]() {
+    const auto nodes = mgr->configuration().config.nodes;
+    if (nodes.empty() || nodes.at(0).services_plain.query.value_or(0) != 28093) {
+      return false;
+    }
+    std::promise<couchbase::core::diag::diagnostics_result> diag_p;
+    cluster.diagnostics({}, [&](couchbase::core::diag::diagnostics_result&& res) {
+      diag_p.set_value(std::move(res));
+    });
+    const auto diag = diag_p.get_future().get();
+    const auto kv_it = diag.services.find(service_type::key_value);
+    if (kv_it == diag.services.end()) {
+      return false;
+    }
+    for (const auto& ep : kv_it->second) {
+      if (!ep.bucket.has_value() && ep.remote == node1_remote) {
+        return true;
+      }
+    }
+    return false;
+  });
+  assert_true(failed_over_with_bucket_open,
+              "GCCCP session fails over to surviving node1 while bucket is open");
+
+  io_guard.close_now();
+  node1.stop();
+}
+
+void
+default_network_prunes_non_config_seed_and_moves_gcccp_to_config_node([[maybe_unused]] context& ctx)
+{
+  gcccp_loopback_node seed_node{};
+  gcccp_loopback_node config_node{};
+  const std::vector<std::uint16_t> config_ports{ config_node.port() };
+  seed_node.set_bootstrap_config(make_gcccp_config_json(1, config_ports, 0, 8093, "c1", false));
+  config_node.set_bootstrap_config(make_gcccp_config_json(1, config_ports, 0, 8093, "c1", false));
+  config_node.set_poll_config(make_gcccp_config_json(2, config_ports, 0, 18093, "c2", true));
+  config_node.hold_bootstrap_config(true);
+  seed_node.start();
+  config_node.start();
+
+  asio::io_context io{};
+  couchbase::core::cluster cluster{ io };
+  std::thread io_thread([&io]() {
+    io.run();
+  });
+  cluster_io_guard io_guard{ cluster, io_thread };
+
+  couchbase::core::cluster_options options{};
+  options.enable_tls = false;
+  options.enable_dns_srv = false;
+  options.network = "default";
+  options.config_poll_interval = 60ms;
+  options.config_poll_floor = 50ms;
+  options.key_value_timeout = 5s;
+  options.connect_timeout = 5s;
+
+  std::promise<std::error_code> open_promise;
+  cluster.open(
+    couchbase::core::origin{ make_credentials(), "127.0.0.1", seed_node.port(), options },
+    [&](std::error_code ec) {
+      open_promise.set_value(ec);
+    });
+  assert_success(open_promise.get_future().get(), "cluster opens via non-config default seed");
+
+  const auto config_remote = fmt::format("127.0.0.1:{}", config_node.port());
+
+  const auto [origin_ec, current_origin] = cluster.origin();
+  assert_success(origin_ec, "origin is available");
+  const auto origin_addrs = current_origin.get_node_addresses();
+  assert_eq(origin_addrs.size(), std::size_t{ 1 }, "origin holds only config KV node");
+  assert_eq(origin_addrs.at(0), config_remote, "non-config seed pruned from origin on default");
+
+  // ping() and diagnostics() work immediately after open() while replacement GCCCP connects.
+  assert_true(wait_until([&]() {
+                return config_node.bootstrap_waiting() >= 1;
+              }),
+              "replacement GCCCP bootstrap started asynchronously against config_node");
+  {
+    std::promise<couchbase::core::diag::ping_result> ping_p;
+    cluster.ping("ping-open",
+                 std::nullopt,
+                 std::set<service_type>{ service_type::key_value },
+                 5s,
+                 [&](couchbase::core::diag::ping_result res) {
+                   ping_p.set_value(std::move(res));
+                 });
+    const auto ping_res = ping_p.get_future().get();
+    const auto kv_ping = ping_res.services.find(service_type::key_value);
+    assert_true(kv_ping != ping_res.services.end() && !kv_ping->second.empty() &&
+                  kv_ping->second.front().state == couchbase::core::diag::ping_state::ok,
+                "ping reports KV ok right after open while replacement GCCCP connects");
+  }
+  std::this_thread::sleep_for(120ms);
+  assert_eq(seed_node.poll_count(),
+            std::size_t{ 0 },
+            "non-config seed is not polled while replacement GCCCP connects");
+
+  config_node.release_bootstrap_config();
+
+  const auto mgr_result = cluster.http_session_manager();
+  assert_success(mgr_result.first, "http_session_manager is available");
+  const auto mgr = mgr_result.second;
+
+  const bool moved_to_config_node = wait_until([&]() {
+    if (config_node.accepted_count() < 1 || config_node.poll_count() < 1 ||
+        seed_node.closed_count() < 1) {
+      return false;
+    }
+    const auto nodes = mgr->configuration().config.nodes;
+    if (nodes.empty() || nodes.at(0).services_plain.query.value_or(0) != 18093) {
+      return false;
+    }
+    std::promise<couchbase::core::diag::diagnostics_result> diag_p;
+    cluster.diagnostics({}, [&](couchbase::core::diag::diagnostics_result&& res) {
+      diag_p.set_value(std::move(res));
+    });
+    const auto diag = diag_p.get_future().get();
+    const auto kv_it = diag.services.find(service_type::key_value);
+    if (kv_it == diag.services.end() || kv_it->second.size() != 1) {
+      return false;
+    }
+    return kv_it->second.front().remote == config_remote;
+  });
+  assert_true(moved_to_config_node,
+              "initial_session closed seed connection and moved GCCCP polling to config_node");
+  assert_eq(seed_node.poll_count(), std::size_t{ 0 }, "non-config seed was never polled");
+
+  // Dropping config_node must reconnect to config_node and never redial the pruned seed.
+  const auto config_accepts_before = config_node.accepted_count();
+  config_node.drop_active_connections();
+  assert_true(wait_until([&]() {
+                return config_node.accepted_count() > config_accepts_before;
+              }),
+              "GCCCP reconnected to config_node");
+  assert_eq(seed_node.accepted_count(),
+            std::size_t{ 1 },
+            "failover did not redial pruned default-network seed");
+
+  io_guard.close_now();
+  seed_node.stop();
+  config_node.stop();
+}
+
+void
+external_network_moves_gcccp_off_private_link_seed_port_to_config_node(
+  [[maybe_unused]] context& ctx)
+{
+  gcccp_loopback_node seed_node{};
+  gcccp_loopback_node node1{};
+  gcccp_loopback_node node2{};
+  const std::vector<std::uint16_t> ext_ports{ node1.port(), node2.port() };
+  seed_node.set_bootstrap_config(make_external_gcccp_config_json(1, ext_ports, 8093, false));
+  node1.set_bootstrap_config(make_external_gcccp_config_json(1, ext_ports, 8093, false));
+  node1.set_poll_config(make_external_gcccp_config_json(2, ext_ports, 18093, true));
+  node2.set_bootstrap_config(make_external_gcccp_config_json(1, ext_ports, 8093, false));
+  node2.set_poll_config(make_external_gcccp_config_json(2, ext_ports, 18093, true));
+  seed_node.start();
+  node1.start();
+  node2.start();
+
+  asio::io_context io{};
+  couchbase::core::cluster cluster{ io };
+  std::thread io_thread([&io]() {
+    io.run();
+  });
+  cluster_io_guard io_guard{ cluster, io_thread };
+
+  couchbase::core::cluster_options options{};
+  options.enable_tls = false;
+  options.enable_dns_srv = false;
+  options.network = "external";
+  options.config_poll_interval = 60ms;
+  options.config_poll_floor = 50ms;
+  options.key_value_timeout = 5s;
+  options.connect_timeout = 5s;
+
+  std::promise<std::error_code> open_promise;
+  cluster.open(
+    couchbase::core::origin{ make_credentials(), "127.0.0.1", seed_node.port(), options },
+    [&](std::error_code ec) {
+      open_promise.set_value(ec);
+    });
+  assert_success(open_promise.get_future().get(), "cluster opens via external seed port");
+
+  const auto node1_remote = fmt::format("127.0.0.1:{}", node1.port());
+  const auto node2_remote = fmt::format("127.0.0.1:{}", node2.port());
+  const std::set<std::string> expected_addrs{ node1_remote, node2_remote };
+
+  const auto [origin_ec, current_origin] = cluster.origin();
+  assert_success(origin_ec, "origin is available");
+  const auto origin_addrs = current_origin.get_node_addresses();
+  const std::set<std::string> actual_addrs(origin_addrs.begin(), origin_addrs.end());
+  assert_eq(actual_addrs, expected_addrs, "origin holds only external config KV nodes");
+
+  const auto mgr_result = cluster.http_session_manager();
+  assert_success(mgr_result.first, "http_session_manager is available");
+  const auto mgr = mgr_result.second;
+
+  const bool moved_to_external_node = wait_until([&]() {
+    if ((node1.poll_count() + node2.poll_count()) < 1 || seed_node.closed_count() < 1) {
+      return false;
+    }
+    if (!mgr->configuration_capabilities().supports_read_from_replica()) {
+      return false;
+    }
+    std::promise<couchbase::core::diag::diagnostics_result> diag_p;
+    cluster.diagnostics({}, [&](couchbase::core::diag::diagnostics_result&& res) {
+      diag_p.set_value(std::move(res));
+    });
+    const auto diag = diag_p.get_future().get();
+    const auto kv_it = diag.services.find(service_type::key_value);
+    if (kv_it == diag.services.end() || kv_it->second.size() != 1) {
+      return false;
+    }
+    return expected_addrs.count(kv_it->second.front().remote) == 1;
+  });
+  assert_true(moved_to_external_node,
+              "GCCCP moved off external seed port to a config-listed external KV node");
+  assert_eq(seed_node.poll_count(), std::size_t{ 0 }, "external seed port was never polled");
+
+  // Dropping external KV connections must fail over within external config nodes, never seed_node.
+  const auto external_accepts_before = node1.accepted_count() + node2.accepted_count();
+  node1.drop_active_connections();
+  node2.drop_active_connections();
+  assert_true(wait_until([&]() {
+                return (node1.accepted_count() + node2.accepted_count()) > external_accepts_before;
+              }),
+              "GCCCP reconnected to an external config KV node");
+  assert_eq(seed_node.accepted_count(), std::size_t{ 1 }, "external seed port was never redialed");
+
+  io_guard.close_now();
+  seed_node.stop();
+  node1.stop();
+  node2.stop();
+}
+
+void
+non_config_seed_with_zero_kv_nodes_preserves_origin_and_session([[maybe_unused]] context& ctx)
+{
+  gcccp_loopback_node seed_node{};
+  seed_node.set_bootstrap_config(
+    R"({"revEpoch":1,"rev":1,"clusterName":"q","clusterUUID":"q-1","nodesExt":[{"hostname":"127.0.0.1","services":{"n1ql":8093}}]})");
+  seed_node.start();
+
+  asio::io_context io{};
+  couchbase::core::cluster cluster{ io };
+  std::thread io_thread([&io]() {
+    io.run();
+  });
+  cluster_io_guard io_guard{ cluster, io_thread };
+
+  couchbase::core::cluster_options options{};
+  options.enable_tls = false;
+  options.enable_dns_srv = false;
+  options.network = "default";
+  options.config_poll_interval = 10s;
+  options.config_poll_floor = 50ms;
+
+  std::promise<std::error_code> open_promise;
+  cluster.open(
+    couchbase::core::origin{ make_credentials(), "127.0.0.1", seed_node.port(), options },
+    [&](std::error_code ec) {
+      open_promise.set_value(ec);
+    });
+  assert_success(open_promise.get_future().get(), "cluster opens on zero-KV-node config");
+
+  const auto seed_remote = fmt::format("127.0.0.1:{}", seed_node.port());
+  const auto [origin_ec, current_origin] = cluster.origin();
+  assert_success(origin_ec, "origin is available");
+  const auto origin_addrs = current_origin.get_node_addresses();
+  assert_eq(origin_addrs.size(), std::size_t{ 1 }, "fallback seed preserved when config has 0 KV");
+  assert_eq(origin_addrs.at(0), seed_remote, "origin still holds seed address");
+
+  std::promise<couchbase::core::diag::diagnostics_result> diag_p;
+  cluster.diagnostics({}, [&](couchbase::core::diag::diagnostics_result&& res) {
+    diag_p.set_value(std::move(res));
+  });
+  const auto diag = diag_p.get_future().get();
+  const auto kv_it = diag.services.find(service_type::key_value);
+  assert_true(kv_it != diag.services.end() && kv_it->second.size() == 1 &&
+                kv_it->second.front().remote == seed_remote,
+              "initial_session kept when config lists zero KV nodes");
+
+  io_guard.close_now();
+  seed_node.stop();
+}
+
+void
+unreachable_config_node_closes_non_config_seed_and_stops_cleanly([[maybe_unused]] context& ctx)
+{
+  gcccp_loopback_node seed_node{};
+  gcccp_loopback_node dead_node{};
+  const auto dead_port = dead_node.port();
+  dead_node.stop();
+
+  seed_node.set_bootstrap_config(make_gcccp_config_json(1, { dead_port }, 0, 8093, "c1", false));
+  seed_node.start();
+
+  asio::io_context io{};
+  couchbase::core::cluster cluster{ io };
+  std::thread io_thread([&io]() {
+    io.run();
+  });
+  cluster_io_guard io_guard{ cluster, io_thread };
+
+  couchbase::core::cluster_options options{};
+  options.enable_tls = false;
+  options.enable_dns_srv = false;
+  options.network = "default";
+  options.config_poll_interval = 60ms;
+  options.config_poll_floor = 50ms;
+  options.bootstrap_timeout = scaled_budget(500ms);
+  options.connect_timeout = scaled_budget(500ms);
+
+  std::promise<std::error_code> open_promise;
+  cluster.open(
+    couchbase::core::origin{ make_credentials(), "127.0.0.1", seed_node.port(), options },
+    [&](std::error_code ec) {
+      open_promise.set_value(ec);
+    });
+  assert_success(open_promise.get_future().get(),
+                 "cluster::open() completes promptly even when replacement config node is down");
+
+  assert_true(wait_until([&]() {
+                return seed_node.closed_count() >= 1;
+              }),
+              "non-config seed session is closed after replacement connect fails");
+  assert_eq(seed_node.poll_count(), std::size_t{ 0 }, "non-config seed was never polled");
+
+  io_guard.close_now();
+  seed_node.stop();
+}
+
+void
+gcccp_session_lost_with_bucket_open_fails_over_before_next_poll([[maybe_unused]] context& ctx)
+{
+  gcccp_loopback_node node0{};
+  gcccp_loopback_node node1{};
+  const std::vector<std::uint16_t> ports{ node0.port(), node1.port() };
+  node0.set_bootstrap_config(make_gcccp_config_json(1, ports, 0, 8093, "c1", false));
+  node0.set_bucket_config(make_bucket_config_json(1, ports, 0, "default"));
+  node0.set_bucket_poll_config(make_bucket_config_json(1, ports, 0, "default"));
+  node1.set_bootstrap_config(make_gcccp_config_json(1, ports, 1, 8093, "c1", false));
+  node1.set_bucket_config(make_bucket_config_json(1, ports, 1, "default"));
+  node1.set_bucket_poll_config(make_bucket_config_json(1, ports, 1, "default"));
+  node0.start();
+  node1.start();
+
+  asio::io_context io{};
+  couchbase::core::cluster cluster{ io };
+  std::thread io_thread([&io]() {
+    io.run();
+  });
+  cluster_io_guard io_guard{ cluster, io_thread };
+
+  couchbase::core::cluster_options options{};
+  options.enable_tls = false;
+  options.enable_dns_srv = false;
+  // No poll tick falls inside the wait below, so only the stop handler can start the failover.
+  options.config_poll_interval = 30s;
+  options.config_poll_floor = 50ms;
+  options.key_value_timeout = 5s;
+  options.connect_timeout = 5s;
+
+  std::promise<std::error_code> open_promise;
+  cluster.open(couchbase::core::origin{ make_credentials(), "127.0.0.1", node0.port(), options },
+               [&](std::error_code ec) {
+                 open_promise.set_value(ec);
+               });
+  assert_success(open_promise.get_future().get(), "cluster opens on node0");
+  {
+    std::promise<std::error_code> bucket_promise;
+    cluster.open_bucket("default", [&](std::error_code ec) {
+      bucket_promise.set_value(ec);
+    });
+    assert_success(bucket_promise.get_future().get(), "bucket opens");
+  }
+
+  node0.stop();
+  const auto node1_remote = fmt::format("127.0.0.1:{}", node1.port());
+  const bool failed_over = wait_until(
+    [&]() {
+      std::promise<couchbase::core::diag::diagnostics_result> diag_p;
+      cluster.diagnostics({}, [&](couchbase::core::diag::diagnostics_result&& res) {
+        diag_p.set_value(std::move(res));
+      });
+      const auto diag = diag_p.get_future().get();
+      const auto kv_it = diag.services.find(service_type::key_value);
+      if (kv_it == diag.services.end()) {
+        return false;
+      }
+      for (const auto& ep : kv_it->second) {
+        if (!ep.bucket.has_value() && ep.remote == node1_remote) {
+          return true;
+        }
+      }
+      return false;
+    },
+    3s);
+  assert_true(failed_over, "lost GCCCP session is replaced on node1 without waiting for a poll");
+
+  io_guard.close_now();
+  node1.stop();
+}
+
+void
+non_config_seed_is_closed_before_first_poll([[maybe_unused]] context& ctx)
+{
+  gcccp_loopback_node seed_node{};
+  gcccp_loopback_node config_node{};
+  const std::vector<std::uint16_t> config_ports{ config_node.port() };
+  seed_node.set_bootstrap_config(make_gcccp_config_json(1, config_ports, 0, 8093, "c1", false));
+  config_node.set_bootstrap_config(make_gcccp_config_json(1, config_ports, 0, 8093, "c1", false));
+  seed_node.start();
+  config_node.start();
+
+  asio::io_context io{};
+  couchbase::core::cluster cluster{ io };
+  std::thread io_thread([&io]() {
+    io.run();
+  });
+  cluster_io_guard io_guard{ cluster, io_thread };
+
+  couchbase::core::cluster_options options{};
+  options.enable_tls = false;
+  options.enable_dns_srv = false;
+  options.network = "default";
+  // No poll tick falls inside the wait below, so only attach_gcccp_session() can start the
+  // replacement.
+  options.config_poll_interval = 30s;
+  options.config_poll_floor = 50ms;
+
+  std::promise<std::error_code> open_promise;
+  cluster.open(
+    couchbase::core::origin{ make_credentials(), "127.0.0.1", seed_node.port(), options },
+    [&](std::error_code ec) {
+      open_promise.set_value(ec);
+    });
+  assert_success(open_promise.get_future().get(), "cluster opens via non-config seed");
+
+  assert_true(wait_until(
+                [&]() {
+                  return seed_node.closed_count() >= 1;
+                },
+                3s),
+              "non-config seed is closed without waiting for a poll");
+
+  io_guard.close_now();
+  seed_node.stop();
+  config_node.stop();
+}
 } // namespace
 
 auto
@@ -1195,6 +1777,23 @@ tests() -> test_suite
         timeout::network },
       { CASE(open_bucket_uses_cluster_config_when_gcccp_session_is_absent), {}, timeout::network },
       { CASE(concurrent_open_bucket_and_update_credentials_do_not_deadlock), {}, timeout::network },
+      { CASE(gcccp_polling_and_failover_continue_while_bucket_is_open), {}, timeout::network },
+      { CASE(default_network_prunes_non_config_seed_and_moves_gcccp_to_config_node),
+        {},
+        timeout::network },
+      { CASE(external_network_moves_gcccp_off_private_link_seed_port_to_config_node),
+        {},
+        timeout::network },
+      { CASE(non_config_seed_with_zero_kv_nodes_preserves_origin_and_session),
+        {},
+        timeout::network },
+      { CASE(unreachable_config_node_closes_non_config_seed_and_stops_cleanly),
+        {},
+        timeout::network },
+      { CASE(gcccp_session_lost_with_bucket_open_fails_over_before_next_poll),
+        {},
+        timeout::network },
+      { CASE(non_config_seed_is_closed_before_first_poll), {}, timeout::network },
     },
   };
 }
