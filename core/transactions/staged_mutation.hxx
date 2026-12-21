@@ -28,6 +28,7 @@
 #include <chrono>
 #include <cstddef>
 #include <exception>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -137,44 +138,44 @@ private:
   void handle_commit_doc_error(const client_error& e,
                                const std::shared_ptr<attempt_context_impl>& ctx,
                                staged_mutation& item,
-                               async_constant_delay& delay,
+                               std::shared_ptr<async_constant_delay> delay,
                                bool ambiguity_resolution_mode,
                                bool cas_zero_mode,
                                utils::movable_function<void(std::exception_ptr)> callback);
   void handle_remove_doc_error(const client_error& e,
                                const std::shared_ptr<attempt_context_impl>& ctx,
                                const staged_mutation& item,
-                               async_constant_delay& delay,
+                               std::shared_ptr<async_constant_delay> delay,
                                utils::movable_function<void(std::exception_ptr)> callback);
   void handle_rollback_insert_error(const client_error& e,
                                     const std::shared_ptr<attempt_context_impl>& ctx,
                                     const staged_mutation& item,
-                                    async_exp_delay& delay,
+                                    std::shared_ptr<async_exp_delay> delay,
                                     utils::movable_function<void(std::exception_ptr)> callback);
   void handle_rollback_remove_or_replace_error(
     const client_error& e,
     const std::shared_ptr<attempt_context_impl>& ctx,
     const staged_mutation& item,
-    async_exp_delay& delay,
+    std::shared_ptr<async_exp_delay> delay,
     utils::movable_function<void(std::exception_ptr)> callback);
 
   void commit_doc(const std::shared_ptr<attempt_context_impl>& ctx,
                   staged_mutation& item,
-                  async_constant_delay& delay,
+                  std::shared_ptr<async_constant_delay> delay,
                   utils::movable_function<void(std::exception_ptr)> callback,
                   bool ambiguity_resolution_mode = false,
                   bool cas_zero_mode = false);
   void remove_doc(const std::shared_ptr<attempt_context_impl>& ctx,
                   const staged_mutation& item,
-                  async_constant_delay& delay,
+                  std::shared_ptr<async_constant_delay> delay,
                   utils::movable_function<void(std::exception_ptr)> callback);
   void rollback_insert(const std::shared_ptr<attempt_context_impl>& ctx,
                        const staged_mutation& item,
-                       async_exp_delay& delay,
+                       std::shared_ptr<async_exp_delay> delay,
                        utils::movable_function<void(std::exception_ptr)> callback);
   void rollback_remove_or_replace(const std::shared_ptr<attempt_context_impl>& ctx,
                                   const staged_mutation& item,
-                                  async_exp_delay& delay,
+                                  std::shared_ptr<async_exp_delay> delay,
                                   utils::movable_function<void(std::exception_ptr)> callback);
 
 public:

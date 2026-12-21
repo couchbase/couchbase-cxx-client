@@ -17,6 +17,14 @@
 
 #include "framework/test_registry.hxx"
 
+#include "core/cluster.hxx"
+#include "core/transactions.hxx"
+#include "core/transactions/attempt_context_impl.hxx"
+#include "core/transactions/attempt_context_testing_hooks.hxx"
+#include "core/transactions/cleanup_testing_hooks.hxx"
+#include "core/transactions/internal/exceptions_internal.hxx"
+#include "core/transactions/internal/transaction_context.hxx"
+#include "core/transactions/internal/utils.hxx"
 #include "core/transactions/staged_mutation.hxx"
 
 #include <asio/io_context.hpp>
@@ -28,6 +36,7 @@
 #include <cstddef>
 #include <deque>
 #include <exception>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -41,15 +50,30 @@ namespace couchbase::test
 {
 namespace
 {
+using couchbase::core::transactions::async_constant_delay;
+using couchbase::core::transactions::async_exp_delay;
+using couchbase::core::transactions::async_timed_exp_delay;
+using couchbase::core::transactions::attempt_context;
+using couchbase::core::transactions::attempt_context_impl;
+using couchbase::core::transactions::attempt_context_testing_hooks;
+using couchbase::core::transactions::cleanup_testing_hooks;
+using couchbase::core::transactions::DEFAULT_RETRY_OP_MAX_RETRIES;
+using couchbase::core::transactions::error_class;
+using couchbase::core::transactions::FAIL_AMBIGUOUS;
+using couchbase::core::transactions::FAIL_PATH_NOT_FOUND;
+using couchbase::core::transactions::retry_operation_retries_exhausted;
 using couchbase::core::transactions::staged_mutation;
+using couchbase::core::transactions::staged_mutation_queue;
 using couchbase::core::transactions::staged_mutation_type;
+using couchbase::core::transactions::transaction_context;
 
 auto
-make_staged_mutation(staged_mutation_type type, std::string operation_id) -> staged_mutation
+make_staged_mutation(staged_mutation_type type, std::string operation_id, std::string key = "key")
+  -> staged_mutation
 {
   return staged_mutation{
     type,
-    couchbase::core::document_id{ "b", "s", "c", "key" },
+    couchbase::core::document_id{ "b", "s", "c", std::move(key) },
     /*cas=*/couchbase::cas{},
     /*staged_content=*/std::optional<couchbase::codec::binary>{},
     /*staged_flags=*/0U,
@@ -57,6 +81,53 @@ make_staged_mutation(staged_mutation_type type, std::string operation_id) -> sta
     /*doc_metadata=*/std::nullopt,
     std::move(operation_id),
   };
+}
+
+struct staged_mutation_retry_fixture {
+  asio::io_context io{ 1 };
+  couchbase::core::cluster cluster{ io };
+  std::shared_ptr<attempt_context_testing_hooks> hooks{
+    std::make_shared<attempt_context_testing_hooks>()
+  };
+  std::unique_ptr<couchbase::core::transactions::transactions> txns;
+  std::shared_ptr<transaction_context> txn_ctx;
+  std::shared_ptr<attempt_context_impl> attempt;
+
+  explicit staged_mutation_retry_fixture(std::chrono::milliseconds txn_timeout)
+  {
+    couchbase::transactions::transactions_config cfg{};
+    cfg.timeout(txn_timeout);
+    cfg.cleanup_config().cleanup_lost_attempts(false);
+    cfg.cleanup_config().cleanup_client_attempts(false);
+    cfg.test_factories(hooks, std::make_shared<cleanup_testing_hooks>());
+    txns = std::make_unique<couchbase::core::transactions::transactions>(cluster, cfg);
+    txn_ctx = transaction_context::create(*txns);
+    attempt = attempt_context_impl::create(txn_ctx);
+  }
+
+  ~staged_mutation_retry_fixture()
+  {
+    if (txns) {
+      txns->close();
+    }
+  }
+  staged_mutation_retry_fixture(const staged_mutation_retry_fixture&) = delete;
+  auto operator=(const staged_mutation_retry_fixture&) -> staged_mutation_retry_fixture& = delete;
+  staged_mutation_retry_fixture(staged_mutation_retry_fixture&&) = delete;
+  auto operator=(staged_mutation_retry_fixture&&) -> staged_mutation_retry_fixture& = delete;
+};
+
+void
+assert_retries_exhausted(const std::exception_ptr& err, const char* msg)
+{
+  assert_true(static_cast<bool>(err), msg);
+  try {
+    std::rethrow_exception(err);
+  } catch (const retry_operation_retries_exhausted&) {
+    return;
+  } catch (...) {
+    fail(msg);
+  }
 }
 
 // Checked at compile time, so this case asserts nothing at runtime. Returning std::string by value
@@ -394,6 +465,206 @@ bounded_batch_honors_absolute_deadline_from_start_when_launch_is_delayed(
   assert_eq(callback_count, 1, "callback fires once after in-flight items drain");
   assert_eq(observed_msg, std::string{ "commit aborted" }, "timeout error is delivered");
 }
+
+void
+async_delay_helpers_are_non_copyable_and_non_movable([[maybe_unused]] context& ctx)
+{
+  static_assert(!std::is_copy_constructible_v<async_constant_delay>);
+  static_assert(!std::is_copy_assignable_v<async_constant_delay>);
+  static_assert(!std::is_move_constructible_v<async_constant_delay>);
+  static_assert(!std::is_move_assignable_v<async_constant_delay>);
+
+  static_assert(!std::is_copy_constructible_v<async_exp_delay>);
+  static_assert(!std::is_copy_assignable_v<async_exp_delay>);
+  static_assert(!std::is_move_constructible_v<async_exp_delay>);
+  static_assert(!std::is_move_assignable_v<async_exp_delay>);
+
+  static_assert(!std::is_copy_constructible_v<async_timed_exp_delay>);
+  static_assert(!std::is_copy_assignable_v<async_timed_exp_delay>);
+  static_assert(!std::is_move_constructible_v<async_timed_exp_delay>);
+  static_assert(!std::is_move_assignable_v<async_timed_exp_delay>);
+}
+
+void
+commit_doc_stops_at_retry_cap_on_repeated_ambiguous_error([[maybe_unused]] context& ctx)
+{
+  staged_mutation_retry_fixture f{ scaled_budget(std::chrono::seconds{ 15 }) };
+  std::size_t insert_calls{ 0 };
+  std::size_t replace_calls{ 0 };
+  f.hooks->before_doc_committed =
+    [&](std::shared_ptr<attempt_context>,
+        const std::string& key,
+        couchbase::core::utils::movable_function<void(std::optional<error_class>)>&& cb) {
+      if (key == "doc-insert") {
+        ++insert_calls;
+      } else if (key == "doc-replace") {
+        ++replace_calls;
+      }
+      cb(FAIL_AMBIGUOUS);
+    };
+
+  staged_mutation_queue queue;
+  queue.add(make_staged_mutation(staged_mutation_type::INSERT, "op1", "doc-insert"));
+  queue.add(make_staged_mutation(staged_mutation_type::REPLACE, "op2", "doc-replace"));
+
+  std::exception_ptr observed{};
+  queue.commit(f.attempt, [&](std::exception_ptr err) {
+    observed = std::move(err);
+    f.io.stop();
+  });
+  f.io.run();
+
+  const auto expected_calls = DEFAULT_RETRY_OP_MAX_RETRIES + 1;
+  assert_eq(insert_calls, expected_calls, "commit_doc stops once INSERT hits max_retries");
+  assert_eq(replace_calls, expected_calls, "commit_doc stops once REPLACE hits max_retries");
+  assert_retries_exhausted(observed, "commit_doc reports retry_operation_retries_exhausted");
+}
+
+void
+remove_doc_stops_at_retry_cap_on_repeated_ambiguous_error([[maybe_unused]] context& ctx)
+{
+  staged_mutation_retry_fixture f{ scaled_budget(std::chrono::seconds{ 15 }) };
+  std::size_t calls{ 0 };
+  f.hooks->before_doc_removed =
+    [&](std::shared_ptr<attempt_context>,
+        const std::string&,
+        couchbase::core::utils::movable_function<void(std::optional<error_class>)>&& cb) {
+      ++calls;
+      cb(FAIL_AMBIGUOUS);
+    };
+
+  staged_mutation_queue queue;
+  queue.add(make_staged_mutation(staged_mutation_type::REMOVE, "op1", "doc-remove"));
+
+  std::exception_ptr observed{};
+  queue.commit(f.attempt, [&](std::exception_ptr err) {
+    observed = std::move(err);
+    f.io.stop();
+  });
+  f.io.run();
+
+  assert_eq(calls, DEFAULT_RETRY_OP_MAX_RETRIES + 1, "remove_doc stops once max_retries is hit");
+  assert_retries_exhausted(observed, "remove_doc reports retry_operation_retries_exhausted");
+}
+
+void
+rollback_insert_backs_off_exponentially_across_retries([[maybe_unused]] context& ctx)
+{
+  staged_mutation_retry_fixture f{ scaled_budget(std::chrono::seconds{ 15 }) };
+  std::vector<std::chrono::steady_clock::time_point> stamps;
+  f.hooks->before_rollback_delete_inserted =
+    [&](std::shared_ptr<attempt_context>,
+        const std::string&,
+        couchbase::core::utils::movable_function<void(std::optional<error_class>)>&& cb) {
+      stamps.push_back(std::chrono::steady_clock::now());
+      if (stamps.size() <= 8) {
+        cb(FAIL_AMBIGUOUS);
+      } else {
+        cb(FAIL_PATH_NOT_FOUND);
+      }
+    };
+
+  staged_mutation_queue queue;
+  queue.add(make_staged_mutation(staged_mutation_type::INSERT, "op1", "doc-insert"));
+
+  std::exception_ptr observed{};
+  queue.rollback(f.attempt, [&](std::exception_ptr err) {
+    observed = std::move(err);
+    f.io.stop();
+  });
+  f.io.run();
+
+  assert_false(static_cast<bool>(observed), "rollback_insert succeeds on FAIL_PATH_NOT_FOUND");
+  assert_eq(
+    stamps.size(), std::size_t{ 9 }, "rollback_insert runs 1 initial attempt and 8 retries");
+  // Minimum-jitter sum for 8 retries (1, 2, 4, 8, 16, 32, 64, 100 ms) is 214.3 ms; the 8th retry
+  // clamps to max_delay (100 ms).
+  const auto total = stamps.back() - stamps.front();
+  const auto final_gap = stamps[8] - stamps[7];
+  assert_true(total >= std::chrono::milliseconds{ 200 },
+              "rollback_insert backoff grows exponentially across retries");
+  assert_true(final_gap >= std::chrono::milliseconds{ 90 },
+              "rollback_insert reaches max_delay by the 8th retry");
+}
+
+void
+rollback_remove_or_replace_backs_off_exponentially_across_retries([[maybe_unused]] context& ctx)
+{
+  staged_mutation_retry_fixture f{ scaled_budget(std::chrono::seconds{ 15 }) };
+  std::vector<std::chrono::steady_clock::time_point> stamps;
+  f.hooks->before_doc_rolled_back =
+    [&](std::shared_ptr<attempt_context>,
+        const std::string&,
+        couchbase::core::utils::movable_function<void(std::optional<error_class>)>&& cb) {
+      stamps.push_back(std::chrono::steady_clock::now());
+      if (stamps.size() <= 8) {
+        cb(FAIL_AMBIGUOUS);
+      } else {
+        cb(FAIL_PATH_NOT_FOUND);
+      }
+    };
+
+  staged_mutation_queue queue;
+  queue.add(make_staged_mutation(staged_mutation_type::REPLACE, "op1", "doc-replace"));
+
+  std::exception_ptr observed{};
+  queue.rollback(f.attempt, [&](std::exception_ptr err) {
+    observed = std::move(err);
+    f.io.stop();
+  });
+  f.io.run();
+
+  assert_false(static_cast<bool>(observed),
+               "rollback_remove_or_replace succeeds on FAIL_PATH_NOT_FOUND");
+  assert_eq(stamps.size(),
+            std::size_t{ 9 },
+            "rollback_remove_or_replace runs 1 initial attempt and 8 retries");
+  const auto total = stamps.back() - stamps.front();
+  const auto final_gap = stamps[8] - stamps[7];
+  assert_true(total >= std::chrono::milliseconds{ 200 },
+              "rollback_remove_or_replace backoff grows exponentially across retries");
+  assert_true(final_gap >= std::chrono::milliseconds{ 90 },
+              "rollback_remove_or_replace reaches max_delay by the 8th retry");
+}
+
+void
+rollback_stops_at_retry_cap_on_repeated_ambiguous_error([[maybe_unused]] context& ctx)
+{
+  staged_mutation_retry_fixture f{ scaled_budget(std::chrono::seconds{ 25 }) };
+  std::size_t insert_calls{ 0 };
+  std::size_t replace_calls{ 0 };
+  f.hooks->before_rollback_delete_inserted =
+    [&](std::shared_ptr<attempt_context>,
+        const std::string&,
+        couchbase::core::utils::movable_function<void(std::optional<error_class>)>&& cb) {
+      ++insert_calls;
+      cb(FAIL_AMBIGUOUS);
+    };
+  f.hooks->before_doc_rolled_back =
+    [&](std::shared_ptr<attempt_context>,
+        const std::string&,
+        couchbase::core::utils::movable_function<void(std::optional<error_class>)>&& cb) {
+      ++replace_calls;
+      cb(FAIL_AMBIGUOUS);
+    };
+
+  staged_mutation_queue queue;
+  queue.add(make_staged_mutation(staged_mutation_type::INSERT, "op1", "doc-insert"));
+  queue.add(make_staged_mutation(staged_mutation_type::REPLACE, "op2", "doc-replace"));
+
+  std::exception_ptr observed{};
+  queue.rollback(f.attempt, [&](std::exception_ptr err) {
+    observed = std::move(err);
+    f.io.stop();
+  });
+  f.io.run();
+
+  const auto expected_calls = DEFAULT_RETRY_OP_MAX_RETRIES + 1;
+  assert_eq(insert_calls, expected_calls, "rollback_insert stops once max_retries is hit");
+  assert_eq(
+    replace_calls, expected_calls, "rollback_remove_or_replace stops once max_retries is hit");
+  assert_retries_exhausted(observed, "rollback reports retry_operation_retries_exhausted");
+}
 } // namespace
 
 auto
@@ -423,6 +694,14 @@ tests() -> test_suite
       { CASE(bounded_batch_honors_absolute_deadline_from_start_when_launch_is_delayed),
         {},
         timeout::fast },
+      { CASE(async_delay_helpers_are_non_copyable_and_non_movable), {}, timeout::instant },
+      { CASE(commit_doc_stops_at_retry_cap_on_repeated_ambiguous_error), {}, timeout::slow },
+      { CASE(remove_doc_stops_at_retry_cap_on_repeated_ambiguous_error), {}, timeout::slow },
+      { CASE(rollback_insert_backs_off_exponentially_across_retries), {}, timeout::slow },
+      { CASE(rollback_remove_or_replace_backs_off_exponentially_across_retries),
+        {},
+        timeout::slow },
+      { CASE(rollback_stops_at_retry_cap_on_repeated_ambiguous_error), {}, timeout::slow },
     },
   };
 }
