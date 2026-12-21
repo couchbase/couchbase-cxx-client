@@ -89,6 +89,34 @@ protocol_version_without_minor_part_defaults_minor_to_zero([[maybe_unused]] cont
 }
 
 void
+lower_major_with_higher_minor_protocol_version_passes([[maybe_unused]] context& ctx)
+{
+  for (const char* version : { "1.5", "1.0", "2.0" }) {
+    const tao::json::value fc{
+      { "G", tao::json::value::array({ { { "b", "f" }, { "p", version } } }) },
+    };
+    auto err = check_forward_compat(forward_compat_stage::GETS, fc);
+    assert_false(err.has_value(), "a protocol rule at or below the supported 2.0 version passes");
+  }
+}
+
+void
+higher_major_or_equal_major_higher_minor_protocol_version_fails([[maybe_unused]] context& ctx)
+{
+  for (const char* version : { "2.1", "3.0", "3.5" }) {
+    const tao::json::value fc{
+      { "G", tao::json::value::array({ { { "b", "f" }, { "p", version } } }) },
+    };
+    auto err = check_forward_compat(forward_compat_stage::GETS, fc);
+    assert_true(err.has_value(), "a protocol rule exceeding the supported 2.0 version fails");
+    assert_false(err->should_retry(), "FAIL_FAST_TXN does not request retry");
+    assert_eq(err->cause(),
+              couchbase::core::transactions::FORWARD_COMPATIBILITY_FAILURE,
+              "the failure reports FORWARD_COMPATIBILITY_FAILURE");
+  }
+}
+
+void
 async_retry_txn_with_ra_delay_does_not_block_io_thread([[maybe_unused]] context& ctx)
 {
   asio::io_context io{ 1 };
@@ -200,6 +228,10 @@ tests() -> test_suite
       { CASE(unknown_stage_does_not_mask_known_stage_failure), {}, timeout::instant },
       { CASE(non_object_forward_compat_value_is_ignored), {}, timeout::instant },
       { CASE(protocol_version_without_minor_part_defaults_minor_to_zero), {}, timeout::instant },
+      { CASE(lower_major_with_higher_minor_protocol_version_passes), {}, timeout::instant },
+      { CASE(higher_major_or_equal_major_higher_minor_protocol_version_fails),
+        {},
+        timeout::instant },
       { CASE(async_retry_txn_with_ra_delay_does_not_block_io_thread), {}, timeout::fast },
       { CASE(async_fail_fast_and_continue_complete_inline), {}, timeout::instant },
       { CASE(async_malformed_forward_compat_completes_through_callback), {}, timeout::instant },

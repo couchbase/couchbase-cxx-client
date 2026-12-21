@@ -99,7 +99,8 @@ struct forward_compat_protocol_requirement : public forward_compat_requirement {
     -> forward_compat_behavior_full override
   {
     if ((min_protocol_major > supported.protocol_major) ||
-        (min_protocol_minor > supported.protocol_minor)) {
+        (min_protocol_major == supported.protocol_major &&
+         min_protocol_minor > supported.protocol_minor)) {
       return behavior;
     }
     return { forward_compat_behavior::CONTINUE, std::nullopt };
