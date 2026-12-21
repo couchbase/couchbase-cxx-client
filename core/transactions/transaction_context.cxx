@@ -15,6 +15,7 @@
  */
 
 #include "attempt_context_impl.hxx"
+#include "attempt_context_testing_hooks.hxx"
 #include "uid_generator.hxx"
 
 #include "core/transactions.hxx"
@@ -27,6 +28,7 @@
 
 #include <asio/post.hpp>
 #include <asio/steady_timer.hpp>
+#include <limits>
 #include <optional>
 #include <utility>
 
@@ -66,6 +68,9 @@ transaction_context::transaction_context(transactions& txns,
       std::chrono::milliseconds(100),
       2 * config_.timeout))
 {
+  // Bound attempt count by transactions::max_attempts_ and expiry checks; keep delay_ capped only
+  // by its timeout.
+  delay_->max_retries = std::numeric_limits<std::size_t>::max();
 }
 
 transaction_context::~transaction_context() = default;
@@ -346,13 +351,43 @@ transaction_context::handle_error(const std::exception_ptr& err, txn_complete_ca
                              er.should_retry(),
                              er.should_rollback());
     auto finish_after_rollback = [self, er](txn_complete_callback&& cb) mutable {
+      self->cleanup().add_attempt(self->current_attempt_context_);
       if (er.should_retry()) {
+        bool expired_before_retry{ false };
+        try {
+          expired_before_retry =
+            self->current_attempt_context_->has_expired_client_side(STAGE_BEFORE_RETRY, {});
+        } catch (const transaction_operation_failed& hook_err) {
+          auto final = hook_err.get_final_exception(*self);
+          if (!final) {
+            const auto fallback =
+              transaction_operation_failed(FAIL_OTHER, hook_err.what()).no_rollback();
+            final = transaction_exception{ fallback, *self, failure_type::FAIL };
+          }
+          return cb(std::move(final), std::nullopt);
+        } catch (const std::exception& hook_err) {
+          const auto cause =
+            transaction_operation_failed(FAIL_OTHER, hook_err.what()).no_rollback();
+          return cb(transaction_exception{ cause, *self, failure_type::FAIL }, std::nullopt);
+        } catch (...) {
+          const auto cause = transaction_operation_failed(
+                               FAIL_OTHER, "unexpected error checking expiry before retry")
+                               .no_rollback();
+          return cb(transaction_exception{ cause, *self, failure_type::FAIL }, std::nullopt);
+        }
+        if (expired_before_retry) {
+          CB_ATTEMPT_CTX_LOG_TRACE(self->current_attempt_context_,
+                                   "expired before retry, not retrying");
+          return cb(transaction_operation_failed(FAIL_EXPIRY, "expired before retry")
+                      .no_rollback()
+                      .expired()
+                      .get_final_exception(*self),
+                    std::nullopt);
+        }
         CB_ATTEMPT_CTX_LOG_TRACE(self->current_attempt_context_,
                                  "got retryable exception, retrying");
-        self->cleanup().add_attempt(self->current_attempt_context_);
         return cb(std::nullopt, std::nullopt);
       }
-      self->cleanup().add_attempt(self->current_attempt_context_);
       auto final = er.get_final_exception(*self);
       std::optional<::couchbase::transactions::transaction_result> res;
       if (!final) {
@@ -380,15 +415,6 @@ transaction_context::handle_error(const std::exception_ptr& err, txn_complete_ca
           auto final = raised.get_final_exception(*self);
           assert(final);
           return callback(final, std::nullopt);
-        }
-        if (er.should_retry() && self->has_expired_client_side()) {
-          CB_ATTEMPT_CTX_LOG_TRACE(self->current_attempt_context_,
-                                   "auto rollback succeeded, however we are expired so no retry");
-          return callback(transaction_operation_failed(FAIL_EXPIRY, "expired in auto rollback")
-                            .no_rollback()
-                            .expired()
-                            .get_final_exception(*self),
-                          {});
         }
         return finish_after_rollback(std::move(callback));
       });
@@ -427,6 +453,7 @@ transaction_context::finalize(txn_complete_callback&& cb)
   try {
     existing_error(false);
     if (current_attempt_context_->is_done()) {
+      cleanup().add_attempt(current_attempt_context_);
       if (auto fn = std::exchange(*shared_cb, nullptr)) {
         return fn(std::nullopt, get_transaction_result());
       }
@@ -440,6 +467,7 @@ transaction_context::finalize(txn_complete_callback&& cb)
       if (err) {
         return self->handle_error(err, std::move(fn));
       }
+      self->cleanup().add_attempt(self->current_attempt_context_);
       fn(std::nullopt, self->get_transaction_result());
     });
   } catch (...) {
@@ -510,9 +538,10 @@ transaction_context::atr_collection(const std::string& coll)
 auto
 transaction_context::get_transaction_result() const -> ::couchbase::transactions::transaction_result
 {
-  return couchbase::transactions::transaction_result{
-    transaction_id(), current_attempt().state == attempt_state::COMPLETED
-  };
+  const std::scoped_lock<std::mutex> lock(mutex_);
+  const bool unstaging_complete =
+    !attempts_.empty() && attempts_.back().state == attempt_state::COMPLETED;
+  return couchbase::transactions::transaction_result{ transaction_id_, unstaging_complete };
 }
 
 void

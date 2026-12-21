@@ -24,8 +24,11 @@
 #include "core/transactions/transaction_get_result.hxx"
 
 #include <couchbase/codec/default_json_transcoder.hxx>
+#include <couchbase/error_codes.hxx>
+#include <couchbase/transactions.hxx>
 #include <couchbase/transactions/transaction_get_result.hxx>
 
+#include <asio/executor_work_guard.hpp>
 #include <asio/io_context.hpp>
 #include <asio/post.hpp>
 #include <asio/steady_timer.hpp>
@@ -639,6 +642,444 @@ guarded_hook_reports_throw_before_callback_and_rethrows_after_callback(
   assert_eq(double_calls, 1, "guarded_hook delivers callback at most once");
   assert_false(first_ec.has_value(), "first callback argument is preserved");
 }
+
+struct background_io_cluster {
+  asio::io_context io{ 1 };
+  asio::executor_work_guard<asio::io_context::executor_type> work{ asio::make_work_guard(io) };
+  couchbase::core::cluster cluster{ io };
+  std::thread io_thread{ [this]() {
+    io.run();
+  } };
+
+  ~background_io_cluster()
+  {
+    std::promise<void> closed;
+    cluster.close([&closed]() {
+      closed.set_value();
+    });
+    closed.get_future().get();
+    work.reset();
+    io.stop();
+    if (io_thread.joinable()) {
+      io_thread.join();
+    }
+  }
+};
+
+auto
+make_unit_transactions_config(std::shared_ptr<attempt_context_testing_hooks> hooks = nullptr)
+  -> couchbase::transactions::transactions_config::built
+{
+  couchbase::transactions::transactions_config cfg{};
+  cfg.cleanup_config().cleanup_lost_attempts(false);
+  cfg.cleanup_config().cleanup_client_attempts(false);
+  auto built = cfg.build();
+  if (hooks) {
+    built.attempt_context_hooks = std::move(hooks);
+  }
+  return built;
+}
+
+void
+sync_run_raises_transaction_exception_when_max_attempts_exhausted([[maybe_unused]] context& ctx)
+{
+  background_io_cluster env;
+  auto core_txns = std::make_shared<couchbase::core::transactions::transactions>(
+    env.cluster, make_unit_transactions_config());
+  core_txns->max_attempts(3);
+
+  // Core synchronous run() throws transaction_exception on exhaustion.
+  int core_attempts{ 0 };
+  bool caught{ false };
+  try {
+    (void)core_txns->run([&core_attempts](std::shared_ptr<attempt_context>) {
+      ++core_attempts;
+      throw transaction_operation_failed(FAIL_TRANSIENT, "always retry").retry();
+    });
+  } catch (const transaction_exception& e) {
+    caught = true;
+    assert_eq(e.type(), failure_type::FAIL, "exhausted max_attempts reports FAIL");
+    assert_eq(e.error_context().ec(),
+              couchbase::errc::transaction::failed,
+              "exhausted max_attempts maps to errc::transaction::failed");
+    assert_false(e.get_transaction_result().second.unstaging_complete,
+                 "uncommitted transaction reports unstaging_complete=false");
+  }
+  assert_true(caught, "sync core transactions::run throws transaction_exception");
+  assert_eq(core_attempts, 3, "sync core transactions::run executes exactly max_attempts attempts");
+
+  // Public blocking wrapper must convert the exception into errc::transaction::failed.
+  couchbase::transactions::transactions public_txns{ core_txns };
+  int public_attempts{ 0 };
+  auto [err, res] = public_txns.run(
+    [&public_attempts](
+      std::shared_ptr<couchbase::transactions::attempt_context>) -> couchbase::error {
+      ++public_attempts;
+      throw transaction_operation_failed(FAIL_TRANSIENT, "always retry").retry();
+    });
+  assert_eq(err.ec(),
+            couchbase::errc::transaction::failed,
+            "public blocking transactions::run returns errc::transaction::failed");
+  assert_false(res.unstaging_complete, "public result reports unstaging_complete=false");
+  assert_eq(public_attempts, 3, "public blocking run executes exactly max_attempts attempts");
+
+  core_txns->close();
+}
+
+void
+async_run_reports_transaction_exception_when_max_attempts_exhausted([[maybe_unused]] context& ctx)
+{
+  asio::io_context io{ 1 };
+  couchbase::core::cluster cluster{ io };
+  couchbase::core::transactions::transactions txns{ cluster, make_unit_transactions_config() };
+  txns.max_attempts(3);
+
+  int attempts{ 0 };
+  bool completed{ false };
+  std::optional<transaction_exception> observed_err;
+  std::optional<couchbase::transactions::transaction_result> observed_res;
+
+  txns.run(
+    [&attempts](std::shared_ptr<async_attempt_context>) {
+      ++attempts;
+      throw transaction_operation_failed(FAIL_TRANSIENT, "always retry").retry();
+    },
+    [&](std::optional<transaction_exception> err,
+        std::optional<couchbase::transactions::transaction_result> res) {
+      completed = true;
+      observed_err = std::move(err);
+      observed_res = std::move(res);
+      io.stop();
+    });
+
+  io.run();
+  txns.close();
+
+  assert_true(completed, "async transactions::run invokes completion callback");
+  assert_eq(attempts, 3, "async transactions::run executes exactly max_attempts attempts");
+  assert_true(observed_err.has_value(),
+              "async transactions::run reports transaction_exception on exhaustion");
+  assert_eq(observed_err->type(), failure_type::FAIL, "exhausted async run reports FAIL");
+  assert_eq(observed_err->error_context().ec(),
+            couchbase::errc::transaction::failed,
+            "exhausted async run maps to errc::transaction::failed");
+  assert_false(observed_res.has_value(), "exhausted async run returns no success result");
+
+  // Public async wrapper converts the exhaustion exception into errc::transaction::failed.
+  {
+    asio::io_context pub_io{ 1 };
+    couchbase::core::cluster pub_cluster{ pub_io };
+    auto core_txns = std::make_shared<couchbase::core::transactions::transactions>(
+      pub_cluster, make_unit_transactions_config());
+    core_txns->max_attempts(3);
+    couchbase::transactions::transactions public_txns{ core_txns };
+
+    int pub_attempts{ 0 };
+    bool pub_completed{ false };
+    couchbase::error pub_err{};
+    couchbase::transactions::transaction_result pub_res{};
+
+    public_txns.run(
+      [&pub_attempts](
+        std::shared_ptr<couchbase::transactions::async_attempt_context>) -> couchbase::error {
+        ++pub_attempts;
+        throw transaction_operation_failed(FAIL_TRANSIENT, "always retry").retry();
+      },
+      [&](couchbase::error err, couchbase::transactions::transaction_result res) {
+        pub_completed = true;
+        pub_err = std::move(err);
+        pub_res = std::move(res);
+        pub_io.stop();
+      });
+
+    pub_io.run();
+    core_txns->close();
+
+    assert_true(pub_completed, "public async run invokes completion callback");
+    assert_eq(pub_attempts, 3, "public async run executes exactly max_attempts attempts");
+    assert_eq(pub_err.ec(),
+              couchbase::errc::transaction::failed,
+              "public async run maps exhaustion to errc::transaction::failed");
+    assert_false(pub_res.unstaging_complete, "public async run reports unstaging_complete=false");
+  }
+}
+
+void
+zero_max_attempts_reports_transaction_exception_without_throwing_runtime_error(
+  [[maybe_unused]] context& ctx)
+{
+  // Exhaustion before any attempt exists must still build transaction_exception cleanly.
+  {
+    background_io_cluster env;
+    couchbase::core::transactions::transactions txns{ env.cluster,
+                                                      make_unit_transactions_config() };
+    txns.max_attempts(0);
+    int attempts{ 0 };
+    bool caught{ false };
+    try {
+      (void)txns.run([&attempts](std::shared_ptr<attempt_context>) {
+        ++attempts;
+      });
+    } catch (const transaction_exception& e) {
+      caught = true;
+      assert_eq(e.type(), failure_type::FAIL, "zero max_attempts reports FAIL");
+      assert_false(e.get_transaction_result().second.unstaging_complete,
+                   "zero attempts reports unstaging_complete=false");
+    }
+    txns.close();
+    assert_true(caught, "sync run with max_attempts=0 throws transaction_exception");
+    assert_eq(attempts, 0, "sync run with max_attempts=0 never invokes logic");
+  }
+
+  {
+    asio::io_context io{ 1 };
+    couchbase::core::cluster cluster{ io };
+    couchbase::core::transactions::transactions txns{ cluster, make_unit_transactions_config() };
+    txns.max_attempts(0);
+    int attempts{ 0 };
+    bool completed{ false };
+    std::optional<transaction_exception> observed_err;
+    std::optional<couchbase::transactions::transaction_result> observed_res;
+
+    txns.run(
+      [&attempts](std::shared_ptr<async_attempt_context>) {
+        ++attempts;
+      },
+      [&](std::optional<transaction_exception> err,
+          std::optional<couchbase::transactions::transaction_result> res) {
+        completed = true;
+        observed_err = std::move(err);
+        observed_res = std::move(res);
+        io.stop();
+      });
+    assert_false(completed, "async run with max_attempts=0 posts completion onto io_context");
+    io.run();
+    txns.close();
+
+    assert_true(completed, "async run with max_attempts=0 completes");
+    assert_eq(attempts, 0, "async run with max_attempts=0 never invokes logic");
+    assert_true(observed_err.has_value(), "async run with max_attempts=0 delivers exception");
+    assert_eq(observed_err->type(), failure_type::FAIL, "async zero max_attempts reports FAIL");
+    assert_false(observed_res.has_value(), "async zero max_attempts returns no result");
+  }
+}
+
+void
+before_retry_expiry_hook_stops_retry_for_rollback_and_no_rollback_errors(
+  [[maybe_unused]] context& ctx)
+{
+  auto make_before_retry_hook = [](std::atomic<int>& before_retry_calls) {
+    auto hooks = std::make_shared<attempt_context_testing_hooks>();
+    hooks->has_expired_client_side = [&before_retry_calls](std::shared_ptr<attempt_context>,
+                                                           const std::string& stage,
+                                                           std::optional<const std::string>) {
+      if (stage == STAGE_BEFORE_RETRY) {
+        ++before_retry_calls;
+        return true;
+      }
+      return false;
+    };
+    return hooks;
+  };
+
+  // Sync with rollback=true and rollback=false (query 17000-18000 shape).
+  for (const bool rollback : { true, false }) {
+    background_io_cluster env;
+    std::atomic<int> before_retry_calls{ 0 };
+    couchbase::core::transactions::transactions txns{
+      env.cluster, make_unit_transactions_config(make_before_retry_hook(before_retry_calls))
+    };
+    int attempts{ 0 };
+    bool caught{ false };
+    try {
+      (void)txns.run([&attempts, rollback](std::shared_ptr<attempt_context>) {
+        ++attempts;
+        auto err = transaction_operation_failed(FAIL_TRANSIENT, "retryable failure").retry();
+        if (!rollback) {
+          err.no_rollback();
+        }
+        throw err;
+      });
+    } catch (const transaction_exception& e) {
+      caught = true;
+      assert_eq(e.type(), failure_type::EXPIRY, "STAGE_BEFORE_RETRY expiry reports EXPIRY");
+    }
+    txns.close();
+    assert_true(caught, "sync STAGE_BEFORE_RETRY expiry throws transaction_exception");
+    assert_eq(attempts, 1, "sync STAGE_BEFORE_RETRY expiry stops before a second attempt");
+    assert_eq(before_retry_calls.load(), 1, "STAGE_BEFORE_RETRY hook is invoked once");
+  }
+
+  // Async with rollback=false.
+  {
+    asio::io_context io{ 1 };
+    couchbase::core::cluster cluster{ io };
+    std::atomic<int> before_retry_calls{ 0 };
+    couchbase::core::transactions::transactions txns{
+      cluster, make_unit_transactions_config(make_before_retry_hook(before_retry_calls))
+    };
+    int attempts{ 0 };
+    bool completed{ false };
+    std::optional<transaction_exception> observed_err;
+    std::optional<couchbase::transactions::transaction_result> observed_res;
+
+    txns.run(
+      [&attempts](std::shared_ptr<async_attempt_context>) {
+        ++attempts;
+        throw transaction_operation_failed(FAIL_OTHER, "query retry no rollback")
+          .retry()
+          .no_rollback();
+      },
+      [&](std::optional<transaction_exception> err,
+          std::optional<couchbase::transactions::transaction_result> res) {
+        completed = true;
+        observed_err = std::move(err);
+        observed_res = std::move(res);
+        io.stop();
+      });
+    assert_false(completed, "async run with max_attempts=0 posts completion onto io_context");
+    io.run();
+    txns.close();
+
+    assert_true(completed, "async STAGE_BEFORE_RETRY expiry completes");
+    assert_eq(attempts, 1, "async STAGE_BEFORE_RETRY expiry stops before a second attempt");
+    assert_eq(before_retry_calls.load(), 1, "async STAGE_BEFORE_RETRY hook is invoked once");
+    assert_true(observed_err.has_value(), "async STAGE_BEFORE_RETRY reports exception");
+    assert_eq(observed_err->type(), failure_type::EXPIRY, "async expiry reports EXPIRY");
+    assert_false(observed_res.has_value(), "async expiry returns no result");
+  }
+
+  // Wall-clock expiry on rollback=false (no testing hook installed).
+  {
+    background_io_cluster env;
+    couchbase::core::transactions::transactions txns{ env.cluster,
+                                                      make_unit_transactions_config() };
+    couchbase::transactions::transaction_options opts{};
+    opts.timeout(std::chrono::milliseconds(1));
+    int attempts{ 0 };
+    bool caught{ false };
+    try {
+      (void)txns.run(opts, [&attempts](std::shared_ptr<attempt_context>) {
+        ++attempts;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        throw transaction_operation_failed(FAIL_OTHER, "query retry no rollback")
+          .retry()
+          .no_rollback();
+      });
+    } catch (const transaction_exception& e) {
+      caught = true;
+      assert_eq(e.type(), failure_type::EXPIRY, "wall-clock expiry on no-rollback reports EXPIRY");
+    }
+    txns.close();
+    assert_true(caught, "wall-clock expiry on no-rollback throws transaction_exception");
+    assert_eq(attempts, 1, "wall-clock expiry on no-rollback does not retry");
+  }
+}
+
+void
+throwing_before_retry_expiry_hook_reports_transaction_exception([[maybe_unused]] context& ctx)
+{
+  auto make_throwing_hook = []() {
+    auto hooks = std::make_shared<attempt_context_testing_hooks>();
+    hooks->has_expired_client_side = [](std::shared_ptr<attempt_context>,
+                                        const std::string& stage,
+                                        std::optional<const std::string>) -> bool {
+      if (stage == STAGE_BEFORE_RETRY) {
+        throw std::runtime_error("injected beforeRetry hook failure");
+      }
+      return false;
+    };
+    return hooks;
+  };
+
+  for (const bool rollback : { true, false }) {
+    background_io_cluster env;
+    couchbase::core::transactions::transactions txns{
+      env.cluster, make_unit_transactions_config(make_throwing_hook())
+    };
+    bool caught{ false };
+    try {
+      (void)txns.run([rollback](std::shared_ptr<attempt_context>) {
+        auto err = transaction_operation_failed(FAIL_TRANSIENT, "retryable failure").retry();
+        if (!rollback) {
+          err.no_rollback();
+        }
+        throw err;
+      });
+    } catch (const transaction_exception& e) {
+      caught = true;
+      assert_eq(e.type(), failure_type::FAIL, "throwing beforeRetry hook maps to FAIL");
+    }
+    txns.close();
+    assert_true(caught, "sync run converts throwing beforeRetry hook to transaction_exception");
+  }
+
+  for (const bool rollback : { true, false }) {
+    asio::io_context io{ 1 };
+    couchbase::core::cluster cluster{ io };
+    couchbase::core::transactions::transactions txns{
+      cluster, make_unit_transactions_config(make_throwing_hook())
+    };
+    bool completed{ false };
+    std::optional<transaction_exception> observed_err;
+    std::optional<couchbase::transactions::transaction_result> observed_res;
+
+    txns.run(
+      [rollback](std::shared_ptr<async_attempt_context>) {
+        auto err = transaction_operation_failed(FAIL_TRANSIENT, "retryable failure").retry();
+        if (!rollback) {
+          err.no_rollback();
+        }
+        throw err;
+      },
+      [&](std::optional<transaction_exception> err,
+          std::optional<couchbase::transactions::transaction_result> res) {
+        completed = true;
+        observed_err = std::move(err);
+        observed_res = std::move(res);
+        io.stop();
+      });
+    io.run();
+    txns.close();
+
+    assert_true(completed, "async run with throwing beforeRetry hook completes");
+    assert_true(observed_err.has_value(), "async throwing beforeRetry hook reports exception");
+    assert_eq(observed_err->type(), failure_type::FAIL, "async throwing hook reports FAIL");
+    assert_false(observed_res.has_value(), "async throwing hook returns no result");
+  }
+}
+
+void
+timed_exp_delay_clamps_high_retry_exponents_without_overflow([[maybe_unused]] context& ctx)
+{
+  asio::io_context io;
+  auto timer = std::make_shared<asio::steady_timer>(io);
+  async_timed_exp_delay delay{ timer, one_ms, ten_ms, std::chrono::seconds(10) };
+  delay.max_retries = std::numeric_limits<std::size_t>::max();
+
+  bool started{ false };
+  delay([&started](const std::exception_ptr& err) {
+    started = (err == nullptr);
+  });
+  assert_true(started, "first call starts the delay window inline");
+
+  delay.retries = 2000;
+  const auto start = std::chrono::steady_clock::now();
+  bool completed{ false };
+  std::exception_ptr err;
+  delay([&](std::exception_ptr e) {
+    err = std::move(e);
+    completed = true;
+  });
+  const auto after = std::chrono::steady_clock::now();
+  assert_true(timer->expiry() >= start + ten_ms,
+              "clamped timed delay at exponent 2000 reaches max_delay");
+  assert_true(timer->expiry() <= after + ten_ms, "clamped timed delay never exceeds max_delay");
+
+  io.run();
+  assert_true(completed, "clamped timed delay fires");
+  assert_true(err == nullptr, "clamped timed delay completes without error");
+}
 } // namespace
 
 auto
@@ -674,6 +1115,20 @@ tests() -> test_suite
       { CASE(guarded_hook_reports_throw_before_callback_and_rethrows_after_callback),
         {},
         timeout::instant },
+      { CASE(sync_run_raises_transaction_exception_when_max_attempts_exhausted),
+        {},
+        timeout::fast },
+      { CASE(async_run_reports_transaction_exception_when_max_attempts_exhausted),
+        {},
+        timeout::fast },
+      { CASE(zero_max_attempts_reports_transaction_exception_without_throwing_runtime_error),
+        {},
+        timeout::fast },
+      { CASE(before_retry_expiry_hook_stops_retry_for_rollback_and_no_rollback_errors),
+        {},
+        timeout::fast },
+      { CASE(throwing_before_retry_expiry_hook_reports_transaction_exception), {}, timeout::fast },
+      { CASE(timed_exp_delay_clamps_high_retry_exponents_without_overflow), {}, timeout::slow },
     },
   };
 }

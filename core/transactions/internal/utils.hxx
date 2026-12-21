@@ -186,6 +186,7 @@ static constexpr std::chrono::milliseconds DEFAULT_RETRY_OP_DELAY{ 3 };
 static constexpr std::chrono::milliseconds DEFAULT_RETRY_OP_EXP_DELAY{ 1 };
 static constexpr std::chrono::milliseconds DEFAULT_RETRY_OP_MAX_EXP_DELAY{ 100 };
 static constexpr std::size_t DEFAULT_RETRY_OP_MAX_RETRIES{ 100 };
+static constexpr std::size_t RETRY_OP_MAX_EXPONENT{ 62 };
 static constexpr double RETRY_OP_JITTER{ 0.1 }; // means +/- 10% for jitter.
 
 static inline double
@@ -275,7 +276,8 @@ struct async_timed_exp_delay {
     if (now > *end_time) {
       return callback(std::make_exception_ptr(retry_operation_timeout("timed out")));
     }
-    auto delay = initial_delay * (jitter() * pow(2, retries++));
+    const auto exp = static_cast<double>(std::min<std::size_t>(retries++, RETRY_OP_MAX_EXPONENT));
+    auto delay = initial_delay * (jitter() * std::pow(2.0, exp));
     if (delay > max_delay) {
       delay = max_delay;
     }
@@ -336,7 +338,7 @@ struct async_exp_delay {
       callback(std::make_exception_ptr(retry_operation_retries_exhausted("retries exhausted")));
       return;
     }
-    const auto exp = static_cast<double>(std::min<std::size_t>(retries++, 62));
+    const auto exp = static_cast<double>(std::min<std::size_t>(retries++, RETRY_OP_MAX_EXPONENT));
     const auto raw_us =
       static_cast<double>(initial_delay.count()) * (jitter() * std::pow(2.0, exp));
     const auto capped_us = std::max(0.0, std::min(raw_us, static_cast<double>(max_delay.count())));

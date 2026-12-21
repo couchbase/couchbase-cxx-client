@@ -519,6 +519,11 @@ public:
 
   [[nodiscard]] auto state() const -> attempt_state;
 
+  [[nodiscard]] auto in_query_mode() const -> bool
+  {
+    return op_list_.query_mode_entered();
+  }
+
   void state(attempt_state s) const;
 
   [[nodiscard]] auto atr_id() const -> const std::string&;
