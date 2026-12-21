@@ -606,7 +606,8 @@ TEST_CASE("integration: query with public API", "[integration]")
     test::utils::open_bucket(integration.cluster, integration.ctx.bucket);
   }
 
-  auto cluster = integration.public_cluster();
+  auto cluster =
+    integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
   {
     auto [ctx, resp] = cluster.query("SELECT 42 AS the_answer", {}).get();
@@ -650,7 +651,8 @@ TEST_CASE("integration: query from scope with public API", "[integration]")
     test::utils::open_bucket(integration.cluster, integration.ctx.bucket);
   }
 
-  auto cluster = integration.public_cluster();
+  auto cluster =
+    integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
   auto scope_name = test::utils::uniq_id("scope");
   auto collection_name = test::utils::uniq_id("coll");
@@ -750,7 +752,8 @@ TEST_CASE("integration: public API query using both named and positional paramet
     SKIP("cluster does not support query");
   }
 
-  auto cluster = integration.public_cluster();
+  auto cluster =
+    integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
   auto opts = couchbase::query_options().positional_parameters(20, "foo").named_parameters(
     std::pair{ "x", 10 });
@@ -814,7 +817,8 @@ TEST_CASE("integration: streaming query yields rows lazily", "[integration]")
   if (!integration.cluster_version().supports_query()) {
     SKIP("cluster does not support query");
   }
-  auto cluster = integration.public_cluster();
+  auto cluster =
+    integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
   auto [err, result] = cluster.query_stream(streaming_padding_query, {}).get();
   REQUIRE_SUCCESS(err.ec());
@@ -841,7 +845,8 @@ TEST_CASE("integration: streaming query drains a large result end-to-end", "[int
   if (!integration.cluster_version().supports_query()) {
     SKIP("cluster does not support query");
   }
-  auto cluster = integration.public_cluster();
+  auto cluster =
+    integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
   auto [err, result] = cluster.query_stream(streaming_padding_query, {}).get();
   REQUIRE_SUCCESS(err.ec());
@@ -893,7 +898,8 @@ TEST_CASE("integration: cancelling a streaming query mid-stream is clean", "[int
   if (!integration.cluster_version().supports_query()) {
     SKIP("cluster does not support query");
   }
-  auto cluster = integration.public_cluster();
+  auto cluster =
+    integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
   auto [err, result] = cluster.query_stream(streaming_padding_query, {}).get();
   REQUIRE_SUCCESS(err.ec());
@@ -920,7 +926,8 @@ TEST_CASE("integration: streaming query surfaces a query error", "[integration]"
   if (!integration.cluster_version().supports_query()) {
     SKIP("cluster does not support query");
   }
-  auto cluster = integration.public_cluster();
+  auto cluster =
+    integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
   // A syntactically-valid statement that references a nonexistent keyspace so
   // the query service rejects it at runtime with a keyspace-not-found error.
@@ -967,7 +974,8 @@ TEST_CASE("integration: cancelling a streaming query while a next() is in flight
   if (!integration.cluster_version().supports_query()) {
     SKIP("cluster does not support query");
   }
-  auto cluster = integration.public_cluster();
+  auto cluster =
+    integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
   auto [err, result] = cluster.query_stream(streaming_padding_query, {}).get();
   REQUIRE_SUCCESS(err.ec());
@@ -994,7 +1002,8 @@ TEST_CASE("integration: streaming prepared (adhoc=false) query yields rows", "[i
   if (!integration.cluster_version().supports_query()) {
     SKIP("cluster does not support query");
   }
-  auto cluster = integration.public_cluster();
+  auto cluster =
+    integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
   // The adhoc=false path is forced through the buffered prepared-statement machinery and then
   // replayed as a stream from an in-memory copy. It must be started before it can yield rows;
@@ -1027,7 +1036,8 @@ TEST_CASE("integration: streaming query meta_data can be requested more than onc
   if (!integration.cluster_version().supports_query()) {
     SKIP("cluster does not support query");
   }
-  auto cluster = integration.public_cluster();
+  auto cluster =
+    integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
   auto [err, result] = cluster.query_stream(R"(SELECT "x" AS v)", {}).get();
   REQUIRE_SUCCESS(err.ec());
@@ -1061,7 +1071,8 @@ TEST_CASE("integration: streaming query iterator surfaces a terminal error", "[i
   if (!integration.cluster_version().supports_query()) {
     SKIP("cluster does not support query");
   }
-  auto cluster = integration.public_cluster();
+  auto cluster =
+    integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
   const std::string error_query =
     "SELECT * FROM `nonexistent_bucket_that_does_not_exist_xyz` LIMIT 1";
@@ -1091,7 +1102,8 @@ TEST_CASE("integration: streaming query matches buffered query", "[integration]"
   if (!integration.cluster_version().supports_query()) {
     SKIP("cluster does not support query");
   }
-  auto cluster = integration.public_cluster();
+  auto cluster =
+    integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
   constexpr std::size_t total_rows = 1000;
   // ORDER BY makes the row order deterministic across the two independent executions so the
@@ -1158,7 +1170,8 @@ TEST_CASE("integration: a rejected streaming query does not evict the pooled con
   for (int round = 0; round < rounds; ++round) {
     // A fresh connection per round, so each round races against a pool holding exactly the
     // connection the rejected stream released.
-    auto cluster = integration.public_cluster();
+    auto cluster =
+      integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
     {
       auto [err, result] = cluster.query_stream(error_query).get();
       // The rejection surfaces either at dispatch or as the stream's terminal; drain in the latter
@@ -1199,7 +1212,8 @@ TEST_CASE("integration: streaming query reports the same error context as buffer
   if (!integration.cluster_version().supports_query()) {
     SKIP("cluster does not support query");
   }
-  auto cluster = integration.public_cluster();
+  auto cluster =
+    integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
   // Regression: a streaming failure used to arrive with an empty error context, so everything the
   // buffered path reports -- the service's own error code and message, the statement, the endpoint
@@ -1250,7 +1264,8 @@ TEST_CASE("integration: a streaming query terminal error carries the request con
   if (!integration.cluster_version().supports_query()) {
     SKIP("cluster does not support query");
   }
-  auto cluster = integration.public_cluster();
+  auto cluster =
+    integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
   // A terminal reached after the stream started must also be reported against the request's context
   // rather than as a bare error code. cancel() is the deterministic way to reach one.
@@ -1292,7 +1307,8 @@ TEST_CASE("integration: a streaming prepared statement keeps the buffered respon
   if (!integration.cluster_version().supports_query()) {
     SKIP("cluster does not support query");
   }
-  auto cluster = integration.public_cluster();
+  auto cluster =
+    integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
   // A prepared statement (adhoc=false) is not streamed live: it runs buffered and its
   // already-parsed response is replayed through the streaming handle, so the handle starts life

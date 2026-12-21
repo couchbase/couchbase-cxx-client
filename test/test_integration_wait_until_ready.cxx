@@ -37,7 +37,8 @@ TEST_CASE("integration: cluster wait_until_ready", "[integration]")
 {
   test::utils::integration_test_guard integration;
 
-  auto cluster = integration.public_cluster();
+  auto cluster =
+    integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
   SECTION("reaches online state")
   {
@@ -104,7 +105,8 @@ TEST_CASE("integration: bucket wait_until_ready", "[integration]")
 {
   test::utils::integration_test_guard integration;
 
-  auto cluster = integration.public_cluster();
+  auto cluster =
+    integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
   SECTION("existing bucket reaches online state")
   {
@@ -170,7 +172,8 @@ TEST_CASE("integration: freshly created bucket is durable-write ready after wait
     return;
   }
 
-  auto cluster = integration.public_cluster();
+  auto cluster =
+    integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
   const auto bucket_name = test::utils::uniq_id("wait_until_ready");
   const test::utils::drop_guard drop_bucket{
     integration.cluster,
@@ -220,7 +223,8 @@ TEST_CASE("integration: wait_until_ready completes when the cluster is torn down
 
   std::future<couchbase::error> future;
   {
-    auto cluster = integration.public_cluster();
+    auto cluster =
+      integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
     couchbase::wait_until_ready_options options{};
     options.service_types({ couchbase::service_type::eventing });
     future = cluster.wait_until_ready(60s, options);

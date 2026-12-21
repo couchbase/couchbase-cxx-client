@@ -56,7 +56,8 @@ TEST_CASE("integration: closing a cluster while a bucket is still bootstrapping 
   test::utils::integration_test_guard integration;
 
   {
-    auto cluster = integration.public_cluster();
+    auto cluster =
+      integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
     // An operation on a bucket that never becomes reachable starts a KV session bootstrapping and
     // leaves it in flight: the bucket never opens, so the operation stays pending and the session
@@ -102,7 +103,8 @@ TEST_CASE("integration: closing a cluster while a valid bucket is still bootstra
 
   std::future<std::pair<couchbase::error, couchbase::get_result>> pending;
   {
-    auto cluster = integration.public_cluster();
+    auto cluster =
+      integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
     // Issue an operation on a valid bucket so its first KV session starts bootstrapping, then tear
     // the cluster down before that bootstrap finishes. If the bootstrap has already completed (fast

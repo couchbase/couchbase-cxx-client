@@ -712,7 +712,7 @@ TEST_CASE("integration: scope search returns feature not available", "[integrati
     SKIP("cluster supports scope search");
   }
 
-  auto c = integration.public_cluster();
+  auto c = integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
   auto search_request = couchbase::search_request(couchbase::match_none_query{});
   auto [error, result] =
@@ -733,7 +733,7 @@ TEST_CASE("integration: score fusion is refused when the cluster does not advert
     SKIP("cluster supports score fusion");
   }
 
-  auto c = integration.public_cluster();
+  auto c = integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
   const couchbase::search_request request{ couchbase::match_none_query{} };
 
   auto [error, result] =
@@ -758,7 +758,7 @@ TEST_CASE("integration: disabled scoring is not behind the score fusion capabili
     SKIP("cluster supports score fusion, so the gate would not turn anything away");
   }
 
-  auto c = integration.public_cluster();
+  auto c = integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
   const couchbase::search_request request{ couchbase::match_none_query{} };
 
   auto [error, result] =
@@ -785,7 +785,7 @@ TEST_CASE("integration: custom script queries are refused when the cluster does 
     SKIP("cluster supports custom script queries");
   }
 
-  auto c = integration.public_cluster();
+  auto c = integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
   SECTION("custom score query")
   {
@@ -910,7 +910,7 @@ TEST_CASE("integration: custom score and filter queries", "[integration]")
     REQUIRE_SUCCESS(resp.ctx.ec());
   }
 
-  auto c = integration.public_cluster();
+  auto c = integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
   const couchbase::query_string_query tagged{ "tag:" + tag };
 
   REQUIRE(test::utils::wait_until(

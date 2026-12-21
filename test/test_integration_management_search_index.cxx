@@ -368,7 +368,7 @@ TEST_CASE("integration: search index management public API", "[integration]")
     test::utils::open_bucket(integration.cluster, integration.ctx.bucket);
   }
 
-  auto c = integration.public_cluster();
+  auto c = integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
   auto index_name = test::utils::uniq_id("index");
   couchbase::core::operations::management::search_index_drop_request drop_index_req{};
@@ -554,7 +554,7 @@ TEST_CASE("integration: search index management analyze document public API", "[
                                             drop_index_req };
 
   {
-    auto c = integration.public_cluster();
+    auto c = integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
     {
       couchbase::management::search::index index;
@@ -594,7 +594,7 @@ TEST_CASE("integration: scope search index management public API", "[integration
     test::utils::open_bucket(integration.cluster, integration.ctx.bucket);
   }
 
-  auto c = integration.public_cluster();
+  auto c = integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
   auto manager = c.bucket(integration.ctx.bucket).scope("_default").search_indexes();
   auto index_name = test::utils::uniq_id("index");
@@ -702,7 +702,7 @@ TEST_CASE("integration: scope search index management analyze document public AP
     SKIP("Wait for search pindexes ready is used in this test, which doesn't work against Capella");
   }
 
-  auto c = integration.public_cluster();
+  auto c = integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
   auto manager = c.bucket(integration.ctx.bucket).scope("_default").search_indexes();
   auto index_name = test::utils::uniq_id("index");
@@ -748,7 +748,7 @@ TEST_CASE("integration: scope search returns feature not available", "[integrati
   if (integration.cluster_version().supports_scope_search()) {
     SKIP("cluster supports scope search");
   }
-  auto c = integration.public_cluster();
+  auto c = integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
   auto manager = c.bucket(integration.ctx.bucket).scope("_default").search_indexes();
   auto index_name = test::utils::uniq_id("index");
@@ -769,7 +769,7 @@ TEST_CASE("integration: upsert vector index feature not available", "[integratio
     SKIP("cluster supports vector search");
   }
 
-  auto c = integration.public_cluster();
+  auto c = integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
   auto manager = c.search_indexes();
   {

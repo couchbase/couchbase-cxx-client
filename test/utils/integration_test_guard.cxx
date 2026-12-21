@@ -27,6 +27,14 @@
 #include "logger.hxx"
 #include "test_data.hxx"
 
+#include <couchbase/wait_until_ready_options.hxx>
+
+#include <spdlog/details/os.h>
+
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+
 namespace test::utils
 {
 static void
@@ -81,24 +89,59 @@ spawn_io_threads(asio::io_context& io, std::size_t number_of_threads) -> std::ve
   return threads;
 }
 
-// Wait once for the default bucket to be fully placed (active + all replica copies assigned) and
-// its KV endpoints online, so replica reads and durable writes issued by tests do not race a
-// freshly provisioned cluster. Best-effort: deployments that do not support it (e.g. the gocaves
-// mock) proceed with a warning rather than aborting the whole test binary.
-static void
-gate_on_readiness(const couchbase::core::cluster& cluster, const std::string& bucket_name)
+static auto
+readiness_timeout() -> std::chrono::seconds
+{
+  constexpr std::chrono::seconds base{ 30 };
+  constexpr std::chrono::seconds max_timeout{ 180 };
+  if (const auto raw = spdlog::details::os::getenv("CB_TEST_TIMEOUT_MULTIPLIER"); !raw.empty()) {
+    char* end = nullptr;
+    const double factor = std::strtod(raw.c_str(), &end);
+    if (end != raw.c_str() && *end == '\0' && std::isfinite(factor) && factor >= 1.0) {
+      const double product = std::ceil(static_cast<double>(base.count()) * factor);
+      if (product >= static_cast<double>(max_timeout.count())) {
+        return max_timeout;
+      }
+      return std::chrono::seconds{ static_cast<std::chrono::seconds::rep>(product) };
+    }
+  }
+  if (spdlog::details::os::getenv("CB_SANITIZER") == "valgrind") {
+    return max_timeout;
+  }
+  return base;
+}
+
+void
+wait_for_bucket_kv_ready(const couchbase::core::cluster& cluster, const std::string& bucket_name)
 {
   if (bucket_name.empty()) {
     return;
   }
   if (auto ec = wait_until_ready(cluster,
                                  bucket_name,
-                                 std::chrono::seconds{ 30 },
+                                 readiness_timeout(),
                                  couchbase::cluster_state::online,
                                  { couchbase::core::service_type::key_value });
       ec) {
     CB_LOG_WARNING(
       "integration guard: bucket \"{}\" did not reach online state: {}", bucket_name, ec.message());
+  }
+}
+
+void
+wait_for_bucket_kv_ready(const couchbase::cluster& cluster, const std::string& bucket_name)
+{
+  if (bucket_name.empty()) {
+    return;
+  }
+  couchbase::wait_until_ready_options options{};
+  options.desired_state(couchbase::cluster_state::online);
+  options.service_types({ couchbase::service_type::key_value });
+  if (auto err = cluster.bucket(bucket_name).wait_until_ready(readiness_timeout(), options).get();
+      err.ec()) {
+    CB_LOG_WARNING("integration guard: bucket \"{}\" did not reach online state: {}",
+                   bucket_name,
+                   err.ec().message());
   }
 }
 
@@ -142,7 +185,7 @@ integration_test_guard::integration_test_guard(test_context context)
   try {
     origin = build_origin(ctx, auth, connstr);
     open_cluster(cluster, origin);
-    gate_on_readiness(cluster, ctx.bucket);
+    wait_for_bucket_kv_ready(cluster, ctx.bucket);
   } catch (...) {
     tear_down();
     throw;
@@ -165,7 +208,7 @@ integration_test_guard::integration_test_guard(const couchbase::core::cluster_op
   io_threads = spawn_io_threads(io, ctx.number_of_io_threads);
   try {
     open_cluster(cluster, origin);
-    gate_on_readiness(cluster, ctx.bucket);
+    wait_for_bucket_kv_ready(cluster, ctx.bucket);
   } catch (...) {
     tear_down();
     throw;
@@ -385,7 +428,8 @@ integration_test_guard::transactions() const
 
 auto
 integration_test_guard::public_cluster(
-  std::function<void(couchbase::cluster_options&)> options_customizer) const -> couchbase::cluster
+  std::function<void(couchbase::cluster_options&)> options_customizer,
+  public_cluster_readiness readiness) const -> couchbase::cluster
 {
   auto options = ctx.build_options();
   if (options_customizer) {
@@ -398,6 +442,16 @@ integration_test_guard::public_cluster(
     throw std::runtime_error(
       fmt::format("unable to connect to cluster (public API): {}", err.message()));
   }
+  if (readiness == public_cluster_readiness::wait_for_configured_bucket_kv) {
+    wait_for_bucket_kv_ready(c, ctx.bucket);
+  }
   return c;
+}
+
+auto
+integration_test_guard::public_cluster(public_cluster_readiness readiness) const
+  -> couchbase::cluster
+{
+  return public_cluster(nullptr, readiness);
 }
 } // namespace test::utils

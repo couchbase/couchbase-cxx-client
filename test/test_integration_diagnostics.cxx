@@ -65,7 +65,8 @@ TEST_CASE("integration: fetch diagnostics after N1QL query", "[integration]")
 
   SECTION("Public API")
   {
-    auto cluster = integration.public_cluster();
+    auto cluster =
+      integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
     {
       auto [ctx, res] = cluster.query("SELECT 'hello, couchbase' AS greetings", {}).get();
@@ -140,7 +141,8 @@ TEST_CASE("integration: ping", "[integration]")
 
   SECTION("Public API")
   {
-    auto cluster = integration.public_cluster();
+    auto cluster =
+      integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
     auto [err, res] = cluster.ping(couchbase::ping_options().report_id("my_report_id")).get();
     REQUIRE(res.endpoints().size() > 0);
@@ -208,7 +210,8 @@ TEST_CASE("integration: ping allows to select services", "[integration]")
 
   SECTION("Public API")
   {
-    auto cluster = integration.public_cluster();
+    auto cluster =
+      integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
     auto opts = couchbase::ping_options().service_types(
       { couchbase::service_type::key_value, couchbase::service_type::query });
@@ -251,7 +254,8 @@ TEST_CASE("integration: ping allows to select bucket and opens it automatically"
 
   SECTION("Public API")
   {
-    auto cluster = integration.public_cluster();
+    auto cluster =
+      integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
     auto bucket = cluster.bucket(integration.ctx.bucket);
 
@@ -435,7 +439,8 @@ TEST_CASE("integration: ping allows setting timeout", "[integration]")
 
   SECTION("Public API")
   {
-    auto cluster = integration.public_cluster();
+    auto cluster =
+      integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
 
     auto [err, res] =
       cluster.ping(couchbase::ping_options().timeout(std::chrono::milliseconds(0))).get();

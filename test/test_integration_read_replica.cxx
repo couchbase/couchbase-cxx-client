@@ -364,7 +364,7 @@ TEST_CASE("integration: low-level zone-aware read replicas on balanced cluster",
 
   auto origin = couchbase::core::origin(integration.ctx.build_auth(), connection_string);
   test::utils::open_cluster(cluster, origin);
-  test::utils::open_bucket(cluster, integration.ctx.bucket);
+  test::utils::wait_for_bucket_kv_ready(cluster, integration.ctx.bucket);
 
   couchbase::core::document_id id{
     integration.ctx.bucket, "_default", "_default", test::utils::uniq_id("foo")
@@ -522,7 +522,7 @@ TEST_CASE("integration: low-level zone-aware read replicas on unbalanced cluster
 
   auto origin = couchbase::core::origin(integration.ctx.build_auth(), connection_string);
   test::utils::open_cluster(cluster, origin);
-  test::utils::open_bucket(cluster, integration.ctx.bucket);
+  test::utils::wait_for_bucket_kv_ready(cluster, integration.ctx.bucket);
 
   couchbase::core::document_id id{ integration.ctx.bucket, "_default", "_default", selected_key };
   {
@@ -687,6 +687,7 @@ TEST_CASE("integration: zone-aware read replicas on balanced cluster", "[integra
   auto [e, c] =
     couchbase::cluster::connect(integration.ctx.connection_string, cluster_options).get();
   REQUIRE_SUCCESS(e.ec());
+  test::utils::wait_for_bucket_kv_ready(c, id.bucket());
 
   auto collection = c.bucket(id.bucket()).scope(id.scope()).collection(id.collection());
   {
@@ -831,6 +832,7 @@ TEST_CASE("integration: zone-aware read replicas on unbalanced cluster", "[integ
   auto [e, cluster] =
     couchbase::cluster::connect(integration.ctx.connection_string, cluster_options).get();
   REQUIRE_SUCCESS(e.ec());
+  test::utils::wait_for_bucket_kv_ready(cluster, id.bucket());
 
   auto collection = cluster.bucket(id.bucket()).scope(id.scope()).collection(id.collection());
   {

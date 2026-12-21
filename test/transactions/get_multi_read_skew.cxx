@@ -21,6 +21,7 @@
 #include "framework/errors.hxx"
 #include "framework/test_registry.hxx"
 
+#include "utils/integration_test_guard.hxx"
 #include "utils/test_context.hxx"
 #include "utils/test_data.hxx"
 
@@ -220,6 +221,16 @@ struct outcome {
 };
 
 auto
+connect_ready(const ::test::utils::test_context& env, const couchbase::cluster_options& options)
+  -> couchbase::cluster
+{
+  auto [connect_err, cluster] = couchbase::cluster::connect(env.connection_string, options).get();
+  assert_success(connect_err, "connect to the cluster");
+  ::test::utils::wait_for_bucket_kv_ready(cluster, env.bucket);
+  return std::move(cluster);
+}
+
+auto
 read_documents_of_two_transactions(transaction_get_multi_mode mode,
                                    const std::shared_ptr<late_completion_tracer>& tracer = nullptr,
                                    int late_request = 0) -> outcome
@@ -230,8 +241,7 @@ read_documents_of_two_transactions(transaction_get_multi_mode mode,
   if (tracer) {
     options.tracing().tracer(tracer);
   }
-  auto [connect_err, cluster] = couchbase::cluster::connect(env.connection_string, options).get();
-  assert_success(connect_err, "connect to the cluster");
+  auto cluster = connect_ready(env, options);
   const auto collection = cluster.bucket(env.bucket).default_collection();
   const auto first = staged_document(collection, "t1");
   const auto second = staged_document(collection, "t2");
@@ -307,8 +317,7 @@ retry_invalidates_victim_slot_before_the_bound([[maybe_unused]] context& ctx)
   auto options = env.build_options();
   options.transactions().cleanup_config().cleanup_lost_attempts(false);
   options.tracing().tracer(tracer);
-  auto [connect_err, cluster] = couchbase::cluster::connect(env.connection_string, options).get();
-  assert_success(connect_err, "connect to the cluster");
+  auto cluster = connect_ready(env, options);
   const auto collection = cluster.bucket(env.bucket).default_collection();
   const auto victim = plain_document(collection);
   const auto atr_id = committed_atr(collection, "t1", victim);
@@ -359,9 +368,7 @@ check_commit_before_the_refetch(const std::optional<std::string>& next_txn)
 
   const auto env = ::test::utils::test_context::load_from_environment();
   // The hook holds the I/O thread of the cluster under test, so the commit needs its own.
-  auto [other_err, other] =
-    couchbase::cluster::connect(env.connection_string, env.build_options()).get();
-  assert_success(other_err, "connect to the cluster");
+  auto other = connect_ready(env, env.build_options());
   const auto writer = other.bucket(env.bucket).default_collection();
   const auto plain = plain_document(writer);
   const auto staged = staged_document(writer, "t1");
@@ -398,8 +405,7 @@ check_commit_before_the_refetch(const std::optional<std::string>& next_txn)
   auto options = env.build_options();
   options.transactions().cleanup_config().cleanup_lost_attempts(false);
   options.transactions().test_factories(hooks, std::make_shared<cleanup_testing_hooks>());
-  auto [connect_err, cluster] = couchbase::cluster::connect(env.connection_string, options).get();
-  assert_success(connect_err, "connect to the cluster");
+  auto cluster = connect_ready(env, options);
   const auto collection = cluster.bucket(env.bucket).default_collection();
 
   std::uint64_t plain_version{ 0 };
@@ -477,8 +483,7 @@ read_document_of_lost_transaction(const std::string& id,
   auto options = env.build_options();
   options.transactions().cleanup_config().cleanup_lost_attempts(false);
   options.transactions().test_factories(hooks, std::make_shared<cleanup_testing_hooks>());
-  auto [connect_err, cluster] = couchbase::cluster::connect(env.connection_string, options).get();
-  assert_success(connect_err, "connect to the cluster");
+  auto cluster = connect_ready(env, options);
   const auto collection = cluster.bucket(env.bucket).default_collection();
 
   std::uint64_t version{ 0 };
@@ -506,9 +511,7 @@ check_second_transaction_on_a_single_document(transaction_get_multi_mode mode)
 {
   const auto env = ::test::utils::test_context::load_from_environment();
   // The hooks hold the I/O thread of the cluster under test, so the writes need their own.
-  auto [connect_err, other] =
-    couchbase::cluster::connect(env.connection_string, env.build_options()).get();
-  assert_success(connect_err, "connect to the cluster");
+  auto other = connect_ready(env, env.build_options());
   const auto writer = other.bucket(env.bucket).default_collection();
   const auto id = staged_document(writer, "t1");
   const auto atr_id = committed_atr(writer, "t2", id);
@@ -573,9 +576,7 @@ void
 a_single_document_of_a_lost_transaction_keeps_its_content([[maybe_unused]] context& ctx)
 {
   const auto env = ::test::utils::test_context::load_from_environment();
-  auto [connect_err, other] =
-    couchbase::cluster::connect(env.connection_string, env.build_options()).get();
-  assert_success(connect_err, "connect to the cluster");
+  auto other = connect_ready(env, env.build_options());
   const auto id = staged_document(other.bucket(env.bucket).default_collection(), "t1");
   other.close().get();
 

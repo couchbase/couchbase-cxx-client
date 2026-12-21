@@ -660,7 +660,7 @@ TEST_CASE("transactions public blocking API: can get doc from bucket not yet ope
   }
 
   with_new_guard([&](test::utils::integration_test_guard& integration) {
-    auto c = integration.public_cluster();
+    auto c = integration.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
     auto coll = c.bucket(integration.ctx.bucket).default_collection();
     auto [tx_err, result] = c.transactions()->run(
       [&id,
@@ -685,7 +685,7 @@ TEST_CASE("transactions public blocking API: can insert doc into bucket not yet 
   auto id = test::utils::uniq_id("txn");
 
   with_new_guard([&](test::utils::integration_test_guard& guard) {
-    auto c = guard.public_cluster();
+    auto c = guard.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
     auto coll = c.bucket(integration.ctx.bucket).default_collection();
 
     auto [tx_err, result] = c.transactions()->run(
@@ -720,7 +720,7 @@ TEST_CASE("transactions public blocking API: can replace doc in bucket not yet o
   }
 
   with_new_guard([&](test::utils::integration_test_guard& guard) {
-    auto c = guard.public_cluster();
+    auto c = guard.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
     auto coll = c.bucket(guard.ctx.bucket).default_collection();
     tao::json::value new_content = { { "some", "new content" } };
 
@@ -758,7 +758,7 @@ TEST_CASE("transactions public blocking API: can remove doc in bucket not yet op
   }
 
   with_new_guard([&](test::utils::integration_test_guard& guard) {
-    auto c = guard.public_cluster();
+    auto c = guard.public_cluster(test::utils::public_cluster_readiness::do_not_open_bucket);
     auto coll = c.bucket(guard.ctx.bucket).default_collection();
     tao::json::value new_content = { { "some", "new content" } };
     auto [tx_err, result] = c.transactions()->run(

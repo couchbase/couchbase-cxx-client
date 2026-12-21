@@ -26,12 +26,28 @@
 
 #include <couchbase/cluster.hxx>
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <vector>
 
 namespace test::utils
 {
+
+// Controls whether integration_test_guard::public_cluster() opens ctx.bucket (the bucket configured
+// for the test environment) and waits for its KV endpoints to reach online state.
+enum class public_cluster_readiness : std::uint8_t {
+  wait_for_configured_bucket_kv,
+  do_not_open_bucket,
+};
+
+// Wait for the bucket's vbucket map to be placed and all KV endpoints online. On failure, logs a
+// warning and returns so deployments without full readiness support (such as gocaves) continue.
+void
+wait_for_bucket_kv_ready(const couchbase::core::cluster& cluster, const std::string& bucket_name);
+
+void
+wait_for_bucket_kv_ready(const couchbase::cluster& cluster, const std::string& bucket_name);
 
 struct pools_response {
   bool is_developer_preview{ false };
@@ -140,8 +156,11 @@ public:
     -> std::shared_ptr<couchbase::core::transactions::transactions>;
 
   [[nodiscard]] auto public_cluster(
-    std::function<void(couchbase::cluster_options&)> options_customizer = nullptr) const
-    -> couchbase::cluster;
+    std::function<void(couchbase::cluster_options&)> options_customizer = nullptr,
+    public_cluster_readiness readiness =
+      public_cluster_readiness::wait_for_configured_bucket_kv) const -> couchbase::cluster;
+
+  [[nodiscard]] auto public_cluster(public_cluster_readiness readiness) const -> couchbase::cluster;
 
   auto cluster_version() -> server_version;
 
