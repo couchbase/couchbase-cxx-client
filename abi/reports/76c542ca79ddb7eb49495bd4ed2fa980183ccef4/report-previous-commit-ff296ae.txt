@@ -1,0 +1,46 @@
+libcouchbase_cxx_client.so.1.6 against previous commit ff296ae: no ABI change
+
+Leaf changes summary: 1 artifact changed
+Changed leaf types summary: 1 leaf type changed
+Removed/Changed/Added functions summary: 0 Removed, 0 Changed, 0 Added function
+Removed/Changed/Added variables summary: 0 Removed, 0 Changed, 0 Added variable
+Unreachable types summary: 15 removed, 0 changed, 11 added types
+
+'class couchbase::core::transactions::transactions at transactions.hxx:130:1' changed:
+  type size hasn't changed
+  there are data member changes:
+    type 'const std::size_t' of 'couchbase::core::transactions::transactions::max_attempts_' changed:
+      entity changed from 'const std::size_t' to 'struct std::atomic<longunsignedint>' at atomic:904:1
+      type size hasn't changed
+15 removed types unreachable from any public interface:
+
+  [D] 'class std::reverse_iterator<std::_Deque_iterator<couchbase::core::utils::movable_function<void()>,constcouchbase::core::utils::movable_function<void()>&,constcouchbase::core::utils::movable_function<void()>*>>'
+  [D] 'class std::reverse_iterator<std::_Deque_iterator<couchbase::core::utils::movable_function<void()>,couchbase::core::utils::movable_function<void()>&,couchbase::core::utils::movable_function<void()>*>>'
+  [D] 'class std::reverse_iterator<std::_Deque_iterator<couchbase::core::utils::movable_function<void(bool)>,constcouchbase::core::utils::movable_function<void(bool)>&,constcouchbase::core::utils::movable_function<void(bool)>*>>'
+  [D] 'class std::reverse_iterator<std::_Deque_iterator<couchbase::core::utils::movable_function<void(bool)>,couchbase::core::utils::movable_function<void(bool)>&,couchbase::core::utils::movable_function<void(bool)>*>>'
+  [D] 'class std::reverse_iterator<std::_Deque_iterator<couchbase::core::utils::movable_function<void(couchbase::core::transactions::attempt_mode)>,constcouchbase::core::utils::movable_function<void(couchbase::core::transactions::attempt_mode)>&,constcouchbase::core::utils::movable_function<void(couchbase::core::transactions::attempt_mode)>*>>'
+  [D] 'class std::reverse_iterator<std::_Deque_iterator<couchbase::core::utils::movable_function<void(couchbase::core::transactions::attempt_mode)>,couchbase::core::utils::movable_function<void(couchbase::core::transactions::attempt_mode)>&,couchbase::core::utils::movable_function<void(couchbase::core::transactions::attempt_mode)>*>>'
+  [D] 'struct __gnu_cxx::__alloc_traits<std::allocator<couchbase::core::utils::movable_function<void()>>,couchbase::core::utils::movable_function<void()>>::rebind<couchbase::core::utils::movable_function<void()>*>' at alloc_traits.h:127:1
+  [D] 'struct __gnu_cxx::__alloc_traits<std::allocator<couchbase::core::utils::movable_function<void(bool)>>,couchbase::core::utils::movable_function<void(bool)>>::rebind<couchbase::core::utils::movable_function<void(bool)>*>' at alloc_traits.h:127:1
+  [D] 'struct __gnu_cxx::__alloc_traits<std::allocator<couchbase::core::utils::movable_function<void(couchbase::core::transactions::attempt_mode)>>,couchbase::core::utils::movable_function<void(couchbase::core::transactions::attempt_mode)>>::rebind<couchbase::core::utils::movable_function<void(couchbase::core::transactions::attempt_mode)>*>' at alloc_traits.h:127:1
+  [D] 'struct std::_Deque_iterator<couchbase::core::utils::movable_function<void()>,constcouchbase::core::utils::movable_function<void()>&,constcouchbase::core::utils::movable_function<void()>*>'
+  [D] 'struct std::_Deque_iterator<couchbase::core::utils::movable_function<void(bool)>,constcouchbase::core::utils::movable_function<void(bool)>&,constcouchbase::core::utils::movable_function<void(bool)>*>'
+  [D] 'struct std::_Deque_iterator<couchbase::core::utils::movable_function<void(couchbase::core::transactions::attempt_mode)>,constcouchbase::core::utils::movable_function<void(couchbase::core::transactions::attempt_mode)>&,constcouchbase::core::utils::movable_function<void(couchbase::core::transactions::attempt_mode)>*>'
+  [D] 'struct std::pointer_traits<couchbase::core::utils::movable_function<void()>*>' at ptr_traits.h:187:1
+  [D] 'struct std::pointer_traits<couchbase::core::utils::movable_function<void(bool)>*>' at ptr_traits.h:187:1
+  [D] 'struct std::pointer_traits<couchbase::core::utils::movable_function<void(couchbase::core::transactions::attempt_mode)>*>' at ptr_traits.h:187:1
+
+11 added types unreachable from any public interface:
+
+  [A] 'class asio::couchbase_asio_v1_38_2::detail::binder0<couchbase::core::transactions::(anonymous namespace)::async_run_state::next_attempt()::<lambda()> >' at bind_handler.hpp:30:1
+  [A] 'class asio::couchbase_asio_v1_38_2::detail::completion_handler_async_result<couchbase::core::transactions::(anonymous namespace)::async_run_state::next_attempt()::<lambda()>, void()>' at async_result.hpp:309:1
+  [A] 'class asio::couchbase_asio_v1_38_2::detail::executor_op<asio::couchbase_asio_v1_38_2::detail::binder0<couchbase::core::transactions::(anonymous namespace)::async_run_state::next_attempt()::<lambda()> >, std::allocator<void>, asio::couchbase_asio_v1_38_2::detail::scheduler_operation>' at executor_op.hpp:31:1
+  [A] 'class asio::couchbase_asio_v1_38_2::detail::recycling_allocator<asio::couchbase_asio_v1_38_2::detail::executor_op<asio::couchbase_asio_v1_38_2::detail::binder0<couchbase::core::transactions::(anonymous namespace)::async_run_state::next_attempt()::<lambda()> >, std::allocator<void>, asio::couchbase_asio_v1_38_2::detail::scheduler_operation>, asio::couchbase_asio_v1_38_2::detail::thread_info_base::default_tag>' at recycling_allocator.hpp:30:1
+  [A] 'struct asio::couchbase_asio_v1_38_2::detail::associated_allocator_impl<couchbase::core::transactions::(anonymous namespace)::async_run_state::next_attempt()::<lambda()>, std::allocator<void>, void, void>' at associated_allocator.hpp:45:1
+  [A] 'struct asio::couchbase_asio_v1_38_2::detail::associated_executor_impl<couchbase::core::transactions::(anonymous namespace)::async_run_state::next_attempt()::<lambda()>, asio::couchbase_asio_v1_38_2::io_context::basic_executor_type<std::allocator<void>, 0>, void, void>' at associated_executor.hpp:49:1
+  [A] 'struct asio::couchbase_asio_v1_38_2::detail::executor_op<asio::couchbase_asio_v1_38_2::detail::binder0<couchbase::core::transactions::transaction_context::new_attempt_context(couchbase::core::transactions::async_attempt_context::VoidCallback&&)::<lambda()> >, std::allocator<void>, asio::couchbase_asio_v1_38_2::detail::scheduler_operation>::ptr' at executor_op.hpp:34:1
+  [A] 'struct asio::couchbase_asio_v1_38_2::detail::recycling_allocator<void, asio::couchbase_asio_v1_38_2::detail::thread_info_base::default_tag>::rebind<asio::couchbase_asio_v1_38_2::detail::executor_op<asio::couchbase_asio_v1_38_2::detail::binder0<couchbase::core::transactions::(anonymous namespace)::async_run_state::next_attempt()::<lambda()> >, std::allocator<void>, asio::couchbase_asio_v1_38_2::detail::scheduler_operation> >' at recycling_allocator.hpp:81:1
+  [A] 'struct asio::couchbase_asio_v1_38_2::type_identity<couchbase::core::transactions::(anonymous namespace)::async_run_state::next_attempt()::<lambda()> >' at type_traits.hpp:186:1
+  [A] 'struct std::__allocator_traits_base::__rebind<asio::couchbase_asio_v1_38_2::detail::recycling_allocator<void,asio::couchbase_asio_v1_38_2::detail::thread_info_base::default_tag>,asio::couchbase_asio_v1_38_2::detail::executor_op<asio::couchbase_asio_v1_38_2::detail::binder0<couchbase::core::transactions::(anonymousnamespace)::async_run_state::next_attempt()::<lambda()>>,std::allocator<void>,asio::couchbase_asio_v1_38_2::detail::scheduler_operation>,void>' at alloc_traits.h:77:1
+  [A] 'struct std::decay<asio::couchbase_asio_v1_38_2::detail::binder0<couchbase::core::transactions::(anonymousnamespace)::async_run_state::next_attempt()::<lambda()>>>' at type_traits:2387:1
+
