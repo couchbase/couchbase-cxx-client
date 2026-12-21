@@ -51,8 +51,11 @@ jobs:
         # so bin/run-unit-tests never selects them. Only the shared library is built, since that is
         # the one the test binaries link; both are on by default, which compiles the core twice.
         timeout-minutes: 180
+        env:
+          TEST_LOG_LEVEL: ${{ runner.debug == '1' && 'trace' || 'debug' }}
         run: |
           docker run --rm --platform linux/s390x \
+            -e TEST_LOG_LEVEL \
             -v "${GITHUB_WORKSPACE}:/src" -w /src \
             s390x/ubuntu:24.04 \
             bash -c '

@@ -261,7 +261,7 @@ wait_until_indexed(const couchbase::core::cluster& cluster,
 
       couchbase::core::operations::management::search_index_get_documents_count_request req{};
       req.index_name = index_name;
-      req.timeout = std::chrono::seconds{ 1 };
+      req.timeout = std::chrono::seconds{ 10 };
       auto resp = execute(cluster, req);
       CB_LOG_INFO("wait_until_indexed for \"{}\", expected: {}, actual: {}",
                   index_name,

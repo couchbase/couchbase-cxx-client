@@ -76,7 +76,7 @@ jobs:
       - name: Run unit tests
         timeout-minutes: 40
         env:
-          TEST_LOG_LEVEL: trace
+          TEST_LOG_LEVEL: ${{ runner.debug == '1' && 'trace' || 'debug' }}
         run: |
           chmod -R +x ./cmake-build-tests
           ./bin/run-unit-tests
@@ -99,7 +99,7 @@ jobs:
         if: ${{ always() }}
         timeout-minutes: 10
         env:
-          TEST_LOG_LEVEL: trace
+          TEST_LOG_LEVEL: ${{ runner.debug == '1' && 'trace' || 'debug' }}
         run: |
           chmod -R +x ./cmake-build-tests
           ctest --test-dir ./cmake-build-tests --output-on-failure --label-regex 'cng' \
@@ -180,7 +180,7 @@ jobs:
         env:
           TEST_SERVER_VERSION: ${{ steps.resolve-server.outputs.version }}
           TEST_CONNECTION_STRING: ${{ steps.cbdino.outputs.connstr }}
-          TEST_LOG_LEVEL: trace
+          TEST_LOG_LEVEL: ${{ runner.debug == '1' && 'trace' || 'debug' }}
         run: |
           chmod -R +x ./cmake-build-tests
           ./bin/run-${{ matrix.suite }}-tests
@@ -231,7 +231,7 @@ jobs:
           # The cng suite reads this to pick real-cluster mode; cases gated cluster_only skip
           # without it. Credentials default to cbdinocluster's Administrator/password.
           TEST_CONNECTION_STRING: ${{ steps.cbdino.outputs.connstr }}
-          TEST_LOG_LEVEL: trace
+          TEST_LOG_LEVEL: ${{ runner.debug == '1' && 'trace' || 'debug' }}
         run: |
           chmod -R +x ./cmake-build-tests
           # --verbose rather than --output-on-failure, which prints nothing for a passing suite.

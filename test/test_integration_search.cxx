@@ -279,7 +279,6 @@ TEST_CASE("integration: search query", "[integration]")
     req.index_name = index_name;
     req.query = simple_query;
     req.sort_specs.emplace_back(couchbase::core::utils::json::generate("_score"));
-    req.timeout = std::chrono::seconds(1);
     auto resp = test::utils::execute(integration.cluster, req);
     REQUIRE_SUCCESS(resp.ctx.ec);
     REQUIRE(resp.rows[0].id == "bear_republic_brewery-red_rocket_ale");

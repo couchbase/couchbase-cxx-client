@@ -275,8 +275,10 @@ TEST_CASE("integration: pessimistic locking", "[integration]")
   {
     couchbase::core::operations::get_and_lock_request req{ id };
     req.lock_time = lock_time;
+    // Stay below lock_time (30s) so the lock does not expire mid-retry, while leaving headroom
+    // for slow Valgrind/WAN round-trips before the first kv_locked reply arrives.
     if (integration.ctx.use_wan_development_profile) {
-      req.timeout = std::chrono::seconds{ 2 };
+      req.timeout = std::chrono::seconds{ 10 };
     }
     auto resp = test::utils::execute(integration.cluster, req);
     REQUIRE(resp.ctx.ec() == couchbase::errc::common::ambiguous_timeout);
@@ -946,7 +948,9 @@ TEST_CASE("integration: pessimistic locking with public API", "[integration]")
   auto collection = cluster.bucket(integration.ctx.bucket).default_collection();
 
   auto id = test::utils::uniq_id("counter");
-  std::chrono::seconds lock_time{ 10 };
+  // Server caps lock duration at 30s; use the maximum so the lock survives slow Valgrind/WAN runs
+  // through the retry timeout and subsequent unlock/replace assertions.
+  std::chrono::seconds lock_time{ 30 };
 
   couchbase::cas cas{};
 
@@ -977,12 +981,15 @@ TEST_CASE("integration: pessimistic locking with public API", "[integration]")
   // it is not allowed to lock the same key twice
   {
     couchbase::get_and_lock_options options{};
+    // Stay below lock_time (30s) so the lock does not expire mid-retry, while leaving headroom
+    // for slow Valgrind/WAN round-trips before the first kv_locked reply arrives.
     if (integration.ctx.use_wan_development_profile) {
-      options.timeout(std::chrono::seconds{ 2 });
+      options.timeout(std::chrono::seconds{ 10 });
     }
     auto [err, resp] = collection.get_and_lock(id, lock_time, options).get();
     REQUIRE(err.ec() == couchbase::errc::common::ambiguous_timeout);
     auto retry_reasons = err.ctx().impl()->as<tao::json::value>().at("retry_reasons").get_array();
+    REQUIRE_FALSE(retry_reasons.empty());
     REQUIRE(retry_reasons.at(0).get_string() == "kv_locked");
   }
 

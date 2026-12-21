@@ -3561,7 +3561,7 @@ TEST_CASE("integration: collections query index management", "[integration]")
       REQUIRE(
         coll.query_indexes()
           .watch_indexes({ index_name },
-                         couchbase::watch_query_indexes_options().timeout(std::chrono::seconds(5)))
+                         couchbase::watch_query_indexes_options().timeout(std::chrono::seconds(10)))
           .get()
           .ec() == couchbase::errc::common::index_not_found);
     }
@@ -3577,7 +3577,7 @@ TEST_CASE("integration: collections query index management", "[integration]")
       REQUIRE(
         coll.query_indexes()
           .watch_indexes({ index_name },
-                         couchbase::watch_query_indexes_options().timeout(std::chrono::seconds(5)))
+                         couchbase::watch_query_indexes_options().timeout(std::chrono::seconds(10)))
           .get()
           .ec() == couchbase::errc::common::index_not_found);
     }
