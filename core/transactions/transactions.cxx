@@ -58,30 +58,9 @@ transactions::create(
   const couchbase::transactions::transactions_config::built& config,
   utils::movable_function<void(std::error_code, std::shared_ptr<transactions>)>&& cb)
 {
-  if (config.metadata_collection) {
-    // if the config specifies custom metadata collection, lets be sure to open that bucket
-    // on the cluster before we start.  NOTE: we actually do call get_and_open_buckets which opens
-    // all the buckets on the cluster (that we have permissions to open) in the cleanup.   However,
-    // that is happening asynchronously so there's a chance we will fail to have opened the custom
-    // metadata collection bucket before trying to make a transaction. We have to open this one
-    // _now_.
-
-    auto bucket_name = config.metadata_collection->bucket;
-    return cluster.open_bucket(
-      bucket_name, [cluster, config, bucket_name, cb = std::move(cb)](std::error_code ec) mutable {
-        if (ec) {
-          CB_TXN_LOG_ERROR("error opening metadata_collection bucket '{}' specified in the config!",
-                           bucket_name);
-          return cb(ec, {});
-        }
-
-        CB_TXN_LOG_DEBUG("couchbase transactions {} ({}) creating new transaction object",
-                         couchbase::core::meta::sdk_id(),
-                         couchbase::core::meta::os());
-        return cb({}, std::make_shared<transactions>(std::move(cluster), config));
-      });
-  }
-
+  CB_TXN_LOG_DEBUG("couchbase transactions {} ({}) creating new transaction object",
+                   couchbase::core::meta::sdk_id(),
+                   couchbase::core::meta::os());
   return cb({}, std::make_shared<transactions>(std::move(cluster), config));
 }
 

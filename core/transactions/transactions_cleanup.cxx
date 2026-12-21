@@ -91,6 +91,10 @@ void
 transactions_cleanup::clean_collection(
   const couchbase::transactions::transaction_keyspace& keyspace)
 {
+  constexpr auto initial_retry_delay = std::chrono::milliseconds(1000);
+  auto retry_delay = initial_retry_delay;
+  const auto max_retry_delay = std::max(initial_retry_delay, config_.cleanup_config.cleanup_window);
+
   // first make sure the collection is in the list
   while (is_running()) {
     {
@@ -105,6 +109,7 @@ transactions_cleanup::clean_collection(
     // we are running, and collection is in the list, so lets clean it.
     try {
       auto details = get_active_clients(keyspace, client_uuid_);
+      retry_delay = initial_retry_delay;
 
       auto all_atrs = atr_ids::all();
 
@@ -234,11 +239,12 @@ transactions_cleanup::clean_collection(
         return;
       }
     } catch (const std::exception& ex) {
-      CB_LOST_ATTEMPT_CLEANUP_LOG_ERROR("cleanup failed with {}, trying again in 3 sec...",
-                                        ex.what());
-      // we must have gotten an exception trying to get the client records.   Let's wait 3 sec and
-      // try again
-      std::this_thread::sleep_for(std::chrono::seconds(3));
+      CB_LOST_ATTEMPT_CLEANUP_LOG_ERROR(
+        "cleanup failed with {}, trying again in {}ms...", ex.what(), retry_delay.count());
+      if (!interruptable_wait(retry_delay)) {
+        return;
+      }
+      retry_delay = std::min(retry_delay * 2, max_retry_delay);
     }
   }
 }
@@ -449,6 +455,14 @@ transactions_cleanup::get_active_clients(
       throw client_error(*ec, "client_record_before_update hook raised error");
     }
     wrap_durable_request(mutate_req, config_);
+    {
+      const std::scoped_lock<std::mutex> lock(mutex_);
+      if (std::find(client_record_collections_.begin(),
+                    client_record_collections_.end(),
+                    keyspace) == client_record_collections_.end()) {
+        client_record_collections_.emplace_back(keyspace);
+      }
+    }
     auto mutate_barrier = std::make_shared<std::promise<result>>();
     auto mutate_f = mutate_barrier->get_future();
     CB_LOST_ATTEMPT_CLEANUP_LOG_TRACE("updating record");
@@ -477,13 +491,19 @@ transactions_cleanup::get_active_clients(
 void
 transactions_cleanup::remove_client_record_from_all_buckets(const std::string& uuid)
 {
-  for (const auto& keyspace : collections_) {
+  for (const auto& keyspace : client_record_collections()) {
+    if (cluster_.find_bucket_by_name(keyspace.bucket) == nullptr) {
+      CB_LOST_ATTEMPT_CLEANUP_LOG_DEBUG(
+        "bucket for {} is not registered, skipping client record removal for {}", keyspace, uuid);
+      continue;
+    }
     try {
+      const auto removal_budget = std::chrono::milliseconds(500);
       retry_op_exponential_backoff_timeout<void>(
         std::chrono::milliseconds(10),
         std::chrono::milliseconds(250),
-        std::chrono::milliseconds(500),
-        [this, keyspace, uuid]() {
+        removal_budget,
+        [this, keyspace, uuid, removal_budget]() {
           try {
             // proceed to remove the client uuid if it exists
             auto ec = wait_for_hook([this, bucket = keyspace.bucket](auto handler) mutable {
@@ -497,6 +517,7 @@ transactions_cleanup::remove_client_record_from_all_buckets(const std::string& u
               keyspace.bucket, keyspace.scope, keyspace.collection, CLIENT_RECORD_DOC_ID
             };
             core::operations::mutate_in_request req{ id };
+            req.timeout = removal_budget;
             req.specs =
               couchbase::mutate_in_specs{
                 couchbase::mutate_in_specs::remove(fmt::format("records.clients.{}", uuid)).xattr(),
@@ -522,6 +543,18 @@ transactions_cleanup::remove_client_record_from_all_buckets(const std::string& u
                   "client {} not in client record for {}, ignoring", uuid, keyspace);
                 return;
               default:
+                if (e.res() && (e.res()->ec == couchbase::errc::common::bucket_not_found ||
+                                e.res()->ec == couchbase::errc::common::scope_not_found ||
+                                e.res()->ec == couchbase::errc::common::collection_not_found ||
+                                e.res()->ec == couchbase::errc::network::cluster_closed ||
+                                e.res()->ec == couchbase::errc::common::feature_not_available)) {
+                  CB_LOST_ATTEMPT_CLEANUP_LOG_DEBUG(
+                    "cannot reach {} while removing client {} ({}), ignoring",
+                    keyspace,
+                    uuid,
+                    e.res()->ec.message());
+                  return;
+                }
                 throw retry_operation("retry remove until timeout");
             }
           }

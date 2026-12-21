@@ -21,6 +21,7 @@
 #include "core/operations.hxx"
 #include "core/transactions.hxx"
 #include "core/transactions/atr_ids.hxx"
+#include "core/transactions/internal/transactions_cleanup.hxx"
 
 #include <couchbase/codec/tao_json_serializer.hxx>
 
@@ -236,9 +237,37 @@ TEST_CASE("transactions: non existent bucket in custom metadata collections", "[
     couchbase::scope::default_name,
     couchbase::collection::default_name,
   });
+  cfg.timeout(std::chrono::seconds(2));
 
-  auto [ec, txns] = couchbase::core::transactions::transactions::create(cluster, cfg).get();
-  REQUIRE(ec == couchbase::errc::common::bucket_not_found);
+  auto [ec, txn] = couchbase::core::transactions::transactions::create(cluster, cfg).get();
+  REQUIRE_SUCCESS(ec);
+
+  couchbase::core::document_id id{
+    integration.ctx.bucket, "_default", "_default", test::utils::uniq_id("txn")
+  };
+  {
+    couchbase::core::operations::upsert_request req{ id, content_json.data };
+    req.flags = content_json.flags;
+    auto resp = test::utils::execute(integration.cluster, req);
+    REQUIRE_SUCCESS(resp.ctx.ec());
+  }
+  try {
+    txn->run([&](std::shared_ptr<couchbase::core::transactions::attempt_context> ctx) {
+      auto doc = ctx->get(id);
+      auto new_content =
+        couchbase::codec::default_json_transcoder::decode<tao::json::value>(doc.content());
+      new_content["another one"] = 1;
+      ctx->replace(doc, couchbase::codec::default_json_transcoder::encode(new_content));
+    });
+    FAIL("expected txn to fail");
+  } catch (const couchbase::core::transactions::transaction_exception& e) {
+    REQUIRE((e.type() == couchbase::core::transactions::failure_type::EXPIRY ||
+             e.type() == couchbase::core::transactions::failure_type::FAIL));
+    couchbase::core::operations::get_request req{ id };
+    auto resp = test::utils::execute(integration.cluster, req);
+    REQUIRE_SUCCESS(resp.ctx.ec());
+    REQUIRE(resp.value == content_json.data);
+  }
 }
 
 TEST_CASE("transactions: non existent scope in custom metadata collections", "[transactions]")
@@ -1317,4 +1346,77 @@ TEST_CASE("transactions: get_multi fetches large batch across multiple IO thread
         }
       }));
   }
+}
+
+TEST_CASE("transactions: close() with a missing metadata collection is prompt", "[transactions]")
+{
+  test::utils::integration_test_guard integration;
+  auto cfg = get_conf().metadata_collection(couchbase::transactions::transaction_keyspace{
+    integration.ctx.bucket, couchbase::scope::default_name, "i_dont_exist" });
+  cfg.cleanup_config().cleanup_lost_attempts(true);
+  auto [ec, txns] =
+    couchbase::core::transactions::transactions::create(integration.cluster, cfg).get();
+  REQUIRE_SUCCESS(ec);
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+  const auto start = std::chrono::steady_clock::now();
+  txns->close();
+  CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(5));
+}
+
+TEST_CASE("transactions: successful ATR write registers per-transaction metadata collection",
+          "[transactions]")
+{
+  test::utils::integration_test_guard integration;
+  auto cfg = get_conf();
+  cfg.cleanup_config().cleanup_lost_attempts(true);
+  auto [ec, txns] =
+    couchbase::core::transactions::transactions::create(integration.cluster, cfg).get();
+  REQUIRE_SUCCESS(ec);
+
+  couchbase::transactions::transaction_options opts{};
+  opts.metadata_collection(
+    couchbase::transactions::transaction_keyspace{ integration.ctx.other_bucket });
+  couchbase::core::document_id id{
+    integration.ctx.bucket, "_default", "_default", test::utils::uniq_id("txn")
+  };
+  txns->run(opts, [&id](std::shared_ptr<couchbase::core::transactions::attempt_context> ctx) {
+    ctx->insert(id, couchbase::codec::default_json_transcoder::encode(content));
+  });
+
+  bool registered = false;
+  for (const auto& keyspace : txns->cleanup().collections()) {
+    registered = registered || keyspace.bucket == integration.ctx.other_bucket;
+  }
+  CHECK(registered);
+  txns->close();
+}
+
+TEST_CASE("transactions: query BEGIN WORK registers per-transaction metadata collection",
+          "[transactions]")
+{
+  test::utils::integration_test_guard integration;
+  if (!integration.cluster_version().supports_queries_in_transactions()) {
+    SKIP("the server does not support queries inside transactions");
+  }
+
+  auto cfg = get_conf();
+  cfg.cleanup_config().cleanup_lost_attempts(true);
+  auto [ec, txns] =
+    couchbase::core::transactions::transactions::create(integration.cluster, cfg).get();
+  REQUIRE_SUCCESS(ec);
+
+  couchbase::transactions::transaction_options opts{};
+  opts.metadata_collection(
+    couchbase::transactions::transaction_keyspace{ integration.ctx.other_bucket });
+  txns->run(opts, [](std::shared_ptr<couchbase::core::transactions::attempt_context> ctx) {
+    ctx->query("SELECT 1");
+  });
+
+  bool registered = false;
+  for (const auto& keyspace : txns->cleanup().collections()) {
+    registered = registered || keyspace.bucket == integration.ctx.other_bucket;
+  }
+  CHECK(registered);
+  txns->close();
 }

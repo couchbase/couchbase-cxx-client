@@ -335,19 +335,9 @@ public:
         return core::transactions::transactions::create(
           std::move(core),
           txns_options,
-          [impl = std::move(impl), handler = std::move(handler)](auto ec, auto txns) mutable {
-            if (ec) {
-              // Transactions need to open meta bucket, and this handler might be
-              // called in the context of bootstrapping MCBP connection.
-              // In case of error, we should be sure that the handler is scheduled
-              // for execution after it returns from bootstrap, so that connection
-              // will have chance to cleanup, and also we have to spawn separate
-              // thread to actually deallocate the half-baked connection and stop
-              // IO thread.
-              return do_close_on_open(std::move(impl), std::move(handler), ec);
-            }
+          [impl = std::move(impl), handler = std::move(handler)](auto /*ec*/, auto txns) mutable {
             impl->transactions_ = std::move(txns);
-            handler(ec, couchbase::cluster(std::move(impl)));
+            handler({}, couchbase::cluster(std::move(impl)));
           });
       });
   }

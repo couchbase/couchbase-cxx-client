@@ -1502,8 +1502,6 @@ attempt_context_impl::select_atr_if_needed_unlocked(const core::document_id& id,
         id,
         vbucket_id,
         selected_atr.value());
-      overall()->cleanup().add_collection(
-        { selected_atr->bucket(), selected_atr->scope(), selected_atr->collection() });
     }
   } catch (const std::exception& e) {
     CB_ATTEMPT_CTX_LOG_ERROR(this, "unexpected error \"{}\" during select atr if needed", e.what());
@@ -2012,6 +2010,11 @@ attempt_context_impl::query_begin_work(const std::optional<std::string>& query_c
         return cb(std::current_exception());
       } catch (const std::exception& e) {
         return cb(std::make_exception_ptr(transaction_operation_failed(FAIL_OTHER, e.what())));
+      }
+      if (!err) {
+        if (const auto& mc = self->overall()->config().metadata_collection; mc) {
+          self->overall()->cleanup().add_collection(*mc);
+        }
       }
       return cb(err);
     });
@@ -3637,6 +3640,8 @@ attempt_context_impl::set_atr_pending(const core::document_id& id,
         case FAIL_PATH_ALREADY_EXISTS:
           // The entry already exists on the ATR, so treat pending creation as complete.
           self->state(attempt_state::PENDING);
+          self->overall()->cleanup().add_collection(
+            { atr_id.bucket(), atr_id.scope(), atr_id.collection() });
           return fn(std::nullopt);
         case FAIL_AMBIGUOUS:
           CB_ATTEMPT_CTX_LOG_DEBUG(self, "got FAIL_AMBIGUOUS, retrying set atr pending", ec);
@@ -3713,6 +3718,11 @@ attempt_context_impl::set_atr_pending(const core::document_id& id,
           [self, atr_id, fn = std::move(fn), error_handler = std::move(error_handler)](
             core::operations::mutate_in_response resp) mutable {
             auto ec = error_class_from_response(resp);
+            if (!ec || (*ec == FAIL_AMBIGUOUS && self->overall()->cluster_ref().find_bucket_by_name(
+                                                   atr_id.bucket()) != nullptr)) {
+              self->overall()->cleanup().add_collection(
+                { atr_id.bucket(), atr_id.scope(), atr_id.collection() });
+            }
             if (ec) {
               return error_handler(
                 *ec,
