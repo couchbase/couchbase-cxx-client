@@ -22,6 +22,12 @@ jobs:
     strategy:
       fail-fast: false
     runs-on: ubuntu-24.04
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      # The Linux test build compiles ~1,550 Debug translation units; 1G avoids mid-build eviction
+      # while keeping total main caches within the repository quota.
+      CCACHE_MAXSIZE: 1G
+      CCACHE_COMPRESS: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -29,16 +35,20 @@ jobs:
           persist-credentials: false
       - name: Install dependencies
         timeout-minutes: 20
-        run: ./bin/install-packages libssl-dev cmake gcc g++ libcurl4-openssl-dev libprotobuf-dev libgrpc-dev libgrpc++-dev gdb protobuf-compiler protobuf-compiler-grpc
+        run: ./bin/install-packages ccache libssl-dev cmake gcc g++ libcurl4-openssl-dev libprotobuf-dev libgrpc-dev libgrpc++-dev gdb protobuf-compiler protobuf-compiler-grpc
       - name: Validate test labels
         run: ./bin/validate-test-labels
-      - name: ccache
-        uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d # v1.2.24
+      - name: Restore ccache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          key: ${{ github.job }}
+          path: .ccache
+          key: ccache-tests-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ccache-tests-
       - name: Build tests
         timeout-minutes: 40
-        run: ./bin/build-tests
+        run: |
+          ccache -z
+          ./bin/build-tests
         env:
           CB_NUMBER_OF_JOBS: 8
           # Generate and compile the Protostellar gRPC/protobuf stubs, and the CNG tests that use
@@ -46,6 +56,17 @@ jobs:
           # generated stubs are never built by CI, so codegen breakage would only ever surface
           # locally; later commits add the couchbase2:// transport on top of the same option.
           CB_COUCHBASE2: 1
+      - name: Print ccache stats
+        if: ${{ !cancelled() }}
+        run: ccache -s
+      # Save only after a successful branch push so cancelled or failed builds never publish
+      # partial caches and pull requests do not evict main caches from the repository quota.
+      - name: Save ccache
+        if: ${{ success() && github.event_name == 'push' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ccache
+          key: ccache-tests-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Upload build artifacts
         if: ${{ success() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
