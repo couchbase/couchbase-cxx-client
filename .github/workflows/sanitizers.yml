@@ -104,7 +104,8 @@ jobs:
         timeout-minutes: 90
         env:
           CB_SANITIZER: ${{ matrix.sanitizer }}
-          TEST_LOG_LEVEL: trace
+          # Default to debug; re-running with GitHub Actions debug logging (runner.debug == '1') enables trace.
+          TEST_LOG_LEVEL: ${{ runner.debug == '1' && 'trace' || 'debug' }}
           CB_TEST_SHARD_INDEX: ${{ matrix.shard_index }}
           CB_TEST_SHARD_TOTAL: ${{ matrix.shard_total }}
         run: |
@@ -122,7 +123,7 @@ jobs:
         # bin/run-unit-tests applies via --test-action, which is not mirrored here, so that leg gives
         # these tests no more coverage than an ordinary build.
         env:
-          TEST_LOG_LEVEL: trace
+          TEST_LOG_LEVEL: ${{ runner.debug == '1' && 'trace' || 'debug' }}
           # bin/run-unit-tests exports this for the lsan leg; mirrored so the same known ASIO/OpenSSL
           # thread-local leaks (CXXCBC-571) do not fail this step instead.
           LSAN_OPTIONS: suppressions=${{ github.workspace }}/.lsan_suppressions
@@ -212,7 +213,8 @@ jobs:
           CB_SANITIZER: ${{ matrix.sanitizer }}
           TEST_SERVER_VERSION: ${{ steps.resolve-server.outputs.version }}
           TEST_CONNECTION_STRING: ${{ matrix.tls == 'tls' && format('{0}?trust_certificate=cluster.crt', steps.cbdino.outputs.tls-connstr) || steps.cbdino.outputs.connstr }}
-          TEST_LOG_LEVEL: trace
+          # Default to debug; re-running with GitHub Actions debug logging (runner.debug == '1') enables trace.
+          TEST_LOG_LEVEL: ${{ runner.debug == '1' && 'trace' || 'debug' }}
           CB_TEST_SHARD_INDEX: ${{ matrix.shard_index }}
           CB_TEST_SHARD_TOTAL: ${{ matrix.shard_total }}
         run: |

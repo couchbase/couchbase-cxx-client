@@ -90,3 +90,13 @@ clang-format -i <changed-files>
 CB_TIDY_DIFF_BASE=origin/main ./bin/check-clang-tidy
 ruby bin/check-commit-history.rb --base origin/main
 ```
+
+### Debugging CI Failures
+
+Test workflows (`tests.yml`, `sanitizers.yml`, `build.yml`, `big-endian.yml`)
+default `TEST_LOG_LEVEL` to `debug`. When a CI failure needs full wire and
+protocol logs, re-run the workflow with GitHub Actions debug logging enabled
+(`runner.debug == '1'`). That switches `TEST_LOG_LEVEL` to `trace`:
+
+- **GitHub UI:** open the run, select **Re-run jobs**, and check **Enable debug logging**.
+- **GitHub CLI:** `gh run rerun <run-id> --failed --debug`

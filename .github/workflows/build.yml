@@ -47,6 +47,8 @@ jobs:
       # still passes on the software path, and the instructions go untested.
       - name: Check hash_crc32 on the CRC32 instructions (${{ matrix.os }})
         timeout-minutes: 10
+        env:
+          TEST_LOG_LEVEL: ${{ runner.debug == '1' && 'trace' || 'debug' }}
         run: |
           echo | c++ -dM -E - | grep -q '__ARM_FEATURE_CRC32 1'
           ./cmake-build-tests/test/unit/core/unit_core_topology_configuration
@@ -108,6 +110,7 @@ jobs:
         env:
           # The Visual Studio generator is multi-config, so ctest needs the configuration built above.
           CB_CTEST_EXTRAS: -C Release
+          TEST_LOG_LEVEL: ${{ runner.debug == '1' && 'trace' || 'debug' }}
         run: ./bin/run-unit-tests
   mingw:
     runs-on: windows-2025
@@ -151,4 +154,6 @@ jobs:
         run: ruby ./bin/build-tests.rb
       - name: Run unit tests
         timeout-minutes: 30
+        env:
+          TEST_LOG_LEVEL: ${{ runner.debug == '1' && 'trace' || 'debug' }}
         run: ./bin/run-unit-tests

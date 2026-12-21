@@ -343,6 +343,7 @@ A case reads its configuration from `ctx.config()`, not from `getenv`:
 | `TEST_USERNAME`, `TEST_PASSWORD` | `config().username`, `config().password` |
 | `TEST_BUCKET`, `OTHER_TEST_BUCKET` | `config().bucket`, `config().other_bucket` — `TEST_OTHER_BUCKET` is read after it, for environments that already set that spelling |
 | `TEST_USE_GOCAVES` / `CB_USE_GOCAVES` | `config().mock` |
+| `TEST_LOG_LEVEL` | SDK console logger level (`trace`, `debug`, `info`, `warn`, `error`, `critical`, `off`); CI workflows default to `debug` and switch to `trace` when re-run with `runner.debug == '1'` |
 
 `ctx.env("SOMETHING")` exists for the rare case that genuinely needs a variable of its own.
 
