@@ -64,6 +64,7 @@ class app_telemetry_value_recorder;
 
 namespace io
 {
+class applied_revision;
 class mcbp_session_impl;
 class mcbp_session_unit_test_api;
 
@@ -156,6 +157,7 @@ public:
   [[nodiscard]] auto config() const -> std::optional<topology::configuration>;
   [[nodiscard]] auto diag_info() const -> diag::endpoint_diag_info;
   void on_configuration_update(std::shared_ptr<config_listener> handler);
+  void share_applied_revision(std::shared_ptr<applied_revision> revision);
   void ping(const std::shared_ptr<diag::ping_reporter>& handler,
             std::optional<std::chrono::milliseconds> timeout = {}) const;
   [[nodiscard]] auto supports_gcccp() const -> bool;

@@ -20,6 +20,7 @@
 #include "core/io/configuration_belongs_to_session.hxx"
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 
@@ -27,6 +28,7 @@ namespace couchbase::test
 {
 namespace
 {
+using couchbase::core::io::applied_revision;
 using couchbase::core::io::configuration_belongs_to_session;
 using couchbase::core::io::pushed_configuration_may_apply;
 using revision_id = couchbase::core::topology::configuration::revision_id;
@@ -157,6 +159,61 @@ a_pushed_revision_no_newer_than_the_current_one_is_not_parsed([[maybe_unused]] c
                  "default", revision_id{ std::nullopt, 100 }, session, &without_epoch),
                "an uninitialised epoch matches a configuration without revEpoch");
 }
+
+void
+a_revision_another_session_applied_is_covered([[maybe_unused]] context& ctx)
+{
+  applied_revision applied{};
+  assert_false(applied.covers(revision_id{ 1, 100 }), "nothing applied yet");
+
+  applied.advance(revision_id{ 1, 100 });
+  assert_true(applied.covers(revision_id{ 1, 100 }), "the revision applied");
+  assert_true(applied.covers(revision_id{ 1, 99 }), "an older revision");
+  assert_false(applied.covers(revision_id{ 1, 101 }), "a newer revision");
+  assert_false(applied.covers(revision_id{ 2, 1 }), "a newer epoch");
+  assert_false(applied.covers(std::nullopt), "a notification without a revision");
+
+  applied.advance(revision_id{ 1, 50 });
+  assert_true(applied.covers(revision_id{ 1, 100 }), "an older revision does not move it back");
+
+  applied.reset(revision_id{ 1, 50 });
+  assert_false(applied.covers(revision_id{ 1, 51 }), "a revision newer than a forced one");
+}
+
+void
+pending_claim_covers_only_while_active_and_matching_generation([[maybe_unused]] context& ctx)
+{
+  auto applied = std::make_shared<applied_revision>();
+  const auto gen0 = applied->generation();
+
+  {
+    auto claim = applied->claim_pending(applied, revision_id{ 1, 100 }, gen0);
+    assert_true(claim != nullptr, "claim succeeds for the current generation");
+    assert_true(applied->covers(revision_id{ 1, 100 }), "pending claim covers its revision");
+    assert_true(applied->covers(revision_id{ 1, 99 }), "pending claim covers older revisions");
+    assert_false(applied->covers(revision_id{ 1, 101 }), "pending claim does not cover newer");
+    assert_eq(applied->current(),
+              std::optional<revision_id>{ revision_id{ 1, 100 } },
+              "current reflects active pending claim");
+    claim->release();
+    assert_false(applied->covers(revision_id{ 1, 100 }),
+                 "released pending claim no longer covers its revision");
+    assert_false(applied->current().has_value(), "current clears after release when unapplied");
+  }
+
+  auto active = applied->claim_pending(applied, revision_id{ 5, 100 }, gen0);
+  assert_true(active != nullptr, "claim succeeds before reset");
+  applied->reset(revision_id{ 1, 1 });
+  assert_true(applied->generation() > gen0, "reset increments generation");
+  assert_false(applied->covers(revision_id{ 1, 2 }),
+               "reset clears pre-reset pending claims covering higher revisions");
+  assert_true(applied->claim_pending(applied, revision_id{ 5, 101 }, gen0) == nullptr,
+              "stale generation cannot claim pending revisions after reset");
+
+  auto gen1_claim = applied->claim_pending(applied, revision_id{ 1, 2 }, applied->generation());
+  assert_true(gen1_claim != nullptr, "current generation can claim pending revisions after reset");
+  assert_true(applied->covers(revision_id{ 1, 2 }), "post-reset pending claim covers its revision");
+}
 } // namespace
 
 auto
@@ -176,6 +233,8 @@ tests() -> test_suite
       { CASE(an_empty_bucket_name_is_a_name_and_matches_itself) },
       { CASE(a_pushed_configuration_for_another_bucket_is_not_parsed) },
       { CASE(a_pushed_revision_no_newer_than_the_current_one_is_not_parsed) },
+      { CASE(a_revision_another_session_applied_is_covered) },
+      { CASE(pending_claim_covers_only_while_active_and_matching_generation) },
     },
   };
 }

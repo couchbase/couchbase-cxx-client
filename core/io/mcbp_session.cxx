@@ -1690,10 +1690,17 @@ public:
       operations_.clear();
     }
     utils::movable_function<void()> on_stop{};
+    std::vector<std::weak_ptr<applied_revision::pending_claim>> pending_claims{};
     {
       const std::scoped_lock lock(session_info_mutex_);
       config_listeners_.clear();
+      pending_claims = std::move(pending_revision_claims_);
       on_stop = std::move(on_stop_handler_);
+    }
+    for (const auto& weak_claim : pending_claims) {
+      if (auto claim = weak_claim.lock(); claim != nullptr) {
+        claim->release();
+      }
     }
     state_ = diag::endpoint_state::disconnected;
     if (on_stop) {
@@ -2094,20 +2101,43 @@ public:
     config_listeners_.emplace_back(std::move(handler));
   }
 
+  void share_applied_revision(std::shared_ptr<applied_revision> revision)
+  {
+    const std::scoped_lock lock(config_mutex_);
+    applied_revision_ = revision ? std::move(revision) : std::make_shared<applied_revision>();
+    applied_revision_generation_ = applied_revision_->generation();
+  }
+
   // Checked before the body is parsed, because parsing a cluster map is what costs the I/O
   // thread time.
   [[nodiscard]] auto accepts_pushed_configuration(
     const protocol::cluster_map_change_notification_request_body& body) const -> bool
   {
+    auto rev = body.revision();
+    if (!rev.has_value() && body.config_text().has_value()) {
+      const auto notification_bucket =
+        body.bucket().empty() ? std::optional<std::string>{} : std::optional{ body.bucket() };
+      if (configuration_belongs_to_session(notification_bucket, bucket_name_)) {
+        const std::optional<std::string_view> expected_bucket =
+          bucket_name_.has_value() ? std::optional<std::string_view>{ *bucket_name_ }
+                                   : std::nullopt;
+        rev = protocol::scan_config_revision(body.config_text().value(), expected_bucket);
+      }
+    }
     bool may_apply = false;
     {
       const std::scoped_lock lock(config_mutex_);
-      may_apply =
-        pushed_configuration_may_apply(body.bucket(), body.revision(), bucket_name_, config_.get());
+      may_apply = pushed_configuration_may_apply(body.bucket(), rev, bucket_name_, config_.get()) &&
+                  !applied_revision_->covers(rev);
     }
     if (!may_apply) {
-      const auto& rev = body.revision();
       CB_LOG_TRACE("{} ignoring pushed configuration without parsing it (bucket=\"{}\", rev={})",
+                   log_prefix_,
+                   logger::metadata(body.bucket()),
+                   rev ? fmt::format("{}:{}", rev->epoch.value_or(0), rev->rev.value_or(0))
+                       : std::string{ "(none)" });
+    } else {
+      CB_LOG_TRACE("{} parsing pushed configuration (bucket=\"{}\", rev={})",
                    log_prefix_,
                    logger::metadata(body.bucket()),
                    rev ? fmt::format("{}:{}", rev->epoch.value_or(0), rev->rev.value_or(0))
@@ -2198,15 +2228,42 @@ public:
     }
     config_ = std::make_shared<const topology::configuration>(std::move(config));
     last_rejected_network_rev_.reset();
+    // Claim the revision only while listener delivery is in flight and only when the bucket can
+    // apply the map (ketama or non-empty vbmap). An empty map was rejected above.
+    const bool bucket_applicable =
+      config_->node_locator == topology::configuration::node_locator_type::ketama || config_->vbmap;
+    const auto rev = config_->revision();
+    const auto applied = applied_revision_;
+    const auto applied_gen = applied_revision_generation_;
     configured_ = true;
     {
       const std::scoped_lock listeners_lock(session_info_mutex_);
-      for (const auto& listener : config_listeners_) {
-        asio::post(ctx_, [weak_self = weak_from_this(), listener, c = *config_]() mutable {
-          if (auto self = weak_self.lock(); self != nullptr && !self->stopped_) {
-            listener->update_config(std::move(c));
+      if (!stopped_) {
+        pending_revision_claims_.erase(std::remove_if(pending_revision_claims_.begin(),
+                                                      pending_revision_claims_.end(),
+                                                      [](const auto& entry) {
+                                                        return entry.expired();
+                                                      }),
+                                       pending_revision_claims_.end());
+        for (const auto& listener : config_listeners_) {
+          auto claim = bucket_applicable ? applied->claim_pending(applied, rev, applied_gen)
+                                         : std::shared_ptr<applied_revision::pending_claim>{};
+          if (claim != nullptr) {
+            pending_revision_claims_.emplace_back(claim);
           }
-        });
+          asio::post(ctx_,
+                     [weak_self = weak_from_this(),
+                      listener,
+                      c = *config_,
+                      claim = std::move(claim)]() mutable {
+                       if (auto self = weak_self.lock(); self != nullptr && !self->stopped_) {
+                         listener->update_config(std::move(c));
+                       }
+                       if (claim != nullptr) {
+                         claim->release();
+                       }
+                     });
+        }
       }
     }
   }
@@ -2246,29 +2303,39 @@ public:
             logger::not_redacted(config_text));
         }
         std::optional<topology::configuration::revision_id> current_revision;
+        std::shared_ptr<applied_revision> applied;
         {
           const std::scoped_lock lock(config_mutex_);
           if (config_ != nullptr) {
             current_revision = config_->revision();
           }
+          applied = applied_revision_;
         }
         if (current_revision.has_value()) {
           const std::optional<std::string_view> expected_bucket =
             bucket_name_.has_value() ? std::optional<std::string_view>{ *bucket_name_ }
                                      : std::nullopt;
           if (const auto scanned = protocol::scan_config_revision(config_text, expected_bucket);
-              scanned.has_value() && !(*current_revision < *scanned)) {
-            CB_LOG_TRACE(
-              "{} ignoring not_my_vbucket configuration without parsing it (opcode={}, opaque={}, "
-              "new={}:{}, current={}:{})",
-              log_prefix_,
-              protocol::client_opcode(msg.header.opcode),
-              utils::network_to_host(msg.header.opaque),
-              scanned->epoch.value_or(0),
-              scanned->rev.value_or(0),
-              current_revision->epoch.value_or(0),
-              current_revision->rev.value_or(0));
-            return;
+              scanned.has_value()) {
+            const bool session_covers = !(*current_revision < *scanned);
+            const bool shared_covers = !session_covers && applied->covers(scanned);
+            if (session_covers || shared_covers) {
+              const auto shared_rev = shared_covers ? applied->current() : std::nullopt;
+              CB_LOG_TRACE(
+                "{} ignoring not_my_vbucket configuration without parsing it (opcode={}, "
+                "opaque={}, new={}:{}, current={}:{}, shared={})",
+                log_prefix_,
+                protocol::client_opcode(msg.header.opcode),
+                utils::network_to_host(msg.header.opaque),
+                scanned->epoch.value_or(0),
+                scanned->rev.value_or(0),
+                current_revision->epoch.value_or(0),
+                current_revision->rev.value_or(0),
+                shared_rev
+                  ? fmt::format("{}:{}", shared_rev->epoch.value_or(0), shared_rev->rev.value_or(0))
+                  : std::string{ "none" });
+              return;
+            }
           }
         }
         try {
@@ -2806,6 +2873,7 @@ private:
   std::mutex command_handlers_mutex_{};
   opaque_ring_table<command_handler> command_handlers_{};
   std::vector<std::shared_ptr<config_listener>> config_listeners_{};
+  std::vector<std::weak_ptr<applied_revision::pending_claim>> pending_revision_claims_{};
   utils::movable_function<void()> on_stop_handler_{};
 
   std::atomic_bool bootstrapped_{ false };
@@ -2840,6 +2908,8 @@ private:
   std::atomic<std::uint64_t> supported_features_mask_{ 0 };
   std::shared_ptr<const topology::configuration> config_{};
   mutable std::mutex config_mutex_{};
+  std::shared_ptr<applied_revision> applied_revision_{ std::make_shared<applied_revision>() };
+  std::uint64_t applied_revision_generation_{ 0 };
   std::atomic_bool configured_{ false };
   std::optional<error_map> error_map_;
   collection_cache collection_cache_;
@@ -3115,6 +3185,12 @@ void
 mcbp_session::on_configuration_update(std::shared_ptr<config_listener> handler)
 {
   return impl_->on_configuration_update(std::move(handler));
+}
+
+void
+mcbp_session::share_applied_revision(std::shared_ptr<applied_revision> revision)
+{
+  return impl_->share_applied_revision(std::move(revision));
 }
 
 auto
