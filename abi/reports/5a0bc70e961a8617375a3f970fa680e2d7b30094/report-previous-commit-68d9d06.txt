@@ -1,0 +1,25 @@
+libcouchbase_cxx_client.so.1.6 against previous commit 68d9d06: no ABI change
+
+Leaf changes summary: 0 artifact changed
+Changed leaf types summary: 0 leaf type changed
+Removed/Changed/Added functions summary: 0 Removed, 0 Changed, 0 Added function
+Removed/Changed/Added variables summary: 0 Removed, 0 Changed, 0 Added variable
+Unreachable types summary: 3 removed, 0 changed, 8 added types
+
+3 removed types unreachable from any public interface:
+
+  [D] 'class std::reverse_iterator<char*>'
+  [D] 'struct std::_Enable_copy_move<true,true,true,true,std::optional<std::basic_string_view<char,std::char_traits<char>>>>' at enable_special_members.h:89:1
+  [D] 'struct std::_Optional_payload_base<std::basic_string_view<char,std::char_traits<char>>>::_Empty_byte' at optional:203:1
+
+8 added types unreachable from any public interface:
+
+  [A] 'class std::reverse_iterator<constcouchbase::core::protocol::(anonymousnamespace)::top_level_config_scanner::container_state*>'
+  [A] 'class std::reverse_iterator<couchbase::core::protocol::(anonymousnamespace)::top_level_config_scanner::container_state*>'
+  [A] 'enum top_level_config_scanner::container_state' at cmd_get_cluster_config.cxx:163:1
+  [A] 'enum top_level_config_scanner::key_kind' at cmd_get_cluster_config.cxx:156:1
+  [A] 'struct std::__array_traits<char,4>' at array:61:1
+  [A] 'struct std::__array_traits<couchbase::core::protocol::(anonymousnamespace)::top_level_config_scanner::container_state,128>' at array:61:1
+  [A] 'struct std::__detail::__to_chars_unsigned_type<longint>' at charconv:99:1
+  [A] 'struct std::array<couchbase::core::protocol::(anonymousnamespace)::top_level_config_scanner::container_state,128>' at array:102:1
+
