@@ -1,0 +1,16 @@
+libcouchbase_cxx_client.so.1.6 against previous commit 3b5bbbb: no ABI change
+
+Leaf changes summary: 0 artifact changed
+Changed leaf types summary: 0 leaf type changed
+Removed/Changed/Added functions summary: 0 Removed, 0 Changed, 0 Added function
+Removed/Changed/Added variables summary: 0 Removed, 0 Changed, 0 Added variable
+Unreachable types summary: 1 removed, 0 changed, 1 added types
+
+1 removed type unreachable from any public interface:
+
+  [D] 'struct std::decay<asio::couchbase_asio_v1_38_2::detail::binder0<couchbase::core::cluster_impl::attach_gcccp_session(couchbase::core::io::mcbp_session,constcouchbase::core::topology::configuration&,bool,std::optional<longunsignedint>,bool)::<lambda()>::<lambda()>>>' at type_traits:2387:1
+
+1 added type unreachable from any public interface:
+
+  [A] 'struct std::decay<asio::couchbase_asio_v1_38_2::detail::binder0<couchbase::core::cluster_impl::attach_gcccp_session(couchbase::core::io::mcbp_session,constcouchbase::core::topology::configuration&,bool,std::optional<longunsignedint>,bool,bool)::<lambda()>::<lambda()>>>' at type_traits:2387:1
+
