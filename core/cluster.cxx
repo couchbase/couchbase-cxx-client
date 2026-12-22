@@ -1734,13 +1734,24 @@ public:
     }
 
     auto request_ptr = std::make_shared<Request>(std::move(request));
+    const bool expired_on_entry = request_ptr->timeout.has_value() &&
+                                  *request_ptr->timeout <= std::chrono::milliseconds::zero();
     component->execute(
       *request_ptr,
       [self = shared_from_this(),
        request_ptr,
        handler = std::forward<Handler>(handler),
        retries,
-       deadline](auto response) mutable {
+       deadline,
+       expired_on_entry](auto response) mutable {
+        if (expired_on_entry && retries->retry_attempts() > 0 &&
+            protostellar::operation_kind_for(*request_ptr) ==
+              protostellar::operation_kind::mutating &&
+            response.ctx.ec == errc::common::unambiguous_timeout) {
+          // At least one prior attempt reached the transport, so budget exhaustion for a mutating
+          // operation is ambiguous even when the deadline passes between attempts.
+          response.ctx.ec = errc::common::ambiguous_timeout;
+        }
         if (auto reason = protostellar::retry_reason_for(protostellar_response_ec(response.ctx));
             reason.has_value()) {
           if (retries->strategy()) {

@@ -176,10 +176,10 @@ fail_ctx(asio::io_context& io, Handler& handler, Response response, std::error_c
   return {};
 }
 
-// The same rule for the services whose responses carry their own error context rather than a
-// key_value one: they resolve a timeout exactly as the KV overloads do, so a non-positive one
-// would reach the dispatcher and produce a call with no deadline there too. The response the
-// overload would have built is stamped and delivered without anything being sent.
+// Rejects a non-KV request with a non-positive timeout before dispatch, delivering a stamped
+// response with unambiguous_timeout on the io_context. cluster_impl::execute_protostellar_http
+// promotes this to ambiguous_timeout for mutating operations that already dispatched a prior
+// attempt.
 template<typename Response, typename Handler>
 auto
 fail_expired_ctx(asio::io_context& io, Handler& handler, Response response) -> pending_call
@@ -1112,7 +1112,7 @@ component::execute(const operations::query_request& request,
   // N1QL is the one service where read-only-ness is a property of the statement rather than of
   // the operation, and the request already carries the flag, so a timed-out read-only query is
   // reported as unambiguous exactly like a KV read.
-  const auto kind = request.readonly ? operation_kind::read_only : operation_kind::mutating;
+  const auto kind = operation_kind_for(request);
   auto* stub = stubs_->query.get();
 
   // Accumulated across streamed messages; shared between the row and completion callbacks. With a
@@ -1226,7 +1226,7 @@ component::execute(const operations::analytics_request& request,
   auto proto = std::make_shared<analytics_v1::AnalyticsQueryRequest>(analytics::encode(request));
   const auto auth = current_authorization();
   // Analytics carries the same readonly flag as N1QL, so the same RFC 77 rule applies.
-  const auto kind = request.readonly ? operation_kind::read_only : operation_kind::mutating;
+  const auto kind = operation_kind_for(request);
   auto* stub = stubs_->analytics.get();
 
   auto rows = std::make_shared<std::vector<std::string>>();
@@ -1344,6 +1344,7 @@ component::execute(const operations::search_request& request,
 
   auto proto = std::make_shared<search_v1::SearchQueryRequest>(std::move(*encoded));
   const auto auth = current_authorization();
+  const auto kind = operation_kind_for(request);
   auto* stub = stubs_->search.get();
   auto response = std::make_shared<operations::search_response>();
 
@@ -1359,10 +1360,10 @@ component::execute(const operations::search_request& request,
     [response](search_v1::SearchQueryResponse message) {
       search::decode(message, *response);
     },
-    [handler = std::move(handler), response, proto, index_name, query_str, client_context_id](
+    [handler = std::move(handler), response, proto, index_name, query_str, client_context_id, kind](
       grpc::Status status) mutable {
       (void)proto; // kept only to keep the request alive for the call
-      response->ctx.ec = map_status(status, operation_kind::read_only);
+      response->ctx.ec = map_status(status, kind);
       response->ctx.first_error_message = error_message(status);
       response->ctx.index_name = std::move(index_name);
       response->ctx.query = std::move(query_str);
@@ -1408,6 +1409,7 @@ component::execute(const operations::document_view_request& request,
 
   auto proto = std::make_shared<view_v1::ViewQueryRequest>(view::encode(request));
   const auto auth = current_authorization();
+  const auto kind = operation_kind_for(request);
   auto* stub = stubs_->view.get();
   auto response = std::make_shared<operations::document_view_response>();
 
@@ -1423,10 +1425,15 @@ component::execute(const operations::document_view_request& request,
     [response](view_v1::ViewQueryResponse message) {
       view::decode_rows(message, *response);
     },
-    [handler = std::move(handler), response, proto, design_document, view_name, client_context_id](
-      grpc::Status status) mutable {
+    [handler = std::move(handler),
+     response,
+     proto,
+     design_document,
+     view_name,
+     client_context_id,
+     kind](grpc::Status status) mutable {
       (void)proto; // kept only to keep the request alive for the call
-      response->ctx.ec = map_status(status, operation_kind::read_only);
+      response->ctx.ec = map_status(status, kind);
       response->ctx.first_error_message = error_message(status);
       response->ctx.design_document_name = std::move(design_document);
       response->ctx.view_name = std::move(view_name);
@@ -1448,6 +1455,7 @@ component::execute(
     return fail_expired_ctx(io_, handler, stamped_management(request));
   }
   const auto auth = current_authorization();
+  const auto kind = operation_kind_for(request);
   auto* stub = stubs_->bucket_admin.get();
   return dispatcher_.unary<bucket_admin_v1::ListBucketsResponse>(
     timeout,
@@ -1459,12 +1467,12 @@ component::execute(
       }
       stub->async()->ListBuckets(&ctx, proto.get(), &resp, std::move(cb));
     },
-    [handler = std::move(handler), proto, client_context_id](
+    [handler = std::move(handler), proto, client_context_id, kind](
       grpc::Status status, bucket_admin_v1::ListBucketsResponse resp) mutable {
       (void)proto; // kept only to keep the request alive for the call
       operations::management::bucket_get_all_response response;
       response.ctx.client_context_id = client_context_id;
-      set_management_status(response.ctx, status, operation_kind::read_only);
+      set_management_status(response.ctx, status, kind);
       for (const auto& bucket : resp.buckets()) {
         response.buckets.push_back(bucket_admin::decode_bucket(bucket));
       }
@@ -1486,6 +1494,7 @@ component::execute(
     return fail_expired_ctx(io_, handler, stamped_management(request));
   }
   const auto auth = current_authorization();
+  const auto kind = operation_kind_for(request);
   const auto name = request.name;
   auto* stub = stubs_->bucket_admin.get();
   return dispatcher_.unary<bucket_admin_v1::ListBucketsResponse>(
@@ -1498,12 +1507,12 @@ component::execute(
       }
       stub->async()->ListBuckets(&ctx, proto.get(), &resp, std::move(cb));
     },
-    [handler = std::move(handler), proto, client_context_id, name](
+    [handler = std::move(handler), proto, client_context_id, name, kind](
       grpc::Status status, bucket_admin_v1::ListBucketsResponse resp) mutable {
       (void)proto; // kept only to keep the request alive for the call
       operations::management::bucket_get_response response;
       response.ctx.client_context_id = client_context_id;
-      set_management_status(response.ctx, status, operation_kind::read_only);
+      set_management_status(response.ctx, status, kind);
       if (!response.ctx.ec) {
         bool found = false;
         for (const auto& bucket : resp.buckets()) {
@@ -1546,6 +1555,7 @@ component::execute(
     return fail_expired_ctx(io_, handler, stamped_management(request));
   }
   const auto auth = current_authorization();
+  const auto kind = operation_kind_for(request);
   auto* stub = stubs_->bucket_admin.get();
   return dispatcher_.unary<bucket_admin_v1::CreateBucketResponse>(
     timeout,
@@ -1557,12 +1567,12 @@ component::execute(
       }
       stub->async()->CreateBucket(&ctx, proto.get(), &resp, std::move(cb));
     },
-    [handler = std::move(handler), proto, client_context_id](
+    [handler = std::move(handler), proto, client_context_id, kind](
       grpc::Status status, bucket_admin_v1::CreateBucketResponse /* resp */) mutable {
       (void)proto; // kept only to keep the request alive for the call
       operations::management::bucket_create_response response;
       response.ctx.client_context_id = client_context_id;
-      set_management_status(response.ctx, status, operation_kind::mutating);
+      set_management_status(response.ctx, status, kind);
       if (response.ctx.ec) {
         response.error_message = response.ctx.http_body;
       }
@@ -1584,6 +1594,7 @@ component::execute(
     return fail_expired_ctx(io_, handler, stamped_management(request));
   }
   const auto auth = current_authorization();
+  const auto kind = operation_kind_for(request);
   auto* stub = stubs_->bucket_admin.get();
   return dispatcher_.unary<bucket_admin_v1::UpdateBucketResponse>(
     timeout,
@@ -1595,12 +1606,12 @@ component::execute(
       }
       stub->async()->UpdateBucket(&ctx, proto.get(), &resp, std::move(cb));
     },
-    [handler = std::move(handler), proto, client_context_id](
+    [handler = std::move(handler), proto, client_context_id, kind](
       grpc::Status status, bucket_admin_v1::UpdateBucketResponse /* resp */) mutable {
       (void)proto; // kept only to keep the request alive for the call
       operations::management::bucket_update_response response;
       response.ctx.client_context_id = client_context_id;
-      set_management_status(response.ctx, status, operation_kind::mutating);
+      set_management_status(response.ctx, status, kind);
       if (response.ctx.ec) {
         response.error_message = response.ctx.http_body;
       }
@@ -1622,6 +1633,7 @@ component::execute(
     return fail_expired_ctx(io_, handler, stamped_management(request));
   }
   const auto auth = current_authorization();
+  const auto kind = operation_kind_for(request);
   auto* stub = stubs_->bucket_admin.get();
   return dispatcher_.unary<bucket_admin_v1::DeleteBucketResponse>(
     timeout,
@@ -1633,12 +1645,12 @@ component::execute(
       }
       stub->async()->DeleteBucket(&ctx, proto.get(), &resp, std::move(cb));
     },
-    [handler = std::move(handler), proto, client_context_id](
+    [handler = std::move(handler), proto, client_context_id, kind](
       grpc::Status status, bucket_admin_v1::DeleteBucketResponse /* resp */) mutable {
       (void)proto; // kept only to keep the request alive for the call
       operations::management::bucket_drop_response response;
       response.ctx.client_context_id = client_context_id;
-      set_management_status(response.ctx, status, operation_kind::mutating);
+      set_management_status(response.ctx, status, kind);
       handler(std::move(response));
     });
 }
@@ -1657,6 +1669,7 @@ component::execute(
     return fail_expired_ctx(io_, handler, stamped_management(request));
   }
   const auto auth = current_authorization();
+  const auto kind = operation_kind_for(request);
   auto* stub = stubs_->bucket_admin.get();
   return dispatcher_.unary<bucket_admin_v1::FlushBucketResponse>(
     timeout,
@@ -1668,12 +1681,12 @@ component::execute(
       }
       stub->async()->FlushBucket(&ctx, proto.get(), &resp, std::move(cb));
     },
-    [handler = std::move(handler), proto, client_context_id](
+    [handler = std::move(handler), proto, client_context_id, kind](
       grpc::Status status, bucket_admin_v1::FlushBucketResponse /* resp */) mutable {
       (void)proto; // kept only to keep the request alive for the call
       operations::management::bucket_flush_response response;
       response.ctx.client_context_id = client_context_id;
-      set_management_status(response.ctx, status, operation_kind::mutating);
+      set_management_status(response.ctx, status, kind);
       handler(std::move(response));
     });
 }
@@ -1692,6 +1705,7 @@ component::execute(
     return fail_expired_ctx(io_, handler, stamped_management(request));
   }
   const auto auth = current_authorization();
+  const auto kind = operation_kind_for(request);
   auto* stub = stubs_->collection_admin.get();
   return dispatcher_.unary<collection_admin_v1::ListCollectionsResponse>(
     timeout,
@@ -1703,12 +1717,12 @@ component::execute(
       }
       stub->async()->ListCollections(&ctx, proto.get(), &resp, std::move(cb));
     },
-    [handler = std::move(handler), proto, client_context_id](
+    [handler = std::move(handler), proto, client_context_id, kind](
       grpc::Status status, collection_admin_v1::ListCollectionsResponse resp) mutable {
       (void)proto; // kept only to keep the request alive for the call
       operations::management::scope_get_all_response response;
       response.ctx.client_context_id = client_context_id;
-      set_management_status(response.ctx, status, operation_kind::read_only);
+      set_management_status(response.ctx, status, kind);
       if (!response.ctx.ec) {
         response.manifest = collection_admin::decode_manifest(resp);
       }
@@ -1731,6 +1745,7 @@ component::execute(
     return fail_expired_ctx(io_, handler, stamped_management(request));
   }
   const auto auth = current_authorization();
+  const auto kind = operation_kind_for(request);
   auto* stub = stubs_->collection_admin.get();
   return dispatcher_.unary<collection_admin_v1::CreateScopeResponse>(
     timeout,
@@ -1742,12 +1757,12 @@ component::execute(
       }
       stub->async()->CreateScope(&ctx, proto.get(), &resp, std::move(cb));
     },
-    [handler = std::move(handler), proto, client_context_id](
+    [handler = std::move(handler), proto, client_context_id, kind](
       grpc::Status status, collection_admin_v1::CreateScopeResponse resp) mutable {
       (void)proto; // kept only to keep the request alive for the call
       operations::management::scope_create_response response;
       response.ctx.client_context_id = client_context_id;
-      set_management_status(response.ctx, status, operation_kind::mutating);
+      set_management_status(response.ctx, status, kind);
       response.uid = resp.manifest_uid();
       handler(std::move(response));
     });
@@ -1768,6 +1783,7 @@ component::execute(
     return fail_expired_ctx(io_, handler, stamped_management(request));
   }
   const auto auth = current_authorization();
+  const auto kind = operation_kind_for(request);
   auto* stub = stubs_->collection_admin.get();
   return dispatcher_.unary<collection_admin_v1::DeleteScopeResponse>(
     timeout,
@@ -1779,12 +1795,12 @@ component::execute(
       }
       stub->async()->DeleteScope(&ctx, proto.get(), &resp, std::move(cb));
     },
-    [handler = std::move(handler), proto, client_context_id](
+    [handler = std::move(handler), proto, client_context_id, kind](
       grpc::Status status, collection_admin_v1::DeleteScopeResponse resp) mutable {
       (void)proto; // kept only to keep the request alive for the call
       operations::management::scope_drop_response response;
       response.ctx.client_context_id = client_context_id;
-      set_management_status(response.ctx, status, operation_kind::mutating);
+      set_management_status(response.ctx, status, kind);
       response.uid = resp.manifest_uid();
       handler(std::move(response));
     });
@@ -1831,6 +1847,7 @@ component::execute(
     return fail_expired_ctx(io_, handler, stamped_management(request));
   }
   const auto auth = current_authorization();
+  const auto kind = operation_kind_for(request);
   auto* stub = stubs_->collection_admin.get();
   return dispatcher_.unary<collection_admin_v1::CreateCollectionResponse>(
     timeout,
@@ -1842,12 +1859,12 @@ component::execute(
       }
       stub->async()->CreateCollection(&ctx, proto.get(), &resp, std::move(cb));
     },
-    [handler = std::move(handler), proto, client_context_id](
+    [handler = std::move(handler), proto, client_context_id, kind](
       grpc::Status status, collection_admin_v1::CreateCollectionResponse resp) mutable {
       (void)proto; // kept only to keep the request alive for the call
       operations::management::collection_create_response response;
       response.ctx.client_context_id = client_context_id;
-      set_management_status(response.ctx, status, operation_kind::mutating);
+      set_management_status(response.ctx, status, kind);
       response.uid = resp.manifest_uid();
       handler(std::move(response));
     });
@@ -1906,6 +1923,7 @@ component::execute(
     return fail_expired_ctx(io_, handler, stamped_management(request));
   }
   const auto auth = current_authorization();
+  const auto kind = operation_kind_for(request);
   auto* stub = stubs_->collection_admin.get();
   return dispatcher_.unary<collection_admin_v1::UpdateCollectionResponse>(
     timeout,
@@ -1917,12 +1935,12 @@ component::execute(
       }
       stub->async()->UpdateCollection(&ctx, proto.get(), &resp, std::move(cb));
     },
-    [handler = std::move(handler), proto, client_context_id](
+    [handler = std::move(handler), proto, client_context_id, kind](
       grpc::Status status, collection_admin_v1::UpdateCollectionResponse resp) mutable {
       (void)proto; // kept only to keep the request alive for the call
       operations::management::collection_update_response response;
       response.ctx.client_context_id = client_context_id;
-      set_management_status(response.ctx, status, operation_kind::mutating);
+      set_management_status(response.ctx, status, kind);
       response.uid = resp.manifest_uid();
       handler(std::move(response));
     });
@@ -1944,6 +1962,7 @@ component::execute(
     return fail_expired_ctx(io_, handler, stamped_management(request));
   }
   const auto auth = current_authorization();
+  const auto kind = operation_kind_for(request);
   auto* stub = stubs_->collection_admin.get();
   return dispatcher_.unary<collection_admin_v1::DeleteCollectionResponse>(
     timeout,
@@ -1955,12 +1974,12 @@ component::execute(
       }
       stub->async()->DeleteCollection(&ctx, proto.get(), &resp, std::move(cb));
     },
-    [handler = std::move(handler), proto, client_context_id](
+    [handler = std::move(handler), proto, client_context_id, kind](
       grpc::Status status, collection_admin_v1::DeleteCollectionResponse resp) mutable {
       (void)proto; // kept only to keep the request alive for the call
       operations::management::collection_drop_response response;
       response.ctx.client_context_id = client_context_id;
-      set_management_status(response.ctx, status, operation_kind::mutating);
+      set_management_status(response.ctx, status, kind);
       response.uid = resp.manifest_uid();
       handler(std::move(response));
     });
@@ -1980,6 +1999,7 @@ component::execute(
     return fail_expired_ctx(io_, handler, stamped_management(request));
   }
   const auto auth = current_authorization();
+  const auto kind = operation_kind_for(request);
   auto* stub = stubs_->query_admin.get();
   return dispatcher_.unary<query_admin_v1::GetAllIndexesResponse>(
     timeout,
@@ -1991,12 +2011,12 @@ component::execute(
       }
       stub->async()->GetAllIndexes(&ctx, proto.get(), &resp, std::move(cb));
     },
-    [handler = std::move(handler), proto, client_context_id](
+    [handler = std::move(handler), proto, client_context_id, kind](
       grpc::Status status, query_admin_v1::GetAllIndexesResponse resp) mutable {
       (void)proto; // kept only to keep the request alive for the call
       operations::management::query_index_get_all_response response;
       response.ctx.client_context_id = client_context_id;
-      set_management_status(response.ctx, status, operation_kind::read_only);
+      set_management_status(response.ctx, status, kind);
       for (const auto& index : resp.indexes()) {
         response.indexes.push_back(query_index_admin::decode_index(index));
       }
@@ -2026,6 +2046,7 @@ component::execute(
     return fail_expired_ctx(io_, handler, stamped_management(request));
   }
   const auto auth = current_authorization();
+  const auto kind = operation_kind_for(request);
   auto* stub = stubs_->query_admin.get();
 
   if (request.is_primary) {
@@ -2041,12 +2062,12 @@ component::execute(
         }
         stub->async()->CreatePrimaryIndex(&ctx, proto.get(), &resp, std::move(cb));
       },
-      [handler = std::move(handler), proto, client_context_id](
+      [handler = std::move(handler), proto, client_context_id, kind](
         grpc::Status status, query_admin_v1::CreatePrimaryIndexResponse /* resp */) mutable {
         (void)proto; // kept only to keep the request alive for the call
         operations::management::query_index_create_response response;
         response.ctx.client_context_id = client_context_id;
-        set_management_status(response.ctx, status, operation_kind::mutating);
+        set_management_status(response.ctx, status, kind);
         handler(std::move(response));
       });
   }
@@ -2063,12 +2084,12 @@ component::execute(
       }
       stub->async()->CreateIndex(&ctx, proto.get(), &resp, std::move(cb));
     },
-    [handler = std::move(handler), proto, client_context_id](
+    [handler = std::move(handler), proto, client_context_id, kind](
       grpc::Status status, query_admin_v1::CreateIndexResponse /* resp */) mutable {
       (void)proto; // kept only to keep the request alive for the call
       operations::management::query_index_create_response response;
       response.ctx.client_context_id = client_context_id;
-      set_management_status(response.ctx, status, operation_kind::mutating);
+      set_management_status(response.ctx, status, kind);
       handler(std::move(response));
     });
 }
@@ -2085,6 +2106,7 @@ component::execute(
     return fail_expired_ctx(io_, handler, stamped_management(request));
   }
   const auto auth = current_authorization();
+  const auto kind = operation_kind_for(request);
   auto* stub = stubs_->query_admin.get();
 
   if (request.is_primary) {
@@ -2100,12 +2122,12 @@ component::execute(
         }
         stub->async()->DropPrimaryIndex(&ctx, proto.get(), &resp, std::move(cb));
       },
-      [handler = std::move(handler), proto, client_context_id](
+      [handler = std::move(handler), proto, client_context_id, kind](
         grpc::Status status, query_admin_v1::DropPrimaryIndexResponse /* resp */) mutable {
         (void)proto; // kept only to keep the request alive for the call
         operations::management::query_index_drop_response response;
         response.ctx.client_context_id = client_context_id;
-        set_management_status(response.ctx, status, operation_kind::mutating);
+        set_management_status(response.ctx, status, kind);
         handler(std::move(response));
       });
   }
@@ -2122,12 +2144,12 @@ component::execute(
       }
       stub->async()->DropIndex(&ctx, proto.get(), &resp, std::move(cb));
     },
-    [handler = std::move(handler), proto, client_context_id](
+    [handler = std::move(handler), proto, client_context_id, kind](
       grpc::Status status, query_admin_v1::DropIndexResponse /* resp */) mutable {
       (void)proto; // kept only to keep the request alive for the call
       operations::management::query_index_drop_response response;
       response.ctx.client_context_id = client_context_id;
-      set_management_status(response.ctx, status, operation_kind::mutating);
+      set_management_status(response.ctx, status, kind);
       handler(std::move(response));
     });
 }
@@ -2146,6 +2168,7 @@ component::execute(
     return fail_expired_ctx(io_, handler, stamped_management(request));
   }
   const auto auth = current_authorization();
+  const auto kind = operation_kind_for(request);
   auto* stub = stubs_->query_admin.get();
   return dispatcher_.unary<query_admin_v1::BuildDeferredIndexesResponse>(
     timeout,
@@ -2157,12 +2180,12 @@ component::execute(
       }
       stub->async()->BuildDeferredIndexes(&ctx, proto.get(), &resp, std::move(cb));
     },
-    [handler = std::move(handler), proto, client_context_id](
+    [handler = std::move(handler), proto, client_context_id, kind](
       grpc::Status status, query_admin_v1::BuildDeferredIndexesResponse /* resp */) mutable {
       (void)proto; // kept only to keep the request alive for the call
       operations::management::query_index_build_deferred_response response;
       response.ctx.client_context_id = client_context_id;
-      set_management_status(response.ctx, status, operation_kind::mutating);
+      set_management_status(response.ctx, status, kind);
       handler(std::move(response));
     });
 }
@@ -2182,6 +2205,7 @@ component::execute(
     return fail_expired_ctx(io_, handler, stamped_management(request));
   }
   const auto auth = current_authorization();
+  const auto kind = operation_kind_for(request);
   const auto name = request.index.name;
   auto* stub = stubs_->search_admin.get();
 
@@ -2220,10 +2244,10 @@ component::execute(
   }
 
   auto invoke =
-    [handler = std::move(handler), client_context_id, name](grpc::Status status) mutable {
+    [handler = std::move(handler), client_context_id, name, kind](grpc::Status status) mutable {
       operations::management::search_index_upsert_response response;
       response.ctx.client_context_id = client_context_id;
-      set_management_status(response.ctx, status, operation_kind::mutating);
+      set_management_status(response.ctx, status, kind);
       response.name = name;
       set_ok_status(response);
       handler(std::move(response));
@@ -2284,6 +2308,7 @@ component::execute(
     return fail_expired_ctx(io_, handler, stamped_management(request));
   }
   const auto auth = current_authorization();
+  const auto kind = operation_kind_for(request);
   auto* stub = stubs_->search_admin.get();
   return dispatcher_.unary<search_admin_v1::GetIndexResponse>(
     timeout,
@@ -2295,12 +2320,12 @@ component::execute(
       }
       stub->async()->GetIndex(&ctx, proto.get(), &resp, std::move(cb));
     },
-    [handler = std::move(handler), proto, client_context_id](
+    [handler = std::move(handler), proto, client_context_id, kind](
       grpc::Status status, search_admin_v1::GetIndexResponse resp) mutable {
       (void)proto; // kept only to keep the request alive for the call
       operations::management::search_index_get_response response;
       response.ctx.client_context_id = client_context_id;
-      set_management_status(response.ctx, status, operation_kind::read_only);
+      set_management_status(response.ctx, status, kind);
       if (!response.ctx.ec) {
         // A success carrying no index describes no index. Reporting it as one -- the response
         // would hold a default-constructed definition with an empty name -- is worse than saying
@@ -2337,6 +2362,7 @@ component::execute(
     return fail_expired_ctx(io_, handler, stamped_management(request));
   }
   const auto auth = current_authorization();
+  const auto kind = operation_kind_for(request);
   auto* stub = stubs_->search_admin.get();
   return dispatcher_.unary<search_admin_v1::ListIndexesResponse>(
     timeout,
@@ -2348,12 +2374,12 @@ component::execute(
       }
       stub->async()->ListIndexes(&ctx, proto.get(), &resp, std::move(cb));
     },
-    [handler = std::move(handler), proto, client_context_id](
+    [handler = std::move(handler), proto, client_context_id, kind](
       grpc::Status status, search_admin_v1::ListIndexesResponse resp) mutable {
       (void)proto; // kept only to keep the request alive for the call
       operations::management::search_index_get_all_response response;
       response.ctx.client_context_id = client_context_id;
-      set_management_status(response.ctx, status, operation_kind::read_only);
+      set_management_status(response.ctx, status, kind);
       for (const auto& index : resp.indexes()) {
         auto decoded = search_index_admin::decode_index(index);
         if (!decoded.has_value()) {
@@ -2393,6 +2419,7 @@ component::execute(
     return fail_expired_ctx(io_, handler, stamped_management(request));
   }
   const auto auth = current_authorization();
+  const auto kind = operation_kind_for(request);
   auto* stub = stubs_->search_admin.get();
   return dispatcher_.unary<search_admin_v1::DeleteIndexResponse>(
     timeout,
@@ -2404,12 +2431,12 @@ component::execute(
       }
       stub->async()->DeleteIndex(&ctx, proto.get(), &resp, std::move(cb));
     },
-    [handler = std::move(handler), proto, client_context_id](
+    [handler = std::move(handler), proto, client_context_id, kind](
       grpc::Status status, search_admin_v1::DeleteIndexResponse /* r */) mutable {
       (void)proto; // kept only to keep the request alive for the call
       operations::management::search_index_drop_response response;
       response.ctx.client_context_id = client_context_id;
-      set_management_status(response.ctx, status, operation_kind::mutating);
+      set_management_status(response.ctx, status, kind);
       set_ok_status(response);
       handler(std::move(response));
     });
@@ -2439,6 +2466,7 @@ component::execute(
     return fail_expired_ctx(io_, handler, stamped_management(request));
   }
   const auto auth = current_authorization();
+  const auto kind = operation_kind_for(request);
   auto* stub = stubs_->search_admin.get();
   return dispatcher_.unary<search_admin_v1::AnalyzeDocumentResponse>(
     timeout,
@@ -2450,12 +2478,12 @@ component::execute(
       }
       stub->async()->AnalyzeDocument(&ctx, proto.get(), &resp, std::move(cb));
     },
-    [handler = std::move(handler), proto, client_context_id](
+    [handler = std::move(handler), proto, client_context_id, kind](
       grpc::Status status, search_admin_v1::AnalyzeDocumentResponse resp) mutable {
       (void)proto; // kept only to keep the request alive for the call
       operations::management::search_index_analyze_document_response response;
       response.ctx.client_context_id = client_context_id;
-      set_management_status(response.ctx, status, operation_kind::read_only);
+      set_management_status(response.ctx, status, kind);
       response.analysis = resp.analyzed();
       // The only response in this service that relays FTS's own status string; the rest infer it
       // from the RPC. Prefer what the server said, and fall back only when it said nothing.
@@ -2488,6 +2516,7 @@ component::execute(
     return fail_expired_ctx(io_, handler, stamped_management(request));
   }
   const auto auth = current_authorization();
+  const auto kind = operation_kind_for(request);
   auto* stub = stubs_->search_admin.get();
   return dispatcher_.unary<search_admin_v1::GetIndexedDocumentsCountResponse>(
     timeout,
@@ -2499,12 +2528,12 @@ component::execute(
       }
       stub->async()->GetIndexedDocumentsCount(&ctx, proto.get(), &resp, std::move(cb));
     },
-    [handler = std::move(handler), proto, client_context_id](
+    [handler = std::move(handler), proto, client_context_id, kind](
       grpc::Status status, search_admin_v1::GetIndexedDocumentsCountResponse resp) mutable {
       (void)proto; // kept only to keep the request alive for the call
       operations::management::search_index_get_documents_count_response response;
       response.ctx.client_context_id = client_context_id;
-      set_management_status(response.ctx, status, operation_kind::read_only);
+      set_management_status(response.ctx, status, kind);
       response.count = resp.count();
       set_ok_status(response);
       handler(std::move(response));
@@ -2526,17 +2555,19 @@ component::execute(
     return fail_expired_ctx(io_, handler, stamped_management(request));
   }
   const auto auth = current_authorization();
+  const auto kind = operation_kind_for(request);
   const auto name = request.index_name;
   const auto bucket = request.bucket_name;
   const auto scope = request.scope_name;
   auto* stub = stubs_->search_admin.get();
-  auto invoke = [handler = std::move(handler), client_context_id](grpc::Status status) mutable {
-    operations::management::search_index_control_ingest_response response;
-    response.ctx.client_context_id = client_context_id;
-    set_management_status(response.ctx, status, operation_kind::mutating);
-    set_ok_status(response);
-    handler(std::move(response));
-  };
+  auto invoke =
+    [handler = std::move(handler), client_context_id, kind](grpc::Status status) mutable {
+      operations::management::search_index_control_ingest_response response;
+      response.ctx.client_context_id = client_context_id;
+      set_management_status(response.ctx, status, kind);
+      set_ok_status(response);
+      handler(std::move(response));
+    };
   if (request.pause) {
     auto proto = std::make_shared<search_admin_v1::PauseIndexIngestRequest>();
     proto->set_name(name);
@@ -2600,17 +2631,19 @@ component::execute(
     return fail_expired_ctx(io_, handler, stamped_management(request));
   }
   const auto auth = current_authorization();
+  const auto kind = operation_kind_for(request);
   const auto name = request.index_name;
   const auto bucket = request.bucket_name;
   const auto scope = request.scope_name;
   auto* stub = stubs_->search_admin.get();
-  auto invoke = [handler = std::move(handler), client_context_id](grpc::Status status) mutable {
-    operations::management::search_index_control_query_response response;
-    response.ctx.client_context_id = client_context_id;
-    set_management_status(response.ctx, status, operation_kind::mutating);
-    set_ok_status(response);
-    handler(std::move(response));
-  };
+  auto invoke =
+    [handler = std::move(handler), client_context_id, kind](grpc::Status status) mutable {
+      operations::management::search_index_control_query_response response;
+      response.ctx.client_context_id = client_context_id;
+      set_management_status(response.ctx, status, kind);
+      set_ok_status(response);
+      handler(std::move(response));
+    };
   if (request.allow) {
     auto proto = std::make_shared<search_admin_v1::AllowIndexQueryingRequest>();
     proto->set_name(name);
@@ -2674,17 +2707,19 @@ component::execute(
     return fail_expired_ctx(io_, handler, stamped_management(request));
   }
   const auto auth = current_authorization();
+  const auto kind = operation_kind_for(request);
   const auto name = request.index_name;
   const auto bucket = request.bucket_name;
   const auto scope = request.scope_name;
   auto* stub = stubs_->search_admin.get();
-  auto invoke = [handler = std::move(handler), client_context_id](grpc::Status status) mutable {
-    operations::management::search_index_control_plan_freeze_response response;
-    response.ctx.client_context_id = client_context_id;
-    set_management_status(response.ctx, status, operation_kind::mutating);
-    set_ok_status(response);
-    handler(std::move(response));
-  };
+  auto invoke =
+    [handler = std::move(handler), client_context_id, kind](grpc::Status status) mutable {
+      operations::management::search_index_control_plan_freeze_response response;
+      response.ctx.client_context_id = client_context_id;
+      set_management_status(response.ctx, status, kind);
+      set_ok_status(response);
+      handler(std::move(response));
+    };
   if (request.freeze) {
     auto proto = std::make_shared<search_admin_v1::FreezeIndexPlanRequest>();
     proto->set_name(name);
