@@ -26,6 +26,8 @@
 #include "core/cluster_options.hxx"
 #include "core/document_id.hxx"
 #include "core/impl/replica_utils.hxx"
+#include "core/io/ip_protocol.hxx"
+#include "core/io/mcbp_session.hxx"
 #include "core/mcbp/queue_request.hxx"
 #include "core/mcbp/queue_response.hxx"
 #include "core/metrics/meter_wrapper.hxx"
@@ -35,6 +37,8 @@
 #include "core/origin.hxx"
 #include "core/orphan_reporter.hxx"
 #include "core/protocol/client_opcode.hxx"
+#include "core/protocol/client_request.hxx"
+#include "core/protocol/cmd_get_cluster_config.hxx"
 #include "core/protocol/magic.hxx"
 #include "core/tls_context_provider.hxx"
 #include "core/topology/configuration.hxx"
@@ -45,6 +49,7 @@
 
 #include <couchbase/best_effort_retry_strategy.hxx>
 #include <couchbase/error_codes.hxx>
+#include <couchbase/logger.hxx>
 
 #include <asio/io_context.hpp>
 #include <asio/ip/tcp.hpp>
@@ -89,7 +94,8 @@ auto
 make_bucket(asio::io_context& io,
             couchbase::core::tls_context_provider& tls,
             std::uint16_t seed_port,
-            couchbase::core::cluster_options options) -> std::shared_ptr<couchbase::core::bucket>
+            couchbase::core::cluster_options options,
+            std::string seed_host = "127.0.0.1") -> std::shared_ptr<couchbase::core::bucket>
 {
   auto labels = std::make_shared<couchbase::core::cluster_label_listener>();
   return std::make_shared<couchbase::core::bucket>(
@@ -104,7 +110,7 @@ make_bucket(asio::io_context& io,
                                                        couchbase::core::orphan_reporter_options{}),
     std::make_shared<couchbase::core::app_telemetry_meter>(),
     "default",
-    couchbase::core::origin{ make_credentials(), "127.0.0.1", seed_port, options },
+    couchbase::core::origin{ make_credentials(), std::move(seed_host), seed_port, options },
     std::vector<couchbase::core::protocol::hello_feature>{},
     nullptr);
 }
@@ -206,6 +212,12 @@ public:
   {
     const std::scoped_lock lock(mutex_);
     config_json_ = std::move(json);
+  }
+
+  void set_config_status(std::uint16_t status)
+  {
+    const std::scoped_lock lock(mutex_);
+    config_status_ = status;
   }
 
   void set_op_handler(op_handler handler)
@@ -320,11 +332,13 @@ private:
         break;
       case 0xb5: { // GET_CLUSTER_CONFIG
         std::string cfg;
+        std::uint16_t cfg_status{ 0x0000 };
         {
           const std::scoped_lock lock(mutex_);
           cfg = config_json_;
+          cfg_status = config_status_;
         }
-        send_mcbp_response(*sock, opcode, 0x0000, opaque, {}, cfg);
+        send_mcbp_response(*sock, opcode, cfg_status, opaque, {}, cfg);
         break;
       }
       default: {
@@ -352,6 +366,7 @@ private:
   std::atomic_size_t op_count_{ 0 };
   std::mutex mutex_{};
   std::string config_json_{};
+  std::uint16_t config_status_{ 0x0000 };
   op_handler op_handler_{};
   std::vector<std::shared_ptr<asio::ip::tcp::socket>> sockets_{};
   std::thread io_thread_{};
@@ -770,6 +785,384 @@ queue_request_keyed_and_premapped_vbucket_route_via_forward_map([[maybe_unused]]
   node0.stop();
   node1.stop();
 }
+
+struct log_entry {
+  couchbase::logger::log_level level;
+  std::string message;
+};
+
+class captured_log
+{
+public:
+  captured_log()
+  {
+    couchbase::logger::register_log_callback([state = state_](std::string_view msg,
+                                                              couchbase::logger::log_level level,
+                                                              auto /* location */) {
+      const std::scoped_lock lock(state->mutex);
+      state->entries.push_back({ level, std::string{ msg } });
+    });
+    couchbase::logger::set_level(couchbase::logger::log_level::trace);
+  }
+
+  captured_log(const captured_log&) = delete;
+  captured_log(captured_log&&) = delete;
+  auto operator=(const captured_log&) -> captured_log& = delete;
+  auto operator=(captured_log&&) -> captured_log& = delete;
+
+  ~captured_log()
+  {
+    couchbase::logger::unregister_log_callback();
+    couchbase::logger::set_level(couchbase::logger::log_level::info);
+  }
+
+  [[nodiscard]] auto count(couchbase::logger::log_level level, std::string_view text) const
+    -> std::size_t
+  {
+    const std::scoped_lock lock(state_->mutex);
+    std::size_t hits = 0;
+    for (const auto& entry : state_->entries) {
+      if (entry.level == level && entry.message.find(text) != std::string::npos) {
+        ++hits;
+      }
+    }
+    return hits;
+  }
+
+  void clear()
+  {
+    const std::scoped_lock lock(state_->mutex);
+    state_->entries.clear();
+  }
+
+private:
+  struct state {
+    mutable std::mutex mutex{};
+    std::vector<log_entry> entries{};
+  };
+
+  std::shared_ptr<state> state_{ std::make_shared<state>() };
+};
+
+void
+nmvb_non_newer_config_is_dropped_without_full_parse([[maybe_unused]] context& ctx)
+{
+  kv_node node0{};
+  kv_node node1{};
+  const std::vector<std::uint16_t> ports{ node0.port(), node1.port() };
+  // Bootstrap at (epoch = 1, rev = 20); vbmap=[[0]], vbmap_forward=[[1]].
+  node0.set_config(make_bucket_config_json(20, ports, 0, 0, "[[0]]", "[[1]]"));
+  node1.set_config(make_bucket_config_json(20, ports, 1, 0, "[[0]]", "[[1]]"));
+
+  const std::string flags(4, '\0');
+  std::mutex nmvb_mutex;
+  std::string nmvb_payload;
+  node0.set_op_handler([&](std::uint8_t opcode, std::uint32_t opaque, auto& sock) {
+    std::string payload;
+    {
+      const std::scoped_lock lock(nmvb_mutex);
+      payload = nmvb_payload;
+    }
+    send_mcbp_response(sock, opcode, 0x0007, opaque, {}, payload, 0x01);
+  });
+  node1.set_op_handler([flags](std::uint8_t opcode, std::uint32_t opaque, auto& sock) {
+    send_mcbp_response(sock, opcode, 0x0000, opaque, flags, R"("from-node1")");
+  });
+
+  node0.start();
+  node1.start();
+
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  couchbase::core::cluster_options options{};
+  options.enable_tls = false;
+  options.config_poll_interval = 10s;
+  auto bucket = make_bucket(io, tls, node0.port(), options);
+
+  bucket_io_guard io_guard{ bucket, io };
+
+  std::promise<std::error_code> bootstrap_promise;
+  bucket->bootstrap([&](std::error_code ec, const configuration&) {
+    bootstrap_promise.set_value(ec);
+  });
+  assert_success(bootstrap_promise.get_future().get(), "bucket bootstrapped");
+  assert_true(wait_for_sessions(bucket, 2), "both KV sessions ready");
+
+  captured_log log;
+
+  auto run_get = [&](std::string_view key) {
+    couchbase::core::operations::get_request req{ couchbase::core::document_id{
+      "default", "_default", "_default", std::string{ key } } };
+    req.timeout = 2s;
+    std::promise<couchbase::core::operations::get_response> p;
+    bucket->execute(std::move(req), [&](couchbase::core::operations::get_response resp) {
+      p.set_value(std::move(resp));
+    });
+    return p.get_future().get();
+  };
+
+  // Equal (1:20), older rev (1:19), and older epoch (0:999), each with an invalid nodesExt:
+  // pre-parse check must drop them without calling parse_config().
+  for (const std::string_view body : {
+         std::string_view{
+           R"({"rev":20,"revEpoch":1,"name":"default","nodesExt":"invalid-sentinel"})" },
+         std::string_view{
+           R"({"rev":19,"revEpoch":1,"name":"default","nodesExt":"invalid-sentinel"})" },
+         std::string_view{
+           R"({"rev":999,"revEpoch":0,"name":"default","nodesExt":"invalid-sentinel"})" },
+       }) {
+    log.clear();
+    {
+      const std::scoped_lock lock(nmvb_mutex);
+      nmvb_payload = std::string{ body };
+    }
+    const auto resp = run_get("doc-drop");
+    assert_success(resp.ctx.ec(), "get succeeded via forward map after dropped nmvb config");
+    assert_eq(log.count(couchbase::logger::log_level::debug,
+                        "unable to parse cluster configuration from not_my_vbucket response"),
+              std::size_t{ 0 },
+              "non-newer nmvb config must not reach protocol::parse_config()");
+    assert_true(log.count(couchbase::logger::log_level::trace,
+                          "ignoring not_my_vbucket configuration without parsing it") >= 1,
+                "dropped nmvb config is logged at trace level");
+  }
+
+  // Malformed top-level JSON falls back to protocol::parse_config() and still retries cleanly.
+  log.clear();
+  {
+    const std::scoped_lock lock(nmvb_mutex);
+    nmvb_payload = "{not-valid-json";
+  }
+  assert_success(run_get("doc-malformed").ctx.ec(),
+                 "get still succeeds when malformed nmvb config falls back to parse_config()");
+  assert_eq(log.count(couchbase::logger::log_level::debug,
+                      "unable to parse cluster configuration from not_my_vbucket response"),
+            std::size_t{ 1 },
+            "malformed nmvb config falls back to protocol::parse_config()");
+
+  // Strictly newer revision (1:21) parses and applies normally.
+  log.clear();
+  {
+    const std::scoped_lock lock(nmvb_mutex);
+    nmvb_payload = make_bucket_config_json(21, ports, 0, 0, "[[1]]");
+  }
+  assert_success(run_get("doc-newer").ctx.ec(), "get succeeds after newer nmvb config");
+  const auto session0 = bucket->unit_test_api().find_session_by_index(0);
+  assert_true(session0.has_value() && session0->config().has_value(), "session 0 has config");
+  assert_eq(session0->config()->rev.value_or(0),
+            std::int64_t{ 21 },
+            "strictly newer nmvb config was parsed and applied");
+
+  io_guard.close_now();
+  node0.stop();
+  node1.stop();
+}
+
+void
+bootstrap_resolves_host_placeholder_to_bootstrap_hostname_consistently(
+  [[maybe_unused]] context& ctx)
+{
+  // 1. Bucket bootstrap + poll via "localhost" with "$HOST" in nodesExt.
+  {
+    kv_node node0{};
+    auto make_host_placeholder_config = [&](std::int64_t rev) {
+      return fmt::format(
+        R"({{"rev":{},"revEpoch":1,"name":"default","nodeLocator":"vbucket","nodesExt":[{{"services":{{"kv":{},"mgmt":8091}},"hostname":"$HOST","thisNode":true}}],"vBucketServerMap":{{"hashAlgorithm":"CRC","numReplicas":0,"serverList":["$HOST:{}"],"vBucketMap":[[0]]}}}})",
+        rev,
+        node0.port(),
+        node0.port());
+    };
+    node0.set_config(make_host_placeholder_config(1));
+    node0.start();
+
+    asio::io_context io{};
+    couchbase::core::tls_context_provider tls{};
+    couchbase::core::cluster_options options{};
+    options.enable_tls = false;
+    options.use_ip_protocol = couchbase::core::io::ip_protocol::force_ipv4;
+    options.config_poll_interval = 50ms;
+    options.config_poll_floor = 50ms;
+    auto bucket = make_bucket(io, tls, node0.port(), options, "localhost");
+
+    bucket_io_guard io_guard{ bucket, io };
+
+    std::promise<std::error_code> bootstrap_promise;
+    bucket->bootstrap([&](std::error_code ec, const configuration&) {
+      bootstrap_promise.set_value(ec);
+    });
+    assert_success(bootstrap_promise.get_future().get(), "bucket bootstrapped via localhost");
+    assert_true(wait_for_sessions(bucket, 1), "KV session ready");
+
+    const auto session_after_bootstrap = bucket->unit_test_api().find_session_by_index(0);
+    assert_true(session_after_bootstrap.has_value() &&
+                  session_after_bootstrap->config().has_value(),
+                "session has config after bootstrap");
+    assert_eq(session_after_bootstrap->config()->nodes.at(0).hostname,
+              std::string{ "localhost" },
+              "$HOST at bootstrap resolves to bootstrap_hostname_ rather than resolved IP");
+    assert_eq(session_after_bootstrap->bootstrap_hostname(),
+              std::string{ "localhost" },
+              "the seed connection serves node 0; no second connection to the resolved IP");
+    const std::string initial_session_id = session_after_bootstrap->id();
+
+    // Advance config rev so the next poll applies a new revision with the same "$HOST".
+    node0.set_config(make_host_placeholder_config(2));
+    const auto deadline = std::chrono::steady_clock::now() + 3s;
+    bool polled_rev2 = false;
+    while (std::chrono::steady_clock::now() < deadline) {
+      auto cur = bucket->unit_test_api().find_session_by_index(0);
+      if (cur && cur->config() && cur->config()->rev.value_or(0) >= 2) {
+        polled_rev2 = true;
+        assert_eq(cur->config()->nodes.at(0).hostname,
+                  std::string{ "localhost" },
+                  "$HOST after poll stays bootstrap_hostname_");
+        assert_eq(cur->id(),
+                  initial_session_id,
+                  "matching hostname across bootstrap and poll does not restart the session");
+        break;
+      }
+      std::this_thread::sleep_for(10ms);
+    }
+    assert_true(polled_rev2, "post-bootstrap poll delivered revision 2");
+
+    io_guard.close_now();
+    node0.stop();
+  }
+
+  // 2. Bucket-less (GCCCP) fallback blank config uses bootstrap_hostname_ on no_bucket.
+  {
+    kv_node node0{};
+    node0.set_config_status(0x0008); // no_bucket
+    node0.start();
+
+    asio::io_context io{};
+    couchbase::core::cluster_options options{};
+    options.enable_tls = false;
+    options.use_ip_protocol = couchbase::core::io::ip_protocol::force_ipv4;
+    couchbase::core::origin origin{ make_credentials(), "localhost", node0.port(), options };
+    couchbase::core::io::mcbp_session session{ "client-id", "node-uuid", io, origin, nullptr };
+
+    std::promise<std::pair<std::error_code, configuration>> p;
+    session.bootstrap([&](std::error_code ec, configuration cfg) {
+      p.set_value({ ec, std::move(cfg) });
+    });
+
+    auto work = asio::make_work_guard(io);
+    std::thread io_thread([&io]() {
+      io.run();
+    });
+
+    const auto [ec, cfg] = p.get_future().get();
+    session.stop(couchbase::retry_reason::do_not_retry);
+    work.reset();
+    io_thread.join();
+    node0.stop();
+
+    assert_success(ec, "bucket-less session completed bootstrap with fallback blank config");
+    assert_eq(cfg.nodes.size(), std::size_t{ 1 }, "blank config has one node");
+    assert_eq(cfg.nodes.at(0).hostname,
+              std::string{ "localhost" },
+              "fallback blank config uses bootstrap_hostname_ rather than resolved IP");
+  }
+
+  // 3. Bucket bootstrap via "localhost" against a config advertising "127.0.0.1" without thisNode.
+  {
+    kv_node node0{};
+    node0.set_config(fmt::format(
+      R"({{"rev":1,"revEpoch":1,"name":"default","nodeLocator":"vbucket","nodesExt":[{{"services":{{"kv":{},"mgmt":8091}},"hostname":"127.0.0.1"}}],"vBucketServerMap":{{"hashAlgorithm":"CRC","numReplicas":0,"serverList":["127.0.0.1:{}"],"vBucketMap":[[0]]}}}})",
+      node0.port(),
+      node0.port()));
+    node0.start();
+
+    asio::io_context io{};
+    couchbase::core::tls_context_provider tls{};
+    couchbase::core::cluster_options options{};
+    options.enable_tls = false;
+    options.use_ip_protocol = couchbase::core::io::ip_protocol::force_ipv4;
+    options.config_poll_interval = 10s;
+    auto bucket = make_bucket(io, tls, node0.port(), options, "localhost");
+
+    bucket_io_guard io_guard{ bucket, io };
+
+    std::promise<std::error_code> bootstrap_promise;
+    bucket->bootstrap([&](std::error_code ec, const configuration&) {
+      bootstrap_promise.set_value(ec);
+    });
+    assert_success(
+      bootstrap_promise.get_future().get(),
+      "localhost seed bootstraps when config advertises resolved 127.0.0.1 without thisNode");
+    assert_true(wait_for_sessions(bucket, 1), "KV session ready");
+    const auto session0 = bucket->unit_test_api().find_session_by_index(0);
+    assert_true(session0.has_value(), "session registered at index 0");
+    assert_eq(session0->index(), std::size_t{ 0 }, "session identifies node 0 via resolved IP");
+
+    io_guard.close_now();
+    node0.stop();
+  }
+}
+
+void
+bucketless_session_resolves_host_placeholder_consistently([[maybe_unused]] context& ctx)
+{
+  kv_node node0{};
+  auto cfg_json = [&node0](int rev) {
+    return fmt::format(
+      R"({{"rev":{},"revEpoch":1,"nodesExt":[{{"services":{{"kv":{},"mgmt":8091}},"hostname":"$HOST","thisNode":true}}]}})",
+      rev,
+      node0.port());
+  };
+  node0.set_config(cfg_json(1));
+  node0.start();
+
+  asio::io_context io{};
+  couchbase::core::cluster_options options{};
+  options.enable_tls = false;
+  options.use_ip_protocol = couchbase::core::io::ip_protocol::force_ipv4;
+  couchbase::core::origin origin{ make_credentials(), "localhost", node0.port(), options };
+  couchbase::core::io::mcbp_session session{ "client-id", "node-uuid", io, origin, nullptr };
+
+  std::promise<std::error_code> p;
+  session.bootstrap([&](std::error_code ec, configuration) {
+    p.set_value(ec);
+  });
+  auto work = asio::make_work_guard(io);
+  std::thread io_thread([&io]() {
+    io.run();
+  });
+  const auto ec = p.get_future().get();
+  const auto after_bootstrap = session.config();
+
+  node0.set_config(cfg_json(2));
+  couchbase::core::protocol::client_request<
+    couchbase::core::protocol::get_cluster_config_request_body>
+    req;
+  req.opaque(session.next_opaque());
+  session.write_and_flush(req.data());
+  std::optional<configuration> after_poll{};
+  const auto deadline = std::chrono::steady_clock::now() + 3s;
+  while (std::chrono::steady_clock::now() < deadline) {
+    after_poll = session.config();
+    if (after_poll && after_poll->rev == 2) {
+      break;
+    }
+    std::this_thread::sleep_for(10ms);
+  }
+
+  session.stop(couchbase::retry_reason::do_not_retry);
+  work.reset();
+  io_thread.join();
+  node0.stop();
+
+  assert_success(ec, "bucket-less session bootstraps from a GCCCP configuration");
+  assert_true(after_bootstrap.has_value() && after_poll.has_value() && after_poll->rev == 2,
+              "bootstrap and poll configurations both applied");
+  assert_eq(after_bootstrap->nodes.at(0).hostname,
+            std::string{ "localhost" },
+            "$HOST in the bootstrap GCCCP configuration resolves to the bootstrap hostname");
+  assert_eq(after_poll->nodes.at(0).hostname,
+            after_bootstrap->nodes.at(0).hostname,
+            "$HOST resolves to the same hostname at bootstrap and on the first poll");
+}
 } // namespace
 
 auto
@@ -785,6 +1178,11 @@ tests() -> test_suite
         timeout::network },
       { CASE(nmvb_retry_switches_to_new_vbmap_once_newer_revision_arrives), {}, timeout::network },
       { CASE(queue_request_keyed_and_premapped_vbucket_route_via_forward_map),
+        {},
+        timeout::network },
+      { CASE(nmvb_non_newer_config_is_dropped_without_full_parse), {}, timeout::network },
+      { CASE(bucketless_session_resolves_host_placeholder_consistently), {}, timeout::network },
+      { CASE(bootstrap_resolves_host_placeholder_to_bootstrap_hostname_consistently),
         {},
         timeout::network },
     },

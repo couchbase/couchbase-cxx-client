@@ -625,8 +625,8 @@ class mcbp_session_impl
               }
             } break;
             case protocol::client_opcode::get_cluster_config: {
-              protocol::cmd_info info{ session_->connection_endpoints_.remote_address,
-                                       session_->connection_endpoints_.remote.port() };
+              protocol::cmd_info info{ session_->bootstrap_hostname_,
+                                       session_->bootstrap_port_number_ };
               protocol::client_response<protocol::get_cluster_config_response_body> resp(
                 std::move(msg), info);
               if (session_->origin_.options().dump_configuration) {
@@ -679,10 +679,8 @@ class mcbp_session_impl
                 CB_LOG_WARNING("{} this server does not support GCCCP, open bucket before making "
                                "any cluster-level command",
                                session_->log_prefix_);
-                session_->update_configuration(
-                  topology::make_blank_configuration(session_->connection_endpoints_.remote_address,
-                                                     session_->connection_endpoints_.remote.port(),
-                                                     0));
+                session_->update_configuration(topology::make_blank_configuration(
+                  session_->bootstrap_hostname_, session_->bootstrap_port_number_, 0));
                 complete({});
               } else {
                 auto error_msg =
@@ -2118,14 +2116,19 @@ public:
       }
     }
     if (!this_node_found) {
+      const auto& resolved_address = connection_endpoints_.remote_address;
+      const auto resolved_port = connection_endpoints_.remote.port();
       for (auto& node : config.nodes) {
-        if (node.hostname == bootstrap_hostname_) {
-          if ((node.services_plain.key_value &&
-               std::to_string(node.services_plain.key_value.value()) == bootstrap_port_) ||
-              (node.services_tls.key_value &&
-               std::to_string(node.services_tls.key_value.value()) == bootstrap_port_)) {
-            node.this_node = true;
-          }
+        const bool matches_bootstrap = node.hostname == bootstrap_hostname_ &&
+                                       (node.services_plain.key_value == bootstrap_port_number_ ||
+                                        node.services_tls.key_value == bootstrap_port_number_);
+        const bool matches_resolved = !resolved_address.empty() &&
+                                      node.hostname == resolved_address && resolved_port != 0 &&
+                                      (node.services_plain.key_value == resolved_port ||
+                                       node.services_tls.key_value == resolved_port);
+        if (matches_bootstrap || matches_resolved) {
+          node.this_node = true;
+          break;
         }
       }
     }
@@ -2176,6 +2179,32 @@ public:
             // an opt-in dump, it exists to show the exact bytes. That is the
             // "none at all" case of the rule in redaction.hxx.
             logger::not_redacted(config_text));
+        }
+        std::optional<topology::configuration::revision_id> current_revision;
+        {
+          const std::scoped_lock lock(config_mutex_);
+          if (config_ != nullptr) {
+            current_revision = config_->revision();
+          }
+        }
+        if (current_revision.has_value()) {
+          const std::optional<std::string_view> expected_bucket =
+            bucket_name_.has_value() ? std::optional<std::string_view>{ *bucket_name_ }
+                                     : std::nullopt;
+          if (const auto scanned = protocol::scan_config_revision(config_text, expected_bucket);
+              scanned.has_value() && !(*current_revision < *scanned)) {
+            CB_LOG_TRACE(
+              "{} ignoring not_my_vbucket configuration without parsing it (opcode={}, opaque={}, "
+              "new={}:{}, current={}:{})",
+              log_prefix_,
+              protocol::client_opcode(msg.header.opcode),
+              utils::network_to_host(msg.header.opaque),
+              scanned->epoch.value_or(0),
+              scanned->rev.value_or(0),
+              current_revision->epoch.value_or(0),
+              current_revision->rev.value_or(0));
+            return;
+          }
         }
         try {
           auto config =
