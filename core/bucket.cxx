@@ -26,6 +26,7 @@
 #include "core/document_id.hxx"
 #include "core/error_context/key_value_error_map_info.hxx"
 #include "core/error_context/key_value_status_code.hxx"
+#include "core/io/configuration_belongs_to_session.hxx"
 #include "core/io/mcbp_message.hxx"
 #include "core/io/reconnect_backoff.hxx"
 #include "core/io/reconnect_schedule.hxx"
@@ -693,6 +694,7 @@ public:
         self->record_session_bootstrapped(session.bootstrap_address());
         self->update_config(std::move(cfg));
         session.on_configuration_update(self);
+        session.share_applied_revision(self->applied_revision_);
         session.on_stop([id = session.id(), self]() -> void {
           self->remove_session(id);
         });
@@ -832,6 +834,7 @@ public:
           self->record_session_bootstrapped(session.bootstrap_address());
           self->update_config(std::move(cfg));
           session.on_configuration_update(self);
+          session.share_applied_revision(self->applied_revision_);
           session.on_stop([id = session.id(), self]() {
             self->remove_session(id);
           });
@@ -994,6 +997,7 @@ public:
             new_session.stop(retry_reason::do_not_retry);
           } else {
             new_session.on_configuration_update(self);
+            new_session.share_applied_revision(self->applied_revision_);
             new_session.on_stop([id = new_session.id(), self]() {
               self->remove_session(id);
             });
@@ -1646,6 +1650,11 @@ public:
           }
           config_.reset();
           config_ = std::make_shared<topology::configuration>(config);
+          if (config.force) {
+            applied_revision_->reset(config.revision());
+          } else {
+            applied_revision_->advance(config.revision());
+          }
           ++config_generation_;
           if (config_generation_ == 0) {
             config_generation_ = 1;
@@ -1714,6 +1723,7 @@ public:
                 auto session = std::move(*recovered_session);
                 recovered_session.reset();
                 session.on_configuration_update(shared_from_this());
+                session.share_applied_revision(applied_revision_);
                 session.on_stop([id = session.id(), self = shared_from_this()]() {
                   self->remove_session(id);
                 });
@@ -1767,6 +1777,7 @@ public:
                   self->record_session_bootstrapped(session.bootstrap_address());
                   self->update_config(std::move(cfg));
                   session.on_configuration_update(self);
+                  session.share_applied_revision(self->applied_revision_);
                   session.on_stop([id = session.id(), self]() {
                     self->remove_session(id);
                   });
@@ -1786,6 +1797,12 @@ public:
                            logger::system_data(it->second.bootstrap_address()),
                            it->first);
               dropped_sessions.push_back(std::move(it->second));
+            }
+          }
+          if (config.force) {
+            for (auto& [index, session] : sessions_) {
+              static_cast<void>(index);
+              session.share_applied_revision(applied_revision_);
             }
           }
           if (recovered_session) {
@@ -2108,6 +2125,9 @@ private:
   mutable std::shared_mutex config_mutex_{};
 
   std::vector<std::shared_ptr<config_listener>> config_listeners_{};
+  std::shared_ptr<io::applied_revision> applied_revision_{
+    std::make_shared<io::applied_revision>()
+  };
   std::mutex config_listeners_mutex_{};
 
   std::queue<utils::movable_function<void(std::error_code)>> deferred_commands_{};

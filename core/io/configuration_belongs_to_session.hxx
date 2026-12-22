@@ -19,8 +19,15 @@
 
 #include "core/topology/configuration.hxx"
 
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace couchbase::core::io
 {
@@ -95,4 +102,141 @@ pushed_configuration_may_apply(
   return current == nullptr || !notification_revision.has_value() ||
          current->revision() < notification_revision.value();
 }
+
+/**
+ * Tracks the newest configuration revision applied by a bucket and any revisions posted for
+ * delivery by its sessions.
+ *
+ * The bucket owns one instance and shares it with each session it listens to. Only the bucket
+ * advances the confirmed revision or resets it on a forced configuration (incrementing the
+ * generation and clearing in-flight claims). A session holds a scoped pending claim while its
+ * posted update awaits delivery, so another session in the same I/O batch skips the parse while a
+ * stopped or dropped session never pins a revision the bucket did not apply.
+ */
+class applied_revision
+{
+public:
+  class pending_claim
+  {
+  public:
+    pending_claim(std::shared_ptr<applied_revision> owner, std::uint64_t token)
+      : owner_(std::move(owner))
+      , token_(token)
+    {
+    }
+
+    pending_claim(const pending_claim&) = delete;
+    auto operator=(const pending_claim&) -> pending_claim& = delete;
+    pending_claim(pending_claim&&) = delete;
+    auto operator=(pending_claim&&) -> pending_claim& = delete;
+
+    ~pending_claim()
+    {
+      release();
+    }
+
+    void release()
+    {
+      if (const auto token = token_.exchange(0, std::memory_order_acq_rel);
+          token != 0 && owner_ != nullptr) {
+        owner_->release_pending(token);
+      }
+    }
+
+  private:
+    std::shared_ptr<applied_revision> owner_{};
+    std::atomic<std::uint64_t> token_{ 0 };
+  };
+
+  [[nodiscard]] auto generation() const -> std::uint64_t
+  {
+    const std::scoped_lock lock(mutex_);
+    return generation_;
+  }
+
+  void advance(const topology::configuration::revision_id& revision)
+  {
+    const std::scoped_lock lock(mutex_);
+    if (!applied_ || applied_.value() < revision) {
+      applied_ = revision;
+    }
+  }
+
+  void reset(const topology::configuration::revision_id& revision)
+  {
+    const std::scoped_lock lock(mutex_);
+    ++generation_;
+    pending_.clear();
+    applied_ = revision;
+  }
+
+  [[nodiscard]] auto claim_pending(const std::shared_ptr<applied_revision>& self,
+                                   const topology::configuration::revision_id& revision,
+                                   std::uint64_t expected_generation)
+    -> std::shared_ptr<pending_claim>
+  {
+    std::uint64_t token{ 0 };
+    {
+      const std::scoped_lock lock(mutex_);
+      if (expected_generation != generation_) {
+        return nullptr;
+      }
+      token = ++next_token_;
+      pending_.emplace_back(token, revision);
+    }
+    return std::make_shared<pending_claim>(self, token);
+  }
+
+  /// Highest revision currently applied or pending delivery, if any.
+  [[nodiscard]] auto current() const -> std::optional<topology::configuration::revision_id>
+  {
+    const std::scoped_lock lock(mutex_);
+    auto highest = applied_;
+    for (const auto& [token, pending_rev] : pending_) {
+      static_cast<void>(token);
+      if (!highest || highest.value() < pending_rev) {
+        highest = pending_rev;
+      }
+    }
+    return highest;
+  }
+
+  /// True if an applied or in-flight revision is at least as new as @p revision.
+  [[nodiscard]] auto covers(
+    const std::optional<topology::configuration::revision_id>& revision) const -> bool
+  {
+    if (!revision) {
+      return false;
+    }
+    const std::scoped_lock lock(mutex_);
+    if (applied_ && !(applied_.value() < revision.value())) {
+      return true;
+    }
+    for (const auto& [token, pending_rev] : pending_) {
+      static_cast<void>(token);
+      if (!(pending_rev < revision.value())) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+private:
+  void release_pending(std::uint64_t token)
+  {
+    const std::scoped_lock lock(mutex_);
+    pending_.erase(std::remove_if(pending_.begin(),
+                                  pending_.end(),
+                                  [token](const auto& entry) {
+                                    return entry.first == token;
+                                  }),
+                   pending_.end());
+  }
+
+  mutable std::mutex mutex_{};
+  std::uint64_t generation_{ 0 };
+  std::uint64_t next_token_{ 0 };
+  std::optional<topology::configuration::revision_id> applied_{};
+  std::vector<std::pair<std::uint64_t, topology::configuration::revision_id>> pending_{};
+};
 } // namespace couchbase::core::io
