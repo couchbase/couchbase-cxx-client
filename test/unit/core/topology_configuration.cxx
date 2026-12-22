@@ -49,6 +49,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <future>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -707,6 +708,214 @@ parses_conversational_query_capability([[maybe_unused]] context& ctx)
               "capability is absent when the config does not list it");
 }
 
+void
+scan_config_revision_extracts_top_level_revision_and_stops_early([[maybe_unused]] context& ctx)
+{
+  using couchbase::core::protocol::scan_config_revision;
+  using revision_id = configuration::revision_id;
+
+  // Early stop once rev, revEpoch, and name are read: the truncated nodesExt is never scanned.
+  const auto early = scan_config_revision(
+    R"({"rev":20,"revEpoch":1,"name":"default","nodesExt":[{"hostname":)", "default");
+  assert_true(early.has_value(), "standard order extracts revision");
+  assert_eq(early->epoch.value_or(-1), std::int64_t{ 1 }, "epoch is 1");
+  assert_eq(early->rev.value_or(-1), std::int64_t{ 20 }, "rev is 20");
+
+  // All key orders and surrounding whitespace.
+  for (const std::string_view json : {
+         std::string_view{ R"({"name":"default","rev":20,"revEpoch":1})" },
+         std::string_view{ R"({"name":"default","revEpoch":1,"rev":20})" },
+         std::string_view{ R"({"revEpoch":1,"rev":20,"name":"default"})" },
+         std::string_view{ R"({"revEpoch":1,"name":"default","rev":20})" },
+         std::string_view{
+           " \t\r\n{ \"rev\" : 20 , \"name\" : \"default\" , \"revEpoch\" : 1 } \n" },
+       }) {
+    const auto scanned = scan_config_revision(json, "default");
+    assert_true(scanned.has_value(), "reordered keys extract revision");
+    assert_true(*scanned == revision_id{ 1, 20 }, "revision matches (1, 20)");
+  }
+
+  // Zero values and INT64_MAX.
+  const auto zero = scan_config_revision(R"({"rev":0,"revEpoch":0,"name":"default"})", "default");
+  assert_true(zero.has_value() && *zero == revision_id{ 0, 0 }, "zero epoch and rev accepted");
+  const auto max_rev = scan_config_revision(
+    R"({"rev":9223372036854775807,"revEpoch":9223372036854775807,"name":"default"})", "default");
+  assert_true(max_rev.has_value(), "INT64_MAX rev and epoch accepted");
+  assert_eq(max_rev->rev.value_or(0), std::numeric_limits<std::int64_t>::max(), "INT64_MAX rev");
+  assert_eq(
+    max_rev->epoch.value_or(0), std::numeric_limits<std::int64_t>::max(), "INT64_MAX epoch");
+
+  // Missing revEpoch scans through nested structures and treats epoch as absent (compares as 0).
+  const auto no_epoch = scan_config_revision(
+    R"({"name":"default","nodesExt":[{"services":{"kv":11210},"rev":999}],"rev":7,"uuid":"a1"})",
+    "default");
+  assert_true(no_epoch.has_value(), "missing revEpoch extracts rev after skipping nested array");
+  assert_false(no_epoch->epoch.has_value(), "missing revEpoch leaves epoch empty");
+  assert_eq(no_epoch->rev.value_or(-1), std::int64_t{ 7 }, "rev is 7");
+  assert_true(*no_epoch == revision_id{ 0, 7 }, "missing revEpoch compares equal to epoch 0");
+  assert_true(*no_epoch < revision_id{ 1, 0 }, "missing revEpoch is older than epoch 1");
+
+  // Ordering matrix against current revision (1, 20).
+  const revision_id current{ 1, 20 };
+  assert_false(current <
+                 *scan_config_revision(R"({"rev":20,"revEpoch":1,"name":"default"})", "default"),
+               "equal (1, 20) is not newer");
+  assert_false(current <
+                 *scan_config_revision(R"({"rev":19,"revEpoch":1,"name":"default"})", "default"),
+               "older rev (1, 19) is not newer");
+  assert_false(current <
+                 *scan_config_revision(R"({"rev":99,"revEpoch":0,"name":"default"})", "default"),
+               "older epoch (0, 99) is not newer");
+  assert_true(current <
+                *scan_config_revision(R"({"rev":21,"revEpoch":1,"name":"default"})", "default"),
+              "higher rev (1, 21) is newer");
+  assert_true(current <
+                *scan_config_revision(R"({"rev":1,"revEpoch":2,"name":"default"})", "default"),
+              "higher epoch (2, 1) is newer");
+}
+
+void
+scan_config_revision_ignores_nested_keys_and_handles_escapes_and_buckets(
+  [[maybe_unused]] context& ctx)
+{
+  using couchbase::core::protocol::scan_config_revision;
+  using revision_id = configuration::revision_id;
+
+  // Nested rev/revEpoch/name inside objects, arrays, and strings with escaped braces/quotes.
+  constexpr std::string_view nested_json =
+    R"({"extra":{"rev":99,"revEpoch":9,"name":"other","map":[[0,1],[1,0]]},)"
+    R"("list":[{"rev":98,"ports":{"rev":97}},[{"revEpoch":96}],"rev"],)"
+    R"("escaped":"{\"rev\":55,\"name\":\"fake\"}",)"
+    R"("name":"default","revEpoch":3,"rev":12})";
+  const auto nested = scan_config_revision(nested_json, "default");
+  assert_true(nested.has_value(), "top-level revision found after nested fields");
+  assert_true(*nested == revision_id{ 3, 12 }, "nested rev/revEpoch/name keys ignored");
+
+  // Only nested rev/name with no top-level rev returns empty.
+  assert_false(
+    scan_config_revision(R"({"nodesExt":[{"rev":5,"name":"default"}]})", "default").has_value(),
+    "nested rev alone does not satisfy top-level scan");
+
+  // Escaped top-level keys and escaped bucket name (including \uXXXX and UTF-16 surrogate pairs).
+  const auto escaped = scan_config_revision(
+    R"({"n\u0061me":"def\u0061ult","r\u0065v":4,"revEp\u006fch":1})", "default");
+  assert_true(escaped.has_value() && *escaped == revision_id{ 1, 4 },
+              "escaped property names and bucket name decoded");
+
+  const auto escaped_quotes =
+    scan_config_revision(R"({"name":"a\"b\\c\/d","rev":8,"revEpoch":2})", R"(a"b\c/d)");
+  assert_true(escaped_quotes.has_value() && *escaped_quotes == revision_id{ 2, 8 },
+              "escaped quotes, backslashes, and slashes in bucket name match");
+
+  // UTF-16 surrogate pair for U+1F600 (UTF-8: F0 9F 98 80).
+  const std::string emoji_bucket = std::string{ "b-" } + "\xf0\x9f\x98\x80";
+  const auto surrogate =
+    scan_config_revision(R"({"name":"b-\uD83D\uDE00","rev":9,"revEpoch":1})", emoji_bucket);
+  assert_true(surrogate.has_value() && *surrogate == revision_id{ 1, 9 },
+              "UTF-16 surrogate pair in bucket name decoded to UTF-8");
+
+  // Bucket mismatch returns empty (caller falls back to parse_config).
+  for (const std::string_view mismatch : {
+         std::string_view{ R"({"rev":1,"revEpoch":1,"name":"other"})" },
+         std::string_view{ R"({"rev":1,"revEpoch":1,"name":"Default"})" },
+         std::string_view{ R"({"rev":1,"revEpoch":1,"name":"default2"})" },
+         std::string_view{ R"({"rev":1,"revEpoch":1,"name":"default "})" },
+         std::string_view{ R"({"rev":1,"revEpoch":1,"name":null})" },
+         std::string_view{ R"({"rev":1,"revEpoch":1})" },
+       }) {
+    assert_false(scan_config_revision(mismatch, "default").has_value(),
+                 "mismatched or absent bucket name returns empty");
+  }
+
+  // Cluster-level (bucket-less) session matches absent or null "name", rejects named bucket.
+  const auto cluster_no_name = scan_config_revision(R"({"rev":5,"revEpoch":2})", std::nullopt);
+  assert_true(cluster_no_name.has_value() && *cluster_no_name == revision_id{ 2, 5 },
+              "cluster session matches config without name");
+  const auto cluster_null_name =
+    scan_config_revision(R"({"name":null,"rev":6,"revEpoch":2,"nodesExt":[]})", std::nullopt);
+  assert_true(cluster_null_name.has_value() && *cluster_null_name == revision_id{ 2, 6 },
+              "cluster session matches config with null name");
+  assert_false(
+    scan_config_revision(R"({"name":"default","rev":6,"revEpoch":2})", std::nullopt).has_value(),
+    "cluster session rejects bucket-scoped config");
+}
+
+void
+scan_config_revision_rejects_malformed_and_adversarial_inputs([[maybe_unused]] context& ctx)
+{
+  using couchbase::core::protocol::scan_config_revision;
+
+  for (const std::string_view bad : {
+         std::string_view{ "" },
+         std::string_view{ "not a config" },
+         std::string_view{ "[]" },
+         std::string_view{ "5" },
+         std::string_view{ "{}" },
+         std::string_view{ R"({"name":"default"})" },
+         std::string_view{ R"({"name":"default","revEpoch":1})" },
+         std::string_view{ R"({"rev":1,"name":5})" },
+         std::string_view{ R"({"Rev":1,"name":"default"})" },
+         std::string_view{ R"({"rev":"1","name":"default"})" },
+         std::string_view{ R"({"rev":null,"name":"default"})" },
+         std::string_view{ R"({"rev":-1,"name":"default"})" },
+         std::string_view{ R"({"rev":1.5,"name":"default"})" },
+         std::string_view{ R"({"rev":1.0,"name":"default"})" },
+         std::string_view{ R"({"rev":1e2,"name":"default"})" },
+         std::string_view{ R"({"rev":-0,"name":"default"})" },
+         std::string_view{ R"({"rev":01,"name":"default"})" },
+         std::string_view{ R"({"rev":9223372036854775808,"name":"default"})" },
+         std::string_view{ R"({"rev":18446744073709551616,"name":"default"})" },
+         std::string_view{ R"({"rev":1,"revEpoch":"1","name":"default"})" },
+         std::string_view{ R"({"rev":1,"revEpoch":null,"name":"default"})" },
+         std::string_view{ R"({"rev":1,"revEpoch":-1,"name":"default"})" },
+         std::string_view{ R"({"rev":{},"name":"default"})" },
+         std::string_view{ R"({"rev":1,"rev":2,"revEpoch":1,"name":"default"})" },
+         std::string_view{ R"({"rev":1,"revEpoch":1,"revEpoch":2,"name":"default"})" },
+         std::string_view{ R"({"rev":1,"name":"default","name":"default","revEpoch":1})" },
+         std::string_view{ R"({"rev":1,"name":"default","nodes":[)" },
+         std::string_view{ R"({"rev":1,"name":"default","nodes":[})" },
+         std::string_view{ R"({"rev":1,"name":"default")" },
+         std::string_view{ R"({"rev":1,"revEpoch":1,"name":"default")" },
+         std::string_view{ R"({"rev":1,"revEpoch":1,"name":"default"} trailing)" },
+         std::string_view{ R"({"nodes":[1,2,],"rev":1,"revEpoch":0,"name":"default"})" },
+         std::string_view{ R"({"uuid":tru,"rev":1,"revEpoch":0,"name":"default"})" },
+         std::string_view{ R"({"uuid":"a1)" },
+         std::string_view{ R"({"rev":1,"name":"default","uuid":)" },
+         std::string_view{ R"({"rev":1,"name":"default","uuid":"a1",})" },
+         std::string_view{ R"({/* comment */"rev":1,"revEpoch":0,"name":"default"})" },
+         std::string_view{ R"({"name":"bad\x20","rev":1,"revEpoch":0})" },
+         std::string_view{ R"({"name":"bad\uD800","rev":1,"revEpoch":0})" },
+         std::string_view{ R"({"name":"bad\uDC00","rev":1,"revEpoch":0})" },
+         std::string_view{ R"({"name":"bad\u123","rev":1,"revEpoch":0})" },
+         std::string_view{ "{\"name\":\"bad\x01\",\"rev\":1,\"revEpoch\":0}" },
+       }) {
+    assert_false(scan_config_revision(bad, "default").has_value(),
+                 "malformed or unsupported JSON falls back to parse_config(): " +
+                   std::string{ bad });
+  }
+
+  // Adversarial deeply nested brackets hit depth bound cleanly without recursion or crash.
+  std::string deep = R"({"x":)";
+  deep.append(50000, '[');
+  deep.append(50000, ']');
+  deep.append(R"(,"rev":1,"revEpoch":1,"name":"default"})");
+  assert_false(scan_config_revision(deep, "default").has_value(),
+               "excessively nested brackets return empty safely");
+
+  // Large nested array before top-level fields still scans in linear time.
+  std::string large = R"({"padding":[)";
+  for (int i = 0; i < 2000; ++i) {
+    if (i > 0) {
+      large += ',';
+    }
+    large += R"({"rev":999,"name":"other"})";
+  }
+  large += R"(],"name":"default","rev":42,"revEpoch":2})";
+  const auto scanned_large = scan_config_revision(large, "default");
+  assert_true(scanned_large.has_value() && *scanned_large == configuration::revision_id{ 2, 42 },
+              "large nested payload before revision scans accurately");
+}
+
 } // namespace
 
 auto
@@ -747,6 +956,13 @@ tests() -> test_suite
         timeout::instant },
       { CASE(map_key_by_hash_matches_map_key_across_vbuckets_and_replicas), {}, timeout::instant },
       { CASE(parses_conversational_query_capability), {}, timeout::instant },
+      { CASE(scan_config_revision_extracts_top_level_revision_and_stops_early),
+        {},
+        timeout::instant },
+      { CASE(scan_config_revision_ignores_nested_keys_and_handles_escapes_and_buckets),
+        {},
+        timeout::instant },
+      { CASE(scan_config_revision_rejects_malformed_and_adversarial_inputs), {}, timeout::instant },
     },
   };
 }

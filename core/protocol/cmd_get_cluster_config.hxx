@@ -33,6 +33,23 @@ parse_config(std::string_view input,
              std::string_view endpoint_address,
              std::uint16_t endpoint_port) -> topology::configuration;
 
+/**
+ * Extracts the top-level (revEpoch, rev) revision from a JSON cluster configuration when its
+ * top-level "name" field matches @p expected_bucket (or is absent / null when @p expected_bucket
+ * is empty).
+ *
+ * Scans top-level object members iteratively with zero heap allocations and stops once "name",
+ * "rev", and "revEpoch" are all read. Top-level keys are assumed unique: a key repeated after
+ * that point is not read, while parse_config() keeps its last occurrence. Returns std::nullopt
+ * when "rev" is absent, the bucket name does not match, "rev", "revEpoch", or "name" repeats
+ * before that point, or any scanned token is malformed or unsupported so callers can fall back
+ * to parse_config().
+ */
+[[nodiscard]] auto
+scan_config_revision(std::string_view input,
+                     std::optional<std::string_view> expected_bucket) noexcept
+  -> std::optional<topology::configuration::revision_id>;
+
 class get_cluster_config_response_body
 {
 public:
