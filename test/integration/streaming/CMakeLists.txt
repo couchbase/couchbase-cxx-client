@@ -1,0 +1,1 @@
+couchbase_add_test(integration/streaming/stream_outlives_cluster LABEL integration LINK_CLIENT)

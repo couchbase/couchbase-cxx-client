@@ -84,6 +84,9 @@ public:
   /**
    * Cancels the scan.
    *
+   * A @ref next() that is still waiting completes with @ref errc::common::request_canceled, on the
+   * calling thread, before this function returns.
+   *
    * @since 1.0.0
    * @volatile
    */

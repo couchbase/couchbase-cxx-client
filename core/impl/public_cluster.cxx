@@ -743,6 +743,9 @@ private:
     if (io_thread_.joinable()) {
       io_thread_.join();
     }
+    // The teardown posted by an earlier core_.close() is lost when notify_fork(fork_child) throws.
+    // A stream result that outlives this object relies on it.
+    core_.finish_teardown();
     // Stop asio's resolver work thread so a closed cluster whose cluster_impl is still held by
     // another handle leaves no live thread behind across a subsequent fork().
     notify_io_fork_during_close(asio::execution_context::fork_prepare);

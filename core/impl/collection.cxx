@@ -1047,8 +1047,10 @@ public:
                                                           core_scan_type,
                                                           orchestrator_opts);
         return orchestrator.scan(
-          [span_tracker, crypto_manager = std::move(crypto_manager), handler = std::move(handler)](
-            auto ec, auto core_scan_result) mutable {
+          [core,
+           span_tracker,
+           crypto_manager = std::move(crypto_manager),
+           handler = std::move(handler)](auto ec, auto core_scan_result) mutable {
             if (ec) {
               span_tracker->finish(ec);
               return handler(error(ec, "Error while starting the range scan"), {});
@@ -1056,6 +1058,7 @@ public:
             // The span stays open while the items stream; internal_scan_result reports the result.
             auto internal_result = std::make_shared<internal_scan_result>(
               std::move(core_scan_result), std::move(crypto_manager), span_tracker);
+            internal_result->close_with(core);
             return handler({}, scan_result{ internal_result });
           });
       },

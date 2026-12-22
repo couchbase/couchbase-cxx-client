@@ -24,12 +24,15 @@
 #include "core/query_stream.hxx"
 
 #include "core/error_context/query.hxx"
+#include "stream_gate.hxx"
+
 #include <atomic>
 #include <future>
 
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -56,6 +59,11 @@ public:
 
   ~internal_query_stream_result();
 
+  /**
+   * Ends the stream with cluster_closed when `cluster` closes.
+   */
+  void close_with(const core::cluster& cluster);
+
   void next(query_row_handler&& handler);
   void cancel();
 
@@ -80,7 +88,12 @@ private:
    */
   void resolve_meta_data(std::error_code ec);
 
-  core::query_stream stream_;
+  // Shared with the close hook of the cluster, which releases the stream before the io_context
+  // goes.
+  std::shared_ptr<core::impl::stream_gate<core::query_stream, std::optional<std::string>>> stream_;
+
+  // Fixed once the stream has started, and readable after the stream is gone.
+  std::optional<std::string> signature_;
 
   // The request's error context as of a successfully started stream (statement, parameters, HTTP
   // status, endpoint). A terminal error is reported against a copy of this with the trailer's

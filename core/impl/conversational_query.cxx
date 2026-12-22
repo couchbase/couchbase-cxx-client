@@ -357,24 +357,26 @@ run_buffered(std::unique_ptr<observability_recorder> recorder,
 }
 
 void
-run_streamed(std::unique_ptr<observability_recorder> recorder,
+run_streamed(const core::cluster& core,
+             std::unique_ptr<observability_recorder> recorder,
              stream_dispatch&& dispatch,
              conversational_stream_handler&& handler)
 {
-  dispatch(cq::stream_handler{ [recorder = std::move(recorder), handler = std::move(handler)](
-                                 cq::stream stream,
-                                 error_context::conversational_query ctx) mutable {
-    if (ctx.base.ec) {
-      recorder->finish(ctx.base.ec);
-      return handler(make_error(ctx), {});
-    }
-    stream.start([stream, recorder = std::move(recorder), handler = std::move(handler)](
-                   std::error_code /* always empty */) mutable {
-      handler({},
-              conversational_stream_result{ std::make_shared<internal_conversational_stream_result>(
-                std::move(stream), std::move(recorder)) });
-    });
-  } });
+  dispatch(
+    cq::stream_handler{ [core, recorder = std::move(recorder), handler = std::move(handler)](
+                          cq::stream stream, error_context::conversational_query ctx) mutable {
+      if (ctx.base.ec) {
+        recorder->finish(ctx.base.ec);
+        return handler(make_error(ctx), {});
+      }
+      stream.start([core, stream, recorder = std::move(recorder), handler = std::move(handler)](
+                     std::error_code /* always empty */) mutable {
+        auto internal = std::make_shared<internal_conversational_stream_result>(
+          std::move(stream), std::move(recorder));
+        internal->close_with(core);
+        handler({}, conversational_stream_result{ std::move(internal) });
+      });
+    } });
 }
 } // namespace couchbase::core::impl
 
@@ -473,6 +475,7 @@ conversational_query::query_stream(std::string prompt,
     return handler(error{ ec }, {});
   }
   core::impl::run_streamed(
+    impl_->core(),
     std::move(recorder),
     [core = impl_->core(), request = std::move(request)](cq::stream_handler&& h) mutable {
       core.conversational_query(std::move(request), std::move(h));

@@ -827,6 +827,24 @@ one_shot_stream_exposes_statement_before_rows(context& ctx)
   assert_success(meta_err, "the stream ends with metadata");
 }
 
+void
+a_stream_outlives_the_cluster(context& ctx)
+{
+  const fixture f{ ctx };
+  std::optional<couchbase::cluster> cluster{ f.integration.public_cluster() };
+  auto [err, stream] =
+    cluster->conversational_query()
+      .query_stream("hotels in Paris",
+                    { f.hotel },
+                    conversational_query_options{}.model(f.model()).execute(true))
+      .get();
+  assert_success(err, "the stream opens");
+  cluster.reset();
+  assert_error(stream.next().get().first, errc::network::cluster_closed, "next()");
+  assert_eq(stream.generated_statement(), std::optional<std::string>{ expected_statement });
+  stream.cancel();
+}
+
 // What PAUSE answers while the server is still creating QUERY_METADATA and its `_system` scope.
 constexpr std::uint64_t pause_failed = 19242;
 
@@ -1223,6 +1241,7 @@ tests() -> test_suite
       { CASE(one_shot_generates_without_executing), on_8_5, fixture_budget },
       { CASE(one_shot_executes_and_returns_rows), on_8_5, fixture_budget },
       { CASE(one_shot_stream_exposes_statement_before_rows), on_8_5, fixture_budget },
+      { CASE(a_stream_outlives_the_cluster), on_8_5, fixture_budget },
       { CASE(chat_lifecycle_begin_ask_pause_resume_ask_end), enterprise, persistence_budget },
       { CASE(handle_round_trip_into_second_cluster), on_8_5, fixture_budget },
       { CASE(pause_without_summarize_makes_no_model_call), enterprise, persistence_budget },

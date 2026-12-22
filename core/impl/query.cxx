@@ -224,9 +224,8 @@ dispatch_query_stream(const core::cluster& core,
     // Prepared statements rely on buffered retry/replay, so they cannot be streamed live. Run the
     // buffered path and replay the already-parsed result through a buffered query_stream — no JSON
     // re-serialization or re-parsing — so callers observe identical semantics to the adhoc path.
-    auto& io = core.io_context();
     core.execute(std::move(request),
-                 [&io, obs_rec = std::move(obs_rec), handler = std::move(handler)](
+                 [core, obs_rec = std::move(obs_rec), handler = std::move(handler)](
                    operations::query_response resp) mutable {
                    if (resp.ctx.ec) {
                      // Terminal reached before a handle exists: record the operation metric/span
@@ -235,8 +234,9 @@ dispatch_query_stream(const core::cluster& core,
                      return handler(make_error(resp.ctx), {});
                    }
                    auto stream = std::make_shared<core::query_stream>(
-                     io, std::move(resp.rows), std::move(resp.meta));
-                   stream->start([obs_rec = std::move(obs_rec),
+                     core.io_context(), std::move(resp.rows), std::move(resp.meta));
+                   stream->start([core,
+                                  obs_rec = std::move(obs_rec),
                                   handler = std::move(handler),
                                   stream,
                                   ctx = std::move(resp.ctx)](std::error_code early_error) mutable {
@@ -250,6 +250,7 @@ dispatch_query_stream(const core::cluster& core,
                      // error is reported with the same detail the buffered path would have given.
                      auto internal = std::make_shared<internal_query_stream_result>(
                        std::move(*stream), std::move(obs_rec), std::move(ctx));
+                     internal->close_with(core);
                      handler({}, query_stream_result{ std::move(internal) });
                    });
                  });
@@ -257,7 +258,7 @@ dispatch_query_stream(const core::cluster& core,
   }
 
   core.query_stream(std::move(request),
-                    [obs_rec = std::move(obs_rec), handler = std::move(handler)](
+                    [core, obs_rec = std::move(obs_rec), handler = std::move(handler)](
                       core::query_stream stream, core::error_context::query ctx) mutable {
                       if (ctx.ec) {
                         obs_rec->finish(ctx.ec);
@@ -268,6 +269,7 @@ dispatch_query_stream(const core::cluster& core,
                       // plus whatever the trailer said.
                       auto internal = std::make_shared<internal_query_stream_result>(
                         std::move(stream), std::move(obs_rec), std::move(ctx));
+                      internal->close_with(core);
                       handler({}, query_stream_result{ std::move(internal) });
                     });
 }

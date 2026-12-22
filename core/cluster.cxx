@@ -3078,8 +3078,17 @@ public:
 
   void complete_close(utils::movable_function<void()>&& handler)
   {
-    // Hooks run before the handler: the caller may stop the io_context as soon as it runs, and an
-    // operation waiting on a timer would then never complete.
+    // Before the handler: the caller may stop the io_context as soon as it runs, and an operation
+    // waiting on a timer would then never complete.
+    finish_teardown();
+    handler();
+  }
+
+  void finish_teardown()
+  {
+    if (teardown_finished_.exchange(true)) {
+      return;
+    }
     decltype(close_hooks_) hooks{};
     {
       const std::scoped_lock lock(close_hooks_mutex_);
@@ -3121,7 +3130,6 @@ public:
     if (stats_collector_) {
       stats_collector_->stop();
     }
-    handler();
   }
 
   [[nodiscard]] auto stats_collector() const -> std::shared_ptr<stats::periodic_stats_collector>
@@ -3139,8 +3147,8 @@ public:
   auto add_close_hook(std::weak_ptr<void> owner, utils::movable_function<void()>&& hook) -> bool
   {
     const std::scoped_lock lock(close_hooks_mutex_);
-    // close() sets stopped_ before it posts the teardown, and finish_close() takes the hooks under
-    // this mutex, so a hook that passes this check is called.
+    // close() sets stopped_ before it posts the teardown, and finish_teardown() takes the hooks
+    // under this mutex, so a hook that passes this check is called.
     if (stopped_) {
       return false;
     }
@@ -3460,6 +3468,7 @@ private:
   // Null when statistics are disabled.
   std::shared_ptr<stats::periodic_stats_collector> stats_collector_{ nullptr };
   std::atomic_bool stopped_{ false };
+  std::atomic_bool teardown_finished_{ false };
   std::mutex close_hooks_mutex_{};
   std::vector<std::pair<std::weak_ptr<void>, utils::movable_function<void()>>> close_hooks_{};
   std::mutex deferred_until_open_mutex_{};
@@ -4957,6 +4966,14 @@ cluster::is_protostellar() const -> bool
   }
 #endif
   return false;
+}
+
+void
+cluster::finish_teardown() const
+{
+  if (impl_) {
+    impl_->finish_teardown();
+  }
 }
 
 auto

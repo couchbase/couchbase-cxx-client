@@ -56,7 +56,8 @@ internal_scan_result::internal_scan_result(
   core::scan_result core_result,
   std::shared_ptr<crypto::manager> crypto_manager,
   std::shared_ptr<core::range_scan_span_tracker> span_tracker)
-  : core_result_{ std::move(core_result) }
+  : scan_{ std::make_shared<core::impl::stream_gate<core::scan_result, core::range_scan_item>>(
+      std::move(core_result)) }
   , crypto_manager_{ std::move(crypto_manager) }
   , span_tracker_{ std::move(span_tracker) }
 {
@@ -65,33 +66,45 @@ internal_scan_result::internal_scan_result(
 void
 internal_scan_result::next(scan_item_handler&& handler)
 {
-  return core_result_.next(
-    [&crypto_manager = crypto_manager_, span_tracker = span_tracker_, handler = std::move(handler)](
-      core::range_scan_item item, std::error_code ec) mutable {
-      if (ec == couchbase::errc::key_value::range_scan_completed) {
-        span_tracker->finish({});
-        return handler({}, {});
-      }
-      if (ec) {
-        span_tracker->finish(ec);
-        return handler(error(ec, "Error getting the next scan result item."), {});
-      }
-      handler({}, to_scan_result_item(std::move(item), crypto_manager));
-    });
+  if (finished_) {
+    return handler({}, {});
+  }
+  scan_->pull([self = shared_from_this(), handler = std::move(handler)](
+                core::range_scan_item item, std::error_code ec) mutable {
+    if (ec) {
+      self->finished_ = true;
+    }
+    if (ec == couchbase::errc::key_value::range_scan_completed) {
+      self->span_tracker_->finish({});
+      return handler({}, {});
+    }
+    if (ec) {
+      self->span_tracker_->finish(ec);
+      return handler(error(ec, "Error getting the next scan result item."), {});
+    }
+    handler({}, to_scan_result_item(std::move(item), self->crypto_manager_));
+  });
 }
 
 void
 internal_scan_result::cancel()
 {
-  if (span_tracker_) { // null in a moved-from result
-    span_tracker_->finish(errc::common::request_canceled);
-  }
-  return core_result_.cancel();
+  finished_ = true;
+  span_tracker_->finish(errc::common::request_canceled);
+  // Closed, not only cancelled: a cancelled scan does not answer an outstanding pull.
+  scan_->close(errc::common::request_canceled);
 }
 
 internal_scan_result::~internal_scan_result()
 {
   cancel();
+}
+
+void
+internal_scan_result::close_with(const core::cluster& cluster)
+{
+  scan_->close_with(cluster, []() {
+  });
 }
 
 scan_result::scan_result(std::shared_ptr<couchbase::internal_scan_result> internal)
