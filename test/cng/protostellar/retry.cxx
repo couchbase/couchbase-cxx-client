@@ -46,13 +46,16 @@
 
 #include <asio/executor_work_guard.hpp>
 #include <asio/io_context.hpp>
+#include <asio/post.hpp>
 
 #include <grpcpp/create_channel.h>
 #include <grpcpp/security/server_credentials.h>
 #include <grpcpp/server_builder.h>
 
 #include <atomic>
+#include <functional>
 #include <future>
+#include <memory>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -89,6 +92,8 @@ public:
   std::atomic<int> always_fail_calls{ 0 };
   std::atomic<int> stall_calls{ 0 };
   std::atomic<bool> stopping{ false };
+  std::promise<void> stall_entered{};
+  std::atomic<bool> stall_signaled{ false };
 
   auto Query(grpc::ServerContext* context,
              const query_v1::QueryRequest* request,
@@ -97,6 +102,17 @@ public:
     if (request->statement() == "always-fail") {
       ++always_fail_calls;
       return { grpc::StatusCode::UNAVAILABLE, "temporary failure" };
+    }
+    if (request->statement() == "stall-immediately") {
+      if (!stall_signaled.exchange(true)) {
+        stall_entered.set_value();
+      }
+      const auto give_up_by = std::chrono::steady_clock::now() + 30s;
+      while (!context->IsCancelled() && !stopping.load() &&
+             std::chrono::steady_clock::now() < give_up_by) {
+        std::this_thread::sleep_for(5ms);
+      }
+      return { grpc::StatusCode::UNAVAILABLE, "still stalled" };
     }
     if (request->statement() == "stall-on-retry") {
       if (++stall_calls == 1) {
@@ -930,6 +946,594 @@ custom_retry_strategy_rejects_non_kv([[maybe_unused]] context& ctx)
               "retry_reasons is empty when do_not_retry prevents retrying");
 }
 
+class signaling_retry_strategy final : public couchbase::retry_strategy
+{
+public:
+  explicit signaling_retry_strategy(std::chrono::milliseconds delay,
+                                    std::size_t signal_at_call = 1,
+                                    std::function<void()> on_signal = {})
+    : delay_{ delay }
+    , signal_at_call_{ signal_at_call }
+    , on_signal_{ std::move(on_signal) }
+  {
+  }
+
+  auto retry_after(const couchbase::retry_request& /* request */,
+                   couchbase::retry_reason /* reason */) -> couchbase::retry_action override
+  {
+    if (++calls_ == signal_at_call_) {
+      if (on_signal_) {
+        on_signal_();
+      }
+      entered_.set_value();
+    }
+    return couchbase::retry_action{ delay_ };
+  }
+
+  [[nodiscard]] auto to_string() const -> std::string override
+  {
+    return "signaling_retry_strategy";
+  }
+
+  [[nodiscard]] auto entered_future() -> std::future<void>
+  {
+    return entered_.get_future();
+  }
+
+private:
+  std::chrono::milliseconds delay_;
+  std::size_t signal_at_call_;
+  std::function<void()> on_signal_;
+  std::atomic<std::size_t> calls_{ 0 };
+  std::promise<void> entered_{};
+};
+
+// Closing the cluster while query and management operations sit in a 10s retry backoff must cancel
+// their timers immediately and report cluster_closed with preserved retry metadata and
+// client_context_id.
+void
+closing_cluster_cancels_non_kv_backoff_timer_immediately([[maybe_unused]] context& ctx)
+{
+  int port = 0;
+  retry_query_service query_service;
+  unavailable_bucket_admin_service bucket_service;
+  pin_callback_queue();
+
+  grpc::ServerBuilder builder;
+  builder.RegisterService(&query_service);
+  builder.RegisterService(&bucket_service);
+  builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+  auto server = builder.BuildAndStart();
+
+  auto strategy = std::make_shared<signaling_retry_strategy>(10s, 2);
+  auto entered = strategy->entered_future();
+
+  auto parsed = parse_connection_string("couchbase2://127.0.0.1:" + std::to_string(port));
+  origin cluster_origin{ cluster_credentials{}, parsed };
+  cluster_origin.options().enable_tls = false;
+  cluster_origin.options().default_retry_strategy_ = strategy;
+
+  asio::io_context io;
+  auto guard = asio::make_work_guard(io);
+  std::thread io_thread([&io]() {
+    io.run();
+  });
+  couchbase::core::cluster cluster{ io };
+
+  std::promise<std::error_code> opened;
+  cluster.open(cluster_origin, [&opened](std::error_code ec) {
+    opened.set_value(ec);
+  });
+  const auto open_ec = opened.get_future().get();
+
+  ops::query_request query_req;
+  query_req.statement = "always-fail";
+  query_req.client_context_id = "ctx-query-close";
+  query_req.timeout = 30s;
+  auto query_done = std::make_shared<std::promise<ops::query_response>>();
+  auto query_future = query_done->get_future();
+  cluster.execute(std::move(query_req), [query_done](ops::query_response r) {
+    query_done->set_value(std::move(r));
+  });
+
+  ops::management::bucket_get_all_request list_req;
+  list_req.client_context_id = "ctx-mgmt-close";
+  list_req.timeout = 30s;
+  auto list_done = std::make_shared<std::promise<ops::management::bucket_get_all_response>>();
+  auto list_future = list_done->get_future();
+  cluster.execute(std::move(list_req), [list_done](ops::management::bucket_get_all_response r) {
+    list_done->set_value(std::move(r));
+  });
+
+  const auto both_entered = entered.wait_for(5s) == std::future_status::ready;
+  auto armed = std::make_shared<std::promise<void>>();
+  asio::post(io, [armed]() {
+    armed->set_value();
+  });
+  const auto timers_armed = armed->get_future().wait_for(5s) == std::future_status::ready;
+
+  const auto close_started = std::chrono::steady_clock::now();
+  auto closed = std::make_shared<std::promise<void>>();
+  cluster.close([closed]() {
+    closed->set_value();
+  });
+  closed->get_future().get();
+
+  const auto query_arrived = query_future.wait_for(0ms) == std::future_status::ready;
+  const auto list_arrived = list_future.wait_for(0ms) == std::future_status::ready;
+  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+    std::chrono::steady_clock::now() - close_started);
+
+  ops::query_response query_res{};
+  if (query_arrived) {
+    query_res = query_future.get();
+  }
+  ops::management::bucket_get_all_response list_res{};
+  if (list_arrived) {
+    list_res = list_future.get();
+  }
+
+  guard.reset();
+  io_thread.join();
+  server->Shutdown();
+  server->Wait();
+
+  assert_false(static_cast<bool>(open_ec), "open(couchbase2://) succeeds");
+  assert_true(both_entered && timers_armed, "both non-KV ops entered the 10s backoff");
+  assert_true(query_arrived && list_arrived, "both non-KV ops completed before close returned");
+  assert_true(elapsed < 5s,
+              "non-KV backoff timers were cancelled immediately (elapsed=" +
+                std::to_string(elapsed.count()) + "ms)");
+  assert_eq(query_service.always_fail_calls.load(), 1, "no query retry dispatched after close");
+  assert_eq(bucket_service.list_calls.load(), 1, "no management retry dispatched after close");
+  assert_eq(query_res.ctx.ec,
+            std::error_code{ couchbase::errc::network::cluster_closed },
+            "query reports cluster_closed");
+  assert_eq(query_res.ctx.retry_attempts, std::size_t{ 1 }, "query preserves retry_attempts");
+  assert_eq(query_res.ctx.retry_reasons.count(couchbase::retry_reason::service_not_available),
+            std::size_t{ 1 },
+            "query preserves service_not_available");
+  assert_eq(query_res.ctx.statement, std::string{ "always-fail" }, "query preserves statement");
+  assert_eq(query_res.ctx.client_context_id,
+            std::string{ "ctx-query-close" },
+            "query preserves client_context_id");
+
+  assert_eq(list_res.ctx.ec,
+            std::error_code{ couchbase::errc::network::cluster_closed },
+            "management op reports cluster_closed");
+  assert_eq(list_res.ctx.retry_attempts, std::size_t{ 1 }, "management op preserves retries");
+  assert_eq(list_res.ctx.retry_reasons.count(couchbase::retry_reason::service_not_available),
+            std::size_t{ 1 },
+            "management op preserves service_not_available");
+  assert_eq(list_res.ctx.client_context_id,
+            std::string{ "ctx-mgmt-close" },
+            "management op preserves client_context_id");
+}
+
+// Mirrors public_cluster::do_close(): stops io_context immediately once core::cluster::close()
+// invokes its handler. Both a backoff-waiting query and a drained in-flight query must already
+// have completed before close() returns.
+void
+closing_cluster_with_immediate_io_stop_delivers_non_kv_cluster_closed([[maybe_unused]] context& ctx)
+{
+  int port = 0;
+  retry_query_service service;
+  pin_callback_queue();
+
+  grpc::ServerBuilder builder;
+  builder.RegisterService(&service);
+  builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+  auto server = builder.BuildAndStart();
+
+  auto strategy = std::make_shared<signaling_retry_strategy>(10s, 1);
+  auto backoff_entered = strategy->entered_future();
+  auto stall_entered = service.stall_entered.get_future();
+
+  auto parsed = parse_connection_string("couchbase2://127.0.0.1:" + std::to_string(port));
+  origin cluster_origin{ cluster_credentials{}, parsed };
+  cluster_origin.options().enable_tls = false;
+  cluster_origin.options().default_retry_strategy_ = strategy;
+
+  asio::io_context io;
+  auto guard = asio::make_work_guard(io);
+  std::thread io_thread([&io]() {
+    io.run();
+  });
+  couchbase::core::cluster cluster{ io };
+
+  std::promise<std::error_code> opened;
+  cluster.open(cluster_origin, [&opened](std::error_code ec) {
+    opened.set_value(ec);
+  });
+  const auto open_ec = opened.get_future().get();
+
+  ops::query_request backoff_req;
+  backoff_req.statement = "always-fail";
+  backoff_req.client_context_id = "ctx-stop-backoff";
+  backoff_req.timeout = 30s;
+  auto backoff_done = std::make_shared<std::promise<ops::query_response>>();
+  auto backoff_future = backoff_done->get_future();
+  cluster.execute(std::move(backoff_req), [backoff_done](ops::query_response r) {
+    backoff_done->set_value(std::move(r));
+  });
+
+  ops::query_request stall_req;
+  stall_req.statement = "stall-immediately";
+  stall_req.client_context_id = "ctx-stop-stall";
+  stall_req.timeout = 30s;
+  auto stall_done = std::make_shared<std::promise<ops::query_response>>();
+  auto stall_future = stall_done->get_future();
+  cluster.execute(std::move(stall_req), [stall_done](ops::query_response r) {
+    stall_done->set_value(std::move(r));
+  });
+
+  const auto both_ready = backoff_entered.wait_for(5s) == std::future_status::ready &&
+                          stall_entered.wait_for(5s) == std::future_status::ready;
+  auto armed = std::make_shared<std::promise<void>>();
+  asio::post(io, [armed]() {
+    armed->set_value();
+  });
+  const auto timer_armed = armed->get_future().wait_for(5s) == std::future_status::ready;
+
+  auto closed = std::make_shared<std::promise<void>>();
+  cluster.close([closed]() {
+    closed->set_value();
+  });
+  closed->get_future().get();
+  io.stop();
+  guard.reset();
+  io_thread.join();
+  service.stopping.store(true);
+  server->Shutdown();
+  server->Wait();
+
+  const auto backoff_arrived = backoff_future.wait_for(0ms) == std::future_status::ready;
+  const auto stall_arrived = stall_future.wait_for(0ms) == std::future_status::ready;
+  ops::query_response backoff_res{};
+  if (backoff_arrived) {
+    backoff_res = backoff_future.get();
+  }
+  ops::query_response stall_res{};
+  if (stall_arrived) {
+    stall_res = stall_future.get();
+  }
+
+  assert_false(static_cast<bool>(open_ec), "open(couchbase2://) succeeds");
+  assert_true(both_ready && timer_armed, "backoff timer armed and in-flight query active");
+  assert_true(backoff_arrived,
+              "backed-off query completed before close() returned and io.stop() ran");
+  assert_eq(backoff_res.ctx.ec,
+            std::error_code{ couchbase::errc::network::cluster_closed },
+            "backed-off query reports cluster_closed");
+  assert_eq(backoff_res.ctx.retry_attempts, std::size_t{ 1 }, "retry_attempts preserved");
+  assert_eq(backoff_res.ctx.retry_reasons.count(couchbase::retry_reason::service_not_available),
+            std::size_t{ 1 },
+            "service_not_available preserved");
+  assert_eq(backoff_res.ctx.client_context_id,
+            std::string{ "ctx-stop-backoff" },
+            "client_context_id preserved");
+  assert_true(stall_arrived,
+              "drained in-flight query completed before close() returned and io.stop() ran");
+  assert_eq(stall_res.ctx.ec,
+            std::error_code{ couchbase::errc::common::request_canceled },
+            "drained in-flight query reports request_canceled");
+}
+
+void
+non_kv_execute_after_close_preserves_client_context_id([[maybe_unused]] context& ctx)
+{
+  int port = 0;
+  retry_query_service service;
+  pin_callback_queue();
+
+  grpc::ServerBuilder builder;
+  builder.RegisterService(&service);
+  builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+  auto server = builder.BuildAndStart();
+
+  auto parsed = parse_connection_string("couchbase2://127.0.0.1:" + std::to_string(port));
+  origin cluster_origin{ cluster_credentials{}, parsed };
+  cluster_origin.options().enable_tls = false;
+
+  asio::io_context io;
+  auto guard = asio::make_work_guard(io);
+  std::thread io_thread([&io]() {
+    io.run();
+  });
+  couchbase::core::cluster cluster{ io };
+
+  auto opened = std::make_shared<std::promise<std::error_code>>();
+  cluster.open(cluster_origin, [opened](std::error_code ec) {
+    opened->set_value(ec);
+  });
+  const auto open_ec = opened->get_future().get();
+
+  auto closed = std::make_shared<std::promise<void>>();
+  cluster.close([closed]() {
+    closed->set_value();
+  });
+  closed->get_future().get();
+
+  ops::query_request query_req;
+  query_req.statement = "SELECT 1";
+  query_req.client_context_id = "ctx-after-close-query";
+  auto query_done = std::make_shared<std::promise<ops::query_response>>();
+  auto query_future = query_done->get_future();
+  cluster.execute(std::move(query_req), [query_done](ops::query_response r) {
+    query_done->set_value(std::move(r));
+  });
+
+  ops::management::bucket_get_all_request list_req;
+  list_req.client_context_id = "ctx-after-close-mgmt";
+  auto list_done = std::make_shared<std::promise<ops::management::bucket_get_all_response>>();
+  auto list_future = list_done->get_future();
+  cluster.execute(std::move(list_req), [list_done](ops::management::bucket_get_all_response r) {
+    list_done->set_value(std::move(r));
+  });
+
+  const auto query_res = query_future.get();
+  const auto list_res = list_future.get();
+
+  guard.reset();
+  io_thread.join();
+  server->Shutdown();
+  server->Wait();
+
+  assert_false(static_cast<bool>(open_ec), "open(couchbase2://) succeeds");
+  assert_eq(query_res.ctx.ec,
+            std::error_code{ couchbase::errc::network::cluster_closed },
+            "post-close query reports cluster_closed");
+  assert_eq(query_res.ctx.client_context_id,
+            std::string{ "ctx-after-close-query" },
+            "post-close query preserves client_context_id");
+  assert_eq(list_res.ctx.ec,
+            std::error_code{ couchbase::errc::network::cluster_closed },
+            "post-close management op reports cluster_closed");
+  assert_eq(list_res.ctx.client_context_id,
+            std::string{ "ctx-after-close-mgmt" },
+            "post-close management op preserves client_context_id");
+}
+
+void
+non_kv_huge_and_negative_retry_delays_are_clamped_safely([[maybe_unused]] context& ctx)
+{
+  // Part A: milliseconds::min() clamps to zero without signed duration underflow and retries.
+  {
+    int port = 0;
+    retry_query_service service;
+    pin_callback_queue();
+
+    grpc::ServerBuilder builder;
+    builder.RegisterService(&service);
+    builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+    auto server = builder.BuildAndStart();
+
+    auto strategy = std::make_shared<signaling_retry_strategy>(std::chrono::milliseconds::min(), 1);
+    auto entered = strategy->entered_future();
+
+    auto parsed = parse_connection_string("couchbase2://127.0.0.1:" + std::to_string(port));
+    origin cluster_origin{ cluster_credentials{}, parsed };
+    cluster_origin.options().enable_tls = false;
+    cluster_origin.options().default_retry_strategy_ = strategy;
+
+    asio::io_context io;
+    auto guard = asio::make_work_guard(io);
+    std::thread io_thread([&io]() {
+      io.run();
+    });
+    couchbase::core::cluster cluster{ io };
+
+    auto opened = std::make_shared<std::promise<std::error_code>>();
+    cluster.open(cluster_origin, [opened](std::error_code ec) {
+      opened->set_value(ec);
+    });
+    const auto open_ec = opened->get_future().get();
+
+    ops::query_request req;
+    req.statement = "retry";
+    req.timeout = 5s;
+    auto done = std::make_shared<std::promise<ops::query_response>>();
+    auto future = done->get_future();
+    cluster.execute(std::move(req), [done](ops::query_response r) {
+      done->set_value(std::move(r));
+    });
+
+    const auto arrived = future.wait_for(5s) == std::future_status::ready;
+    const auto strategy_called = entered.wait_for(0ms) == std::future_status::ready;
+    ops::query_response res{};
+    if (arrived) {
+      res = future.get();
+    }
+
+    auto closed = std::make_shared<std::promise<void>>();
+    cluster.close([closed]() {
+      closed->set_value();
+    });
+    closed->get_future().get();
+    guard.reset();
+    io_thread.join();
+    server->Shutdown();
+    server->Wait();
+
+    assert_false(static_cast<bool>(open_ec), "open succeeds for negative delay query");
+    assert_true(strategy_called, "retry strategy returned milliseconds::min()");
+    assert_true(arrived, "negative delay query completed");
+    assert_false(static_cast<bool>(res.ctx.ec), "negative delay query succeeded on retry");
+    assert_eq(service.retry_calls.load(), 2, "exactly two query attempts ran");
+  }
+
+  // Part B: milliseconds::max() caps at the deadline without overflowing steady_clock::time_point.
+  {
+    int port = 0;
+    retry_query_service service;
+    pin_callback_queue();
+
+    grpc::ServerBuilder builder;
+    builder.RegisterService(&service);
+    builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+    auto server = builder.BuildAndStart();
+
+    auto strategy = std::make_shared<signaling_retry_strategy>(std::chrono::milliseconds::max(), 1);
+    auto entered = strategy->entered_future();
+
+    auto parsed = parse_connection_string("couchbase2://127.0.0.1:" + std::to_string(port));
+    origin cluster_origin{ cluster_credentials{}, parsed };
+    cluster_origin.options().enable_tls = false;
+    cluster_origin.options().default_retry_strategy_ = strategy;
+
+    asio::io_context io;
+    auto guard = asio::make_work_guard(io);
+    std::thread io_thread([&io]() {
+      io.run();
+    });
+    couchbase::core::cluster cluster{ io };
+
+    auto opened = std::make_shared<std::promise<std::error_code>>();
+    cluster.open(cluster_origin, [opened](std::error_code ec) {
+      opened->set_value(ec);
+    });
+    const auto open_ec = opened->get_future().get();
+
+    const auto started = std::chrono::steady_clock::now();
+    ops::query_request req;
+    req.statement = "always-fail";
+    req.readonly = true;
+    req.timeout = 500ms;
+    auto done = std::make_shared<std::promise<ops::query_response>>();
+    auto future = done->get_future();
+    cluster.execute(std::move(req), [done](ops::query_response r) {
+      done->set_value(std::move(r));
+    });
+
+    const auto arrived = future.wait_for(5s) == std::future_status::ready;
+    const auto elapsed = std::chrono::steady_clock::now() - started;
+    const auto strategy_called = entered.wait_for(0ms) == std::future_status::ready;
+    ops::query_response res{};
+    if (arrived) {
+      res = future.get();
+    }
+
+    auto closed = std::make_shared<std::promise<void>>();
+    cluster.close([closed]() {
+      closed->set_value();
+    });
+    closed->get_future().get();
+    guard.reset();
+    io_thread.join();
+    server->Shutdown();
+    server->Wait();
+
+    assert_false(static_cast<bool>(open_ec), "open succeeds for max delay query");
+    assert_true(strategy_called, "retry strategy returned milliseconds::max()");
+    assert_true(arrived, "max-delay query timed out on deadline");
+    assert_eq(res.ctx.ec,
+              std::error_code{ couchbase::errc::common::unambiguous_timeout },
+              "max-delay read-only query reports unambiguous_timeout");
+    assert_eq(service.always_fail_calls.load(), 1, "huge delay waited until deadline without spin");
+    assert_true(elapsed >= 400ms, "huge delay waited out the deadline budget");
+  }
+}
+
+void
+non_kv_timer_expiry_after_stopped_does_not_redispatch_rpc([[maybe_unused]] context& ctx)
+{
+  int port = 0;
+  retry_query_service service;
+  pin_callback_queue();
+
+  grpc::ServerBuilder builder;
+  builder.RegisterService(&service);
+  builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+  auto server = builder.BuildAndStart();
+
+  asio::io_context io;
+  auto guard = asio::make_work_guard(io);
+  std::thread io_thread([&io]() {
+    io.run();
+  });
+
+  auto gate1_entered = std::make_shared<std::promise<void>>();
+  auto gate1_release = std::make_shared<std::promise<void>>();
+  auto gate1_release_future = gate1_release->get_future().share();
+  auto strategy = std::make_shared<signaling_retry_strategy>(
+    100ms, 1, [&io, gate1_entered, gate1_release_future]() {
+      asio::post(io, [gate1_entered, gate1_release_future]() {
+        gate1_entered->set_value();
+        gate1_release_future.wait();
+      });
+    });
+  auto entered = strategy->entered_future();
+
+  auto parsed = parse_connection_string("couchbase2://127.0.0.1:" + std::to_string(port));
+  origin cluster_origin{ cluster_credentials{}, parsed };
+  cluster_origin.options().enable_tls = false;
+  cluster_origin.options().default_retry_strategy_ = strategy;
+
+  couchbase::core::cluster cluster{ io };
+
+  auto opened = std::make_shared<std::promise<std::error_code>>();
+  cluster.open(cluster_origin, [opened](std::error_code ec) {
+    opened->set_value(ec);
+  });
+  const auto open_ec = opened->get_future().get();
+
+  ops::query_request req;
+  req.statement = "always-fail";
+  req.client_context_id = "ctx-gate-query";
+  req.timeout = 30s;
+  auto done = std::make_shared<std::promise<ops::query_response>>();
+  auto future = done->get_future();
+  cluster.execute(std::move(req), [done](ops::query_response r) {
+    done->set_value(std::move(r));
+  });
+
+  const auto timer_scheduled = entered.wait_for(5s) == std::future_status::ready;
+  const auto paused1 = gate1_entered->get_future().wait_for(5s) == std::future_status::ready;
+  std::this_thread::sleep_for(200ms);
+
+  auto gate2_entered = std::make_shared<std::promise<void>>();
+  auto gate2_release = std::make_shared<std::promise<void>>();
+  auto gate2_release_future = gate2_release->get_future().share();
+  asio::post(io, [gate2_entered, gate2_release_future]() {
+    gate2_entered->set_value();
+    gate2_release_future.wait();
+  });
+  gate1_release->set_value();
+  const auto paused2 = gate2_entered->get_future().wait_for(5s) == std::future_status::ready;
+
+  auto closed = std::make_shared<std::promise<void>>();
+  cluster.close([closed]() {
+    closed->set_value();
+  });
+  gate2_release->set_value();
+  closed->get_future().get();
+
+  const auto arrived = future.wait_for(0ms) == std::future_status::ready;
+  ops::query_response res{};
+  if (arrived) {
+    res = future.get();
+  }
+
+  guard.reset();
+  io_thread.join();
+  server->Shutdown();
+  server->Wait();
+
+  assert_false(static_cast<bool>(open_ec), "open(couchbase2://) succeeds");
+  assert_true(timer_scheduled && paused1 && paused2,
+              "timer armed and queued strictly ahead of finish_close()");
+  assert_true(arrived, "query completed before close() returned");
+  assert_eq(res.ctx.ec,
+            std::error_code{ couchbase::errc::network::cluster_closed },
+            "expired query timer after close() reports cluster_closed");
+  assert_eq(res.ctx.client_context_id,
+            std::string{ "ctx-gate-query" },
+            "expired query timer after close() preserves client_context_id");
+  assert_eq(service.always_fail_calls.load(),
+            1,
+            "expired query timer after stopped_ dispatches zero new RPCs");
+}
+
 } // namespace
 
 auto
@@ -947,6 +1551,13 @@ tests() -> test_suite
       { CASE(non_kv_management_budget_exhaustion), {}, timeout::integration },
       { CASE(operation_kind_for_classifies_all_non_kv_requests) },
       { CASE(custom_retry_strategy_rejects_non_kv), {}, timeout::integration },
+      { CASE(closing_cluster_cancels_non_kv_backoff_timer_immediately), {}, timeout::slow },
+      { CASE(closing_cluster_with_immediate_io_stop_delivers_non_kv_cluster_closed),
+        {},
+        timeout::slow },
+      { CASE(non_kv_execute_after_close_preserves_client_context_id), {}, timeout::slow },
+      { CASE(non_kv_huge_and_negative_retry_delays_are_clamped_safely), {}, timeout::slow },
+      { CASE(non_kv_timer_expiry_after_stopped_does_not_redispatch_rpc), {}, timeout::slow },
     },
   };
 }

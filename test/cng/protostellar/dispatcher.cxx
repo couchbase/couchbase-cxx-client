@@ -258,6 +258,73 @@ destructor_cancels_and_drains_an_in_flight_call([[maybe_unused]] context& ctx)
               "the destructor cancels the call rather than waiting out the server delay");
 }
 
+void
+close_drains_in_flight_calls_and_rejects_subsequent_dispatches_inline([[maybe_unused]] context& ctx)
+{
+  in_process_server server{ 2000ms };
+  const auto channel = server.channel();
+  auto stub = kv::KvService::NewStub(channel);
+
+  kv::GetRequest request;
+  request.set_key("k1");
+
+  asio::io_context io;
+  dispatcher disp{ io, channel };
+
+  bool drained_handler_ran = false;
+  disp.unary<kv::GetResponse>(
+    timeout::network,
+    [&](grpc::ClientContext& call_ctx,
+        kv::GetResponse& response,
+        std::function<void(grpc::Status)> callback) {
+      stub->async()->Get(&call_ctx, &request, &response, std::move(callback));
+    },
+    [&](grpc::Status, kv::GetResponse) {
+      drained_handler_ran = true;
+    });
+
+  const auto started = std::chrono::steady_clock::now();
+  disp.close();
+  const auto elapsed = std::chrono::steady_clock::now() - started;
+
+  assert_false(drained_handler_ran,
+               "in-flight completion is posted onto io rather than run inline");
+  assert_true(elapsed < 1500ms, "close() cancels and drains in-flight calls immediately");
+
+  // Subsequent dispatches and post_or_invoke() calls run inline on the calling thread without
+  // touching io or launching gRPC calls.
+  bool late_unary_ran = false;
+  grpc::Status late_status{};
+  std::thread::id late_thread{};
+  disp.unary<kv::GetResponse>(
+    timeout::network,
+    [&](grpc::ClientContext& call_ctx,
+        kv::GetResponse& response,
+        std::function<void(grpc::Status)> callback) {
+      stub->async()->Get(&call_ctx, &request, &response, std::move(callback));
+    },
+    [&](grpc::Status status, kv::GetResponse) {
+      late_unary_ran = true;
+      late_status = std::move(status);
+      late_thread = std::this_thread::get_id();
+    });
+
+  bool post_ran_inline = false;
+  disp.post_or_invoke([&]() {
+    post_ran_inline = true;
+  });
+
+  // close() is idempotent.
+  disp.close();
+
+  assert_true(late_unary_ran, "unary() after close() completes inline without running io");
+  assert_true(late_status.error_code() == grpc::StatusCode::CANCELLED,
+              "unary() after close() reports CANCELLED");
+  assert_true(late_thread == std::this_thread::get_id(),
+              "unary() after close() invokes handler on the calling thread");
+  assert_true(post_ran_inline, "post_or_invoke() after close() invokes inline without touching io");
+}
+
 } // namespace
 
 auto
@@ -273,6 +340,9 @@ tests() -> test_suite
         timeout::network },
       { CASE(cancellation_surfaces_as_cancelled), {}, timeout::network },
       { CASE(destructor_cancels_and_drains_an_in_flight_call), {}, timeout::network },
+      { CASE(close_drains_in_flight_calls_and_rejects_subsequent_dispatches_inline),
+        {},
+        timeout::network },
     },
   };
 }
