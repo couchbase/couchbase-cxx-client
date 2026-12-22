@@ -425,8 +425,13 @@ module PackageTestArtifacts
       File.write(File.join(build_dir, "framework_selftest_include.cmake"), "# fw\n")
       File.write(File.join(build_dir, "framework_selftest_tests.cmake"), "# fw\n")
       File.write(File.join(build_dir, "test/CTestTestfile.cmake"), "# test\n")
+      File.write(File.join(build_dir, "test/unit/transactions/CTestTestfile.cmake"), "# unit tx\n")
+      File.write(File.join(build_dir, "test/unit/transactions/unit_transactions_async_callbacks_include.cmake"), "# fw\n")
+      File.write(File.join(build_dir, "test/unit/transactions/unit_transactions_async_callbacks_tests.cmake"), "# fw\n")
       File.write(File.join(build_dir, "test/test_integration_crud_include-deadbeef.cmake"), "# catch2\n")
       File.write(File.join(build_dir, "test/test_integration_crud_tests-deadbeef.cmake"), "# catch2\n")
+      File.write(File.join(build_dir, "test/test_transaction_simple_include-cafebabe.cmake"), "# catch2\n")
+      File.write(File.join(build_dir, "test/test_transaction_simple_tests-cafebabe.cmake"), "# catch2\n")
 
       # Junk files that must be excluded
       File.write(File.join(build_dir, "CMakeFiles/obj.dir/a.cxx.o"), "OBJ")
@@ -448,19 +453,40 @@ module PackageTestArtifacts
         File.chmod(0o755, full)
       end
 
-      # Mock ctest that reads the extracted build dir and honors --label-regex
+      # Mock ctest that verifies required CTest metadata files exist in dir and honors --label-regex
       mock_ctest = File.join(tmp, "mock-ctest")
       File.write(mock_ctest, <<~RUBY)
         #!/usr/bin/env ruby
         require "json"
         dir = ARGV[ARGV.index("--test-dir") + 1]
         regex = ARGV.include?("--label-regex") ? Regexp.new(ARGV[ARGV.index("--label-regex") + 1]) : nil
-        all = [
-          { "name" => "unit_transactions.a", "command" => ["\#{dir}/test/unit/transactions/unit_transactions_async_callbacks"], "properties" => [{ "name" => "LABELS", "value" => ["unit"] }] },
-          { "name" => "framework_selftest.a", "command" => ["\#{dir}/framework_selftest"], "properties" => [{ "name" => "LABELS", "value" => ["cng"] }] },
-          { "name" => "crud.a", "command" => ["\#{dir}/test/test_integration_crud"], "properties" => [{ "name" => "LABELS", "value" => ["integration"] }] },
-          { "name" => "txn.a", "command" => ["\#{dir}/test/test_transaction_simple"], "properties" => [{ "name" => "LABELS", "value" => ["transaction"] }] }
+        %w[CTestTestfile.cmake test/CTestTestfile.cmake _deps/catch2-build/CTestTestfile.cmake test/unit/transactions/CTestTestfile.cmake].each do |rel|
+          unless File.file?(File.join(dir, rel))
+            warn "missing required \#{rel} in \#{dir}"
+            exit 1
+          end
+        end
+        entries = [
+          ["unit_transactions.a", "test/unit/transactions/unit_transactions_async_callbacks", "unit",
+           "test/unit/transactions/unit_transactions_async_callbacks_include.cmake",
+           "test/unit/transactions/unit_transactions_async_callbacks_tests.cmake"],
+          ["framework_selftest.a", "framework_selftest", "cng",
+           "framework_selftest_include.cmake",
+           "framework_selftest_tests.cmake"],
+          ["crud.a", "test/test_integration_crud", "integration",
+           "test/test_integration_crud_include-deadbeef.cmake",
+           "test/test_integration_crud_tests-deadbeef.cmake"],
+          ["txn.a", "test/test_transaction_simple", "transaction",
+           "test/test_transaction_simple_include-cafebabe.cmake",
+           "test/test_transaction_simple_tests-cafebabe.cmake"]
         ]
+        all = entries.map do |name, exe, label, inc_file, tests_file|
+          if File.file?(File.join(dir, inc_file)) && File.file?(File.join(dir, tests_file))
+            { "name" => name, "command" => [File.join(dir, exe)], "properties" => [{ "name" => "LABELS", "value" => [label] }] }
+          else
+            { "name" => "\#{name.split('.').first}_NOT_BUILT", "command" => ["/usr/bin/cmake", "-E", "false"], "properties" => [{ "name" => "LABELS", "value" => [label] }] }
+          end
+        end
         selected = regex ? all.select { |t| t["properties"][0]["value"].any? { |l| l.match?(regex) } } : all
         puts JSON.generate({ "tests" => selected })
       RUBY
@@ -515,6 +541,26 @@ module PackageTestArtifacts
       assert.call(!File.exist?(File.join(check_dir, "examples/start_using")), "excluded examples")
       assert.call(!File.exist?(File.join(check_dir, "CMakeFiles")), "excluded CMakeFiles")
       assert.call(!File.exist?(File.join(check_dir, "libcouchbase_cxx_client_static_intermediate.a")), "excluded .a")
+
+      # Negative control: archive missing a *_tests*.cmake file must fail verify_archive
+      broken_dir = File.join(tmp, "broken-src")
+      extract_tar_zst(File.join(out_dir, "build-integration.tar.zst"), broken_dir)
+      File.delete(File.join(broken_dir, "framework_selftest_tests.cmake"))
+      broken_archive = File.join(tmp, "broken.tar.zst")
+      broken_files = Dir.glob("**/*", File::FNM_DOTMATCH, base: broken_dir).reject do |p|
+        base = File.basename(p)
+        base == "." || base == ".." || File.directory?(File.join(broken_dir, p))
+      end
+      create_tar_zst(broken_dir, broken_files.sort, broken_archive)
+      expected_disc = DiscoveryResult.new(
+        { "unit" => 1, "cng" => 1, "integration" => 1, "transaction" => 1 },
+        { "integration" => Set.new(["test/test_integration_crud"]) }
+      )
+      assert_raises_error.call(/unbuilt placeholder/, "reject archive missing CTest metadata") do
+        verify_archive(broken_archive, parse_suite_spec("broken.tar.zst=integration"),
+                       File.join(tmp, "broken-verify"), expected_disc,
+                       forbidden_dir: nil, ctest_bin: mock_ctest, run_ldd: false)
+      end
     end
 
     puts "package-test-artifacts.rb self-test: OK"
