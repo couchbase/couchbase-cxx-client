@@ -19,6 +19,7 @@
 
 #include "core/impl/error.hxx"
 #include "core/impl/observability_recorder.hxx"
+#include "core/impl/watch_query_indexes.hxx"
 #include "core/logger/logger.hxx"
 #include "core/operations/management/query_index_build_deferred.hxx"
 #include "core/operations/management/query_index_create.hxx"
@@ -29,9 +30,11 @@
 #include <couchbase/collection_query_index_manager.hxx>
 #include <couchbase/query_index_manager.hxx>
 
+#include <asio/post.hpp>
 #include <asio/steady_timer.hpp>
 
 #include <algorithm>
+#include <mutex>
 #include <utility>
 
 #include "couchbase/bucket.hxx"
@@ -63,17 +66,17 @@ class watch_context : public std::enable_shared_from_this<watch_context>
 public:
   watch_context(couchbase::core::cluster core,
                 std::string bucket_name,
-                std::vector<std::string> index_names,
-                couchbase::watch_query_indexes_options::built options,
                 std::string scope_name,
                 std::string collection_name,
+                std::vector<std::string> index_names,
+                couchbase::watch_query_indexes_options::built options,
                 watch_query_indexes_handler&& handler)
     : core_(std::move(core))
     , bucket_name_(std::move(bucket_name))
-    , index_names_(std::move(index_names))
-    , options_(std::move(options))
     , scope_name_(std::move(scope_name))
     , collection_name_(std::move(collection_name))
+    , index_names_(std::move(index_names))
+    , options_(std::move(options))
     , handler_(std::move(handler))
     , observability_recorder_(
         create_observability_recorder(core::tracing::operation::mgr_query_watch_indexes,
@@ -81,59 +84,67 @@ public:
   {
   }
 
-  watch_context(watch_context&& other) noexcept
-    : core_(std::move(other.core_))
-    , bucket_name_(std::move(other.bucket_name_))
-    , index_names_(std::move(other.index_names_))
-    , options_(std::move(other.options_))
-    , scope_name_(std::move(other.scope_name_))
-    , collection_name_(std::move(other.collection_name_))
-    , handler_(std::move(other.handler_))
-    , observability_recorder_(std::move(other.observability_recorder_))
-    , timer_(std::move(other.timer_))
-    , start_time_(other.start_time_)
-    , timeout_(other.timeout_)
-    , attempts_(other.attempts_.load())
-  {
-  }
-
   watch_context(const watch_context&) = delete;
+  watch_context(watch_context&&) = delete;
   auto operator=(const watch_context&) -> watch_context& = delete;
   auto operator=(watch_context&&) -> watch_context& = delete;
 
   ~watch_context()
   {
-    // Fail closed. During the polling-interval backoff the context is kept alive only by its own
-    // timer on the io_context; if the io_context is torn down then, that pending wait is dropped
-    // without running and the context is destroyed here with handler_ still set. Deliver an error
-    // so a std::future caller never observes broken_promise and a callback caller never hangs. (The
-    // GET-ALL request phase already fails closed -- core_.execute delivers request_canceled on
-    // close.) A moved-from context has an empty handler_, so this is a no-op there. Mirror
-    // finish(): move the handler out before invoking it and end the observability span, so the
-    // watch metrics are not left dangling on shutdown.
-    if (handler_) {
-      watch_query_indexes_handler handler{};
-      std::swap(handler, handler_);
+    // Fail closed if the io_context is torn down while a continuation is still queued. By the time
+    // the destructor runs, the last shared_ptr is gone, so no other thread can run finish().
+    if (!finished_) {
       try {
         observability_recorder_->finish(errc::network::cluster_closed);
-        handler(couchbase::error{ errc::network::cluster_closed });
       } catch (...) { // NOLINT(bugprone-empty-catch)
+      }
+      if (handler_) {
+        auto handler = std::move(handler_);
+        try {
+          handler(couchbase::error{ errc::network::cluster_closed });
+        } catch (...) { // NOLINT(bugprone-empty-catch)
+        }
       }
     }
   }
 
+  void start()
+  {
+    // Register a close hook before posting work: close() runs hooks synchronously before its
+    // handler (which may stop the io_context), cancelling timer_ and delivering cluster_closed.
+    // An already-closed cluster completes inline so a caller on a stopped io_context never hangs.
+    const std::weak_ptr<watch_context> weak_for_close = shared_from_this();
+    if (!core_.add_close_hook(weak_for_close, [weak_for_close]() {
+          if (auto self = weak_for_close.lock(); self) {
+            self->finish(errc::network::cluster_closed);
+          }
+        })) {
+      finish(errc::network::cluster_closed);
+      return;
+    }
+    asio::post(core_.io_context(), [ctx = shared_from_this()]() {
+      ctx->execute();
+    });
+  }
+
   void execute()
   {
-    const auto [origin_ec, origin] = core_.origin();
-    if (origin_ec) {
-      core::operations::management::query_index_get_all_response resp{};
-      finish(resp, origin_ec);
+    if (is_finished()) {
+      return;
+    }
+    if (core_.is_closed()) {
+      finish(errc::network::cluster_closed);
+      return;
+    }
+    const auto left = remaining();
+    if (left <= std::chrono::milliseconds::zero()) {
+      finish(couchbase::errc::common::ambiguous_timeout);
       return;
     }
 
     auto get_all_obs_rec = create_suboperation_observability_recorder(
       core::tracing::operation::mgr_query_get_all_indexes, observability_recorder_);
-    auto query_obs_rec = origin.uses_protostellar()
+    auto query_obs_rec = core_.is_protostellar()
                            ? nullptr
                            : create_query_suboperation_observability_recorder(
                                bucket_name_, scope_name_, collection_name_, get_all_obs_rec);
@@ -143,7 +154,7 @@ public:
       collection_name_,
       {},
       {},
-      remaining(),
+      left,
       query_obs_rec ? query_obs_rec->operation_span() : get_all_obs_rec->operation_span(),
     };
     return core_.execute(std::move(get_all_request),
@@ -154,29 +165,49 @@ public:
                              query_obs_rec->finish(resp.ctx.retry_attempts, resp.ctx.ec);
                            }
                            get_all_obs_rec->finish(resp.ctx.retry_attempts, resp.ctx.ec);
+                           if (ctx->is_finished()) {
+                             return;
+                           }
                            if (ctx->check(resp)) {
-                             ctx->finish(resp, {});
-                           } else if (ctx->remaining().count() <= 0) {
-                             ctx->finish(resp, couchbase::errc::common::ambiguous_timeout);
+                             ctx->finish(std::move(resp.ctx));
                            } else {
-                             ctx->poll();
+                             ctx->poll(std::move(resp.ctx));
                            }
                          });
   }
 
 private:
-  template<typename Response>
-  void finish(Response& resp, std::optional<std::error_code> ec)
+  [[nodiscard]] auto is_finished() const -> bool
+  {
+    const std::scoped_lock lock(mutex_);
+    return finished_;
+  }
+
+  void finish(std::error_code ec)
+  {
+    core::error_context::http ctx{};
+    ctx.ec = ec;
+    finish(std::move(ctx));
+  }
+
+  void finish(core::error_context::http ctx)
   {
     watch_query_indexes_handler handler{};
-    std::swap(handler, handler_);
-    if (handler) {
-      if (ec.has_value()) {
-        resp.ctx.ec = ec.value();
+    {
+      const std::scoped_lock lock(mutex_);
+      if (finished_) {
+        return;
       }
-      observability_recorder_->finish(resp.ctx.ec);
-      handler(core::impl::make_error(resp.ctx));
+      finished_ = true;
       timer_.cancel();
+      handler = std::move(handler_);
+    }
+    try {
+      observability_recorder_->finish(ctx.ec);
+    } catch (...) { // NOLINT(bugprone-empty-catch)
+    }
+    if (handler) {
+      handler(core::impl::make_error(ctx));
     }
   }
 
@@ -188,8 +219,17 @@ private:
 
   auto check(couchbase::core::operations::management::query_index_get_all_response& resp) -> bool
   {
-    if (resp.ctx.ec == couchbase::errc::common::ambiguous_timeout) {
+    if (resp.ctx.ec == couchbase::errc::network::cluster_closed ||
+        (resp.ctx.ec && core_.is_closed())) {
+      resp.ctx.ec = couchbase::errc::network::cluster_closed;
+      return true;
+    }
+    if (resp.ctx.ec == couchbase::errc::common::ambiguous_timeout ||
+        resp.ctx.ec == couchbase::errc::common::unambiguous_timeout) {
       return false;
+    }
+    if (resp.ctx.ec) {
+      return true;
     }
     bool complete = true;
 
@@ -200,7 +240,7 @@ private:
                                      return index.name == name;
                                    });
       if (it == resp.indexes.end()) {
-        finish(resp, couchbase::errc::common::index_not_found);
+        resp.ctx.ec = couchbase::errc::common::index_not_found;
         return true;
       }
       complete &= it->state == "online";
@@ -216,10 +256,30 @@ private:
     return complete;
   }
 
-  void poll()
+  void poll(core::error_context::http ctx)
   {
-    timer_.expires_after(options_.polling_interval);
-    timer_.async_wait([ctx = shared_from_this()](asio::error_code) {
+    if (core_.is_closed()) {
+      ctx.ec = couchbase::errc::network::cluster_closed;
+      finish(std::move(ctx));
+      return;
+    }
+    const auto left = remaining();
+    if (left <= std::chrono::milliseconds::zero()) {
+      ctx.ec = couchbase::errc::common::ambiguous_timeout;
+      finish(std::move(ctx));
+      return;
+    }
+    const auto delay =
+      std::max(std::chrono::milliseconds::zero(), std::min(options_.polling_interval, left));
+    const std::scoped_lock lock(mutex_);
+    if (finished_) {
+      return;
+    }
+    timer_.expires_after(delay);
+    timer_.async_wait([ctx = shared_from_this()](asio::error_code ec) {
+      if (ec) {
+        return;
+      }
       ctx->execute();
     });
   }
@@ -257,20 +317,44 @@ private:
 
   couchbase::core::cluster core_;
   std::string bucket_name_;
-  std::vector<std::string> index_names_;
-  couchbase::watch_query_indexes_options::built options_;
   std::string scope_name_;
   std::string collection_name_;
+  std::vector<std::string> index_names_;
+  couchbase::watch_query_indexes_options::built options_;
   watch_query_indexes_handler handler_;
   std::unique_ptr<core::impl::observability_recorder> observability_recorder_;
+  mutable std::mutex mutex_{};
+  bool finished_{ false };
   asio::steady_timer timer_{ core_.io_context() };
   std::chrono::steady_clock::time_point start_time_{ std::chrono::steady_clock::now() };
-  std::chrono::milliseconds timeout_{ options_.timeout.value_or(
-    core_.origin().second.options().query_timeout) };
-  std::atomic<size_t> attempts_{ 0 };
+  std::chrono::milliseconds timeout_{ options_.timeout
+                                        ? *options_.timeout
+                                        : core_.origin().second.options().query_timeout };
 };
 
 } // namespace
+
+namespace core::impl
+{
+void
+watch_query_indexes(core::cluster core,
+                    std::string bucket_name,
+                    std::string scope_name,
+                    std::string collection_name,
+                    std::vector<std::string> index_names,
+                    watch_query_indexes_options::built options,
+                    watch_query_indexes_handler&& handler)
+{
+  auto ctx = std::make_shared<watch_context>(std::move(core),
+                                             std::move(bucket_name),
+                                             std::move(scope_name),
+                                             std::move(collection_name),
+                                             std::move(index_names),
+                                             std::move(options),
+                                             std::move(handler));
+  ctx->start();
+}
+} // namespace core::impl
 
 class query_index_manager_impl : public std::enable_shared_from_this<query_index_manager_impl>
 {
@@ -633,14 +717,13 @@ public:
                      watch_query_indexes_options::built options,
                      watch_query_indexes_handler&& handler) const
   {
-    auto ctx = std::make_shared<watch_context>(core_,
-                                               bucket_name,
-                                               std::move(index_names),
-                                               std::move(options),
-                                               scope_name,
-                                               collection_name,
-                                               std::move(handler));
-    return ctx->execute();
+    core::impl::watch_query_indexes(core_,
+                                    bucket_name,
+                                    scope_name,
+                                    collection_name,
+                                    std::move(index_names),
+                                    std::move(options),
+                                    std::move(handler));
   }
 
 private:

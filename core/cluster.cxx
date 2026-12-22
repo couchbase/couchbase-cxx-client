@@ -2785,6 +2785,16 @@ public:
                 services,
                 timeout,
                 handler = std::move(handler)]() mutable {
+                 std::shared_ptr<io::http_session_manager> session_manager{};
+                 {
+                   const std::scoped_lock lock(cluster->update_credentials_mutex_);
+                   if (!cluster->stopped_) {
+                     session_manager = cluster->session_manager_;
+                   }
+                 }
+                 if (!session_manager) {
+                   return handler({ report_id.value(), meta::sdk_id() });
+                 }
                  auto collector =
                    std::make_shared<ping_collector_impl>(report_id.value(), std::move(handler));
                  // Held until every endpoint this ping covers has taken a reporter. This prevents
@@ -2826,7 +2836,7 @@ public:
                    // bucket::wait_until_ready() -- reports the non-KV services too, rather than
                    // only key/value. The session manager pings only the HTTP services it owns and
                    // ignores key_value in the requested set.
-                   cluster->session_manager_->ping(services, timeout, collector);
+                   session_manager->ping(services, timeout, collector);
                  } else {
                    if (services.find(service_type::key_value) != services.end()) {
                      if (auto session = cluster->current_session(); session) {
@@ -2836,7 +2846,7 @@ public:
                        bucket->ping(collector, timeout);
                      });
                    }
-                   cluster->session_manager_->ping(services, timeout, collector);
+                   session_manager->ping(services, timeout, collector);
                  }
                });
   }
@@ -3057,7 +3067,15 @@ public:
     }
     for (auto& [owner, hook] : hooks) {
       if (!owner.expired()) {
-        hook();
+        try {
+          hook();
+        } catch (const std::exception& e) {
+          CB_LOG_WARNING("[{}] close hook threw exception: {}",
+                         id_,
+                         logger::user_data(std::string_view{ e.what() }));
+        } catch (...) {
+          CB_LOG_WARNING("[{}] close hook threw unknown exception", id_);
+        }
       }
     }
     work_.reset();

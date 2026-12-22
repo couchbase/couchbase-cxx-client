@@ -40,6 +40,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
 #include <string_view>
@@ -216,16 +217,12 @@ public:
 
   ~wait_until_ready_operation()
   {
-    // Fail closed. If the io_context is torn down while the wait is in flight, it drops every
-    // pending continuation (the poll timer, the config wait, the ping) without invoking their
-    // handlers; the last shared_ptr then expires here with the operation never completed. Deliver
-    // an error so a std::future caller never observes broken_promise and a callback caller never
-    // hangs. By the time the destructor runs the last reference is gone, so no other thread can be
-    // in complete() concurrently. The handler is user code, and a destructor must not let an
-    // exception escape.
-    if (!completed_) {
+    // Fail closed if the io_context is torn down while a continuation is still queued. By the time
+    // the destructor runs, the last shared_ptr is gone, so no other thread can run complete().
+    if (!completed_.exchange(true) && handler_) {
+      auto handler = std::move(handler_);
       try {
-        handler_(couchbase::error{ errc::network::cluster_closed });
+        handler(couchbase::error{ errc::network::cluster_closed });
       } catch (...) { // NOLINT(bugprone-empty-catch)
       }
     }
@@ -261,28 +258,47 @@ public:
         self->complete(couchbase::error{ errc::common::invalid_argument });
       });
     }
+    // Post classic startup onto the io_context so timer operations and completions run on the io
+    // thread and never re-enter the caller synchronously.
+    auto self = shared_from_this();
+    asio::post(core_.io_context(), [self]() {
+      self->start_classic();
+    });
+  }
+
+private:
+  void start_classic()
+  {
+    if (completed_) {
+      return;
+    }
+    if (remaining() <= std::chrono::milliseconds::zero()) {
+      return complete(couchbase::error{ errc::common::unambiguous_timeout });
+    }
     if (bucket_name_) {
-      // Opening the bucket is what makes its configuration (and therefore the vbucket map we poll)
+      const auto& bucket_name = *bucket_name_;
+      // Opening the bucket makes its configuration (and therefore the vbucket map we poll)
       // available on the core cluster. It is idempotent for an already-open bucket.
       //
       // Capture a weak_ptr, not self: open_bucket parks the callback in the core's deferred queue
-      // until the bucket opens, and the operation holds a strong core_ member -- a strong capture
-      // would form an op<->core reference cycle that survives cluster close, so the operation would
-      // never be destroyed and its handler never fires. anchor() keeps the operation alive on the
-      // io_context while the open is outstanding instead.
-      const auto& bucket_name = *bucket_name_;
-      anchor();
+      // until the bucket opens, and the operation holds a strong core_ member. anchor() keeps the
+      // operation alive on the io_context while the open is outstanding.
+      if (!anchor()) {
+        return;
+      }
       const std::weak_ptr<wait_until_ready_operation> weak = shared_from_this();
       core_.open_bucket(bucket_name, [weak](std::error_code ec) {
         auto self = weak.lock();
         if (!self) {
           return;
         }
-        self->timer_.cancel();
-        // A closed cluster will never open the bucket; fail fast with the accurate error instead of
-        // polling until the deadline (ping() returns an empty report once stopped, so the poll loop
-        // would otherwise surface unambiguous_timeout). Other open errors (e.g. a missing bucket)
-        // are transient from the caller's point of view and still resolve through the poll loop.
+        self->cancel_timer();
+        if (self->completed_) {
+          return;
+        }
+        // A closed cluster will never open the bucket; fail fast with cluster_closed. Other open
+        // errors (e.g. a missing bucket) are transient from the caller's point of view and resolve
+        // through the poll loop.
         if (ec == errc::network::cluster_closed) {
           return self->complete(couchbase::error{ ec });
         }
@@ -293,7 +309,6 @@ public:
     }
   }
 
-private:
   auto remaining() const -> std::chrono::milliseconds
   {
     const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -324,28 +339,41 @@ private:
   // The close hook can run on another io thread than a continuation of this wait.
   void complete(couchbase::error err)
   {
-    if (completed_.exchange(true)) {
-      return;
+    utils::movable_function<void(couchbase::error)> handler{};
+    {
+      const std::scoped_lock lock(timer_mutex_);
+      if (completed_.exchange(true)) {
+        return;
+      }
+      timer_.cancel();
+      // Moved out so the handler's captures are released when it returns, even if a cancelled
+      // continuation remains queued on a stopped io_context.
+      handler = std::move(handler_);
     }
-    // Moved out, so that the handler's captures are released when it returns: a completed wait can
-    // stay referenced by a continuation queued on a stopped io_context.
-    auto handler = std::move(handler_);
-    handler(std::move(err));
+    if (handler) {
+      handler(std::move(err));
+    }
+  }
+
+  void cancel_timer()
+  {
+    const std::scoped_lock lock(timer_mutex_);
+    timer_.cancel();
   }
 
   void schedule_retry(std::chrono::milliseconds delay = poll_interval)
   {
-    if (completed_) {
-      return;
-    }
     const auto left = remaining();
     if (left <= std::chrono::milliseconds::zero()) {
       return complete(core_.is_protostellar()
                         ? make_protostellar_error(errc::common::unambiguous_timeout)
                         : couchbase::error{ errc::common::unambiguous_timeout });
     }
-    // Never sleep past the deadline: when less than a full interval remains, sleeping the full
-    // delay would overshoot the caller's timeout.
+    const std::scoped_lock lock(timer_mutex_);
+    if (completed_) {
+      return;
+    }
+    // Never sleep past the deadline: cap the delay to the remaining timeout budget.
     timer_.expires_after(std::min(delay, left));
     auto self = shared_from_this();
     timer_.async_wait([self](std::error_code timer_ec) {
@@ -357,13 +385,15 @@ private:
   }
 
   // Keep the operation alive on the io_context (via timer_, holding a strong self) while a core
-  // call that captures only a weak_ptr is outstanding -- open_bucket and ping park their callbacks
-  // in the core's queues, so anchoring here rather than through those callbacks is what avoids the
-  // op<->core reference cycle. The anchor doubles as the deadline guard for the outstanding call:
-  // its continuation cancels the anchor, and if the deadline is reached first the wait completes
-  // with a timeout instead of stalling until the call happens to return.
-  void anchor()
+  // call that captures only a weak_ptr is outstanding. The anchor doubles as the deadline guard for
+  // the outstanding call: its continuation cancels the anchor, and if the deadline is reached first
+  // the wait completes with unambiguous_timeout. Returns false if already completed.
+  [[nodiscard]] auto anchor() -> bool
   {
+    const std::scoped_lock lock(timer_mutex_);
+    if (completed_) {
+      return false;
+    }
     timer_.expires_after(remaining());
     timer_.async_wait([self = shared_from_this()](std::error_code timer_ec) {
       if (timer_ec) {
@@ -371,6 +401,7 @@ private:
       }
       self->complete(couchbase::error{ errc::common::unambiguous_timeout });
     });
+    return true;
   }
 
   void handle_protostellar_health_check(protostellar_health_check_result result)
@@ -482,9 +513,11 @@ private:
 
   void do_ping()
   {
-    // Weak capture + anchor, for the same reason as open_bucket: core_.ping parks the callback in
-    // the core, so a strong self-capture would cycle with the core_ member and leak on close.
-    anchor();
+    // Weak capture + anchor: core_.ping parks the callback in the core, so anchoring via timer_
+    // keeps the operation alive while avoiding an op<->core reference cycle.
+    if (!anchor()) {
+      return;
+    }
     const std::weak_ptr<wait_until_ready_operation> weak = shared_from_this();
     core_.ping(
       std::nullopt, bucket_name_, services_, remaining(), [weak](const diag::ping_result& report) {
@@ -492,7 +525,13 @@ private:
         if (!self) {
           return;
         }
-        self->timer_.cancel();
+        self->cancel_timer();
+        if (self->completed_) {
+          return;
+        }
+        if (self->core_.is_closed()) {
+          return self->complete(couchbase::error{ errc::network::cluster_closed });
+        }
         if (ping_predicate_satisfied(report, self->desired_state_, self->services_)) {
           return self->complete({});
         }
@@ -506,6 +545,7 @@ private:
   couchbase::cluster_state desired_state_;
   std::set<service_type> services_;
   utils::movable_function<void(couchbase::error)> handler_;
+  std::mutex timer_mutex_{};
   asio::steady_timer timer_;
   std::atomic_bool completed_{ false };
   // Every poll sees the same configuration until a node is added, so the warning is logged once.

@@ -24,6 +24,7 @@
 
 #include "callback_queue_keepalive.hxx"
 #include "cng/fixtures/live_fixture.hxx"
+#include "ephemeral_tls.hxx"
 
 #include "core/cluster.hxx"
 #include "core/cluster_credentials.hxx"
@@ -47,28 +48,6 @@
 
 #include <grpcpp/security/server_credentials.h>
 #include <grpcpp/server_builder.h>
-
-// BoringSSL's vendored headers are passed via -I so they take precedence over system OpenSSL;
-// suppress C-style cast and GNU extension warnings emitted by BoringSSL's own headers under
-// -Werror.
-#if defined(__clang__) || defined(__GNUC__)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wold-style-cast"
-#pragma GCC diagnostic ignored "-Wpedantic"
-#endif
-#if defined(__clang__)
-#pragma clang diagnostic ignored "-Wgnu-anonymous-struct"
-#pragma clang diagnostic ignored "-Wnested-anon-types"
-#endif
-#include <openssl/bio.h>
-#include <openssl/ec.h>
-#include <openssl/evp.h>
-#include <openssl/obj_mac.h>
-#include <openssl/pem.h>
-#include <openssl/x509.h>
-#if defined(__clang__) || defined(__GNUC__)
-#pragma GCC diagnostic pop
-#endif
 
 #include <snappy.h>
 
@@ -635,56 +614,6 @@ update_credentials_changes_authorization_header([[maybe_unused]] context& ctx)
   comp.update_credentials(cluster_credentials{});
   run_get();
   assert_true(server.service().last_auth_header().empty(), "empty credentials omit auth header");
-}
-
-struct ephemeral_tls_pair {
-  std::string private_key_pem{};
-  std::string certificate_pem{};
-};
-
-auto
-make_ephemeral_self_signed_tls() -> ephemeral_tls_pair
-{
-  std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)> key_ctx{
-    EVP_PKEY_CTX_new_id(EVP_PKEY_EC, nullptr), &EVP_PKEY_CTX_free
-  };
-  assert_true(key_ctx != nullptr && EVP_PKEY_keygen_init(key_ctx.get()) == 1 &&
-                EVP_PKEY_CTX_set_ec_paramgen_curve_nid(key_ctx.get(), NID_X9_62_prime256v1) == 1,
-              "EC keygen context initialized");
-  EVP_PKEY* raw_key = nullptr;
-  assert_true(EVP_PKEY_keygen(key_ctx.get(), &raw_key) == 1 && raw_key != nullptr,
-              "ephemeral EC key generated");
-  std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key{ raw_key, &EVP_PKEY_free };
-
-  std::unique_ptr<X509, decltype(&X509_free)> cert{ X509_new(), &X509_free };
-  assert_true(cert != nullptr, "X509 allocated");
-  ASN1_INTEGER_set(X509_get_serialNumber(cert.get()), 1);
-  X509_gmtime_adj(X509_getm_notBefore(cert.get()), 0);
-  X509_gmtime_adj(X509_getm_notAfter(cert.get()), 3600);
-  X509_set_pubkey(cert.get(), key.get());
-  auto* name = X509_get_subject_name(cert.get());
-  X509_NAME_add_entry_by_txt(
-    name, "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>("127.0.0.1"), -1, -1, 0);
-  X509_set_issuer_name(cert.get(), name);
-  assert_true(X509_sign(cert.get(), key.get(), EVP_sha256()) > 0, "certificate signed");
-
-  auto bio_to_string = [](BIO* bio) -> std::string {
-    char* data = nullptr;
-    const auto len = BIO_ctrl(bio, BIO_CTRL_INFO, 0, &data);
-    assert_true(len > 0 && data != nullptr, "PEM serialized to memory BIO");
-    return std::string(data, static_cast<std::size_t>(len));
-  };
-
-  std::unique_ptr<BIO, decltype(&BIO_free)> key_bio{ BIO_new(BIO_s_mem()), &BIO_free };
-  assert_true(
-    key_bio != nullptr &&
-      PEM_write_bio_PrivateKey(key_bio.get(), key.get(), nullptr, nullptr, 0, nullptr, nullptr) > 0,
-    "private key serialized");
-  std::unique_ptr<BIO, decltype(&BIO_free)> cert_bio{ BIO_new(BIO_s_mem()), &BIO_free };
-  assert_true(cert_bio != nullptr && PEM_write_bio_X509(cert_bio.get(), cert.get()) > 0,
-              "certificate serialized");
-
-  return { bio_to_string(key_bio.get()), bio_to_string(cert_bio.get()) };
 }
 
 void
