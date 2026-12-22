@@ -1,0 +1,50 @@
+libcouchbase_cxx_client.so.1.6 against previous commit 722f069: no ABI change
+
+Leaf changes summary: 0 artifact changed
+Changed leaf types summary: 0 leaf type changed
+Removed/Changed/Added functions summary: 0 Removed, 0 Changed, 0 Added function
+Removed/Changed/Added variables summary: 0 Removed, 0 Changed, 0 Added variable
+Unreachable types summary: 7 removed, 0 changed, 29 added types
+
+7 removed types unreachable from any public interface:
+
+  [D] 'class std::reverse_iterator<__gnu_cxx::__normal_iterator<conststd::pair<std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>,shortunsignedint>*,std::vector<std::pair<std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>,shortunsignedint>,std::allocator<std::pair<std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>,shortunsignedint>>>>>'
+  [D] 'class std::reverse_iterator<__gnu_cxx::__normal_iterator<std::pair<std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>,shortunsignedint>*,std::vector<std::pair<std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>,shortunsignedint>,std::allocator<std::pair<std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>,shortunsignedint>>>>>'
+  [D] 'struct __gnu_cxx::__ops::_Iter_pred<couchbase::core::topology::configuration::has_node(conststd::string&,couchbase::core::service_type,bool,conststd::string&,conststd::string&)const::<lambda(constauto:29&)>>' at predefined_ops.h:304:1
+  [D] 'struct asio::couchbase_asio_v1_38_2::detail::recycling_allocator<void, asio::couchbase_asio_v1_38_2::detail::thread_info_base::default_tag>::rebind<asio::couchbase_asio_v1_38_2::detail::executor_op<asio::couchbase_asio_v1_38_2::detail::binder0<couchbase::core::io::mcbp_session_impl::update_configuration(couchbase::core::topology::configuration)::<lambda()> >, std::allocator<void>, asio::couchbase_asio_v1_38_2::detail::scheduler_operation> >' at recycling_allocator.hpp:81:1
+  [D] 'struct evanescent_config' at configuration.cxx:221:1
+  [D] 'struct std::__allocator_traits_base::__rebind<asio::couchbase_asio_v1_38_2::detail::recycling_allocator<void,asio::couchbase_asio_v1_38_2::detail::thread_info_base::default_tag>,asio::couchbase_asio_v1_38_2::detail::executor_op<asio::couchbase_asio_v1_38_2::detail::binder0<couchbase::core::io::mcbp_session_impl::update_configuration(couchbase::core::topology::configuration)::<lambda()>>,std::allocator<void>,asio::couchbase_asio_v1_38_2::detail::scheduler_operation>,void>' at alloc_traits.h:77:1
+  [D] 'struct std::decay<asio::couchbase_asio_v1_38_2::detail::binder0<couchbase::core::io::mcbp_session_impl::update_configuration(couchbase::core::topology::configuration)::<lambda()>>>' at type_traits:2387:1
+
+29 added types unreachable from any public interface:
+
+  [A] 'class __gnu_cxx::__normal_iterator<constcouchbase::core::topology::(anonymousnamespace)::parsed_seed*,std::vector<couchbase::core::topology::(anonymousnamespace)::parsed_seed,std::allocator<couchbase::core::topology::(anonymousnamespace)::parsed_seed>>>' at stl_iterator.h:1026:1
+  [A] 'class __gnu_cxx::__normal_iterator<couchbase::core::topology::(anonymousnamespace)::parsed_seed*,std::vector<couchbase::core::topology::(anonymousnamespace)::parsed_seed,std::allocator<couchbase::core::topology::(anonymousnamespace)::parsed_seed>>>' at stl_iterator.h:1026:1
+  [A] 'class std::__new_allocator<couchbase::core::topology::(anonymousnamespace)::parsed_seed>' at new_allocator.h:63:1
+  [A] 'class std::allocator<couchbase::core::topology::(anonymousnamespace)::parsed_seed>' at allocator.h:133:1
+  [A] 'class std::initializer_list<couchbase::core::topology::(anonymousnamespace)::parsed_seed>'
+  [A] 'class std::reverse_iterator<__gnu_cxx::__normal_iterator<constcouchbase::core::topology::(anonymousnamespace)::parsed_seed*,std::vector<couchbase::core::topology::(anonymousnamespace)::parsed_seed,std::allocator<couchbase::core::topology::(anonymousnamespace)::parsed_seed>>>>'
+  [A] 'class std::reverse_iterator<__gnu_cxx::__normal_iterator<couchbase::core::topology::(anonymousnamespace)::parsed_seed*,std::vector<couchbase::core::topology::(anonymousnamespace)::parsed_seed,std::allocator<couchbase::core::topology::(anonymousnamespace)::parsed_seed>>>>'
+  [A] 'class std::vector<couchbase::core::topology::(anonymousnamespace)::parsed_seed,std::allocator<couchbase::core::topology::(anonymousnamespace)::parsed_seed>>' at stl_vector.h:458:1
+  [A] 'struct __gnu_cxx::__alloc_traits<std::allocator<couchbase::core::topology::(anonymousnamespace)::parsed_seed>,couchbase::core::topology::(anonymousnamespace)::parsed_seed>' at alloc_traits.h:47:1
+  [A] 'struct __gnu_cxx::__alloc_traits<std::allocator<couchbase::core::topology::(anonymousnamespace)::parsed_seed>,couchbase::core::topology::(anonymousnamespace)::parsed_seed>::rebind<couchbase::core::topology::(anonymousnamespace)::parsed_seed>' at alloc_traits.h:127:1
+  [A] 'struct __gnu_cxx::__ops::_Iter_pred<couchbase::core::topology::configuration::has_address_for(conststd::string&)const::<lambda(constauto:29&)>>' at predefined_ops.h:304:1
+  [A] 'struct __gnu_cxx::__ops::_Iter_pred<couchbase::core::topology::configuration::has_endpoint_for(conststd::string&,couchbase::core::service_type,bool)const::<lambda(constauto:30&)>>' at predefined_ops.h:304:1
+  [A] 'struct __gnu_cxx::__ops::_Iter_pred<couchbase::core::topology::configuration::has_node(conststd::string&,couchbase::core::service_type,bool,conststd::string&,conststd::string&)const::<lambda(constauto:31&)>>' at predefined_ops.h:304:1
+  [A] 'struct asio::couchbase_asio_v1_38_2::detail::recycling_allocator<void, asio::couchbase_asio_v1_38_2::detail::thread_info_base::default_tag>::rebind<asio::couchbase_asio_v1_38_2::detail::executor_op<asio::couchbase_asio_v1_38_2::detail::binder0<couchbase::core::io::mcbp_session_impl::update_configuration(couchbase::core::topology::configuration, bool)::<lambda()> >, std::allocator<void>, asio::couchbase_asio_v1_38_2::detail::scheduler_operation> >' at recycling_allocator.hpp:81:1
+  [A] 'struct fmt::v11::detail::view' at base.h:1269:1
+  [A] 'struct parsed_seed' at configuration.cxx:113:1
+  [A] 'struct std::_Vector_base<couchbase::core::topology::(anonymousnamespace)::parsed_seed,std::allocator<couchbase::core::topology::(anonymousnamespace)::parsed_seed>>' at stl_vector.h:91:1
+  [A] 'struct std::_Vector_base<couchbase::core::topology::(anonymousnamespace)::parsed_seed,std::allocator<couchbase::core::topology::(anonymousnamespace)::parsed_seed>>::_Vector_impl' at stl_vector.h:139:1
+  [A] 'struct std::_Vector_base<couchbase::core::topology::(anonymousnamespace)::parsed_seed,std::allocator<couchbase::core::topology::(anonymousnamespace)::parsed_seed>>::_Vector_impl_data' at stl_vector.h:98:1
+  [A] 'struct std::__allocator_traits_base::__rebind<asio::couchbase_asio_v1_38_2::detail::recycling_allocator<void,asio::couchbase_asio_v1_38_2::detail::thread_info_base::default_tag>,asio::couchbase_asio_v1_38_2::detail::executor_op<asio::couchbase_asio_v1_38_2::detail::binder0<couchbase::core::io::mcbp_session_impl::update_configuration(couchbase::core::topology::configuration,bool)::<lambda()>>,std::allocator<void>,asio::couchbase_asio_v1_38_2::detail::scheduler_operation>,void>' at alloc_traits.h:77:1
+  [A] 'struct std::__type_identity<std::allocator<couchbase::core::topology::(anonymousnamespace)::parsed_seed>>' at type_traits:167:1
+  [A] 'struct std::allocator_traits<std::allocator<couchbase::core::topology::(anonymousnamespace)::parsed_seed>>' at alloc_traits.h:560:1
+  [A] 'struct std::conditional<true,constfmt::v11::join_view<std::_Rb_tree_const_iterator<std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>>,std::_Rb_tree_const_iterator<std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>>,char>,fmt::v11::join_view<std::_Rb_tree_const_iterator<std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>>,std::_Rb_tree_const_iterator<std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>>,char>>' at type_traits:2461:1
+  [A] 'struct std::decay<asio::couchbase_asio_v1_38_2::detail::binder0<couchbase::core::io::mcbp_session_impl::update_configuration(couchbase::core::topology::configuration,bool)::<lambda()>>>' at type_traits:2387:1
+  [A] 'struct std::iterator_traits<constcouchbase::core::topology::(anonymousnamespace)::parsed_seed*>' at stl_iterator_base_types.h:223:1
+  [A] 'struct std::iterator_traits<couchbase::core::topology::(anonymousnamespace)::parsed_seed*>' at stl_iterator_base_types.h:212:1
+  [A] 'struct std::tuple_element<0,conststd::pair<conststd::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>,couchbase::core::topology::configuration::alternate_address>>' at utility.h:89:1
+  [A] 'struct std::tuple_element<1,conststd::pair<conststd::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>,couchbase::core::topology::configuration::alternate_address>>' at utility.h:89:1
+  [A] 'struct std::vector<couchbase::core::topology::(anonymousnamespace)::parsed_seed,std::allocator<couchbase::core::topology::(anonymousnamespace)::parsed_seed>>::_Guard_alloc' at stl_vector.h:1868:1
+
