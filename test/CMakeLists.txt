@@ -82,6 +82,7 @@ transaction_test(examples)
 couchbase_add_test(framework/cluster_probes_selftest LABEL integration LINK_CLIENT)
 
 couchbase_add_test(transactions/attempt_loop LABEL transaction LINK_CLIENT)
+couchbase_add_test(transactions/cleanup_shutdown LABEL transaction LINK_CLIENT)
 couchbase_add_test(transactions/get_multi_errors LABEL transaction LINK_CLIENT)
 couchbase_add_test(transactions/get_multi_read_skew LABEL transaction LINK_CLIENT)
 couchbase_add_test(transactions/query_expiry LABEL transaction LINK_CLIENT)

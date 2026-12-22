@@ -101,16 +101,9 @@ validate_operation_result(result& res, bool ignore_subdoc_errors)
 }
 
 auto
-wrap_operation_future(std::future<result>& fut, bool ignore_subdoc_errors) -> result
-{
-  auto res = fut.get();
-  validate_operation_result(res, ignore_subdoc_errors);
-  return res;
-}
-
-auto
-wait_for_hook(const std::function<void(utils::movable_function<void(std::optional<error_class>)>)>&
-                hook) -> std::optional<error_class>
+wait_for_hook(
+  const std::function<void(utils::movable_function<void(std::optional<error_class>)>)>& hook)
+  -> std::optional<error_class>
 {
   auto hook_barrier = std::make_shared<std::promise<std::optional<error_class>>>();
   auto hook_future = hook_barrier->get_future();

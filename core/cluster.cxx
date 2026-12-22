@@ -2731,6 +2731,11 @@ public:
                });
   }
 
+  [[nodiscard]] auto is_closed() const -> bool
+  {
+    return stopped_.load(std::memory_order_acquire);
+  }
+
   // IMPORTANT — do not std::move observability members out of *self* below.
   //
   // The public-API cluster::notify_fork(fork_event::child) in
@@ -3298,6 +3303,12 @@ cluster::close(utils::movable_function<void()>&& handler) const
   if (impl_) {
     impl_->close(std::move(handler));
   }
+}
+
+auto
+cluster::is_closed() const -> bool
+{
+  return !impl_ || impl_->is_closed();
 }
 
 void

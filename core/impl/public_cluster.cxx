@@ -540,10 +540,8 @@ public:
     // contract in cluster.hxx leaves no close running at fork(), so the child can take it too.
     const std::scoped_lock lock(fork_mutex_);
     if (event == fork_event::prepare) {
-      // Quiesce the transactions cleanup threads BEFORE stopping the io_context.
-      // transactions_cleanup::stop() joins workers that may be blocking on a KV
-      // operation, and only the IO thread can complete those -- so stopping the
-      // io_context first can leave that join waiting forever.
+      // Quiesce the transactions cleanup threads before stopping the io_context. A client-record
+      // write in flight can then still complete, and an interrupted client attempt is requeued.
       if (transactions_) {
         transactions_->notify_fork(event);
       }

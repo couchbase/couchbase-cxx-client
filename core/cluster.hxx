@@ -116,6 +116,8 @@ public:
 
   void close(utils::movable_function<void()>&& handler) const;
 
+  [[nodiscard]] auto is_closed() const -> bool;
+
   void open_bucket(const std::string& bucket_name,
                    utils::movable_function<void(std::error_code)>&& handler) const;
 

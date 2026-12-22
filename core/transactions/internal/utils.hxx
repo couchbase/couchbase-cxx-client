@@ -106,9 +106,6 @@ wrap_durable_request(T&& req, durability_level level)
 void
 validate_operation_result(result& res, bool ignore_subdoc_errors = true);
 
-result
-wrap_operation_future(std::future<result>& fut, bool ignore_subdoc_errors = true);
-
 std::optional<error_class>
 wait_for_hook(
   const std::function<void(utils::movable_function<void(std::optional<error_class>)>)>& hook);
@@ -201,6 +198,22 @@ jitter()
   return dist(gen);
 }
 
+template<typename Duration, typename R1, typename P1, typename R2, typename P2>
+inline auto
+compute_exp_backoff_delay(std::chrono::duration<R1, P1> initial_delay,
+                          std::chrono::duration<R2, P2> max_delay,
+                          std::size_t retry_attempt) -> Duration
+{
+  const auto exp = static_cast<double>(std::min(retry_attempt, RETRY_OP_MAX_EXPONENT));
+  const auto initial_ticks =
+    static_cast<double>(std::chrono::duration_cast<Duration>(initial_delay).count());
+  const auto max_ticks =
+    static_cast<double>(std::chrono::duration_cast<Duration>(max_delay).count());
+  const auto clamped_ticks =
+    std::max(0.0, std::min(initial_ticks * (jitter() * std::pow(2.0, exp)), max_ticks));
+  return Duration{ static_cast<typename Duration::rep>(clamped_ticks) };
+}
+
 template<typename R, typename R1, typename P1, typename R2, typename P2, typename R3, typename P3>
 R
 retry_op_exponential_backoff_timeout(std::chrono::duration<R1, P1> initial_delay,
@@ -218,12 +231,11 @@ retry_op_exponential_backoff_timeout(std::chrono::duration<R1, P1> initial_delay
       if (now > end_time) {
         break;
       }
-      auto delay = initial_delay * (jitter() * pow(2, retries++));
-      if (delay > max_delay) {
-        delay = max_delay;
-      }
-      if (now + delay > end_time) {
-        std::this_thread::sleep_for(end_time - now);
+      const auto delay =
+        compute_exp_backoff_delay<std::chrono::nanoseconds>(initial_delay, max_delay, retries++);
+      const auto remaining = end_time - now;
+      if (delay > remaining) {
+        std::this_thread::sleep_for(remaining);
       } else {
         std::this_thread::sleep_for(delay);
       }
@@ -276,15 +288,13 @@ struct async_timed_exp_delay {
     if (now > *end_time) {
       return callback(std::make_exception_ptr(retry_operation_timeout("timed out")));
     }
-    const auto exp = static_cast<double>(std::min<std::size_t>(retries++, RETRY_OP_MAX_EXPONENT));
-    auto delay = initial_delay * (jitter() * std::pow(2.0, exp));
-    if (delay > max_delay) {
-      delay = max_delay;
+    auto delay =
+      compute_exp_backoff_delay<std::chrono::nanoseconds>(initial_delay, max_delay, retries++);
+    const auto remaining = *end_time - now;
+    if (delay > remaining) {
+      delay = std::chrono::duration_cast<std::chrono::nanoseconds>(remaining);
     }
-    if (now + delay > *end_time) {
-      delay = *end_time - now;
-    }
-    timer->expires_after(std::chrono::duration_cast<std::chrono::nanoseconds>(delay));
+    timer->expires_after(delay);
     timer->async_wait([callback = std::move(callback)](std::error_code ec) mutable {
       if (ec == asio::error::operation_aborted) {
         return callback(std::make_exception_ptr(retry_operation_timeout("retry aborted")));
@@ -338,12 +348,8 @@ struct async_exp_delay {
       callback(std::make_exception_ptr(retry_operation_retries_exhausted("retries exhausted")));
       return;
     }
-    const auto exp = static_cast<double>(std::min<std::size_t>(retries++, RETRY_OP_MAX_EXPONENT));
-    const auto raw_us =
-      static_cast<double>(initial_delay.count()) * (jitter() * std::pow(2.0, exp));
-    const auto capped_us = std::max(0.0, std::min(raw_us, static_cast<double>(max_delay.count())));
     auto delay =
-      std::chrono::microseconds{ static_cast<std::chrono::microseconds::rep>(capped_us) };
+      compute_exp_backoff_delay<std::chrono::microseconds>(initial_delay, max_delay, retries++);
     if (deadline) {
       const auto now = std::chrono::steady_clock::now();
       const auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(*deadline - now);
