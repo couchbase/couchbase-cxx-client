@@ -329,11 +329,22 @@ public:
       return (mgr && req) ? mgr->handle_collection_unknown(req) : false;
     };
 
-    if ((request->collection_id_ > 0) // collection id present
-        || (request->collection_name_.empty() && request->scope_name_.empty()) // no collection
-        || (request->collection_name_ == collection::default_name &&
-            request->scope_name_ == scope::default_name) // default collection
-    ) {
+    bool bypass_cache = (request->collection_id_ > 0) ||
+                        (request->collection_name_.empty() && request->scope_name_.empty());
+    if (!bypass_cache) {
+      // Normalize a single empty scope or collection name to "_default" to match
+      // get_collection_id() cache keys and route ("", "_default") / ("_default", "") directly.
+      if (request->scope_name_.empty()) {
+        request->scope_name_ = scope::default_name;
+      }
+      if (request->collection_name_.empty()) {
+        request->collection_name_ = collection::default_name;
+      }
+      bypass_cache = (request->collection_name_ == collection::default_name &&
+                      request->scope_name_ == scope::default_name);
+    }
+
+    if (bypass_cache) {
       if (auto ec = dispatcher_.direct_dispatch(request); ec) {
         return tl::unexpected(ec);
       }

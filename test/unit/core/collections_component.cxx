@@ -22,13 +22,19 @@
 #include "core/collections_component_unit_test_api.hxx"
 #include "core/core_sdk_shim.hxx"
 #include "core/dispatcher.hxx"
+#include "core/mcbp/big_endian.hxx"
 #include "core/mcbp/queue_request.hxx"
+#include "core/mcbp/queue_response.hxx"
 
+#include <couchbase/collection.hxx>
 #include <couchbase/error_codes.hxx>
+#include <couchbase/scope.hxx>
 
 #include <asio/io_context.hpp>
 
+#include <cstdint>
 #include <memory>
+#include <string>
 #include <utility>
 
 namespace couchbase::test
@@ -56,6 +62,28 @@ make_request() -> std::shared_ptr<queue_request>
 {
   return make_request([](auto /* response */, auto /* request */, auto /* error */) {
   });
+}
+
+auto
+make_request_for(std::string scope_name, std::string collection_name)
+  -> std::shared_ptr<queue_request>
+{
+  auto request = make_request();
+  request->scope_name_ = std::move(scope_name);
+  request->collection_name_ = std::move(collection_name);
+  return request;
+}
+
+auto
+make_get_collection_id_response(std::uint32_t collection_id)
+  -> std::shared_ptr<couchbase::core::mcbp::queue_response>
+{
+  couchbase::core::mcbp::packet pkt{};
+  pkt.extras_.resize(12);
+  couchbase::core::mcbp::big_endian::put_uint64(pkt.extras_, 1U);
+  auto cid_span = gsl::make_span(pkt.extras_).subspan(8, 4);
+  couchbase::core::mcbp::big_endian::put_uint32(cid_span, collection_id);
+  return std::make_shared<couchbase::core::mcbp::queue_response>(std::move(pkt));
 }
 
 // A cluster that rejects every dispatch, with no I/O and no server: close() marks
@@ -156,6 +184,147 @@ every_request_queued_behind_a_collection_not_found_lookup_is_retried([[maybe_unu
   assert_true(started_lookup.expired(), "the request that started the lookup is released");
   assert_true(queued_behind.expired(), "the request queued behind the lookup is released");
 }
+
+void
+empty_scope_name_uses_the_default_scope_cache_entry([[maybe_unused]] context& ctx)
+{
+  asio::io_context io;
+  auto cluster = make_closed_cluster(io);
+  auto component = make_component(io, cluster);
+
+  std::size_t lookups{ 0 };
+  std::shared_ptr<queue_request> lookup;
+  component.unit_test_api().intercept_collection_id_lookups(
+    [&](std::shared_ptr<queue_request> request) {
+      ++lookups;
+      lookup = std::move(request);
+    });
+
+  auto first = make_request_for("", "a-collection");
+  assert_true(component.dispatch(first).has_value(), "the first request starts a lookup");
+  assert_eq(lookups, std::size_t{ 1 }, "one lookup is started");
+  assert_true(static_cast<bool>(lookup), "the lookup was handed to the interceptor");
+  lookup->try_callback(make_get_collection_id_response(0x42U), {});
+  assert_eq(first->collection_id_, std::uint32_t{ 0x42 }, "the first request receives the id");
+
+  auto second = make_request_for("", "a-collection");
+  auto second_op = component.dispatch(second);
+  assert_false(second_op.has_value(), "the second request hits the resolved cache entry");
+  assert_eq(second_op.error(),
+            couchbase::errc::network::cluster_closed,
+            "direct dispatch reaches the closed cluster");
+  assert_eq(second->collection_id_, std::uint32_t{ 0x42 }, "the second request carries the id");
+  assert_eq(second->scope_name_,
+            std::string{ couchbase::scope::default_name },
+            "the empty scope name is normalized to _default");
+
+  auto explicit_default = make_request_for("_default", "a-collection");
+  auto explicit_op = component.dispatch(explicit_default);
+  assert_false(explicit_op.has_value(), "explicit _default shares the same cache entry");
+  assert_eq(explicit_default->collection_id_,
+            std::uint32_t{ 0x42 },
+            "explicit _default carries the cached id");
+  assert_eq(lookups, std::size_t{ 1 }, "no extra lookup is started");
+}
+
+void
+empty_collection_name_uses_the_default_collection_cache_entry([[maybe_unused]] context& ctx)
+{
+  asio::io_context io;
+  auto cluster = make_closed_cluster(io);
+  auto component = make_component(io, cluster);
+
+  std::size_t lookups{ 0 };
+  std::shared_ptr<queue_request> lookup;
+  component.unit_test_api().intercept_collection_id_lookups(
+    [&](std::shared_ptr<queue_request> request) {
+      ++lookups;
+      lookup = std::move(request);
+    });
+
+  auto first = make_request_for("a-scope", "");
+  assert_true(component.dispatch(first).has_value(), "the first request starts a lookup");
+  assert_eq(lookups, std::size_t{ 1 }, "one lookup is started");
+  assert_true(static_cast<bool>(lookup), "the lookup was handed to the interceptor");
+  lookup->try_callback(make_get_collection_id_response(0x43U), {});
+  assert_eq(first->collection_id_, std::uint32_t{ 0x43 }, "the first request receives the id");
+
+  auto second = make_request_for("a-scope", "");
+  auto second_op = component.dispatch(second);
+  assert_false(second_op.has_value(), "the second request hits the resolved cache entry");
+  assert_eq(second_op.error(),
+            couchbase::errc::network::cluster_closed,
+            "direct dispatch reaches the closed cluster");
+  assert_eq(second->collection_id_, std::uint32_t{ 0x43 }, "the second request carries the id");
+  assert_eq(second->collection_name_,
+            std::string{ couchbase::collection::default_name },
+            "the empty collection name is normalized to _default");
+
+  auto explicit_default = make_request_for("a-scope", "_default");
+  auto explicit_op = component.dispatch(explicit_default);
+  assert_false(explicit_op.has_value(), "explicit _default shares the same cache entry");
+  assert_eq(explicit_default->collection_id_,
+            std::uint32_t{ 0x43 },
+            "explicit _default carries the cached id");
+  assert_eq(lookups, std::size_t{ 1 }, "no extra lookup is started");
+}
+
+void
+default_collection_with_one_empty_name_dispatches_directly([[maybe_unused]] context& ctx)
+{
+  asio::io_context io;
+  auto cluster = make_closed_cluster(io);
+  auto component = make_component(io, cluster);
+
+  std::size_t lookups{ 0 };
+  component.unit_test_api().intercept_collection_id_lookups(
+    [&lookups](std::shared_ptr<queue_request> /* request */) {
+      ++lookups;
+    });
+
+  auto empty_scope = make_request_for("", "_default");
+  auto empty_scope_op = component.dispatch(empty_scope);
+  assert_false(empty_scope_op.has_value(), "empty scope with _default collection bypasses cache");
+  assert_eq(empty_scope_op.error(),
+            couchbase::errc::network::cluster_closed,
+            "empty scope with _default reaches direct dispatch");
+  assert_eq(empty_scope->collection_id_, std::uint32_t{ 0 }, "default collection id stays 0");
+
+  auto empty_collection = make_request_for("_default", "");
+  auto empty_collection_op = component.dispatch(empty_collection);
+  assert_false(empty_collection_op.has_value(),
+               "_default scope with empty collection bypasses cache");
+  assert_eq(empty_collection_op.error(),
+            couchbase::errc::network::cluster_closed,
+            "_default scope with empty collection reaches direct dispatch");
+  assert_eq(empty_collection->collection_id_, std::uint32_t{ 0 }, "default collection id stays 0");
+  assert_eq(lookups, std::size_t{ 0 }, "no GetCollectionID lookup is started");
+}
+
+void
+empty_scope_and_collection_names_bypass_cache_without_mutation([[maybe_unused]] context& ctx)
+{
+  asio::io_context io;
+  auto cluster = make_closed_cluster(io);
+  auto component = make_component(io, cluster);
+
+  std::size_t lookups{ 0 };
+  component.unit_test_api().intercept_collection_id_lookups(
+    [&lookups](std::shared_ptr<queue_request> /* request */) {
+      ++lookups;
+    });
+
+  auto request = make_request_for("", "");
+  auto op = component.dispatch(request);
+  assert_false(op.has_value(), "a request with no collection bypasses the cache");
+  assert_eq(op.error(),
+            couchbase::errc::network::cluster_closed,
+            "the no-collection request reaches direct dispatch");
+  assert_eq(lookups, std::size_t{ 0 }, "no GetCollectionID lookup is started");
+  assert_true(request->scope_name_.empty(), "scope_name_ remains empty");
+  assert_true(request->collection_name_.empty(), "collection_name_ remains empty");
+  assert_false(request->on_unknown_collection_(), "no-collection requests are not retried");
+}
 } // namespace
 
 auto
@@ -173,6 +342,10 @@ tests() -> test_suite
       { CASE(every_request_queued_behind_a_collection_not_found_lookup_is_retried),
         {},
         timeout::fast },
+      { CASE(empty_scope_name_uses_the_default_scope_cache_entry), {}, timeout::fast },
+      { CASE(empty_collection_name_uses_the_default_collection_cache_entry), {}, timeout::fast },
+      { CASE(default_collection_with_one_empty_name_dispatches_directly), {}, timeout::fast },
+      { CASE(empty_scope_and_collection_names_bypass_cache_without_mutation), {}, timeout::fast },
     },
   };
 }
