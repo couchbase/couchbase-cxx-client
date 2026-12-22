@@ -22,9 +22,12 @@
 #include "core/collections_component_unit_test_api.hxx"
 #include "core/core_sdk_shim.hxx"
 #include "core/dispatcher.hxx"
+#include "core/logger/logger.hxx"
 #include "core/mcbp/big_endian.hxx"
 #include "core/mcbp/queue_request.hxx"
 #include "core/mcbp/queue_response.hxx"
+#include "core/utils/binary.hxx"
+#include "core/utils/json.hxx"
 
 #include <couchbase/collection.hxx>
 #include <couchbase/error_codes.hxx>
@@ -32,10 +35,15 @@
 
 #include <asio/io_context.hpp>
 
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <thread>
 #include <utility>
+#include <vector>
 
 namespace couchbase::test
 {
@@ -75,6 +83,20 @@ make_request_for(std::string scope_name, std::string collection_name)
 }
 
 auto
+make_range_scan_request() -> std::shared_ptr<queue_request>
+{
+  auto request =
+    std::make_shared<queue_request>(couchbase::core::protocol::magic::client_request,
+                                    couchbase::core::protocol::client_opcode::range_scan_create,
+                                    [](auto /* response */, auto /* request */, auto /* error */) {
+                                    });
+  request->scope_name_ = "a-scope";
+  request->collection_name_ = "a-collection";
+  request->value_ = couchbase::core::utils::to_binary("{}");
+  return request;
+}
+
+auto
 make_get_collection_id_response(std::uint32_t collection_id)
   -> std::shared_ptr<couchbase::core::mcbp::queue_response>
 {
@@ -86,6 +108,33 @@ make_get_collection_id_response(std::uint32_t collection_id)
   return std::make_shared<couchbase::core::mcbp::queue_response>(std::move(pkt));
 }
 
+auto
+range_scan_collection_field(const queue_request& request) -> std::string
+{
+  const auto body = couchbase::core::utils::json::parse_binary(request.value_);
+  const auto* field = body.find("collection");
+  if (field == nullptr || !field->is_string()) {
+    return {};
+  }
+  return field->get_string();
+}
+
+class scoped_log_callback
+{
+public:
+  explicit scoped_log_callback(couchbase::core::logger::log_callback cb)
+  {
+    couchbase::core::logger::register_log_callback(std::move(cb));
+  }
+  ~scoped_log_callback()
+  {
+    couchbase::core::logger::unregister_log_callback();
+  }
+  scoped_log_callback(const scoped_log_callback&) = delete;
+  auto operator=(const scoped_log_callback&) -> scoped_log_callback& = delete;
+  scoped_log_callback(scoped_log_callback&&) = delete;
+  auto operator=(scoped_log_callback&&) -> scoped_log_callback& = delete;
+};
 // A cluster that rejects every dispatch, with no I/O and no server: close() marks
 // the cluster stopped before it posts anything, and direct_dispatch() on a stopped
 // cluster answers cluster_closed.
@@ -325,6 +374,260 @@ empty_scope_and_collection_names_bypass_cache_without_mutation([[maybe_unused]] 
   assert_true(request->collection_name_.empty(), "collection_name_ remains empty");
   assert_false(request->on_unknown_collection_(), "no-collection requests are not retried");
 }
+
+void
+a_dispatch_racing_with_collection_id_invalidation_never_assigns_a_sentinel_id(
+  [[maybe_unused]] context& ctx)
+{
+  // Regression for CXXCBC-1328: dispatch() must read the resolved collection id under the same
+  // lock as the state check, so a concurrent reset_id() never exposes a sentinel id on the
+  // dispatched request.
+  constexpr std::uint32_t resolved_cid = 0x42U;
+  constexpr int num_dispatchers = 4;
+  constexpr int invalidations = 300;
+
+  asio::io_context io;
+  auto cluster = make_closed_cluster(io);
+  couchbase::core::collections_component component{
+    io,
+    couchbase::core::dispatcher{ "a-bucket", couchbase::core::core_sdk_shim{ cluster } },
+    couchbase::core::collections_component_options{ 20'000, nullptr },
+  };
+
+  // Answer each lookup immediately so an invalidated entry resolves without waiting on the main
+  // thread.
+  component.unit_test_api().intercept_collection_id_lookups(
+    [](const std::shared_ptr<queue_request>& lookup) {
+      lookup->try_callback(make_get_collection_id_response(resolved_cid), {});
+    });
+
+  // Populate the cache entry with resolved_cid before starting concurrent dispatchers.
+  assert_true(component.dispatch(make_request()).has_value(), "initial request starts lookup");
+
+  std::atomic_int ready{ 0 };
+  std::atomic_bool stop{ false };
+  std::atomic<std::uint64_t> direct_dispatches{ 0 };
+  std::atomic<std::uint64_t> wrong_kv_ids{ 0 };
+  std::atomic<std::uint64_t> wrong_scan_ids{ 0 };
+
+  std::vector<std::vector<std::shared_ptr<queue_request>>> queued_kv(num_dispatchers);
+  std::vector<std::vector<std::shared_ptr<queue_request>>> queued_scan(num_dispatchers);
+  std::vector<std::thread> dispatchers;
+  dispatchers.reserve(num_dispatchers);
+  for (int t = 0; t < num_dispatchers; ++t) {
+    dispatchers.emplace_back([&, t]() {
+      ready.fetch_add(1, std::memory_order_release);
+      std::uint64_t local_wrong_kv = 0;
+      std::uint64_t local_wrong_scan = 0;
+      std::uint64_t iter = 0;
+      while (!stop.load(std::memory_order_acquire)) {
+        auto kv_req = make_request();
+        if (auto op = component.dispatch(kv_req); !op.has_value()) {
+          if (op.error() == couchbase::errc::network::cluster_closed) {
+            direct_dispatches.fetch_add(1, std::memory_order_release);
+          }
+          if (op.error() != couchbase::errc::network::cluster_closed ||
+              kv_req->collection_id_ != resolved_cid) {
+            ++local_wrong_kv;
+          }
+        } else {
+          queued_kv[static_cast<std::size_t>(t)].push_back(std::move(kv_req));
+        }
+
+        if ((iter++ % 8U) == 0) {
+          auto scan_req = make_range_scan_request();
+          if (auto op = component.dispatch(scan_req); !op.has_value()) {
+            if (op.error() == couchbase::errc::network::cluster_closed) {
+              direct_dispatches.fetch_add(1, std::memory_order_release);
+            }
+            if (op.error() != couchbase::errc::network::cluster_closed ||
+                range_scan_collection_field(*scan_req) != "42") {
+              ++local_wrong_scan;
+            }
+          } else {
+            queued_scan[static_cast<std::size_t>(t)].push_back(std::move(scan_req));
+          }
+        }
+        // Give the other threads a turn when they share a core.
+        std::this_thread::yield();
+      }
+      wrong_kv_ids.fetch_add(local_wrong_kv, std::memory_order_relaxed);
+      wrong_scan_ids.fetch_add(local_wrong_scan, std::memory_order_relaxed);
+    });
+  }
+
+  while (ready.load(std::memory_order_acquire) < num_dispatchers) {
+    std::this_thread::yield();
+  }
+
+  const auto deadline =
+    std::chrono::steady_clock::now() + scaled_budget(std::chrono::milliseconds{ 20'000 });
+  int completed = 0;
+  for (; completed < invalidations; ++completed) {
+    const auto before = direct_dispatches.load(std::memory_order_acquire);
+    while (direct_dispatches.load(std::memory_order_acquire) == before &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    if (direct_dispatches.load(std::memory_order_acquire) == before) {
+      break;
+    }
+    component.unit_test_api().reset_collection_id("a-scope", "a-collection");
+  }
+  stop.store(true, std::memory_order_release);
+  for (auto& thread : dispatchers) {
+    thread.join();
+  }
+
+  for (const auto& bucket : queued_kv) {
+    for (const auto& req : bucket) {
+      if (req->collection_id_ != resolved_cid) {
+        wrong_kv_ids.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+  }
+  for (const auto& bucket : queued_scan) {
+    for (const auto& req : bucket) {
+      if (range_scan_collection_field(*req) != "42") {
+        wrong_scan_ids.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+  }
+
+  assert_eq(completed, invalidations, "every invalidation follows a resolved dispatch");
+  assert_eq(wrong_kv_ids.load(),
+            std::uint64_t{ 0 },
+            "every KV request receives the resolved collection id");
+  assert_eq(wrong_scan_ids.load(),
+            std::uint64_t{ 0 },
+            "every range_scan_create request receives the resolved collection id in JSON");
+}
+
+void
+a_refresh_drain_racing_with_collection_id_invalidation_never_assigns_a_sentinel_id(
+  [[maybe_unused]] context& ctx)
+{
+  // Regression for CXXCBC-1328: draining queued requests after a successful refresh must assign
+  // the resolved collection id from the response, even when reset_id() runs concurrently.
+  constexpr std::uint32_t resolved_cid = 0x55U;
+  constexpr int rounds = 8;
+  constexpr int queued_per_round = 30;
+
+  asio::io_context io;
+  auto cluster = make_closed_cluster(io);
+
+  for (int round = 0; round < rounds; ++round) {
+    couchbase::core::collections_component component{
+      io,
+      couchbase::core::dispatcher{ "a-bucket", couchbase::core::core_sdk_shim{ cluster } },
+      couchbase::core::collections_component_options{ 1'024, nullptr },
+    };
+
+    std::shared_ptr<queue_request> lookup;
+    component.unit_test_api().intercept_collection_id_lookups(
+      [&lookup](std::shared_ptr<queue_request> request) {
+        lookup = std::move(request);
+      });
+
+    std::vector<std::shared_ptr<queue_request>> kv_requests;
+    std::vector<std::shared_ptr<queue_request>> scan_requests;
+    kv_requests.reserve(queued_per_round);
+    scan_requests.reserve(queued_per_round);
+
+    for (int i = 0; i < queued_per_round; ++i) {
+      auto scan_req = make_range_scan_request();
+      assert_true(component.dispatch(scan_req).has_value(), "range scan request is queued");
+      scan_requests.push_back(std::move(scan_req));
+
+      auto kv_req = make_request();
+      assert_true(component.dispatch(kv_req).has_value(), "kv request is queued");
+      kv_requests.push_back(std::move(kv_req));
+    }
+
+    assert_true(static_cast<bool>(lookup), "a collection id lookup was started");
+
+    std::atomic_bool invalidator_ready{ false };
+    std::atomic_bool drain_done{ false };
+    std::thread invalidator([&]() {
+      invalidator_ready.store(true, std::memory_order_release);
+      while (!drain_done.load(std::memory_order_acquire)) {
+        component.unit_test_api().reset_collection_id("a-scope", "a-collection");
+        // Yield so the main thread is not starved under valgrind.
+        std::this_thread::yield();
+      }
+    });
+
+    while (!invalidator_ready.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    lookup->try_callback(make_get_collection_id_response(resolved_cid), {});
+    drain_done.store(true, std::memory_order_release);
+    invalidator.join();
+
+    for (const auto& req : kv_requests) {
+      assert_eq(req->collection_id_,
+                resolved_cid,
+                "drained kv request receives the resolved collection id");
+    }
+    for (const auto& req : scan_requests) {
+      assert_eq(range_scan_collection_field(*req),
+                std::string{ "55" },
+                "drained range_scan_create request receives the resolved collection id in JSON");
+    }
+  }
+}
+
+void
+an_invalidation_before_the_drain_does_not_reach_drained_requests([[maybe_unused]] context& ctx)
+{
+  asio::io_context io;
+  auto cluster = make_closed_cluster(io);
+  auto component = make_component(io, cluster);
+  std::shared_ptr<queue_request> lookup;
+  component.unit_test_api().intercept_collection_id_lookups(
+    [&lookup](std::shared_ptr<queue_request> request) {
+      lookup = std::move(request);
+    });
+  auto kv = make_request();
+  auto scan = make_range_scan_request();
+  assert_true(component.dispatch(kv).has_value(), "the kv request is queued");
+  assert_true(component.dispatch(scan).has_value(), "the scan request is queued");
+
+  // refresh_collection_id() logs this line after upsert() and before the drain.
+  bool invalidated{ false };
+  {
+    const scoped_log_callback guard([&](std::string_view message, auto, auto) {
+      if (message.find("refresh succeeded") != std::string_view::npos) {
+        invalidated = true;
+        component.unit_test_api().reset_collection_id("a-scope", "a-collection");
+      }
+    });
+    lookup->try_callback(make_get_collection_id_response(0x55U), {});
+  }
+
+  assert_true(invalidated, "the id is invalidated between the lookup answer and the drain");
+  assert_eq(kv->collection_id_, std::uint32_t{ 0x55 }, "the kv request carries the resolved id");
+  assert_eq(range_scan_collection_field(*scan), std::string{ "55" }, "so does the scan body");
+}
+
+void
+a_retry_after_unknown_collection_resolves_a_new_id([[maybe_unused]] context& ctx)
+{
+  asio::io_context io;
+  auto cluster = make_closed_cluster(io);
+  auto component = make_component(io, cluster);
+  std::uint32_t next_id{ 0x42U };
+  component.unit_test_api().intercept_collection_id_lookups(
+    [&next_id](const std::shared_ptr<queue_request>& lookup) {
+      lookup->try_callback(make_get_collection_id_response(next_id++), {});
+    });
+  auto request = make_request();
+  static_cast<void>(component.dispatch(request));
+  assert_true(request->on_unknown_collection_(), "a retry is scheduled");
+  while (next_id == 0x43U && io.run_one_for(std::chrono::seconds{ 1 }) > 0) {
+  }
+  assert_eq(request->collection_id_, std::uint32_t{ 0x43 }, "the retry carries the new id");
+}
 } // namespace
 
 auto
@@ -346,6 +649,14 @@ tests() -> test_suite
       { CASE(empty_collection_name_uses_the_default_collection_cache_entry), {}, timeout::fast },
       { CASE(default_collection_with_one_empty_name_dispatches_directly), {}, timeout::fast },
       { CASE(empty_scope_and_collection_names_bypass_cache_without_mutation), {}, timeout::fast },
+      { CASE(a_dispatch_racing_with_collection_id_invalidation_never_assigns_a_sentinel_id),
+        {},
+        timeout::slow },
+      { CASE(a_refresh_drain_racing_with_collection_id_invalidation_never_assigns_a_sentinel_id),
+        {},
+        timeout::slow },
+      { CASE(an_invalidation_before_the_drain_does_not_reach_drained_requests), {}, timeout::fast },
+      { CASE(a_retry_after_unknown_collection_resolves_a_new_id), {}, timeout::fast },
     },
   };
 }
