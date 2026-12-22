@@ -33,6 +33,7 @@
 
 #include <asio/post.hpp>
 
+#include <algorithm>
 #include <cassert>
 #include <deque>
 #include <functional>
@@ -41,6 +42,7 @@
 #include <memory>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace couchbase::core::transactions
 {
@@ -108,7 +110,11 @@ transactions_cleanup::clean_collection(
     CB_LOST_ATTEMPT_CLEANUP_LOG_INFO("cleanup for {} starting", keyspace);
     // we are running, and collection is in the list, so lets clean it.
     try {
-      auto details = get_active_clients(keyspace, client_uuid_);
+      auto details = get_active_clients(keyspace, client_uuid_, /* background = */ true);
+      if (!is_running()) {
+        CB_LOST_ATTEMPT_CLEANUP_LOG_DEBUG("cleanup of {} complete", keyspace);
+        return;
+      }
       retry_delay = initial_retry_delay;
 
       auto all_atrs = atr_ids::all();
@@ -194,11 +200,17 @@ transactions_cleanup::clean_collection(
         // Offload the blocking check to the shared bounded pool (never the IO thread); keep its
         // future so the loop can bound how many run concurrently and drain them at the end.
         std::packaged_task<void()> task([this, keyspace, atr_id]() {
+          if (!is_running()) {
+            return;
+          }
           try {
             handle_atr_cleanup({ keyspace.bucket, keyspace.scope, keyspace.collection, atr_id });
           } catch (const std::exception& e) {
-            CB_LOST_ATTEMPT_CLEANUP_LOG_ERROR(
-              "cleanup of atr {} failed with {}, moving on", atr_id, e.what());
+            // cppcheck-suppress knownConditionTrueFalse
+            if (is_running()) {
+              CB_LOST_ATTEMPT_CLEANUP_LOG_ERROR(
+                "cleanup of atr {} failed with {}, moving on", atr_id, e.what());
+            }
           }
         });
         auto future = task.get_future();
@@ -226,11 +238,9 @@ transactions_cleanup::clean_collection(
       }
 
       // Wait for any still-running checks before completing the run. On stop() the launch loop
-      // above has already stopped starting new checks (it breaks on !is_running()), so this only
-      // drains the
-      // <= max_in_flight_atr_checks_ already in flight. They are reclaimed rather than abandoned
-      // because each task references this cleanup state; teardown therefore blocks on them, bounded
-      // by the KV read timeout (an in-flight get_atr is not cancelled).
+      // above has already stopped starting new checks (it breaks on !is_running()), and each
+      // in-flight check interrupts its KV wait via stop_signal_ so teardown drains promptly without
+      // abandoning tasks that reference this cleanup state.
       while (!in_flight.empty()) {
         reclaim_one();
       }
@@ -239,6 +249,10 @@ transactions_cleanup::clean_collection(
         return;
       }
     } catch (const std::exception& ex) {
+      if (!is_running()) {
+        CB_LOST_ATTEMPT_CLEANUP_LOG_DEBUG("cleanup of {} interrupted during shutdown", keyspace);
+        return;
+      }
       CB_LOST_ATTEMPT_CLEANUP_LOG_ERROR(
         "cleanup failed with {}, trying again in {}ms...", ex.what(), retry_delay.count());
       if (!interruptable_wait(retry_delay)) {
@@ -255,13 +269,32 @@ transactions_cleanup::handle_atr_cleanup(const core::document_id& atr_id,
   -> atr_cleanup_stats
 {
   atr_cleanup_stats stats;
-  auto atr = active_transaction_record::get_atr(cluster_, atr_id);
+  const auto mode = results == nullptr ? wait_mode::interrupt_on_stop : wait_mode::foreground;
+  auto atr_resp =
+    wait_for_kv_op<std::pair<std::error_code, std::optional<active_transaction_record>>>(
+      [this, atr_id](auto cb) mutable {
+        active_transaction_record::get_atr(
+          cluster_, atr_id, [cb = std::move(cb)](std::error_code ec, auto atr) mutable {
+            cb({ ec, std::move(atr) });
+          });
+      },
+      mode);
+  if (!atr_resp.has_value()) {
+    return stats;
+  }
+  if (atr_resp->first) {
+    throw std::runtime_error(atr_resp->first.message());
+  }
+  auto& atr = atr_resp->second;
   if (atr) {
     // ok, loop through the attempts and clean them all.  The entry will
     // check if expired, nothing much to do here except call clean.
     stats.exists = true;
     stats.num_entries = atr->entries().size();
     for (const auto& entry : atr->entries()) {
+      if (results == nullptr && !is_running()) {
+        break;
+      }
       // If we were passed results, then we are testing, and want to set the
       // check_if_expired to false.
       atr_cleanup_entry cleanup_entry(entry, atr_id, *this, results == nullptr);
@@ -274,6 +307,9 @@ transactions_cleanup::handle_atr_cleanup(const core::document_id& atr_id,
           results->back().success(true);
         }
       } catch (const std::exception& e) {
+        if (results == nullptr && !is_running()) {
+          break;
+        }
         CB_LOST_ATTEMPT_CLEANUP_LOG_ERROR(
           "cleanup of {} failed: {}, moving on", cleanup_entry, e.what());
         if (results != nullptr) {
@@ -287,7 +323,8 @@ transactions_cleanup::handle_atr_cleanup(const core::document_id& atr_id,
 
 void
 transactions_cleanup::create_client_record(
-  const couchbase::transactions::transaction_keyspace& keyspace)
+  const couchbase::transactions::transaction_keyspace& keyspace,
+  bool background)
 
 {
   try {
@@ -306,18 +343,22 @@ transactions_cleanup::create_client_record(
       }
         .specs();
     wrap_durable_request(req, config_);
-    auto barrier = std::make_shared<std::promise<result>>();
-    auto f = barrier->get_future();
     auto ec = wait_for_hook([this, bucket = keyspace.bucket](auto handler) mutable {
       return config_.cleanup_hooks->client_record_before_create(bucket, std::move(handler));
     });
     if (ec) {
       throw client_error(*ec, "client_record_before_create hook raised error");
     }
-    cluster_.execute(req, [barrier](auto&& resp) {
-      barrier->set_value(result::create_from_subdoc_response(resp));
-    });
-    wrap_operation_future(f);
+    auto resp = wait_for_kv_op<core::operations::mutate_in_response>(
+      [this, req = std::move(req)](auto cb) mutable {
+        cluster_.execute(std::move(req), std::move(cb));
+      },
+      background ? wait_mode::grace_on_stop : wait_mode::foreground);
+    if (!resp.has_value()) {
+      throw client_error(FAIL_OTHER, "create_client_record interrupted");
+    }
+    auto res = result::create_from_subdoc_response(*resp);
+    validate_operation_result(res);
 
   } catch (const client_error& e) {
     CB_LOST_ATTEMPT_CLEANUP_LOG_TRACE("create_client_record got error {}", e.what());
@@ -335,7 +376,8 @@ transactions_cleanup::create_client_record(
 auto
 transactions_cleanup::get_active_clients(
   const couchbase::transactions::transaction_keyspace& keyspace,
-  const std::string& uuid) -> client_record_details
+  const std::string& uuid,
+  bool background) -> client_record_details
 {
   client_record_details details;
   // Write our client record, return details.
@@ -349,18 +391,22 @@ transactions_cleanup::get_active_clients(
         lookup_in_specs::get(subdoc::lookup_in_macro::vbucket).xattr(),
       }
         .specs();
-    auto barrier = std::make_shared<std::promise<result>>();
-    auto f = barrier->get_future();
     auto ec = wait_for_hook([this, bucket = keyspace.bucket](auto handler) mutable {
       return config_.cleanup_hooks->client_record_before_get(bucket, std::move(handler));
     });
     if (ec) {
       throw client_error(*ec, "client_record_before_get hook raised error");
     }
-    cluster_.execute(req, [barrier](auto&& resp) {
-      barrier->set_value(result::create_from_subdoc_response(resp));
-    });
-    auto res = wrap_operation_future(f);
+    auto lookup_resp = wait_for_kv_op<core::operations::lookup_in_response>(
+      [this, req = std::move(req)](auto cb) mutable {
+        cluster_.execute(std::move(req), std::move(cb));
+      },
+      background ? wait_mode::interrupt_on_stop : wait_mode::foreground);
+    if (!lookup_resp.has_value()) {
+      throw client_error(FAIL_OTHER, "get_active_clients lookup interrupted");
+    }
+    auto res = result::create_from_subdoc_response(*lookup_resp);
+    validate_operation_result(res);
 
     std::vector<std::string> active_client_uids;
     auto hlc = res.values[1].content_as();
@@ -455,21 +501,18 @@ transactions_cleanup::get_active_clients(
       throw client_error(*ec, "client_record_before_update hook raised error");
     }
     wrap_durable_request(mutate_req, config_);
-    {
-      const std::scoped_lock<std::mutex> lock(mutex_);
-      if (std::find(client_record_collections_.begin(),
-                    client_record_collections_.end(),
-                    keyspace) == client_record_collections_.end()) {
-        client_record_collections_.emplace_back(keyspace);
-      }
-    }
-    auto mutate_barrier = std::make_shared<std::promise<result>>();
-    auto mutate_f = mutate_barrier->get_future();
+    add_client_record_collection(keyspace);
     CB_LOST_ATTEMPT_CLEANUP_LOG_TRACE("updating record");
-    cluster_.execute(mutate_req, [mutate_barrier](auto&& resp) {
-      mutate_barrier->set_value(result::create_from_subdoc_response(resp));
-    });
-    res = wrap_operation_future(mutate_f);
+    auto mutate_resp = wait_for_kv_op<core::operations::mutate_in_response>(
+      [this, mutate_req = std::move(mutate_req)](auto cb) mutable {
+        cluster_.execute(std::move(mutate_req), std::move(cb));
+      },
+      background ? wait_mode::grace_on_stop : wait_mode::foreground);
+    if (!mutate_resp.has_value()) {
+      throw client_error(FAIL_OTHER, "get_active_clients update interrupted");
+    }
+    res = result::create_from_subdoc_response(*mutate_resp);
+    validate_operation_result(res);
 
     // just update the cas, and return the details
     details.cas_now_nanos = res.cas;
@@ -479,9 +522,12 @@ transactions_cleanup::get_active_clients(
     auto ec = e.ec();
     switch (ec) {
       case FAIL_DOC_NOT_FOUND:
+        if (background && !is_running()) {
+          return details;
+        }
         CB_LOST_ATTEMPT_CLEANUP_LOG_DEBUG("client record not found, creating new one");
-        create_client_record(keyspace);
-        return get_active_clients(keyspace, uuid);
+        create_client_record(keyspace, background);
+        return get_active_clients(keyspace, uuid, background);
       default:
         throw;
     }
@@ -491,78 +537,253 @@ transactions_cleanup::get_active_clients(
 void
 transactions_cleanup::remove_client_record_from_all_buckets(const std::string& uuid)
 {
-  for (const auto& keyspace : client_record_collections()) {
+  const auto keyspaces = client_record_collections();
+  if (keyspaces.empty()) {
+    return;
+  }
+  if (cluster_.is_closed() || cluster_.io_context().stopped()) {
+    CB_LOST_ATTEMPT_CLEANUP_LOG_DEBUG(
+      "skipping client record removal for {}: cluster or io_context already stopped", uuid);
+    return;
+  }
+  if (cluster_.io_context().get_executor().running_in_this_thread()) {
+    CB_LOST_ATTEMPT_CLEANUP_LOG_WARNING(
+      "skipping blocking client record removal for {} on SDK I/O thread", uuid);
+    return;
+  }
+
+  struct removal_entry {
+    couchbase::transactions::transaction_keyspace keyspace;
+    std::uint32_t retries{ 0 };
+    bool done{ false };
+    bool in_flight{ false };
+    std::chrono::steady_clock::time_point next_attempt{};
+  };
+
+  std::vector<removal_entry> entries;
+  entries.reserve(keyspaces.size());
+  for (const auto& keyspace : keyspaces) {
     if (cluster_.find_bucket_by_name(keyspace.bucket) == nullptr) {
       CB_LOST_ATTEMPT_CLEANUP_LOG_DEBUG(
         "bucket for {} is not registered, skipping client record removal for {}", keyspace, uuid);
       continue;
     }
-    try {
-      const auto removal_budget = std::chrono::milliseconds(500);
-      retry_op_exponential_backoff_timeout<void>(
-        std::chrono::milliseconds(10),
-        std::chrono::milliseconds(250),
-        removal_budget,
-        [this, keyspace, uuid, removal_budget]() {
-          try {
-            // proceed to remove the client uuid if it exists
-            auto ec = wait_for_hook([this, bucket = keyspace.bucket](auto handler) mutable {
-              return config_.cleanup_hooks->client_record_before_remove_client(bucket,
-                                                                               std::move(handler));
-            });
-            if (ec) {
-              throw client_error(*ec, "client_record_before_remove_client hook raised error");
-            }
-            const document_id id{
-              keyspace.bucket, keyspace.scope, keyspace.collection, CLIENT_RECORD_DOC_ID
-            };
-            core::operations::mutate_in_request req{ id };
-            req.timeout = removal_budget;
-            req.specs =
-              couchbase::mutate_in_specs{
-                couchbase::mutate_in_specs::remove(fmt::format("records.clients.{}", uuid)).xattr(),
-              }
-                .specs();
-            wrap_durable_request(req, config_);
-            auto barrier = std::make_shared<std::promise<result>>();
-            auto f = barrier->get_future();
-            cluster_.execute(req, [barrier](auto&& resp) {
-              barrier->set_value(result::create_from_subdoc_response(resp));
-            });
-            wrap_operation_future(f);
-            CB_LOST_ATTEMPT_CLEANUP_LOG_DEBUG("removed {} from {}", uuid, keyspace);
-          } catch (const client_error& e) {
-            CB_LOST_ATTEMPT_CLEANUP_LOG_DEBUG("error removing client records {}", e.what());
-            auto ec = e.ec();
-            switch (ec) {
-              case FAIL_DOC_NOT_FOUND:
-                CB_LOST_ATTEMPT_CLEANUP_LOG_DEBUG("no client record in {}, ignoring", keyspace);
-                return;
-              case FAIL_PATH_NOT_FOUND:
-                CB_LOST_ATTEMPT_CLEANUP_LOG_DEBUG(
-                  "client {} not in client record for {}, ignoring", uuid, keyspace);
-                return;
-              default:
-                if (e.res() && (e.res()->ec == couchbase::errc::common::bucket_not_found ||
-                                e.res()->ec == couchbase::errc::common::scope_not_found ||
-                                e.res()->ec == couchbase::errc::common::collection_not_found ||
-                                e.res()->ec == couchbase::errc::network::cluster_closed ||
-                                e.res()->ec == couchbase::errc::common::feature_not_available)) {
-                  CB_LOST_ATTEMPT_CLEANUP_LOG_DEBUG(
-                    "cannot reach {} while removing client {} ({}), ignoring",
-                    keyspace,
-                    uuid,
-                    e.res()->ec.message());
-                  return;
-                }
-                throw retry_operation("retry remove until timeout");
-            }
-          }
-        });
-    } catch (const std::exception& e) {
-      CB_LOST_ATTEMPT_CLEANUP_LOG_ERROR(
-        "Error removing client record {} from {}: {}", uuid, keyspace, e.what());
+    entries.push_back(removal_entry{ keyspace });
+  }
+  if (entries.empty()) {
+    return;
+  }
+
+  struct batch_state {
+    std::shared_ptr<wait_signal> signal;
+    std::vector<std::optional<core::operations::mutate_in_response>> responses;
+    std::vector<std::uint8_t> ready;
+  };
+  auto batch = std::make_shared<batch_state>(batch_state{
+    stop_signal_,
+    std::vector<std::optional<core::operations::mutate_in_response>>(entries.size()),
+    std::vector<std::uint8_t>(entries.size(), 0),
+  });
+
+  constexpr auto initial_delay = std::chrono::milliseconds{ 10 };
+  constexpr auto max_delay = std::chrono::milliseconds{ 250 };
+  constexpr auto removal_budget = std::chrono::milliseconds{ 500 };
+  constexpr auto stopped_io_poll_interval = std::chrono::milliseconds{ 50 };
+
+  auto kv_elapsed = std::chrono::steady_clock::duration::zero();
+  bool cluster_stopped{ false };
+
+  const auto schedule_retry = [&](removal_entry& entry) {
+    const auto delay = compute_exp_backoff_delay<std::chrono::nanoseconds>(
+      initial_delay, max_delay, entry.retries++);
+    entry.next_attempt = std::chrono::steady_clock::now() + delay;
+  };
+
+  while (!cluster_stopped) {
+    if (cluster_.is_closed() || cluster_.io_context().stopped()) {
+      cluster_stopped = true;
+      break;
     }
+
+    const auto dispatch_now = std::chrono::steady_clock::now();
+    for (std::size_t idx = 0; idx < entries.size(); ++idx) {
+      auto& entry = entries[idx];
+      if (entry.done || entry.in_flight || dispatch_now < entry.next_attempt) {
+        continue;
+      }
+
+      // Hook execution time is excluded from the KV deadline so blocking test hooks do not starve
+      // the removal request.
+      auto hook_ec = wait_for_hook([this, bucket = entry.keyspace.bucket](auto handler) mutable {
+        return config_.cleanup_hooks->client_record_before_remove_client(bucket,
+                                                                         std::move(handler));
+      });
+      if (cluster_.is_closed() || cluster_.io_context().stopped()) {
+        cluster_stopped = true;
+        break;
+      }
+      if (hook_ec) {
+        if (*hook_ec == FAIL_DOC_NOT_FOUND) {
+          CB_LOST_ATTEMPT_CLEANUP_LOG_DEBUG("no client record in {}, ignoring", entry.keyspace);
+          entry.done = true;
+        } else if (*hook_ec == FAIL_PATH_NOT_FOUND) {
+          CB_LOST_ATTEMPT_CLEANUP_LOG_DEBUG(
+            "client {} not in client record for {}, ignoring", uuid, entry.keyspace);
+          entry.done = true;
+        } else {
+          CB_LOST_ATTEMPT_CLEANUP_LOG_DEBUG(
+            "client_record_before_remove_client hook raised error for {}", entry.keyspace);
+          schedule_retry(entry);
+        }
+        continue;
+      }
+
+      const auto remaining = removal_budget - kv_elapsed;
+      if (remaining <= std::chrono::steady_clock::duration::zero()) {
+        break;
+      }
+
+      const document_id id{
+        entry.keyspace.bucket, entry.keyspace.scope, entry.keyspace.collection, CLIENT_RECORD_DOC_ID
+      };
+      core::operations::mutate_in_request req{ id };
+      req.specs =
+        couchbase::mutate_in_specs{
+          couchbase::mutate_in_specs::remove(fmt::format("records.clients.{}", uuid)).xattr(),
+        }
+          .specs();
+      wrap_durable_request(req, config_);
+      const auto remaining_ms = std::max<std::chrono::milliseconds::rep>(
+        1,
+        std::chrono::duration_cast<std::chrono::milliseconds>(remaining +
+                                                              std::chrono::microseconds{ 999 })
+          .count());
+      req.timeout = std::chrono::milliseconds{ remaining_ms };
+
+      {
+        const std::scoped_lock lock(batch->signal->mutex);
+        batch->ready[idx] = 0;
+        batch->responses[idx].reset();
+      }
+      entry.in_flight = true;
+      cluster_.execute(std::move(req),
+                       [batch, idx](core::operations::mutate_in_response resp) mutable {
+                         {
+                           const std::scoped_lock lock(batch->signal->mutex);
+                           batch->responses[idx].emplace(std::move(resp));
+                           batch->ready[idx] = 1;
+                         }
+                         batch->signal->cv.notify_all();
+                       });
+    }
+
+    if (cluster_stopped) {
+      break;
+    }
+
+    const bool any_pending =
+      std::any_of(entries.begin(), entries.end(), [](const removal_entry& entry) {
+        return !entry.done;
+      });
+    if (!any_pending) {
+      break;
+    }
+
+    const auto remaining = removal_budget - kv_elapsed;
+    if (remaining <= std::chrono::steady_clock::duration::zero()) {
+      for (const auto& entry : entries) {
+        if (!entry.done) {
+          CB_LOST_ATTEMPT_CLEANUP_LOG_ERROR(
+            "Error removing client record {} from {}: timed out", uuid, entry.keyspace);
+        }
+      }
+      break;
+    }
+
+    const auto wait_start = std::chrono::steady_clock::now();
+    auto next_wake = wait_start + std::min<std::chrono::steady_clock::duration>(
+                                    remaining, stopped_io_poll_interval);
+    for (const auto& entry : entries) {
+      if (!entry.done && !entry.in_flight && entry.next_attempt < next_wake) {
+        next_wake = entry.next_attempt;
+      }
+    }
+
+    std::vector<std::pair<std::size_t, core::operations::mutate_in_response>> completed;
+    {
+      std::unique_lock lock(batch->signal->mutex);
+      const auto has_ready = [&]() {
+        for (std::size_t idx = 0; idx < entries.size(); ++idx) {
+          if (entries[idx].in_flight && batch->ready[idx] != 0) {
+            return true;
+          }
+        }
+        return false;
+      };
+      if (!has_ready()) {
+        batch->signal->cv.wait_until(lock, next_wake, has_ready);
+      }
+      for (std::size_t idx = 0; idx < entries.size(); ++idx) {
+        if (entries[idx].in_flight && batch->ready[idx] != 0) {
+          completed.emplace_back(idx, std::move(*batch->responses[idx]));
+          batch->responses[idx].reset();
+          batch->ready[idx] = 0;
+          entries[idx].in_flight = false;
+        }
+      }
+    }
+    kv_elapsed += std::chrono::steady_clock::now() - wait_start;
+
+    for (auto& [idx, resp] : completed) {
+      auto& entry = entries[idx];
+      if (resp.ctx.ec() == couchbase::errc::network::cluster_closed) {
+        cluster_stopped = true;
+        break;
+      }
+      if (resp.ctx.ec() == couchbase::errc::common::bucket_not_found ||
+          resp.ctx.ec() == couchbase::errc::network::bucket_closed ||
+          resp.ctx.ec() == couchbase::errc::common::scope_not_found ||
+          resp.ctx.ec() == couchbase::errc::common::collection_not_found ||
+          resp.ctx.ec() == couchbase::errc::common::feature_not_available) {
+        CB_LOST_ATTEMPT_CLEANUP_LOG_DEBUG("cannot reach {} while removing client {} ({}), ignoring",
+                                          entry.keyspace,
+                                          uuid,
+                                          resp.ctx.ec().message());
+        entry.done = true;
+        continue;
+      }
+      try {
+        auto res = result::create_from_subdoc_response(resp);
+        validate_operation_result(res);
+        CB_LOST_ATTEMPT_CLEANUP_LOG_DEBUG("removed {} from {}", uuid, entry.keyspace);
+        entry.done = true;
+      } catch (const client_error& e) {
+        CB_LOST_ATTEMPT_CLEANUP_LOG_DEBUG("error removing client records {}", e.what());
+        switch (e.ec()) {
+          case FAIL_DOC_NOT_FOUND:
+            CB_LOST_ATTEMPT_CLEANUP_LOG_DEBUG("no client record in {}, ignoring", entry.keyspace);
+            entry.done = true;
+            break;
+          case FAIL_PATH_NOT_FOUND:
+            CB_LOST_ATTEMPT_CLEANUP_LOG_DEBUG(
+              "client {} not in client record for {}, ignoring", uuid, entry.keyspace);
+            entry.done = true;
+            break;
+          default:
+            schedule_retry(entry);
+            break;
+        }
+      } catch (const std::exception& e) {
+        CB_LOST_ATTEMPT_CLEANUP_LOG_ERROR(
+          "Error removing client record {} from {}: {}", uuid, entry.keyspace, e.what());
+        entry.done = true;
+      }
+    }
+  }
+
+  if (cluster_stopped) {
+    CB_LOST_ATTEMPT_CLEANUP_LOG_DEBUG(
+      "aborting remaining client record removals for {}: cluster or io_context stopped", uuid);
   }
 }
 
@@ -618,16 +839,26 @@ transactions_cleanup::attempts_loop()
     while (interruptable_wait(cleanup_loop_delay_)) {
       while (auto entry = atr_queue_.pop()) {
         if (!is_running()) {
+          atr_queue_.push(std::move(*entry));
           CB_ATTEMPT_CLEANUP_LOG_DEBUG("loop stopping - {} entries on queue", atr_queue_.size());
           return;
         }
         // FIXME(SA): for some reason cppcheck thinks that entry here will
         // be always true, while pop() operation still might return empty optional
         if (entry) { // cppcheck-suppress knownConditionTrueFalse
+          // Snapshot before clean() because clean() populates atr_entry_ with a pointer into a
+          // stack-local ATR that unwinds if stop() interrupts an in-flight wait.
+          const auto pending = *entry;
           CB_ATTEMPT_CLEANUP_LOG_TRACE("beginning cleanup on {}", *entry);
           try {
             entry->clean();
           } catch (...) {
+            if (!is_running()) {
+              atr_queue_.push(pending);
+              CB_ATTEMPT_CLEANUP_LOG_DEBUG("loop stopping - {} entries on queue",
+                                           atr_queue_.size());
+              return;
+            }
             // catch everything as we don't want to raise out of this thread
             CB_ATTEMPT_CLEANUP_LOG_DEBUG("got error cleaning {}, leaving for lost txn cleanup",
                                          entry.value());
@@ -670,7 +901,6 @@ transactions_cleanup::add_attempt(const std::shared_ptr<attempt_context>& ctx)
 void
 transactions_cleanup::add_collection(const couchbase::transactions::transaction_keyspace& keyspace)
 {
-
   if (keyspace.valid() && config_.cleanup_config.cleanup_lost_attempts) {
     std::unique_lock<std::mutex> lock(mutex_);
 
@@ -697,6 +927,16 @@ transactions_cleanup::add_collection(const couchbase::transactions::transaction_
 void
 transactions_cleanup::start()
 {
+  const std::scoped_lock lifecycle_lock(lifecycle_mutex_);
+  if (closed_.load(std::memory_order_relaxed) || started_) {
+    return;
+  }
+
+  {
+    const std::scoped_lock lock(stop_signal_->mutex);
+    stop_signal_->stopped = false;
+  }
+
   // The pool has to exist before any worker does: clean_collection() treats a missing pool
   // as a broken invariant and gives up on the keyspace.
   if (config_.cleanup_config.cleanup_lost_attempts) {
@@ -706,8 +946,7 @@ transactions_cleanup::start()
 
   {
     // running_ is read under mutex_ everywhere else -- is_running(), interruptable_wait(),
-    // add_collection() and stop() -- so it is written under it here too, rather than being
-    // the one unsynchronized access to it.
+    // add_collection() and stop() -- so it is written under it here too.
     //
     // Publishing it in the same critical section as the respawn below also settles who
     // spawns what. A concurrent add_collection() either runs before this section and only
@@ -731,12 +970,13 @@ transactions_cleanup::start()
         });
       }
     }
+    if (config_.cleanup_config.cleanup_client_attempts) {
+      cleanup_thr_ = std::thread([this] {
+        attempts_loop();
+      });
+    }
   }
-  if (config_.cleanup_config.cleanup_client_attempts) {
-    cleanup_thr_ = std::thread([this] {
-      attempts_loop();
-    });
-  }
+  started_ = true;
   if (config_.metadata_collection) {
     add_collection({ config_.metadata_collection->bucket,
                      config_.metadata_collection->scope,
@@ -748,17 +988,9 @@ transactions_cleanup::start()
 }
 
 void
-transactions_cleanup::stop()
+transactions_cleanup::stop_locked()
 {
-  {
-    const std::unique_lock<std::mutex> lock(mutex_);
-    running_ = false;
-    cv_.notify_all();
-  }
-  if (cleanup_thr_.joinable()) {
-    cleanup_thr_.join();
-    CB_ATTEMPT_CLEANUP_LOG_DEBUG("cleanup attempt thread closed");
-  }
+  std::thread cleanup_thr;
   // Take the handles out under mutex_, then join them with the lock released.
   //
   // Under the lock, because add_collection() and start() append to this list while
@@ -771,12 +1003,25 @@ transactions_cleanup::stop()
   // so joining while holding it deadlocks.
   //
   // Moving the handles out also drops them, which a later start() needs in order to
-  // spawn fresh workers. collections_ is deliberately kept: it also holds keyspaces
-  // registered at runtime, and discarding those would silently stop cleaning them.
+  // spawn fresh workers. collections_ is kept for a later start(): it holds keyspaces
+  // registered at runtime that must keep being cleaned across fork cycles.
   std::list<std::thread> workers;
   {
     const std::unique_lock<std::mutex> lock(mutex_);
+    running_ = false;
+    cv_.notify_all();
+    cleanup_thr.swap(cleanup_thr_);
     workers.swap(lost_attempt_cleanup_workers_);
+  }
+  {
+    const std::scoped_lock lock(stop_signal_->mutex);
+    stop_signal_->stopped = true;
+  }
+  stop_signal_->cv.notify_all();
+
+  if (cleanup_thr.joinable()) {
+    cleanup_thr.join();
+    CB_ATTEMPT_CLEANUP_LOG_DEBUG("cleanup attempt thread closed");
   }
   for (auto& t : workers) {
     CB_LOST_ATTEMPT_CLEANUP_LOG_DEBUG("shutting down all lost attempt threads...");
@@ -787,37 +1032,59 @@ transactions_cleanup::stop()
   // Workers drain their in-flight checks before returning, so the pool is now idle. stop() before
   // join(): the pool's threads wait for work, so join() alone would block indefinitely on an idle
   // pool; stop() requests shutdown so join() returns (there is no pending work left to abandon).
-  // Reset afterwards so stop() is idempotent: close() calls stop() from the destructor and the user
-  // may also call it explicitly, and a joined pool must not be joined again.
+  // Reset afterwards so stop() is idempotent: a joined pool must not be joined again.
   if (atr_cleanup_pool_) {
     atr_cleanup_pool_->stop();
     atr_cleanup_pool_->join();
     atr_cleanup_pool_.reset();
   }
+  started_ = false;
+}
+
+void
+transactions_cleanup::stop()
+{
+  const std::scoped_lock lifecycle_lock(lifecycle_mutex_);
+  stop_locked();
 }
 
 void
 transactions_cleanup::close()
 {
-  if (closed_.exchange(true)) {
+  if (closed_.load(std::memory_order_acquire)) {
     return;
   }
-  stop();
-  CB_LOST_ATTEMPT_CLEANUP_LOG_DEBUG("all lost attempt cleanup threads closed");
-  // In a forked child the record is the parent's, and the parent is still registered under it.
-  if (client_record_owner_pid_ == utils::current_process_id()) {
-    remove_client_record_from_all_buckets(client_uuid_);
+  const std::scoped_lock lifecycle_lock(lifecycle_mutex_);
+  if (closed_.load(std::memory_order_relaxed)) {
+    return;
   }
+  try {
+    stop_locked();
+    CB_LOST_ATTEMPT_CLEANUP_LOG_DEBUG("all lost attempt cleanup threads closed");
+    // In a forked child the record is the parent's, and the parent is still registered under it.
+    if (client_record_owner_pid_ == utils::current_process_id()) {
+      remove_client_record_from_all_buckets(client_uuid_);
+    }
+  } catch (const std::exception& e) {
+    CB_LOST_ATTEMPT_CLEANUP_LOG_ERROR("unexpected error during transactions_cleanup::close(): {}",
+                                      e.what());
+  } catch (...) {
+    CB_LOST_ATTEMPT_CLEANUP_LOG_ERROR(
+      "unexpected unknown error during transactions_cleanup::close() (client_uuid={})",
+      client_uuid_);
+  }
+  closed_.store(true, std::memory_order_release);
 }
 
 transactions_cleanup::~transactions_cleanup()
 {
-  if (!closed_.load() && cluster_.io_context().get_executor().running_in_this_thread()) {
+  if (!closed_.load(std::memory_order_acquire) &&
+      cluster_.io_context().get_executor().running_in_this_thread()) {
     bool has_blocking_cleanup{ false };
     {
       const std::scoped_lock lock(mutex_);
-      has_blocking_cleanup =
-        cleanup_thr_.joinable() || !lost_attempt_cleanup_workers_.empty() || !collections_.empty();
+      has_blocking_cleanup = cleanup_thr_.joinable() || !lost_attempt_cleanup_workers_.empty() ||
+                             !client_record_collections_.empty();
     }
     if (has_blocking_cleanup) {
       CB_LOST_ATTEMPT_CLEANUP_LOG_ERROR(

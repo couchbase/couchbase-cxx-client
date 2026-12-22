@@ -88,21 +88,6 @@ map_to_atr(const operations::lookup_in_response& resp) -> active_transaction_rec
            std::move(entries) };
 }
 
-auto
-active_transaction_record::get_atr(const core::cluster& cluster, const core::document_id& atr_id)
-  -> std::optional<active_transaction_record>
-{
-  auto barrier = std::promise<std::optional<active_transaction_record>>();
-  auto f = barrier.get_future();
-  get_atr(cluster, atr_id, [&](std::error_code ec, std::optional<active_transaction_record> atr) {
-    if (!ec) {
-      return barrier.set_value(std::move(atr));
-    }
-    return barrier.set_exception(std::make_exception_ptr(std::runtime_error(ec.message())));
-  });
-  return f.get();
-}
-
 void
 active_transaction_record::get_atr(
   const core::cluster& cluster,

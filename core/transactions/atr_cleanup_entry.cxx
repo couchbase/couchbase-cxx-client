@@ -93,14 +93,44 @@ atr_cleanup_entry::atr_cleanup_entry(const std::shared_ptr<attempt_context>& ctx
   cleanup_ = &ctx_impl->overall()->cleanup();
 }
 
+namespace
+{
+auto
+wait_mode_for(bool background) -> transactions_cleanup::wait_mode
+{
+  return background ? transactions_cleanup::wait_mode::interrupt_on_stop
+                    : transactions_cleanup::wait_mode::foreground;
+}
+} // namespace
+
 void
 atr_cleanup_entry::clean(transactions_cleanup_attempt* result)
 {
   CB_ATTEMPT_CLEANUP_LOG_TRACE("cleaning {}", *this);
+  background_ = (result == nullptr);
+  const auto mode = wait_mode_for(background_);
   // get atr entry if needed
   const atr_entry entry;
   if (nullptr == atr_entry_) {
-    auto atr = active_transaction_record::get_atr(cleanup_->cluster_ref(), atr_id_);
+    auto atr_resp =
+      cleanup_
+        ->wait_for_kv_op<std::pair<std::error_code, std::optional<active_transaction_record>>>(
+          [this](auto cb) mutable {
+            active_transaction_record::get_atr(
+              cleanup_->cluster_ref(),
+              atr_id_,
+              [cb = std::move(cb)](std::error_code ec, auto atr) mutable {
+                cb({ ec, std::move(atr) });
+              });
+          },
+          mode);
+    if (!atr_resp.has_value()) {
+      throw client_error(FAIL_OTHER, "atr lookup interrupted");
+    }
+    if (atr_resp->first) {
+      throw std::runtime_error(atr_resp->first.message());
+    }
+    auto& atr = atr_resp->second;
     if (atr) {
       // now get the specific attempt
       auto it = std::find_if(atr->entries().begin(), atr->entries().end(), [&](const atr_entry& e) {
@@ -202,13 +232,15 @@ atr_cleanup_entry::do_per_doc(const std::vector<doc_record>& docs,
         }
           .specs();
       req.access_deleted = true;
-      // now a blocking lookup_in...
-      auto barrier = std::make_shared<std::promise<core::operations::lookup_in_response>>();
-      cleanup_->cluster_ref().execute(req, [barrier](core::operations::lookup_in_response resp) {
-        barrier->set_value(std::move(resp));
-      });
-      auto f = barrier->get_future();
-      auto res = f.get();
+      auto resp = cleanup_->wait_for_kv_op<core::operations::lookup_in_response>(
+        [this, req = std::move(req)](auto cb) mutable {
+          cleanup_->cluster_ref().execute(std::move(req), std::move(cb));
+        },
+        wait_mode_for(background_));
+      if (!resp.has_value()) {
+        throw client_error(FAIL_OTHER, "document lookup interrupted");
+      }
+      auto res = std::move(*resp);
 
       if (res.ctx.ec() || res.fields.empty()) {
         CB_ATTEMPT_CLEANUP_LOG_TRACE("cannot create a transaction document for {}, ec={}, ignoring",
@@ -271,17 +303,21 @@ atr_cleanup_entry::commit_docs(std::optional<std::vector<doc_record>> docs, dura
         if (ec) {
           throw client_error(*ec, "before_commit_doc hook threw error");
         }
+        const auto mode = wait_mode_for(background_);
         if (doc.links().is_deleted()) {
           core::operations::insert_request req{ doc.id(), content.data };
           req.flags = content.flags;
-          auto barrier = std::make_shared<std::promise<result>>();
-          auto f = barrier->get_future();
-          cleanup_->cluster_ref().execute(wrap_durable_request(req, dl),
-                                          [barrier](const core::operations::insert_response& resp) {
-                                            barrier->set_value(
-                                              result::create_from_mutation_response(resp));
-                                          });
-          wrap_operation_future(f);
+          wrap_durable_request(req, dl);
+          auto resp = cleanup_->wait_for_kv_op<core::operations::insert_response>(
+            [this, req = std::move(req)](auto cb) mutable {
+              cleanup_->cluster_ref().execute(std::move(req), std::move(cb));
+            },
+            mode);
+          if (!resp.has_value()) {
+            throw client_error(FAIL_OTHER, "commit_docs insert interrupted");
+          }
+          auto res = result::create_from_mutation_response(*resp);
+          validate_operation_result(res);
         } else {
           core::operations::mutate_in_request req{ doc.id() };
           req.specs =
@@ -294,13 +330,16 @@ atr_cleanup_entry::commit_docs(std::optional<std::vector<doc_record>> docs, dura
           req.store_semantics = couchbase::store_semantics::replace;
           req.flags = content.flags;
           wrap_durable_request(req, dl);
-          auto barrier = std::make_shared<std::promise<result>>();
-          auto f = barrier->get_future();
-          cleanup_->cluster_ref().execute(
-            req, [barrier](const core::operations::mutate_in_response& resp) {
-              barrier->set_value(result::create_from_subdoc_response(resp));
-            });
-          wrap_operation_future(f);
+          auto resp = cleanup_->wait_for_kv_op<core::operations::mutate_in_response>(
+            [this, req = std::move(req)](auto cb) mutable {
+              cleanup_->cluster_ref().execute(std::move(req), std::move(cb));
+            },
+            mode);
+          if (!resp.has_value()) {
+            throw client_error(FAIL_OTHER, "commit_docs mutate_in interrupted");
+          }
+          auto res = result::create_from_subdoc_response(*resp);
+          validate_operation_result(res);
         }
         CB_ATTEMPT_CLEANUP_LOG_TRACE("commit_docs replaced content of doc {} with {}",
                                      doc.id(),
@@ -323,6 +362,7 @@ atr_cleanup_entry::remove_docs(std::optional<std::vector<doc_record>> docs, dura
       if (ec) {
         throw client_error(*ec, "before_remove_doc hook threw error");
       }
+      const auto mode = wait_mode_for(background_);
       if (is_deleted) {
         core::operations::mutate_in_request req{ doc.id() };
         req.specs =
@@ -334,24 +374,30 @@ atr_cleanup_entry::remove_docs(std::optional<std::vector<doc_record>> docs, dura
         req.flags = doc.content().flags;
         req.access_deleted = true;
         wrap_durable_request(req, dl);
-        auto barrier = std::make_shared<std::promise<result>>();
-        auto f = barrier->get_future();
-        cleanup_->cluster_ref().execute(
-          req, [barrier](const core::operations::mutate_in_response& resp) {
-            barrier->set_value(result::create_from_subdoc_response(resp));
-          });
-        wrap_operation_future(f);
+        auto resp = cleanup_->wait_for_kv_op<core::operations::mutate_in_response>(
+          [this, req = std::move(req)](auto cb) mutable {
+            cleanup_->cluster_ref().execute(std::move(req), std::move(cb));
+          },
+          mode);
+        if (!resp.has_value()) {
+          throw client_error(FAIL_OTHER, "remove_docs mutate_in interrupted");
+        }
+        auto res = result::create_from_subdoc_response(*resp);
+        validate_operation_result(res);
       } else {
         core::operations::remove_request req{ doc.id() };
         req.cas = doc.cas();
         wrap_durable_request(req, dl);
-        auto barrier = std::make_shared<std::promise<result>>();
-        auto f = barrier->get_future();
-        cleanup_->cluster_ref().execute(
-          req, [barrier](const core::operations::remove_response& resp) {
-            barrier->set_value(result::create_from_mutation_response(resp));
-          });
-        wrap_operation_future(f);
+        auto resp = cleanup_->wait_for_kv_op<core::operations::remove_response>(
+          [this, req = std::move(req)](auto cb) mutable {
+            cleanup_->cluster_ref().execute(std::move(req), std::move(cb));
+          },
+          mode);
+        if (!resp.has_value()) {
+          throw client_error(FAIL_OTHER, "remove_docs remove interrupted");
+        }
+        auto res = result::create_from_mutation_response(*resp);
+        validate_operation_result(res);
       }
       CB_ATTEMPT_CLEANUP_LOG_TRACE("remove_docs removed doc {}", doc.id());
     });
@@ -375,13 +421,16 @@ atr_cleanup_entry::remove_docs_staged_for_removal(std::optional<std::vector<doc_
         core::operations::remove_request req{ doc.id() };
         req.cas = doc.cas();
         wrap_durable_request(req, dl);
-        auto barrier = std::make_shared<std::promise<result>>();
-        auto f = barrier->get_future();
-        cleanup_->cluster_ref().execute(
-          req, [barrier](const core::operations::remove_response& resp) {
-            barrier->set_value(result::create_from_mutation_response(resp));
-          });
-        wrap_operation_future(f);
+        auto resp = cleanup_->wait_for_kv_op<core::operations::remove_response>(
+          [this, req = std::move(req)](auto cb) mutable {
+            cleanup_->cluster_ref().execute(std::move(req), std::move(cb));
+          },
+          wait_mode_for(background_));
+        if (!resp.has_value()) {
+          throw client_error(FAIL_OTHER, "remove_docs_staged_for_removal interrupted");
+        }
+        auto res = result::create_from_mutation_response(*resp);
+        validate_operation_result(res);
         CB_ATTEMPT_CLEANUP_LOG_TRACE("remove_docs_staged_for_removal removed doc {}", doc.id());
       } else {
         CB_ATTEMPT_CLEANUP_LOG_TRACE("remove_docs_staged_for_removal found document {} not "
@@ -414,13 +463,16 @@ atr_cleanup_entry::remove_txn_links(std::optional<std::vector<doc_record>> docs,
       req.cas = doc.cas();
       req.flags = doc.content().flags;
       wrap_durable_request(req, dl);
-      auto barrier = std::make_shared<std::promise<result>>();
-      auto f = barrier->get_future();
-      cleanup_->cluster_ref().execute(
-        req, [barrier](const core::operations::mutate_in_response& resp) {
-          barrier->set_value(result::create_from_subdoc_response(resp));
-        });
-      wrap_operation_future(f);
+      auto resp = cleanup_->wait_for_kv_op<core::operations::mutate_in_response>(
+        [this, req = std::move(req)](auto cb) mutable {
+          cleanup_->cluster_ref().execute(std::move(req), std::move(cb));
+        },
+        wait_mode_for(background_));
+      if (!resp.has_value()) {
+        throw client_error(FAIL_OTHER, "remove_txn_links interrupted");
+      }
+      auto res = result::create_from_subdoc_response(*resp);
+      validate_operation_result(res);
       CB_ATTEMPT_CLEANUP_LOG_TRACE("remove_txn_links removed links for doc {}", doc.id());
     });
   }
@@ -447,13 +499,16 @@ atr_cleanup_entry::cleanup_entry(durability_level dl)
       couchbase::mutate_in_specs::remove("attempts." + atr_entry_->attempt_id()).xattr());
     req.specs = mut_specs.specs();
     wrap_durable_request(req, dl);
-    auto barrier = std::make_shared<std::promise<result>>();
-    auto f = barrier->get_future();
-    cleanup_->cluster_ref().execute(req,
-                                    [barrier](const core::operations::mutate_in_response& resp) {
-                                      barrier->set_value(result::create_from_subdoc_response(resp));
-                                    });
-    wrap_operation_future(f);
+    auto resp = cleanup_->wait_for_kv_op<core::operations::mutate_in_response>(
+      [this, req = std::move(req)](auto cb) mutable {
+        cleanup_->cluster_ref().execute(std::move(req), std::move(cb));
+      },
+      wait_mode_for(background_));
+    if (!resp.has_value()) {
+      throw client_error(FAIL_OTHER, "cleanup_entry interrupted");
+    }
+    auto res = result::create_from_subdoc_response(*resp);
+    validate_operation_result(res);
     CB_ATTEMPT_CLEANUP_LOG_TRACE("successfully removed attempt {}", attempt_id_);
   } catch (const client_error& e) {
     error_class ec = e.ec();
@@ -505,5 +560,12 @@ atr_cleanup_queue::push(const std::shared_ptr<attempt_context>& ctx)
 {
   const std::unique_lock<std::mutex> lock(mutex_);
   queue_.emplace(ctx);
+}
+
+void
+atr_cleanup_queue::push(atr_cleanup_entry entry)
+{
+  const std::unique_lock<std::mutex> lock(mutex_);
+  queue_.push(std::move(entry));
 }
 } // namespace couchbase::core::transactions

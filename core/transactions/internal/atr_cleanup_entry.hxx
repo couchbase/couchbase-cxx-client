@@ -65,6 +65,7 @@ private:
   // we may construct from an atr_entry -- if so hold on to it and avoid lookup
   // later.
   const atr_entry* atr_entry_;
+  bool background_{ false };
 
   friend class compare_atr_entries;
 
@@ -146,6 +147,7 @@ public:
   // pop, but only if the front entry's min_start_time_ is before now
   std::optional<atr_cleanup_entry> pop(bool check_time = true);
   void push(const std::shared_ptr<attempt_context>& ctx);
+  void push(atr_cleanup_entry entry);
   std::size_t size() const;
 };
 
