@@ -496,9 +496,12 @@ collection_id_cache_entry_impl::refresh_collection_id(
                        logger::metadata(r->collection_name_),
                        r->command_,
                        ec.message());
+          r->try_callback({}, ec);
           return;
         }
-        self->manager_.lock()->direct_re_queue(r, false);
+        if (auto ec = self->manager_.lock()->direct_re_queue(r, false); ec) {
+          r->try_callback({}, ec);
+        }
       });
     });
 #if defined(__clang__) && defined(__clang_analyzer__)

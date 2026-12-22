@@ -26,6 +26,7 @@
 #include "core/mcbp/big_endian.hxx"
 #include "core/mcbp/queue_request.hxx"
 #include "core/mcbp/queue_response.hxx"
+#include "core/origin.hxx"
 #include "core/utils/binary.hxx"
 #include "core/utils/json.hxx"
 
@@ -135,6 +136,7 @@ public:
   scoped_log_callback(scoped_log_callback&&) = delete;
   auto operator=(scoped_log_callback&&) -> scoped_log_callback& = delete;
 };
+
 // A cluster that rejects every dispatch, with no I/O and no server: close() marks
 // the cluster stopped before it posts anything, and direct_dispatch() on a stopped
 // cluster answers cluster_closed.
@@ -621,12 +623,144 @@ a_retry_after_unknown_collection_resolves_a_new_id([[maybe_unused]] context& ctx
     [&next_id](const std::shared_ptr<queue_request>& lookup) {
       lookup->try_callback(make_get_collection_id_response(next_id++), {});
     });
-  auto request = make_request();
-  static_cast<void>(component.dispatch(request));
+  // Resolve the id first. A request dispatched with a cached id is rejected by the closed cluster
+  // without being completed, so it is still active when the retry runs.
+  assert_true(component.dispatch(make_request()).has_value(), "the first request resolves the id");
+
+  std::size_t calls{ 0 };
+  std::error_code recorded_error{};
+  auto request = make_request([&](auto /* response */, auto /* req */, std::error_code ec) {
+    ++calls;
+    recorded_error = ec;
+  });
+  assert_false(component.dispatch(request).has_value(), "the closed cluster rejects the request");
+  assert_eq(request->collection_id_, std::uint32_t{ 0x42 }, "initial dispatch uses cached id");
   assert_true(request->on_unknown_collection_(), "a retry is scheduled");
-  while (next_id == 0x43U && io.run_one_for(std::chrono::seconds{ 1 }) > 0) {
+  while (calls == 0 && io.run_one_for(std::chrono::seconds{ 1 }) > 0) {
   }
   assert_eq(request->collection_id_, std::uint32_t{ 0x43 }, "the retry carries the new id");
+  assert_eq(calls, std::size_t{ 1 }, "the retried request is completed");
+  assert_eq(recorded_error,
+            couchbase::errc::network::cluster_closed,
+            "the retry reports the re-queue error");
+}
+
+void
+drained_request_is_completed_when_direct_re_queue_fails([[maybe_unused]] context& ctx)
+{
+  asio::io_context io;
+  auto cluster = make_closed_cluster(io);
+  auto component = make_component(io, cluster);
+
+  std::shared_ptr<queue_request> lookup;
+  component.unit_test_api().intercept_collection_id_lookups(
+    [&lookup](std::shared_ptr<queue_request> request) {
+      lookup = std::move(request);
+    });
+
+  std::size_t calls{ 0 };
+  std::error_code recorded_error{};
+  auto request = make_request([&](auto /* response */, auto /* req */, std::error_code ec) {
+    ++calls;
+    recorded_error = ec;
+  });
+
+  assert_true(component.dispatch(request).has_value(), "the request starts a lookup");
+  assert_true(static_cast<bool>(lookup), "the lookup was handed to the interceptor");
+
+  lookup->try_callback(make_get_collection_id_response(0x42U), {});
+
+  assert_eq(calls, std::size_t{ 1 }, "the drained request callback runs once");
+  assert_eq(recorded_error,
+            couchbase::errc::network::cluster_closed,
+            "the direct_re_queue error is delivered to the callback");
+}
+
+void
+drained_request_is_completed_when_assign_collection_id_fails([[maybe_unused]] context& ctx)
+{
+  asio::io_context io;
+  // The io_context never runs, so the cluster stays opening and retains any request passed to
+  // direct_re_queue(), bumping request.use_count() if the drain does not return after an error.
+  couchbase::core::cluster cluster{ io };
+  cluster.open(couchbase::core::origin{ {}, "127.0.0.1", "11210", {} }, [](std::error_code) {
+  });
+  auto component = make_component(io, cluster);
+
+  std::shared_ptr<queue_request> lookup;
+  component.unit_test_api().intercept_collection_id_lookups(
+    [&lookup](std::shared_ptr<queue_request> request) {
+      lookup = std::move(request);
+    });
+
+  std::size_t calls{ 0 };
+  std::error_code recorded_error{};
+  auto request =
+    std::make_shared<queue_request>(couchbase::core::protocol::magic::client_request,
+                                    couchbase::core::protocol::client_opcode::range_scan_create,
+                                    [&](auto /* response */, auto /* req */, std::error_code ec) {
+                                      ++calls;
+                                      recorded_error = ec;
+                                    });
+  request->scope_name_ = "a-scope";
+  request->collection_name_ = "a-collection";
+  request->value_ = couchbase::core::utils::to_binary("{not-json");
+
+  assert_true(component.dispatch(request).has_value(), "the range scan request starts a lookup");
+  assert_true(static_cast<bool>(lookup), "the lookup was handed to the interceptor");
+
+  lookup->try_callback(make_get_collection_id_response(0x42U), {});
+
+  assert_eq(calls, std::size_t{ 1 }, "the drained request callback runs once");
+  assert_eq(recorded_error,
+            couchbase::errc::common::parsing_failure,
+            "the assign_collection_id error is delivered to the callback");
+  assert_eq(request.use_count(), 1L, "the failed request is not re-queued");
+}
+
+void
+every_drained_request_is_completed_with_its_own_error([[maybe_unused]] context& ctx)
+{
+  asio::io_context io;
+  auto cluster = make_closed_cluster(io);
+  auto component = make_component(io, cluster);
+
+  std::shared_ptr<queue_request> lookup;
+  component.unit_test_api().intercept_collection_id_lookups(
+    [&lookup](std::shared_ptr<queue_request> request) {
+      lookup = std::move(request);
+    });
+
+  std::error_code first_error{};
+  std::error_code malformed_error{};
+  std::error_code last_error{};
+  auto record_to = [](std::error_code& target) {
+    return [&target](auto /* response */, auto /* request */, std::error_code ec) {
+      target = ec;
+    };
+  };
+  auto first = make_request(record_to(first_error));
+  auto malformed = make_request(record_to(malformed_error));
+  malformed->command_ = couchbase::core::protocol::client_opcode::range_scan_create;
+  malformed->value_ = couchbase::core::utils::to_binary("{not-json");
+  auto last = make_request(record_to(last_error));
+
+  assert_true(component.dispatch(first).has_value(), "the first request starts a lookup");
+  assert_true(component.dispatch(malformed).has_value(), "the malformed scan queues behind it");
+  assert_true(component.dispatch(last).has_value(), "the last request queues behind both");
+  assert_true(static_cast<bool>(lookup), "the lookup was handed to the interceptor");
+
+  lookup->try_callback(make_get_collection_id_response(0x42U), {});
+
+  assert_eq(first_error,
+            couchbase::errc::network::cluster_closed,
+            "the request that started the lookup gets the re-queue error");
+  assert_eq(malformed_error,
+            couchbase::errc::common::parsing_failure,
+            "the malformed scan gets the assignment error");
+  assert_eq(last_error,
+            couchbase::errc::network::cluster_closed,
+            "the request behind the malformed scan gets the re-queue error");
 }
 } // namespace
 
@@ -657,6 +791,9 @@ tests() -> test_suite
         timeout::slow },
       { CASE(an_invalidation_before_the_drain_does_not_reach_drained_requests), {}, timeout::fast },
       { CASE(a_retry_after_unknown_collection_resolves_a_new_id), {}, timeout::fast },
+      { CASE(drained_request_is_completed_when_direct_re_queue_fails), {}, timeout::fast },
+      { CASE(drained_request_is_completed_when_assign_collection_id_fails), {}, timeout::fast },
+      { CASE(every_drained_request_is_completed_with_its_own_error), {}, timeout::fast },
     },
   };
 }
