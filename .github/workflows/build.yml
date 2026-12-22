@@ -28,7 +28,7 @@ jobs:
           submodules: recursive
           persist-credentials: false
       - name: ccache
-        uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d # v1.2.24
+        uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af # v1.2.28
         with:
           key: ${{ github.job }}-${{ matrix.os }}
       - name: Build tests (${{ matrix.os }})
@@ -71,7 +71,7 @@ jobs:
           submodules: recursive
           persist-credentials: false
       - name: ccache
-        uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d # v1.2.24
+        uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af # v1.2.28
         with:
           key: ${{ github.job }}-${{ matrix.os }}
           variant: sccache
@@ -120,7 +120,7 @@ jobs:
     steps:
       # update: true takes the current MSYS2 toolchain, so a new gcc release is built and tested
       # before the wrappers that bundle the core with it ship.
-      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
+      - uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2.35.0
         timeout-minutes: 20
         with:
           msystem: UCRT64
