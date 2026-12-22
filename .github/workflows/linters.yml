@@ -61,6 +61,17 @@ jobs:
       - name: Verify the cluster check against a simulated cluster
         run: bin/check-cluster --self-test
 
+  package_test_artifacts:
+    if: ${{ github.ref_type != 'tag' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify test artifact packager against fixture build tree
+        run: ruby bin/package-test-artifacts.rb --self-test
+
   clang_format:
     if: ${{ github.ref_type != 'tag' }}
     runs-on: ubuntu-24.04
@@ -80,6 +91,7 @@ jobs:
 
   clang_static_analyzer:
     if: ${{ github.ref_type != 'tag' }}
+    timeout-minutes: 130
     strategy:
       fail-fast: false
       matrix:
@@ -94,6 +106,7 @@ jobs:
         timeout-minutes: 20
         run: ./bin/install-packages --llvm ${LLVM_VERSION} libssl-dev cmake libcurl4-openssl-dev libprotobuf-dev libgrpc-dev libgrpc++-dev gdb protobuf-compiler protobuf-compiler-grpc clang-${LLVM_VERSION} clang-tools-${LLVM_VERSION}
       - name: Run clang static analyzer (shard ${{ matrix.shard_index }}/4)
+        timeout-minutes: 90
         run: ./bin/check-clang-static-analyzer
         env:
           CB_CC: /usr/bin/clang-${{ env.LLVM_VERSION }}
@@ -103,6 +116,7 @@ jobs:
           CB_ANALYZER_SHARD_TOTAL: 4
       - name: Upload scan-build report
         if: ${{ failure() }}
+        timeout-minutes: 5
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: report-shard-${{ matrix.shard_index }}
@@ -127,6 +141,7 @@ jobs:
 
   clang_tidy:
     if: ${{ github.ref_type != 'tag' }}
+    timeout-minutes: 130
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -141,6 +156,7 @@ jobs:
       # On pull requests, analyze only the sources changed against the base branch.
       - name: Run clang-tidy (changed files)
         if: ${{ github.event_name == 'pull_request' }}
+        timeout-minutes: 90
         run: ./bin/check-clang-tidy
         env:
           CB_CC: /usr/bin/clang-${{ env.LLVM_VERSION }}
@@ -151,6 +167,7 @@ jobs:
       # On push to a protected branch, analyze the whole library.
       - name: Run clang-tidy (full)
         if: ${{ github.event_name != 'pull_request' }}
+        timeout-minutes: 90
         run: ./bin/check-clang-tidy
         env:
           CB_CC: /usr/bin/clang-${{ env.LLVM_VERSION }}
@@ -160,6 +177,7 @@ jobs:
           CB_NUMBER_OF_JOBS: 4
       - name: Upload clang-tidy fixes
         if: ${{ failure() }}
+        timeout-minutes: 5
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: clang-tidy-fixes
@@ -171,6 +189,7 @@ jobs:
   # compiles on its own.
   export_map:
     if: ${{ github.ref_type != 'tag' }}
+    timeout-minutes: 135
     runs-on: ubuntu-24.04
     # The digest fixes the image; moving to a newer Fedora 44 build means updating it.
     container: registry.fedoraproject.org/fedora:44@sha256:4688bc8003a1a6a7815e5f9d1f1b5c6bc9cafa582654af7cec61435d91655e3b
@@ -186,6 +205,8 @@ jobs:
       - name: Verify the checker against its fixtures
         run: bin/check-export-map --self-test
       - name: Restore ccache
+        timeout-minutes: 5
+        continue-on-error: true
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ccache
@@ -197,6 +218,8 @@ jobs:
       # Only pushes save, so pull requests do not evict other workflows' caches.
       - name: Save ccache
         if: ${{ !cancelled() && github.event_name == 'push' }}
+        timeout-minutes: 5
+        continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ccache

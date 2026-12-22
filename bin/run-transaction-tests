@@ -31,4 +31,4 @@ fi
 cd "${BUILD_DIR}"
 
 # see transaction_test() macro in cmake/Testing.cmake
-${CB_CTEST} --output-on-failure --label-regex 'transaction' --output-junit results.xml
+${CB_CTEST} --output-on-failure --no-tests=error --label-regex 'transaction' --output-junit results.xml

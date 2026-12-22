@@ -130,7 +130,7 @@ CB_CTEST_SHARD=""
 if [ -n "${CB_TEST_SHARD_INDEX}" ] && [ -n "${CB_TEST_SHARD_TOTAL}" ]; then
     CB_CTEST_SHARD="-I ${CB_TEST_SHARD_INDEX},,${CB_TEST_SHARD_TOTAL}"
 fi
-${CB_CTEST} ${CB_CTEST_EXTRAS} ${CB_CTEST_SHARD} --output-on-failure --label-regex 'integration' --output-junit results.xml
+${CB_CTEST} ${CB_CTEST_EXTRAS} ${CB_CTEST_SHARD} --output-on-failure --no-tests=error --label-regex 'integration' --output-junit results.xml
 STATUS=$?
 
 if [ ! -z "${GOCAVES_PID}" ]
