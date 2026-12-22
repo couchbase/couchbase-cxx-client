@@ -20,6 +20,7 @@ concurrency:
 
 jobs:
   build:
+    timeout-minutes: 170
     strategy:
       fail-fast: false
       matrix:
@@ -44,16 +45,19 @@ jobs:
           persist-credentials: false
       - name: Install dependencies
         timeout-minutes: 20
-        run: ./bin/install-packages --llvm ${LLVM_VERSION} ccache libssl-dev cmake libcurl4-openssl-dev libprotobuf-dev libgrpc-dev libgrpc++-dev protobuf-compiler-grpc gdb valgrind clang-${LLVM_VERSION} clang-tools-${LLVM_VERSION} libc++-${LLVM_VERSION}-dev libc++abi-${LLVM_VERSION}-dev libclang-rt-${LLVM_VERSION}-dev
+        run: ./bin/install-packages --llvm ${LLVM_VERSION} ccache zstd libssl-dev cmake libcurl4-openssl-dev libprotobuf-dev libgrpc-dev libgrpc++-dev protobuf-compiler-grpc gdb valgrind clang-${LLVM_VERSION} clang-tools-${LLVM_VERSION} libc++-${LLVM_VERSION}-dev libc++abi-${LLVM_VERSION}-dev libclang-rt-${LLVM_VERSION}-dev
       # Scope keys by workflow and sanitizer so legs stay isolated from each other and from
       # tests.yml (which uses ccache-build-).
       - name: Restore ccache (${{ matrix.sanitizer }})
+        timeout-minutes: 5
+        continue-on-error: true
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ccache
           key: ccache-sanitizers-${{ matrix.sanitizer }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: ccache-sanitizers-${{ matrix.sanitizer }}-
       - name: Build tests (${{ matrix.sanitizer }})
+        timeout-minutes: 90
         env:
           CB_SANITIZER: ${{ matrix.sanitizer }}
           CB_CLANG: /usr/bin/clang-${{ env.LLVM_VERSION }}
@@ -82,17 +86,39 @@ jobs:
       # partial caches and pull requests do not evict main caches from the repository quota.
       - name: Save ccache (${{ matrix.sanitizer }})
         if: ${{ success() && github.event_name == 'push' }}
+        timeout-minutes: 5
+        continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ccache
           key: ccache-sanitizers-${{ matrix.sanitizer }}-${{ github.run_id }}-${{ github.run_attempt }}
-      - name: Upload build artifacts
+      - name: Package build artifacts
         if: ${{ success() }}
+        timeout-minutes: 10
+        run: |
+          ruby bin/package-test-artifacts.rb \
+            --build-dir "./cmake-build-tests-${{ matrix.sanitizer }}" \
+            --out-dir ./.artifacts \
+            --suite "build-${{ matrix.sanitizer }}-unit-cng.tar.zst=unit,cng" \
+            --suite "build-${{ matrix.sanitizer }}-integration.tar.zst=integration"
+      - name: Upload unit/CNG build artifact
+        if: ${{ success() }}
+        timeout-minutes: 10
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: build-${{ matrix.sanitizer }}
-          path: ./cmake-build-tests-${{ matrix.sanitizer }}
+          path: ./.artifacts/build-${{ matrix.sanitizer }}-unit-cng.tar.zst
+          archive: false
+          overwrite: true
+      - name: Upload integration build artifact
+        if: ${{ success() }}
+        timeout-minutes: 10
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ./.artifacts/build-${{ matrix.sanitizer }}-integration.tar.zst
+          archive: false
+          overwrite: true
   unit:
+    timeout-minutes: 175
     needs: build
     strategy:
       fail-fast: false
@@ -118,12 +144,22 @@ jobs:
           persist-credentials: false
       - name: Install dependencies
         timeout-minutes: 20
-        run: ./bin/install-packages --llvm ${LLVM_VERSION} libssl-dev cmake libcurl4-openssl-dev libprotobuf-dev libgrpc-dev libgrpc++-dev protobuf-compiler-grpc gdb valgrind clang-${LLVM_VERSION} clang-tools-${LLVM_VERSION} libc++-${LLVM_VERSION}-dev libc++abi-${LLVM_VERSION}-dev libclang-rt-${LLVM_VERSION}-dev
+        run: ./bin/install-packages --llvm ${LLVM_VERSION} zstd libssl-dev cmake libcurl4-openssl-dev libprotobuf-dev libgrpc-dev libgrpc++-dev protobuf-compiler-grpc gdb valgrind clang-${LLVM_VERSION} clang-tools-${LLVM_VERSION} libc++-${LLVM_VERSION}-dev libc++abi-${LLVM_VERSION}-dev libclang-rt-${LLVM_VERSION}-dev
       - name: Download build artifacts
+        id: download
+        timeout-minutes: 5
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: build-${{ matrix.sanitizer }}
-          path: ./cmake-build-tests-${{ matrix.sanitizer }}
+          name: build-${{ matrix.sanitizer }}-unit-cng.tar.zst
+          path: ./.artifacts
+      - name: Extract build artifacts
+        timeout-minutes: 5
+        run: |
+          set -o pipefail
+          mkdir -p "./cmake-build-tests-${{ matrix.sanitizer }}"
+          zstd -d -T0 -q -c "./.artifacts/build-${{ matrix.sanitizer }}-unit-cng.tar.zst" \
+            | tar -xf - -C "./cmake-build-tests-${{ matrix.sanitizer }}"
+          rm -rf ./.artifacts
       - name: Run unit tests (${{ matrix.sanitizer }})
         timeout-minutes: 90
         env:
@@ -132,9 +168,7 @@ jobs:
           TEST_LOG_LEVEL: ${{ runner.debug == '1' && 'trace' || 'debug' }}
           CB_TEST_SHARD_INDEX: ${{ matrix.shard_index }}
           CB_TEST_SHARD_TOTAL: ${{ matrix.shard_total }}
-        run: |
-          chmod -R +x ./cmake-build-tests-${{ matrix.sanitizer }}
-          ./bin/run-unit-tests
+        run: ./bin/run-unit-tests
       - name: Run CNG tests (${{ matrix.sanitizer }})
         timeout-minutes: 30
         # Building the couchbase2 code is not enough to exercise it: the CNG tests carry LABELS "cng"
@@ -156,6 +190,7 @@ jobs:
                 --label-regex 'cng' --no-tests=error --output-junit cng-results.xml
       - name: Upload report
         if: ${{ failure() }}
+        timeout-minutes: 5
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: report-unit-${{ matrix.sanitizer }}${{ matrix.shard_index && format('-shard{0}', matrix.shard_index) || '' }}
@@ -163,6 +198,7 @@ jobs:
             cmake-build-tests-${{ matrix.sanitizer }}/Testing/Temporary/*.log
             cmake-build-tests-${{ matrix.sanitizer }}/cng-results.xml
   integration:
+    timeout-minutes: 225
     needs: build
     strategy:
       fail-fast: false
@@ -204,12 +240,22 @@ jobs:
           persist-credentials: false
       - name: Install dependencies
         timeout-minutes: 20
-        run: ./bin/install-packages --llvm ${LLVM_VERSION} libssl-dev cmake libcurl4-openssl-dev libprotobuf-dev libgrpc-dev libgrpc++-dev protobuf-compiler-grpc gdb valgrind clang-${LLVM_VERSION} clang-tools-${LLVM_VERSION} libc++-${LLVM_VERSION}-dev libc++abi-${LLVM_VERSION}-dev libclang-rt-${LLVM_VERSION}-dev
+        run: ./bin/install-packages --llvm ${LLVM_VERSION} zstd libssl-dev cmake libcurl4-openssl-dev libprotobuf-dev libgrpc-dev libgrpc++-dev protobuf-compiler-grpc gdb valgrind clang-${LLVM_VERSION} clang-tools-${LLVM_VERSION} libc++-${LLVM_VERSION}-dev libc++abi-${LLVM_VERSION}-dev libclang-rt-${LLVM_VERSION}-dev
       - name: Download build artifacts
+        id: download
+        timeout-minutes: 5
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: build-${{ matrix.sanitizer }}
-          path: ./cmake-build-tests-${{ matrix.sanitizer }}
+          name: build-${{ matrix.sanitizer }}-integration.tar.zst
+          path: ./.artifacts
+      - name: Extract build artifacts
+        timeout-minutes: 5
+        run: |
+          set -o pipefail
+          mkdir -p "./cmake-build-tests-${{ matrix.sanitizer }}"
+          zstd -d -T0 -q -c "./.artifacts/build-${{ matrix.sanitizer }}-integration.tar.zst" \
+            | tar -xf - -C "./cmake-build-tests-${{ matrix.sanitizer }}"
+          rm -rf ./.artifacts
       - name: Resolve server version
         id: resolve-server
         uses: couchbaselabs/sdk-resolve-cb-alias-action@3f0d92ad9b0061e46dad23bf3a93dd915ea78343 # v1
@@ -241,16 +287,16 @@ jobs:
           TEST_LOG_LEVEL: ${{ runner.debug == '1' && 'trace' || 'debug' }}
           CB_TEST_SHARD_INDEX: ${{ matrix.shard_index }}
           CB_TEST_SHARD_TOTAL: ${{ matrix.shard_total }}
-        run: |
-          chmod -R +x ./cmake-build-tests-${{ matrix.sanitizer }}
-          ./bin/run-integration-tests
+        run: ./bin/run-integration-tests
       - name: Remove Couchbase cluster
         timeout-minutes: 10
+        if: ${{ always() && steps.cbdino.outputs.id != '' }}
         uses: ./.github/actions/remove-cluster
         with:
           id: ${{ steps.cbdino.outputs.id }}
       - name: Upload report
         if: ${{ failure() }}
+        timeout-minutes: 5
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: report-integration-${{ matrix.sanitizer }}-${{ matrix.tls }}-${{ matrix.server }}${{ matrix.shard_index && format('-shard{0}', matrix.shard_index) || '' }}

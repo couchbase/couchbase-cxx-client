@@ -19,6 +19,7 @@ concurrency:
 
 jobs:
   build:
+    timeout-minutes: 135
     strategy:
       fail-fast: false
     runs-on: ubuntu-24.04
@@ -35,10 +36,12 @@ jobs:
           persist-credentials: false
       - name: Install dependencies
         timeout-minutes: 20
-        run: ./bin/install-packages ccache libssl-dev cmake gcc g++ libcurl4-openssl-dev libprotobuf-dev libgrpc-dev libgrpc++-dev gdb protobuf-compiler protobuf-compiler-grpc
+        run: ./bin/install-packages ccache zstd libssl-dev cmake gcc g++ libcurl4-openssl-dev libprotobuf-dev libgrpc-dev libgrpc++-dev gdb protobuf-compiler protobuf-compiler-grpc
       - name: Validate test labels
         run: ./bin/validate-test-labels
       - name: Restore ccache
+        timeout-minutes: 5
+        continue-on-error: true
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ccache
@@ -63,17 +66,57 @@ jobs:
       # partial caches and pull requests do not evict main caches from the repository quota.
       - name: Save ccache
         if: ${{ success() && github.event_name == 'push' }}
+        timeout-minutes: 5
+        continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ccache
           key: ccache-tests-${{ github.run_id }}-${{ github.run_attempt }}
-      - name: Upload build artifacts
+      - name: Package build artifacts
         if: ${{ success() }}
+        timeout-minutes: 10
+        run: |
+          ruby bin/package-test-artifacts.rb \
+            --build-dir ./cmake-build-tests \
+            --out-dir ./.artifacts \
+            --suite build-unit-cng.tar.zst=unit,cng \
+            --suite build-cng.tar.zst=cng \
+            --suite build-integration.tar.zst=integration \
+            --suite build-transaction.tar.zst=transaction
+      - name: Upload unit/CNG build artifact
+        if: ${{ success() }}
+        timeout-minutes: 10
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: build
-          path: ./cmake-build-tests
+          path: ./.artifacts/build-unit-cng.tar.zst
+          archive: false
+          overwrite: true
+      - name: Upload CNG build artifact
+        if: ${{ success() }}
+        timeout-minutes: 10
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ./.artifacts/build-cng.tar.zst
+          archive: false
+          overwrite: true
+      - name: Upload integration build artifact
+        if: ${{ success() }}
+        timeout-minutes: 10
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ./.artifacts/build-integration.tar.zst
+          archive: false
+          overwrite: true
+      - name: Upload transaction build artifact
+        if: ${{ success() }}
+        timeout-minutes: 10
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ./.artifacts/build-transaction.tar.zst
+          archive: false
+          overwrite: true
   unit:
+    timeout-minutes: 105
     needs: build
     strategy:
       fail-fast: false
@@ -88,19 +131,27 @@ jobs:
       # links the transport into the client library itself, which extends this to every binary.)
       - name: Install dependencies
         timeout-minutes: 20
-        run: ./bin/install-packages libssl-dev cmake gcc g++ gdb libprotobuf-dev libgrpc-dev libgrpc++-dev
+        run: ./bin/install-packages zstd libssl-dev cmake gcc g++ gdb libprotobuf-dev libgrpc-dev libgrpc++-dev
       - name: Download build artifacts
+        id: download
+        timeout-minutes: 5
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: build
-          path: ./cmake-build-tests
+          name: build-unit-cng.tar.zst
+          path: ./.artifacts
+      - name: Extract build artifacts
+        id: extract
+        timeout-minutes: 5
+        run: |
+          set -o pipefail
+          mkdir -p ./cmake-build-tests
+          zstd -d -T0 -q -c ./.artifacts/build-unit-cng.tar.zst | tar -xf - -C ./cmake-build-tests
+          rm -rf ./.artifacts
       - name: Run unit tests
         timeout-minutes: 40
         env:
           TEST_LOG_LEVEL: ${{ runner.debug == '1' && 'trace' || 'debug' }}
-        run: |
-          chmod -R +x ./cmake-build-tests
-          ./bin/run-unit-tests
+        run: ./bin/run-unit-tests
       - name: Run CNG tests
         # The CNG tests carry LABELS "cng" (test/cng/CMakeLists.txt), which matches none of the
         # --label-regex filters in bin/run-{unit,integration,transaction}-tests. Without
@@ -116,17 +167,17 @@ jobs:
         # written into the same directory, and it is uploaded as its own artifact rather than folded
         # into unit-test-results: a CNG test is not a unit test.
         #
-        # always(): a unit-test failure must not mask CNG results.
-        if: ${{ always() }}
+        # Run even if unit tests failed, but skip when build extraction failed or the job was cancelled.
+        if: ${{ !cancelled() && steps.extract.outcome == 'success' }}
         timeout-minutes: 10
         env:
           TEST_LOG_LEVEL: ${{ runner.debug == '1' && 'trace' || 'debug' }}
         run: |
-          chmod -R +x ./cmake-build-tests
           ctest --test-dir ./cmake-build-tests --output-on-failure --label-regex 'cng' \
                 --no-tests=error --output-junit cng-results.xml
       - name: Upload test results
         if: ${{ always() }}
+        timeout-minutes: 5
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: unit-test-results
@@ -135,12 +186,14 @@ jobs:
           if-no-files-found: warn
       - name: Upload CNG test results
         if: ${{ always() }}
+        timeout-minutes: 5
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cng-test-results
           path: ./cmake-build-tests/cng-results.xml
           if-no-files-found: warn
   integration:
+    timeout-minutes: 135
     needs: build
     strategy:
       fail-fast: false
@@ -169,12 +222,21 @@ jobs:
       # links the transport into the client library itself, which extends this to every binary.)
       - name: Install dependencies
         timeout-minutes: 20
-        run: ./bin/install-packages libssl-dev cmake gcc g++ gdb libprotobuf-dev libgrpc-dev libgrpc++-dev
+        run: ./bin/install-packages zstd libssl-dev cmake gcc g++ gdb libprotobuf-dev libgrpc-dev libgrpc++-dev
       - name: Download build artifacts
+        id: download
+        timeout-minutes: 5
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: build
-          path: ./cmake-build-tests
+          name: build-${{ matrix.suite }}.tar.zst
+          path: ./.artifacts
+      - name: Extract build artifacts
+        timeout-minutes: 5
+        run: |
+          set -o pipefail
+          mkdir -p ./cmake-build-tests
+          zstd -d -T0 -q -c "./.artifacts/build-${{ matrix.suite }}.tar.zst" | tar -xf - -C ./cmake-build-tests
+          rm -rf ./.artifacts
       - name: Resolve server version
         id: resolve-server
         uses: couchbaselabs/sdk-resolve-cb-alias-action@3f0d92ad9b0061e46dad23bf3a93dd915ea78343 # v1
@@ -202,11 +264,10 @@ jobs:
           TEST_SERVER_VERSION: ${{ steps.resolve-server.outputs.version }}
           TEST_CONNECTION_STRING: ${{ steps.cbdino.outputs.connstr }}
           TEST_LOG_LEVEL: ${{ runner.debug == '1' && 'trace' || 'debug' }}
-        run: |
-          chmod -R +x ./cmake-build-tests
-          ./bin/run-${{ matrix.suite }}-tests
+        run: ./bin/run-${{ matrix.suite }}-tests
       - name: Remove Couchbase cluster
         timeout-minutes: 10
+        if: ${{ always() && steps.cbdino.outputs.id != '' }}
         uses: ./.github/actions/remove-cluster
         with:
           id: ${{ steps.cbdino.outputs.id }}
@@ -214,6 +275,7 @@ jobs:
     # CNG (couchbase2://) tests against a real Cloud Native Gateway. The gateway is only deployable
     # by the Couchbase Autonomous Operator, so unlike the `integration` job this one needs a
     # Kubernetes cluster (k3d) rather than the docker deployer.
+    timeout-minutes: 120
     needs: build
     strategy:
       fail-fast: false
@@ -225,12 +287,21 @@ jobs:
           persist-credentials: false
       - name: Install dependencies
         timeout-minutes: 20
-        run: ./bin/install-packages libssl-dev cmake gcc g++ gdb libprotobuf-dev libgrpc-dev libgrpc++-dev
+        run: ./bin/install-packages zstd libssl-dev cmake gcc g++ gdb libprotobuf-dev libgrpc-dev libgrpc++-dev
       - name: Download build artifacts
+        id: download
+        timeout-minutes: 5
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: build
-          path: ./cmake-build-tests
+          name: build-cng.tar.zst
+          path: ./.artifacts
+      - name: Extract build artifacts
+        timeout-minutes: 5
+        run: |
+          set -o pipefail
+          mkdir -p ./cmake-build-tests
+          zstd -d -T0 -q -c ./.artifacts/build-cng.tar.zst | tar -xf - -C ./cmake-build-tests
+          rm -rf ./.artifacts
       - name: Resolve server version
         id: resolve-server
         uses: couchbaselabs/sdk-resolve-cb-alias-action@3f0d92ad9b0061e46dad23bf3a93dd915ea78343 # v1
@@ -254,7 +325,6 @@ jobs:
           TEST_CONNECTION_STRING: ${{ steps.cbdino.outputs.connstr }}
           TEST_LOG_LEVEL: ${{ runner.debug == '1' && 'trace' || 'debug' }}
         run: |
-          chmod -R +x ./cmake-build-tests
           # --verbose rather than --output-on-failure, which prints nothing for a passing suite.
           # Several cluster-only cases skip themselves on a condition of the cluster -- too few
           # data servers for a minimum durability level, a service the gateway does not implement
@@ -265,6 +335,7 @@ jobs:
                 --no-tests=error --output-junit cng-live-results.xml
       - name: Upload CNG live test results
         if: ${{ always() }}
+        timeout-minutes: 5
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           # Distinct from the unit job's cng-test-results: artifact names must be unique per run.
@@ -273,7 +344,7 @@ jobs:
           if-no-files-found: warn
       - name: Remove Couchbase cluster
         timeout-minutes: 10
-        if: ${{ always() }}
+        if: ${{ always() && steps.cbdino.outputs.id != '' }}
         uses: ./.github/actions/remove-cluster
         with:
           id: ${{ steps.cbdino.outputs.id }}
