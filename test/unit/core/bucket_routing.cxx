@@ -43,6 +43,7 @@
 
 #include <couchbase/error_codes.hxx>
 #include <couchbase/fail_fast_retry_strategy.hxx>
+#include <couchbase/logger.hxx>
 #include <couchbase/retry_reason.hxx>
 #include <couchbase/retry_strategy.hxx>
 
@@ -94,7 +95,7 @@ lazy_options() -> couchbase::core::cluster_options
 class bucket_fixture
 {
 public:
-  bucket_fixture()
+  explicit bucket_fixture(couchbase::core::cluster_options options = lazy_options())
   {
     couchbase::core::cluster_credentials auth{};
     auth.username = "Administrator";
@@ -111,7 +112,7 @@ public:
         ctx_, couchbase::core::orphan_reporter_options{}),
       std::make_shared<couchbase::core::app_telemetry_meter>(),
       "default",
-      couchbase::core::origin{ auth, "127.0.0.1", key_value_port, lazy_options() },
+      couchbase::core::origin{ auth, "127.0.0.1", key_value_port, std::move(options) },
       std::vector<couchbase::core::protocol::hello_feature>{},
       nullptr);
   }
@@ -797,6 +798,114 @@ next_session_index_distributes_evenly_across_threads([[maybe_unused]] context& c
   assert_eq(counts[1].load(), std::size_t{ 800 }, "session 1 selected 800 times");
   assert_eq(counts[2].load(), std::size_t{ 800 }, "session 2 selected 800 times");
 }
+
+void
+next_session_index_selects_reachable_external_slot_when_sessions_empty(
+  [[maybe_unused]] context& ctx)
+{
+  auto options = lazy_options();
+  options.network = "external";
+  options.enable_tls = false;
+  bucket_fixture f{ std::move(options) };
+
+  auto config = config_with_vbmap(vbucket_map{ { 0 }, { 1 }, { 2 } }, /* num_replicas = */ 0, 3);
+  config.rev = 1;
+  config.nodes[0].hostname = "internal-0.example.com";
+  config.nodes[0].services_plain.key_value = key_value_port;
+
+  config.nodes[1].hostname = "internal-1.example.com";
+  config.nodes[1].services_plain.key_value = key_value_port;
+  config.nodes[1].alt["external"] = { "external", "127.0.0.1", {}, {} };
+  config.nodes[1].alt["external"].services_plain.key_value = 31211;
+
+  config.nodes[2].hostname = "internal-2.example.com";
+  config.nodes[2].services_plain.key_value = key_value_port;
+  config.nodes[2].alt["external"] = { "external", "127.0.0.1", {}, {} };
+  config.nodes[2].alt["external"].services_plain.key_value = 31212;
+
+  f.get()->update_config(std::move(config));
+
+  auto api = f.get()->unit_test_api();
+  assert_eq(
+    api.next_session_index(), std::size_t{ 1 }, "first call picks reachable external slot 1");
+  assert_eq(
+    api.next_session_index(), std::size_t{ 2 }, "second call picks reachable external slot 2");
+  assert_eq(api.next_session_index(), std::size_t{ 1 }, "wraps across reachable external slots");
+  assert_false(f.get()->connect_session(0), "unreachable slot 0 refuses lazy connect");
+  assert_true(f.get()->connect_session(1), "slot 1 session started");
+  assert_true(f.get()->connect_session(2), "slot 2 session started");
+  for (const auto expected : { std::size_t{ 2 }, std::size_t{ 1 }, std::size_t{ 2 } }) {
+    assert_eq(api.next_session_index(), expected, "sparse sessions_ skips absent slot 0");
+  }
+}
+
+void
+kv_node_without_external_kv_port_is_logged_and_unconnected([[maybe_unused]] context& ctx)
+{
+  struct scoped_error_capture {
+    struct state {
+      std::mutex mutex{};
+      std::vector<std::string> errors{};
+    };
+    std::shared_ptr<state> state_{ std::make_shared<state>() };
+
+    scoped_error_capture()
+    {
+      couchbase::logger::register_log_callback([s = state_](std::string_view msg,
+                                                            couchbase::logger::log_level level,
+                                                            couchbase::logger::log_location) {
+        if (level == couchbase::logger::log_level::error) {
+          const std::scoped_lock lock(s->mutex);
+          s->errors.emplace_back(msg);
+        }
+      });
+      couchbase::logger::set_level(couchbase::logger::log_level::trace);
+    }
+
+    ~scoped_error_capture()
+    {
+      couchbase::logger::unregister_log_callback();
+      couchbase::logger::set_level(couchbase::logger::log_level::info);
+    }
+
+    [[nodiscard]] auto errors_containing(std::string_view needle) const -> std::size_t
+    {
+      const std::scoped_lock lock(state_->mutex);
+      std::size_t n{ 0 };
+      for (const auto& line : state_->errors) {
+        if (line.find(needle) != std::string::npos) {
+          ++n;
+        }
+      }
+      return n;
+    }
+  };
+
+  auto options = lazy_options();
+  options.network = "external";
+  options.enable_tls = false;
+  bucket_fixture f{ std::move(options) };
+
+  auto config = config_with_vbmap(vbucket_map{ { 0 }, { 1 } }, /* num_replicas = */ 0, 2);
+  config.rev = 1;
+  config.nodes[0].hostname = "internal-0.example.com";
+  config.nodes[0].services_plain.key_value = key_value_port;
+  config.nodes[0].alt["external"] = { "external", "ext0.example.com", {}, {} };
+  config.nodes[0].alt["external"].services_plain.key_value = 31210;
+
+  config.nodes[1].hostname = "internal-1.example.com";
+  config.nodes[1].services_plain.key_value = key_value_port;
+  config.nodes[1].alt["external"] = { "external", "ext1.example.com", {}, {} };
+  config.nodes[1].alt["external"].services_plain.management = 38091;
+
+  const scoped_error_capture log{};
+  f.get()->update_config(std::move(config));
+
+  assert_false(f.get()->connect_session(1), "slot 1 cannot be connected without external kv port");
+  assert_eq(log.errors_containing("internal-1.example.com"),
+            std::size_t{ 1 },
+            "kv node lacking external kv port is logged as unconnected");
+}
 } // namespace
 
 auto
@@ -842,6 +951,10 @@ tests() -> test_suite
       { CASE(with_configuration_sees_a_drain_after_its_configuration_check), {}, timeout::fast },
       { CASE(next_session_index_cycles_sequentially_across_sessions), {}, timeout::fast },
       { CASE(next_session_index_distributes_evenly_across_threads), {}, timeout::fast },
+      { CASE(next_session_index_selects_reachable_external_slot_when_sessions_empty),
+        {},
+        timeout::fast },
+      { CASE(kv_node_without_external_kv_port_is_logged_and_unconnected), {}, timeout::fast },
     },
   };
 }

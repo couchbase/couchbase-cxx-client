@@ -18,6 +18,7 @@
 #include "framework/test_registry.hxx"
 #include "utils/topology_fixtures.hxx"
 
+#include "core/app_telemetry_address.hxx"
 #include "core/app_telemetry_meter.hxx"
 #include "core/bucket.hxx"
 #include "core/cluster_credentials.hxx"
@@ -916,6 +917,369 @@ scan_config_revision_rejects_malformed_and_adversarial_inputs([[maybe_unused]] c
               "large nested payload before revision scans accurately");
 }
 
+void
+node_without_alternate_address_returns_no_endpoint_on_non_default_network(
+  [[maybe_unused]] context& ctx)
+{
+  constexpr std::string_view json = R"({
+    "rev": 1,
+    "nodesExt": [
+      {
+        "thisNode": true,
+        "hostname": "internal-node-0.example.com",
+        "nodeUUID": "uuid-0",
+        "appTelemetryPath": "/_prometheusMetrics",
+        "services": { "kv": 11210, "mgmt": 8091 },
+        "alternateAddresses": {
+          "external": {
+            "hostname": "ext0.example.com",
+            "ports": { "kv": 31210 }
+          }
+        }
+      },
+      {
+        "hostname": "internal-node-1.example.com",
+        "nodeUUID": "uuid-1",
+        "appTelemetryPath": "/_prometheusMetrics",
+        "services": { "kv": 11210, "mgmt": 8091 }
+      }
+    ]
+  })";
+
+  const auto config =
+    couchbase::core::protocol::parse_config(json, "internal-node-0.example.com", 11210);
+  assert_eq(config.nodes.size(), std::size_t{ 2 }, "two nodes parsed");
+
+  // Node 0 exposes KV on "external" with explicit ports object omitting mgmt.
+  assert_true(config.has_address_for("external"), "config has at least one external node");
+  assert_false(config.has_address_for("custom"), "config has no custom-network nodes");
+  assert_true(config.nodes[0].has_address_for("external"), "node 0 has external address");
+  assert_false(config.nodes[1].has_address_for("external"), "node 1 lacks external address");
+  assert_true(config.nodes[1].has_address_for("default"), "node 1 has default address");
+  assert_eq(config.nodes[0].hostname_for("external"),
+            std::string{ "ext0.example.com" },
+            "node 0 external hostname");
+  assert_eq(config.nodes[0].port_or("external", couchbase::core::service_type::key_value, false, 0),
+            std::uint16_t{ 31210 },
+            "node 0 external kv port");
+  assert_eq(
+    config.nodes[0].port_or("external", couchbase::core::service_type::management, false, 0),
+    std::uint16_t{ 0 },
+    "explicit external ports object omitting mgmt does not inherit default mgmt port");
+  assert_eq(config.nodes[0]
+              .endpoint("external", couchbase::core::service_type::key_value, false)
+              .value_or(""),
+            std::string{ "ext0.example.com:31210" },
+            "node 0 external kv endpoint");
+
+  // Node 1 has no "external" entry and must not fall back to its "default" address.
+  assert_eq(config.nodes[1].hostname_for("external"),
+            std::string{},
+            "node 1 has no hostname on external network");
+  assert_eq(config.nodes[1].port_or("external", couchbase::core::service_type::key_value, false, 0),
+            std::uint16_t{ 0 },
+            "node 1 has no kv port on external network");
+  assert_eq(
+    config.nodes[1].port_or("external", couchbase::core::service_type::management, false, 0),
+    std::uint16_t{ 0 },
+    "node 1 has no mgmt port on external network");
+  assert_false(config.nodes[1]
+                 .endpoint("external", couchbase::core::service_type::key_value, false)
+                 .has_value(),
+               "node 1 has no endpoint on external network");
+  assert_false(config.has_node("external",
+                               couchbase::core::service_type::key_value,
+                               false,
+                               "internal-node-1.example.com",
+                               "11210"),
+               "has_node does not match internal address on external network");
+
+  // Default network remains intact for node 1.
+  assert_eq(config.nodes[1].hostname_for("default"),
+            std::string{ "internal-node-1.example.com" },
+            "node 1 default hostname");
+  assert_eq(config.nodes[1].port_or("default", couchbase::core::service_type::key_value, false, 0),
+            std::uint16_t{ 11210 },
+            "node 1 default kv port");
+  assert_eq(config.nodes[1]
+              .endpoint("default", couchbase::core::service_type::key_value, false)
+              .value_or(""),
+            std::string{ "internal-node-1.example.com:11210" },
+            "node 1 default kv endpoint");
+
+  // origin seed replacement excludes nodes lacking the active network.
+  couchbase::core::cluster_options ext_opts{};
+  ext_opts.network = "external";
+  ext_opts.enable_tls = false;
+  ext_opts.preserve_bootstrap_nodes_order = true;
+  couchbase::core::origin ext_origin{ {}, "seed.example.com", std::uint16_t{ 31210 }, ext_opts };
+  ext_origin.set_nodes_from_config(config);
+  const auto ext_addrs = ext_origin.get_node_addresses();
+  assert_eq(ext_addrs.size(), std::size_t{ 1 }, "origin includes only external-reachable node");
+  assert_eq(ext_addrs[0], std::string{ "ext0.example.com:31210" }, "origin uses external address");
+
+  // origin seed replacement keeps existing seeds when no node matches the active network.
+  couchbase::core::cluster_options custom_opts{};
+  custom_opts.network = "custom";
+  custom_opts.enable_tls = false;
+  custom_opts.preserve_bootstrap_nodes_order = true;
+  couchbase::core::origin custom_origin{
+    {}, "seed.example.com", std::uint16_t{ 41210 }, custom_opts
+  };
+  custom_origin.set_nodes_from_config(config);
+  const auto kept_addrs = custom_origin.get_node_addresses();
+  assert_eq(
+    kept_addrs.size(), std::size_t{ 1 }, "origin preserves seeds when network has no nodes");
+  assert_eq(kept_addrs[0], std::string{ "seed.example.com:41210" }, "original seed preserved");
+
+  // App telemetry excludes nodes without a management port on the active network.
+  const auto telemetry_addrs =
+    couchbase::core::get_app_telemetry_addresses(config, false, "external");
+  assert_eq(telemetry_addrs.size(),
+            std::size_t{ 0 },
+            "app telemetry excludes nodes lacking external management port");
+
+  // has_endpoint_for distinguishes service availability from mere hostname presence.
+  assert_true(config.has_endpoint_for("external", couchbase::core::service_type::key_value, false),
+              "config has external kv endpoint when node 0 exposes external kv");
+  assert_false(
+    config.has_endpoint_for("external", couchbase::core::service_type::management, false),
+    "config has no external mgmt endpoint when explicit ports omit mgmt");
+  assert_eq(config.network_names(),
+            (std::set<std::string>{ "default", "external" }),
+            "network_names lists default and every published alternate network");
+
+  // An empty "ports": {} object inherits the node's default service ports (matching Java SDK).
+  constexpr std::string_view empty_ports_json = R"({
+    "rev": 1,
+    "nodesExt": [
+      {
+        "thisNode": true,
+        "hostname": "internal-0.example.com",
+        "services": { "kv": 11210, "kvSSL": 11207 },
+        "alternateAddresses": {
+          "external": {
+            "hostname": "ext0.example.com",
+            "ports": {}
+          }
+        }
+      }
+    ]
+  })";
+  const auto empty_ports_cfg =
+    couchbase::core::protocol::parse_config(empty_ports_json, "internal-0.example.com", 11210);
+  assert_eq(empty_ports_cfg.nodes[0].port_or(
+              "external", couchbase::core::service_type::key_value, false, 0),
+            std::uint16_t{ 11210 },
+            "empty ports object inherits plain kv port");
+  assert_eq(
+    empty_ports_cfg.nodes[0].port_or("external", couchbase::core::service_type::key_value, true, 0),
+    std::uint16_t{ 11207 },
+    "empty ports object inherits tls kv port");
+}
+
+void
+select_network_matches_seed_host_and_port_and_checks_alternate_ports([[maybe_unused]] context& ctx)
+{
+  using couchbase::core::topology::endpoint;
+
+  // 1. Shared hostname with distinct default and external ports.
+  constexpr std::string_view shared_host_json = R"({
+    "rev": 1,
+    "nodesExt": [
+      {
+        "thisNode": true,
+        "hostname": "proxy.example.com",
+        "services": { "kv": 11210, "kvSSL": 11207, "mgmt": 8091, "mgmtSSL": 18091 },
+        "alternateAddresses": {
+          "external": {
+            "hostname": "proxy.example.com",
+            "ports": { "kv": 31210, "kvSSL": 11210, "mgmt": 38091, "mgmtSSL": 48091 }
+          }
+        }
+      },
+      {
+        "hostname": "proxy.example.com",
+        "services": { "kv": 11211, "kvSSL": 11208, "mgmt": 8092, "mgmtSSL": 18092 },
+        "alternateAddresses": {
+          "external": {
+            "hostname": "ext1.example.com",
+            "ports": { "kv": 31211, "kvSSL": 11211, "mgmt": 38092, "mgmtSSL": 48092 }
+          },
+          "custom": {
+            "hostname": "custom1.example.com",
+            "ports": { "kv": 41211, "mgmt": 48092 }
+          }
+        }
+      }
+    ]
+  })";
+  const auto shared_cfg =
+    couchbase::core::protocol::parse_config(shared_host_json, "proxy.example.com", 11210);
+
+  assert_eq(shared_cfg.select_network({ endpoint{ "proxy.example.com", "31210" } }, false),
+            std::string{ "external" },
+            "shared hostname with external KV port selects external");
+  assert_eq(shared_cfg.select_network({ endpoint{ "proxy.example.com", "11210" } }, false),
+            std::string{ "default" },
+            "shared hostname with default KV port selects default");
+  assert_eq(shared_cfg.select_network({ endpoint{ "proxy.example.com", "38091" } }, false),
+            std::string{ "external" },
+            "shared hostname with external management port selects external");
+  assert_eq(
+    shared_cfg.select_network({ endpoint{ "proxy.example.com", "11210" } }, true),
+    std::string{ "external" },
+    "TLS seed matching external kvSSL port (same number as default plain kv) selects external");
+  assert_eq(shared_cfg.select_network({ endpoint{ "dead-seed.example.com", "11210" },
+                                        endpoint{ "ext1.example.com", "31211" } },
+                                      false),
+            std::string{ "external" },
+            "matches across all seed hosts, not only the first");
+  assert_eq(shared_cfg.select_network({ endpoint{ "custom1.example.com", "41211" } }, false),
+            std::string{ "custom" },
+            "matches custom alternate network name");
+  assert_eq(shared_cfg.select_network({ endpoint{ "PROXY.Example.COM", "11210" } }, false),
+            std::string{ "default" },
+            "hostname match is case-insensitive");
+  assert_eq(
+    shared_cfg.select_network(
+      { endpoint{ "ext1.example.com", "31211" }, endpoint{ "proxy.example.com", "11210" } }, false),
+    std::string{ "external" },
+    "earlier seed takes priority over later default seed");
+
+  // 2. Exact hostname matching (never substring) and IPv6 bracket handling.
+  constexpr std::string_view exact_and_ipv6_json = R"({
+    "rev": 1,
+    "nodesExt": [
+      {
+        "thisNode": true,
+        "hostname": "sub.node.example.com",
+        "services": { "kv": 11210, "mgmt": 8091 },
+        "alternateAddresses": {
+          "external": {
+            "hostname": "ext0.example.com",
+            "ports": { "kv": 31210, "mgmt": 38091 }
+          }
+        }
+      },
+      {
+        "hostname": "fd63::1",
+        "services": { "kv": 11210, "mgmt": 8091 },
+        "alternateAddresses": {
+          "external": {
+            "hostname": "[fd63::2]",
+            "ports": { "kv": 31210, "mgmt": 38091 }
+          }
+        }
+      }
+    ]
+  })";
+  const auto exact_cfg =
+    couchbase::core::protocol::parse_config(exact_and_ipv6_json, "sub.node.example.com", 11210);
+  assert_eq(exact_cfg.select_network({ endpoint{ "node.example.com", "11210" } }, false),
+            std::string{ "external" },
+            "substring seed does not match default host and falls back to valid external");
+  assert_eq(exact_cfg.select_network({ endpoint{ "[FD63::1]", "11210" } }, false),
+            std::string{ "default" },
+            "bracketed IPv6 seed matches bare default IPv6 host");
+  assert_eq(exact_cfg.select_network({ endpoint{ "fd63::2", "31210" } }, false),
+            std::string{ "external" },
+            "bare IPv6 seed matches bracketed external IPv6 host");
+
+  // 3. No-match fallback selects "external" whenever any node advertises it (matching Java SDK).
+  constexpr std::string_view kv_only_external_json = R"({
+    "rev": 1,
+    "nodesExt": [
+      {
+        "thisNode": true,
+        "hostname": "internal-0.example.com",
+        "services": { "kv": 11210, "mgmt": 8091, "kvSSL": 11207, "mgmtSSL": 18091 },
+        "alternateAddresses": {
+          "external": {
+            "hostname": "ext0.example.com",
+            "ports": { "kv": 31210 }
+          }
+        }
+      }
+    ]
+  })";
+  const auto kv_only_ext_cfg =
+    couchbase::core::protocol::parse_config(kv_only_external_json, "internal-0.example.com", 11210);
+  assert_eq(kv_only_ext_cfg.select_network({ endpoint{ "lb.example.com", "11210" } }, false),
+            std::string{ "external" },
+            "unmatched seed selects external that publishes only kv");
+
+  constexpr std::string_view plain_only_external_json = R"({
+    "rev": 1,
+    "nodesExt": [
+      {
+        "thisNode": true,
+        "hostname": "internal-0.example.com",
+        "services": { "kv": 11210, "mgmt": 8091, "kvSSL": 11207, "mgmtSSL": 18091 },
+        "alternateAddresses": {
+          "external": {
+            "hostname": "ext0.example.com",
+            "ports": { "kv": 31210, "mgmt": 38091 }
+          }
+        }
+      }
+    ]
+  })";
+  const auto plain_only_ext_cfg = couchbase::core::protocol::parse_config(
+    plain_only_external_json, "internal-0.example.com", 11210);
+  assert_eq(plain_only_ext_cfg.select_network({ endpoint{ "lb.example.com", "11210" } }, false),
+            std::string{ "external" },
+            "unmatched plain seed selects external");
+  assert_eq(plain_only_ext_cfg.select_network({ endpoint{ "lb.example.com", "11207" } }, true),
+            std::string{ "external" },
+            "unmatched TLS seed selects external even without TLS ports");
+}
+
+void
+select_network_matches_without_help_from_the_external_fallback([[maybe_unused]] context& ctx)
+{
+  using couchbase::core::topology::endpoint;
+
+  // Selecting "custom" requires a real seed match because the no-match fallback only returns
+  // "external" or "default".
+  constexpr std::string_view match_json = R"({
+    "rev": 1,
+    "nodesExt": [
+      {
+        "thisNode": true,
+        "hostname": "internal-0.example.com",
+        "services": { "kv": 11210, "kvSSL": 11207, "mgmt": 8091 },
+        "alternateAddresses": {
+          "external": { "hostname": "ext0.example.com", "ports": { "kv": 31210 } },
+          "custom": {
+            "hostname": "[fd63::2]",
+            "ports": { "kv": 41210, "kvSSL": 41207, "mgmt": 48091 }
+          }
+        }
+      }
+    ]
+  })";
+  const auto match_cfg =
+    couchbase::core::protocol::parse_config(match_json, "internal-0.example.com", 11210);
+  assert_eq(match_cfg.select_network({ endpoint{ "ext0.example.com", "11207" } }, true),
+            std::string{ "external" },
+            "external hostname with an unlisted port selects external via fallback");
+  assert_eq(
+    match_cfg.select_network(
+      { endpoint{ "dead-seed.example.com", "11210" }, endpoint{ "fd63::2", "41210" } }, false),
+    std::string{ "custom" },
+    "a later seed matches when the first does not");
+  assert_eq(match_cfg.select_network({ endpoint{ "fd63::2", "41210" } }, false),
+            std::string{ "custom" },
+            "bare IPv6 seed matches a bracketed alternate host");
+  assert_eq(match_cfg.select_network({ endpoint{ "fd63::2", "48091" } }, false),
+            std::string{ "custom" },
+            "alternate management port matches");
+  assert_eq(match_cfg.select_network({ endpoint{ "fd63::2", "41207" } }, true),
+            std::string{ "custom" },
+            "TLS seed matches the alternate TLS port");
+}
+
 } // namespace
 
 auto
@@ -963,6 +1327,15 @@ tests() -> test_suite
         {},
         timeout::instant },
       { CASE(scan_config_revision_rejects_malformed_and_adversarial_inputs), {}, timeout::instant },
+      { CASE(node_without_alternate_address_returns_no_endpoint_on_non_default_network),
+        {},
+        timeout::instant },
+      { CASE(select_network_matches_seed_host_and_port_and_checks_alternate_ports),
+        {},
+        timeout::instant },
+      { CASE(select_network_matches_without_help_from_the_external_fallback),
+        {},
+        timeout::instant },
     },
   };
 }

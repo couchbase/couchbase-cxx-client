@@ -75,10 +75,11 @@ struct origin {
   // statements want them bare so that logger::system_data_list() can put a tag inside the quotes it
   // renders; a tag around a pre-quoted entry hashes the punctuation with the value.
   [[nodiscard]] auto get_node_addresses() const -> std::vector<std::string>;
+  [[nodiscard]] auto endpoints() const -> const node_list&;
 
   void shuffle_nodes();
   void set_nodes(node_list nodes);
-  void set_nodes_from_config(const topology::configuration& config);
+  auto set_nodes_from_config(const topology::configuration& config) -> bool;
 
   void update_credentials(cluster_credentials auth);
 

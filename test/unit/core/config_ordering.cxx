@@ -730,6 +730,89 @@ app_telemetry_reporter_concurrent_updates_are_race_free([[maybe_unused]] context
   reporter->stop();
   io.run();
 }
+void
+http_session_manager_skips_nodes_without_external_address_and_rejects_empty_network_update(
+  [[maybe_unused]] context& ctx)
+{
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  couchbase::core::cluster_credentials creds{};
+  creds.username = "user";
+  creds.password = "pass";
+  couchbase::core::cluster_options options{};
+  options.enable_tls = false;
+  options.network = "external";
+  couchbase::core::origin origin{ creds, "ext0.example.com", 31210, options };
+
+  auto manager = make_manager(io, tls, origin);
+
+  configuration rev1{};
+  rev1.epoch = 1;
+  rev1.rev = 1;
+  configuration::node n0{};
+  n0.hostname = "internal-0.example.com";
+  n0.node_uuid = "uuid-0";
+  n0.services_plain.query = 8093;
+  n0.alt["external"] = configuration::alternate_address{ "external", "ext0.example.com", {}, {} };
+  n0.alt["external"].services_plain.query = 38093;
+  configuration::node n1{};
+  n1.hostname = "internal-1.example.com";
+  n1.node_uuid = "uuid-1";
+  n1.services_plain.query = 8093;
+  rev1.nodes.push_back(n0);
+  rev1.nodes.push_back(n1);
+
+  configuration rev0_no_ext{};
+  rev0_no_ext.epoch = 1;
+  rev0_no_ext.rev = 1;
+  configuration::node initial_only_default{};
+  initial_only_default.hostname = "internal-0.example.com";
+  initial_only_default.node_uuid = "uuid-0";
+  initial_only_default.services_plain.query = 8093;
+  rev0_no_ext.nodes.push_back(initial_only_default);
+  manager->set_configuration(rev0_no_ext, options);
+  assert_eq(manager->configuration().network,
+            std::string{ "external" },
+            "set_configuration records network even when initial config is rejected");
+  assert_true(manager->configuration().config.nodes.empty(),
+              "set_configuration rejects initial config with zero external addresses");
+
+  manager->set_configuration(rev1, options);
+
+  // Checking out across several rounds must only yield ext0.example.com:38093 and never
+  // internal-1.example.com:8093.
+  for (int i = 0; i < 4; ++i) {
+    auto [ec, session] = manager->check_out(couchbase::core::service_type::query, {});
+    assert_success(ec, "checkout succeeds on external node");
+    assert_eq(session->hostname(), std::string{ "ext0.example.com" }, "uses external hostname");
+    assert_eq(session->port(), std::string{ "38093" }, "uses external query port");
+  }
+
+  {
+    auto [ec, session] =
+      manager->check_out_by_node_uuid(couchbase::core::service_type::query, "uuid-1");
+    assert_error(ec, couchbase::errc::common::service_not_available);
+    assert_true(session == nullptr, "no session created for node lacking external address");
+  }
+
+  // A later config where zero nodes have an external address must be rejected, leaving rev 1
+  // intact.
+  configuration rev2_no_ext{};
+  rev2_no_ext.epoch = 1;
+  rev2_no_ext.rev = 2;
+  configuration::node only_default{};
+  only_default.hostname = "internal-0.example.com";
+  only_default.node_uuid = "uuid-0";
+  only_default.services_plain.query = 8093;
+  rev2_no_ext.nodes.push_back(only_default);
+
+  manager->update_config(std::move(rev2_no_ext));
+  assert_eq(manager->configuration().config.rev.value_or(-1),
+            std::int64_t{ 1 },
+            "zero-external config update is rejected keeping rev 1");
+
+  manager->close();
+}
 } // namespace
 
 auto
@@ -748,6 +831,8 @@ tests() -> test_suite
       { CASE(revision_ordering_treats_absent_epoch_as_zero) },
       { CASE(revision_tracking_prevents_cross_bucket_regression) },
       { CASE(app_telemetry_reporter_concurrent_updates_are_race_free) },
+      { CASE(
+        http_session_manager_skips_nodes_without_external_address_and_rejects_empty_network_update) },
     },
   };
 }

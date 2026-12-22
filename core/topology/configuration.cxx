@@ -18,80 +18,144 @@
 #include "configuration.hxx"
 
 #include "core/impl/node_id.hxx"
-#include "core/logger/logger.hxx"
-#include "core/service_type_fmt.hxx"
 #include "core/utils/crc32.hxx"
 
-#include <gsl/narrow>
+#include <spdlog/fmt/bundled/core.h>
 
 #include <algorithm>
+#include <cctype>
+#include <charconv>
+#include <limits>
 #include <stdexcept>
+#include <string_view>
 
 namespace couchbase::core::topology
 {
-auto
-configuration::node::port_or(service_type type, bool is_tls, std::uint16_t default_value) const
-  -> std::uint16_t
+namespace
 {
-  if (is_tls) {
-    switch (type) {
-      case service_type::query:
-        return services_tls.query.value_or(default_value);
+auto
+is_default_network(const std::string& network) -> bool
+{
+  return network.empty() || network == "default" || network == "auto";
+}
 
-      case service_type::analytics:
-        return services_tls.analytics.value_or(default_value);
-
-      case service_type::search:
-        return services_tls.search.value_or(default_value);
-
-      case service_type::view:
-        return services_tls.views.value_or(default_value);
-
-      case service_type::management:
-        return services_tls.management.value_or(default_value);
-
-      case service_type::key_value:
-        return services_tls.key_value.value_or(default_value);
-
-      case service_type::eventing:
-        return services_tls.eventing.value_or(default_value);
-    }
-  }
+auto
+port_from_map(const configuration::port_map& services,
+              service_type type,
+              std::uint16_t default_value) -> std::uint16_t
+{
   switch (type) {
     case service_type::query:
-      return services_plain.query.value_or(default_value);
+      return services.query.value_or(default_value);
 
     case service_type::analytics:
-      return services_plain.analytics.value_or(default_value);
+      return services.analytics.value_or(default_value);
 
     case service_type::search:
-      return services_plain.search.value_or(default_value);
+      return services.search.value_or(default_value);
 
     case service_type::view:
-      return services_plain.views.value_or(default_value);
+      return services.views.value_or(default_value);
 
     case service_type::management:
-      return services_plain.management.value_or(default_value);
+      return services.management.value_or(default_value);
 
     case service_type::key_value:
-      return services_plain.key_value.value_or(default_value);
+      return services.key_value.value_or(default_value);
 
     case service_type::eventing:
-      return services_plain.eventing.value_or(default_value);
+      return services.eventing.value_or(default_value);
   }
   return default_value;
 }
 
 auto
+strip_ipv6_brackets(std::string_view host) -> std::string_view
+{
+  if (host.size() > 2 && host.front() == '[' && host.back() == ']') {
+    return host.substr(1, host.size() - 2);
+  }
+  return host;
+}
+
+auto
+hosts_equal(std::string_view lhs, std::string_view rhs) -> bool
+{
+  const auto a = strip_ipv6_brackets(lhs);
+  const auto b = strip_ipv6_brackets(rhs);
+  if (a.size() != b.size()) {
+    return false;
+  }
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    if (std::tolower(static_cast<unsigned char>(a[i])) !=
+        std::tolower(static_cast<unsigned char>(b[i]))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+auto
+parse_port(std::string_view port_str) -> std::uint16_t
+{
+  if (port_str.empty()) {
+    return 0;
+  }
+  std::uint32_t value = 0;
+  const auto [ptr, ec] = std::from_chars(port_str.data(), port_str.data() + port_str.size(), value);
+  if (ec != std::errc{} || ptr != port_str.data() + port_str.size() || value == 0 ||
+      value > std::numeric_limits<std::uint16_t>::max()) {
+    return 0;
+  }
+  return static_cast<std::uint16_t>(value);
+}
+
+struct parsed_seed {
+  std::string_view host;
+  std::uint16_t port;
+};
+
+auto
+seed_matches(const parsed_seed& seed,
+             std::string_view host,
+             const configuration::port_map& services) -> bool
+{
+  if (host.empty() || !hosts_equal(seed.host, host)) {
+    return false;
+  }
+  const auto kv_port = services.key_value.value_or(0);
+  const auto mgmt_port = services.management.value_or(0);
+  return (kv_port != 0 && seed.port == kv_port) || (mgmt_port != 0 && seed.port == mgmt_port);
+}
+} // namespace
+
+auto
+configuration::node::has_address_for(const std::string& network) const -> bool
+{
+  if (is_default_network(network)) {
+    return true;
+  }
+  const auto address = alt.find(network);
+  return address != alt.end() && !address->second.hostname.empty();
+}
+
+auto
+configuration::node::port_or(service_type type, bool is_tls, std::uint16_t default_value) const
+  -> std::uint16_t
+{
+  return port_from_map(is_tls ? services_tls : services_plain, type, default_value);
+}
+
+auto
 configuration::node::hostname_for(const std::string& network) const -> const std::string&
 {
-  if (network == "default") {
+  if (is_default_network(network)) {
     return hostname;
   }
-  const auto& address = alt.find(network);
-  if (address == alt.end()) {
-    CB_LOG_DEBUG(R"(requested network "{}" is not found, fallback to "default" host)", network);
-    return hostname;
+  const auto address = alt.find(network);
+  if (address == alt.end() || address->second.hostname.empty()) {
+    static const std::string empty_hostname{};
+    return empty_hostname;
   }
   return address->second.hostname;
 }
@@ -102,75 +166,30 @@ configuration::node::port_or(const std::string& network,
                              bool is_tls,
                              std::uint16_t default_value) const -> std::uint16_t
 {
-  if (network == "default") {
+  if (is_default_network(network)) {
     return port_or(type, is_tls, default_value);
   }
-  const auto& address = alt.find(network);
-  if (address == alt.end()) {
-    CB_LOG_DEBUG(R"(requested network "{}" is not found, fallback to "default" port of {} service)",
-                 network,
-                 type);
-    return port_or(type, is_tls, default_value);
+  const auto address = alt.find(network);
+  if (address == alt.end() || address->second.hostname.empty()) {
+    return default_value;
   }
-  const auto fallback = port_or(type, is_tls, default_value);
-  if (is_tls) {
-    switch (type) {
-      case service_type::query:
-        return address->second.services_tls.query.value_or(fallback);
-
-      case service_type::analytics:
-        return address->second.services_tls.analytics.value_or(fallback);
-
-      case service_type::search:
-        return address->second.services_tls.search.value_or(fallback);
-
-      case service_type::view:
-        return address->second.services_tls.views.value_or(fallback);
-
-      case service_type::management:
-        return address->second.services_tls.management.value_or(fallback);
-
-      case service_type::key_value:
-        return address->second.services_tls.key_value.value_or(fallback);
-
-      case service_type::eventing:
-        return address->second.services_tls.eventing.value_or(fallback);
-    }
-  }
-  switch (type) {
-    case service_type::query:
-      return address->second.services_plain.query.value_or(fallback);
-
-    case service_type::analytics:
-      return address->second.services_plain.analytics.value_or(fallback);
-
-    case service_type::search:
-      return address->second.services_plain.search.value_or(fallback);
-
-    case service_type::view:
-      return address->second.services_plain.views.value_or(fallback);
-
-    case service_type::management:
-      return address->second.services_plain.management.value_or(fallback);
-
-    case service_type::key_value:
-      return address->second.services_plain.key_value.value_or(fallback);
-
-    case service_type::eventing:
-      return address->second.services_plain.eventing.value_or(fallback);
-  }
-  return fallback;
+  return port_from_map(
+    is_tls ? address->second.services_tls : address->second.services_plain, type, default_value);
 }
 
 auto
 configuration::node::endpoint(const std::string& network, service_type type, bool is_tls) const
   -> std::optional<std::string>
 {
-  auto p = port_or(network, type, is_tls, 0);
+  const auto& host = hostname_for(network);
+  if (host.empty()) {
+    return {};
+  }
+  const auto p = port_or(network, type, is_tls, 0);
   if (p == 0) {
     return {};
   }
-  return fmt::format("{}:{}", hostname_for(network), p);
+  return fmt::format("{}:{}", host, p);
 }
 
 auto
@@ -196,80 +215,88 @@ configuration::effective_node_ids(transport t) const -> std::vector<couchbase::n
 }
 
 auto
+configuration::has_address_for(const std::string& network) const -> bool
+{
+  if (is_default_network(network)) {
+    return true;
+  }
+  return std::any_of(nodes.begin(), nodes.end(), [&network](const auto& n) {
+    return n.has_address_for(network);
+  });
+}
+
+auto
+configuration::has_endpoint_for(const std::string& network, service_type type, bool is_tls) const
+  -> bool
+{
+  if (is_default_network(network)) {
+    return true;
+  }
+  return std::any_of(nodes.begin(), nodes.end(), [&](const auto& n) {
+    return n.has_address_for(network) && n.port_or(network, type, is_tls, 0) != 0;
+  });
+}
+
+auto
+configuration::network_names() const -> std::set<std::string>
+{
+  std::set<std::string> names{ "default" };
+  for (const auto& n : nodes) {
+    for (const auto& [name, addr] : n.alt) {
+      if (!addr.hostname.empty()) {
+        names.insert(name);
+      }
+    }
+  }
+  return names;
+}
+
+auto
 configuration::has_node(const std::string& network,
                         service_type type,
                         bool is_tls,
                         const std::string& hostname,
                         const std::string& port) const -> bool
 {
-  std::uint16_t port_number{ 0 };
-  try {
-    port_number = gsl::narrow_cast<std::uint16_t>(std::stoul(port, nullptr, 10));
-  } catch (const std::invalid_argument&) {
-    return false;
-  } catch (const std::out_of_range&) {
+  const auto port_number = parse_port(port);
+  if (port_number == 0) {
     return false;
   }
   return std::any_of(nodes.begin(), nodes.end(), [&](const auto& n) {
-    return n.hostname_for(network) == hostname &&
+    return n.has_address_for(network) && n.hostname_for(network) == hostname &&
            n.port_or(network, type, is_tls, 0) == port_number;
   });
 }
 
-namespace
-{
-struct evanescent_config {
-  std::vector<std::pair<std::string, std::uint16_t>> kv_plain_endpoints;
-  std::vector<std::pair<std::string, std::uint16_t>> kv_tls_endpoints;
-  std::vector<std::pair<std::string, std::uint16_t>> mgmt_plain_endpoints;
-  std::vector<std::pair<std::string, std::uint16_t>> mgmt_tls_endpoints;
-
-  [[nodiscard]] auto is_valid() const -> bool
-  {
-    if (!kv_tls_endpoints.empty() && !mgmt_tls_endpoints.empty()) {
-      return true;
-    }
-    if (!kv_plain_endpoints.empty() && !mgmt_plain_endpoints.empty()) {
-      return true;
-    }
-    return false;
-  }
-};
-} // namespace
-
 auto
-configuration::select_network(const std::string& bootstrap_hostname) const -> std::string
+configuration::select_network(const std::vector<endpoint>& seeds, bool is_tls) const -> std::string
 {
-  evanescent_config alt_conf;
-
-  for (const auto& n : nodes) {
-    if (n.hostname == bootstrap_hostname) {
-      return "default";
+  std::vector<parsed_seed> parsed_seeds;
+  parsed_seeds.reserve(seeds.size());
+  for (const auto& [host, port_str] : seeds) {
+    if (const auto port = parse_port(port_str); !host.empty() && port != 0) {
+      parsed_seeds.push_back({ host, port });
     }
-    if (auto network = n.alt.find("external"); network != n.alt.end()) {
-      if (network->second.hostname == bootstrap_hostname) {
-        // we have a match with bootstrap host, external network is definitely usable
-        return "external";
-      }
+  }
 
-      // try to build endpoints for temporary config
-      if (auto port = n.services_plain.key_value; port) {
-        alt_conf.kv_plain_endpoints.emplace_back(network->second.hostname, *port);
+  for (const auto& seed : parsed_seeds) {
+    for (const auto& n : nodes) {
+      if (seed_matches(seed, n.hostname, is_tls ? n.services_tls : n.services_plain)) {
+        return "default";
       }
-      if (auto port = n.services_tls.key_value; port) {
-        alt_conf.kv_tls_endpoints.emplace_back(network->second.hostname, *port);
-      }
-      if (auto port = n.services_plain.management; port) {
-        alt_conf.mgmt_plain_endpoints.emplace_back(network->second.hostname, *port);
-      }
-      if (auto port = n.services_tls.management; port) {
-        alt_conf.mgmt_tls_endpoints.emplace_back(network->second.hostname, *port);
+      for (const auto& [name, addr] : n.alt) {
+        if (addr.hostname.empty()) {
+          continue;
+        }
+        if (seed_matches(seed, addr.hostname, is_tls ? addr.services_tls : addr.services_plain)) {
+          return name;
+        }
       }
     }
   }
 
-  // check if external network allow us to use the cluster regardless bootstrap_hostname
-  if (alt_conf.is_valid()) {
+  // Select "external" when any node advertises it and no seed matched.
+  if (has_address_for("external")) {
     return "external";
   }
 

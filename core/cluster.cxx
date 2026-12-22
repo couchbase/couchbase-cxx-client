@@ -1891,10 +1891,13 @@ public:
         std::error_code ec, const topology::configuration& config) mutable {
         if (!ec) {
           bool is_non_config_seed{ false };
+          std::string resolved_network{};
           {
             const std::scoped_lock origin_lock(self->origin_mutex_);
             is_non_config_seed = self->apply_initial_bootstrap_origin(initial_session, config);
+            resolved_network = self->origin_.options().network;
           }
+          initial_session.set_network(resolved_network);
           self->attach_gcccp_session(std::move(initial_session),
                                      config,
                                      /* is_initial */ true,
@@ -2052,8 +2055,13 @@ public:
   [[nodiscard]] auto apply_initial_bootstrap_origin(const io::mcbp_session& initial_session,
                                                     const topology::configuration& config) -> bool
   {
-    if (origin_.options().network == "auto") {
-      origin_.options().network = config.select_network(initial_session.bootstrap_hostname());
+    if (origin_.options().network.empty() || origin_.options().network == "auto") {
+      std::vector<topology::endpoint> seeds{};
+      const auto& configured_seeds = origin_.endpoints();
+      seeds.reserve(configured_seeds.size() + 1);
+      seeds.emplace_back(initial_session.bootstrap_hostname(), initial_session.bootstrap_port());
+      seeds.insert(seeds.end(), configured_seeds.begin(), configured_seeds.end());
+      origin_.options().network = config.select_network(seeds, origin_.options().enable_tls);
       if (origin_.options().network == "default") {
         CB_LOG_DEBUG(R"({} detected network is "{}")",
                      initial_session.log_prefix(),
@@ -2068,6 +2076,13 @@ public:
       return false;
     }
     const auto& network = origin_.options().network;
+    if (network != "default" && !config.has_address_for(network)) {
+      CB_LOG_ERROR(R"({} no node in initial configuration rev={} has an address on network "{}")",
+                   initial_session.log_prefix(),
+                   config.rev_str(),
+                   network);
+      return false;
+    }
     const bool enable_tls = origin_.options().enable_tls;
     auto config_nodes = kv_nodes_from_config(config, network, enable_tls);
     if (config_nodes.empty()) {
@@ -2106,6 +2121,15 @@ public:
   void update_cluster_config(const topology::configuration& config)
   {
     const std::scoped_lock lock(origin_mutex_);
+    // Defence in depth behind mcbp_session's config filter for cluster-level topology updates.
+    if (!config.has_address_for(origin_.options().network)) {
+      CB_LOG_ERROR(
+        R"([{}] ignoring cluster configuration rev={} because no node has an address on network "{}")",
+        id_,
+        config.rev_str(),
+        origin_.options().network);
+      return;
+    }
     if (cluster_config_revision_tracker_.accept(config)) {
       cluster_config_ = config;
     }

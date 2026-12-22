@@ -1755,6 +1755,180 @@ non_config_seed_is_closed_before_first_poll([[maybe_unused]] context& ctx)
   seed_node.stop();
   config_node.stop();
 }
+void
+auto_network_picks_external_by_seed_port_on_shared_host_and_rejects_empty_external_poll(
+  [[maybe_unused]] context& ctx)
+{
+  gcccp_loopback_node ext_node{};
+  gcccp_loopback_node internal_node{};
+
+  // Allocate an unused port that refuses TCP connections to exercise seed-order priority.
+  std::uint16_t refused_default_port{ 0 };
+  {
+    asio::io_context probe_io{};
+    asio::ip::tcp::acceptor probe_acceptor{
+      probe_io, asio::ip::tcp::endpoint{ asio::ip::make_address("127.0.0.1"), 0 }
+    };
+    refused_default_port = probe_acceptor.local_endpoint().port();
+    probe_acceptor.close();
+  }
+
+  const std::string gcccp_rev1 = fmt::format(
+    R"({{"revEpoch":1,"rev":1,"clusterName":"c1","nodesExt":[)"
+    R"({{"hostname":"127.0.0.1","thisNode":true,"services":{{"kv":{},"n1ql":8093}},)"
+    R"("alternateAddresses":{{"external":{{"hostname":"127.0.0.1","ports":{{"kv":{},"n1ql":38093}}}}}}}},)"
+    R"({{"hostname":"127.0.0.1","services":{{"kv":{},"n1ql":8093}}}})"
+    R"(]}})",
+    refused_default_port,
+    ext_node.port(),
+    internal_node.port());
+
+  const std::string gcccp_rev2_no_ext =
+    fmt::format(R"({{"revEpoch":1,"rev":2,"clusterName":"c1","nodesExt":[)"
+                R"({{"hostname":"127.0.0.1","thisNode":true,"services":{{"kv":{},"n1ql":8093}}}})"
+                R"(]}})",
+                internal_node.port());
+
+  const std::string gcccp_rev2_valid = fmt::format(
+    R"({{"revEpoch":1,"rev":2,"clusterName":"c1","nodesExt":[)"
+    R"({{"hostname":"127.0.0.1","thisNode":true,"services":{{"kv":{},"n1ql":8093}},)"
+    R"("alternateAddresses":{{"external":{{"hostname":"127.0.0.1","ports":{{"kv":{},"n1ql":38093}}}}}}}})"
+    R"(]}})",
+    internal_node.port(),
+    ext_node.port());
+
+  const std::string bucket_rev1 = fmt::format(
+    R"({{"revEpoch":1,"rev":1,"name":"default","nodeLocator":"vbucket","nodesExt":[)"
+    R"({{"hostname":"127.0.0.1","thisNode":true,"services":{{"kv":{}}},)"
+    R"("alternateAddresses":{{"external":{{"hostname":"127.0.0.1","ports":{{"kv":{}}}}}}}}},)"
+    R"({{"hostname":"127.0.0.1","services":{{"kv":{}}}}})"
+    R"(],"vBucketServerMap":{{"numReplicas":0,"vBucketMap":[[0],[1]]}}}})",
+    internal_node.port(),
+    ext_node.port(),
+    internal_node.port());
+
+  ext_node.set_bootstrap_config(gcccp_rev1);
+  ext_node.set_poll_config(gcccp_rev2_no_ext);
+  ext_node.set_bucket_config(bucket_rev1);
+  internal_node.set_bootstrap_config(gcccp_rev1);
+  ext_node.start();
+  internal_node.start();
+
+  asio::io_context io{};
+  couchbase::core::cluster cluster{ io };
+  std::thread io_thread([&io]() {
+    io.run();
+  });
+  cluster_io_guard io_guard{ cluster, io_thread };
+
+  couchbase::core::cluster_options options{};
+  options.network = "auto";
+  options.enable_tls = false;
+  options.enable_dns_srv = false;
+  options.preserve_bootstrap_nodes_order = true;
+  options.config_poll_interval = 50ms;
+  options.config_poll_floor = 50ms;
+  options.bootstrap_timeout = scaled_budget(2s);
+  options.connect_timeout = scaled_budget(1s);
+
+  couchbase::core::origin open_origin{
+    make_credentials(), "127.0.0.1", refused_default_port, options
+  };
+  open_origin.set_nodes({
+    { "127.0.0.1", std::to_string(refused_default_port) },
+    { "127.0.0.1", std::to_string(ext_node.port()) },
+  });
+
+  std::promise<std::error_code> open_promise;
+  cluster.open(std::move(open_origin), [&](std::error_code ec) {
+    open_promise.set_value(ec);
+  });
+  assert_success(open_promise.get_future().get(), "cluster opens on external seed port");
+
+  const auto mgr_result = cluster.http_session_manager();
+  assert_success(mgr_result.first, "http_session_manager is available");
+  const auto mgr = mgr_result.second;
+  assert_eq(mgr->configuration().network,
+            std::string{ "external" },
+            "auto network picks external by matching seed port on shared hostname");
+
+  // Wait for at least one GCCCP poll delivering rev 2 (zero external nodes) and verify it is
+  // rejected while rev 1 and network="external" stay intact.
+  assert_true(wait_until(
+                [&]() {
+                  return ext_node.poll_count() >= 1;
+                },
+                3s),
+              "GCCCP poller fetched rev 2 without external addresses");
+  std::this_thread::sleep_for(100ms);
+  const auto snap = mgr->configuration();
+  assert_eq(snap.network, std::string{ "external" }, "selected network remains immutable");
+  assert_eq(snap.config.rev.value_or(-1),
+            std::int64_t{ 1 },
+            "cluster GCCCP poll with zero external nodes is rejected keeping rev 1");
+
+  // Valid rev 2 advances the manager only when the initial GCCCP session kept rev 1.
+  ext_node.set_poll_config(gcccp_rev2_valid);
+  assert_true(wait_until(
+                [&]() {
+                  return mgr->configuration().config.rev.value_or(-1) == 2;
+                },
+                3s),
+              "initial GCCCP session rejected zero-external rev 2 and accepts later valid rev 2");
+
+  // Replacement GCCCP bootstrap rejects zero-external rev 3 before caching it, so a later valid
+  // rev 3 advances the manager without requiring rev 4.
+  const std::string gcccp_rev3_no_ext =
+    fmt::format(R"({{"revEpoch":1,"rev":3,"clusterName":"c1","nodesExt":[)"
+                R"({{"hostname":"127.0.0.1","thisNode":true,"services":{{"kv":{},"n1ql":8093}}}})"
+                R"(]}})",
+                internal_node.port());
+  const std::string gcccp_rev3_valid = fmt::format(
+    R"({{"revEpoch":1,"rev":3,"clusterName":"c1","nodesExt":[)"
+    R"({{"hostname":"127.0.0.1","thisNode":true,"services":{{"kv":{},"n1ql":8093}},)"
+    R"("alternateAddresses":{{"external":{{"hostname":"127.0.0.1","ports":{{"kv":{},"n1ql":38093}}}}}}}})"
+    R"(]}})",
+    internal_node.port(),
+    ext_node.port());
+
+  const auto accepted_before_drop = ext_node.accepted_count();
+  ext_node.set_bootstrap_config(gcccp_rev3_no_ext);
+  ext_node.set_poll_config(gcccp_rev3_no_ext);
+  ext_node.drop_active_connections();
+  assert_true(wait_until(
+                [&]() {
+                  return ext_node.accepted_count() >= accepted_before_drop + 2;
+                },
+                3s),
+              "replacement GCCCP session rejected zero-external rev 3 and retried bootstrap");
+  assert_eq(mgr->configuration().config.rev.value_or(-1),
+            std::int64_t{ 2 },
+            "replacement bootstrap with zero-external rev 3 leaves manager at rev 2");
+
+  ext_node.set_bootstrap_config(gcccp_rev3_valid);
+  ext_node.set_poll_config(gcccp_rev3_valid);
+  assert_true(wait_until(
+                [&]() {
+                  return mgr->configuration().config.rev.value_or(-1) == 3;
+                },
+                3s),
+              "replacement GCCCP session recovers to valid rev 3 without requiring rev 4");
+
+  // Opening a bucket keeps network="external" and does not dial node 1's internal port.
+  std::promise<std::error_code> bucket_promise;
+  cluster.open_bucket("default", [&](std::error_code ec) {
+    bucket_promise.set_value(ec);
+  });
+  assert_success(bucket_promise.get_future().get(), "bucket opens on external network");
+  std::this_thread::sleep_for(100ms);
+  assert_eq(internal_node.accepted_count(),
+            std::size_t{ 0 },
+            "bucket kept external network and never dialed node 1 internal port");
+
+  io_guard.close_now();
+  ext_node.stop();
+  internal_node.stop();
+}
 } // namespace
 
 auto
@@ -1794,6 +1968,10 @@ tests() -> test_suite
         {},
         timeout::network },
       { CASE(non_config_seed_is_closed_before_first_poll), {}, timeout::network },
+      { CASE(
+          auto_network_picks_external_by_seed_port_on_shared_host_and_rejects_empty_external_poll),
+        {},
+        timeout::network },
     },
   };
 }

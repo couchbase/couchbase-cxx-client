@@ -483,6 +483,12 @@ couchbase::core::origin::get_node_addresses() const -> std::vector<std::string>
   return res;
 }
 
+auto
+couchbase::core::origin::endpoints() const -> const node_list&
+{
+  return nodes_;
+}
+
 void
 couchbase::core::origin::shuffle_nodes()
 {
@@ -500,37 +506,35 @@ couchbase::core::origin::set_nodes(couchbase::core::origin::node_list nodes)
   next_node_ = nodes_.begin();
   exhausted_ = false;
 }
-void
-couchbase::core::origin::set_nodes_from_config(const topology::configuration& config)
+auto
+couchbase::core::origin::set_nodes_from_config(const topology::configuration& config) -> bool
 {
-  nodes_.clear();
-  if (options_.network == "default") {
-    for (const auto& node : config.nodes) {
-      if (auto port =
-            options_.enable_tls ? node.services_tls.key_value : node.services_plain.key_value;
-          port.has_value()) {
-        nodes_.emplace_back(node.hostname, std::to_string(port.value()));
-      }
+  node_list new_nodes{};
+  new_nodes.reserve(config.nodes.size());
+  for (const auto& node : config.nodes) {
+    const auto port =
+      node.port_or(options_.network, service_type::key_value, options_.enable_tls, 0);
+    if (port == 0) {
+      continue;
     }
-  } else {
-    for (const auto& node : config.nodes) {
-      auto port = node.port_or(options_.network, service_type::key_value, options_.enable_tls, 0);
-      if (port == 0) {
-        continue;
-      }
-      nodes_.emplace_back(
-        std::make_pair(node.hostname_for(options_.network), std::to_string(port)));
+    const auto& host = node.hostname_for(options_.network);
+    if (host.empty()) {
+      continue;
     }
+    new_nodes.emplace_back(host, std::to_string(port));
   }
+  if (new_nodes.empty()) {
+    return false;
+  }
+  nodes_ = std::move(new_nodes);
   if (!options_.preserve_bootstrap_nodes_order) {
     shuffle_nodes();
   }
   next_node_ = nodes_.begin();
   // Matches set_nodes(): the node list has just been replaced, so any exhaustion recorded against
-  // the previous list is meaningless. Without this an origin that was exhausted stays exhausted
-  // across every config update -- cluster.cxx calls this on a long-lived origin that
-  // next_address() will have marked exhausted.
+  // the previous list is meaningless.
   exhausted_ = false;
+  return true;
 }
 void
 couchbase::core::origin::update_credentials(cluster_credentials auth)

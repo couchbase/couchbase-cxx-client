@@ -652,6 +652,34 @@ a_connect_deadline_expiring_with_the_connect_does_not_end_the_session(context& /
     result.telemetry_report, "sdk_kv_r_total{", "recorded metrics reach the collector");
 }
 #endif
+void
+rejected_external_network_config_leaves_telemetry_meter_enabled(context& /* ctx */)
+{
+  asio::io_context io{};
+  const auto meter = std::make_shared<couchbase::core::app_telemetry_meter>();
+  couchbase::core::tls_context_provider tls{};
+
+  couchbase::core::cluster_options options{};
+  options.enable_app_telemetry = true;
+  options.network = "external";
+  couchbase::core::origin origin{ password_credentials(), "127.0.0.1", 11210, options };
+  couchbase::core::app_telemetry_reporter reporter(meter, origin, io, tls);
+
+  couchbase::core::topology::configuration no_external{};
+  no_external.epoch = 1;
+  no_external.rev = 1;
+  couchbase::core::topology::configuration::node node{};
+  node.hostname = "internal-0.example.com";
+  node.app_telemetry_path = "/_appTelemetry";
+  node.services_plain.management = 8091;
+  no_external.nodes.push_back(std::move(node));
+
+  const auto generation = meter->generation();
+  reporter.update_config(std::move(no_external));
+  assert_eq(meter->generation(), generation, "a rejected configuration leaves the meter enabled");
+  reporter.stop();
+  io.run();
+}
 } // namespace
 
 auto
@@ -669,6 +697,7 @@ tests() -> test_suite
 #ifndef _WIN32
       { CASE(a_connect_deadline_expiring_with_the_connect_does_not_end_the_session) },
 #endif
+      { CASE(rejected_external_network_config_leaves_telemetry_meter_enabled) },
     },
   };
 }
