@@ -58,6 +58,8 @@
 
 #include <couchbase/admin/query/v1/query.grpc.pb.h>
 #include <couchbase/kv/v1/kv.grpc.pb.h>
+#include <google/rpc/error_details.pb.h>
+#include <google/rpc/status.pb.h>
 
 #include <asio/executor_work_guard.hpp>
 #include <asio/io_context.hpp>
@@ -427,6 +429,45 @@ public:
     }
     return grpc::Status::OK;
   }
+
+  auto GetAllIndexes(grpc::ServerContext* context,
+                     const query_admin_v1::GetAllIndexesRequest* /* request */,
+                     query_admin_v1::GetAllIndexesResponse* /* resp */) -> grpc::Status override
+  {
+    log_->record(context, "GetAllIndexes");
+    return grpc::Status::OK;
+  }
+
+  auto WaitForIndexOnline(grpc::ServerContext* context,
+                          const query_admin_v1::WaitForIndexOnlineRequest* request,
+                          query_admin_v1::WaitForIndexOnlineResponse* /* resp */)
+    -> grpc::Status override
+  {
+    const auto detail =
+      request->scope_name().empty() && request->collection_name().empty()
+        ? request->name()
+        : (request->scope_name() + "." + request->collection_name() + ":" + request->name());
+    log_->record(context, "WaitForIndexOnline", detail);
+    if (request->name() == "retry_once" && retry_once_attempts.fetch_add(1) == 0) {
+      return { grpc::StatusCode::UNAVAILABLE, "transient unavailable" };
+    }
+    if (request->name() == "missing") {
+      google::rpc::Status details;
+      details.set_code(static_cast<int>(grpc::StatusCode::NOT_FOUND));
+      details.set_message("index not found");
+      google::rpc::ResourceInfo info;
+      info.set_resource_type("queryindex");
+      info.set_resource_name("missing");
+      assert_true(details.add_details()->PackFrom(info), "ResourceInfo packed");
+      return { grpc::StatusCode::NOT_FOUND, "index not found", details.SerializeAsString() };
+    }
+    if (request->name() == "timeout") {
+      return { grpc::StatusCode::DEADLINE_EXCEEDED, "deadline exceeded" };
+    }
+    return grpc::Status::OK;
+  }
+
+  std::atomic<int> retry_once_attempts{ 0 };
 
 private:
   std::shared_ptr<call_log> log_;
@@ -1077,6 +1118,195 @@ empty_traceparent_suppresses_tracestate_metadata([[maybe_unused]] context& ctx)
   assert_true(calls[0].traceparent.empty(), "empty traceparent omitted");
   assert_true(calls[0].tracestate.empty(), "tracestate omitted when traceparent is empty");
 }
+
+void
+watch_indexes_uses_wait_for_index_online_and_emits_nested_spans([[maybe_unused]] context& ctx)
+{
+  tls_test_gateway gw;
+  auto sink = std::make_shared<span_sink>();
+  auto cluster = connect_to_gateway(
+    gw, std::make_shared<recording_w3c_tracer>(sink), std::make_shared<counting_meter>(sink));
+
+  // Multi-index watch with watch_primary=true
+  {
+    sink->clear();
+    gw.log->clear();
+    couchbase::watch_query_indexes_options watch_opts{};
+    watch_opts.watch_primary(true);
+    watch_opts.timeout(5000ms);
+    auto err =
+      cluster.query_indexes().watch_indexes("travel", { "idx_a", "idx_b" }, watch_opts).get();
+    assert_false(static_cast<bool>(err.ec()), "watch_indexes succeeded");
+
+    const auto calls = gw.log->snapshot();
+    assert_eq(calls.size(), std::size_t{ 3 }, "three WaitForIndexOnline RPCs dispatched");
+    assert_eq(calls[0].method, std::string{ "WaitForIndexOnline" }, "call 0 method");
+    assert_eq(calls[0].detail, std::string{ "idx_a" }, "call 0 index");
+    assert_eq(calls[1].detail, std::string{ "idx_b" }, "call 1 index");
+    assert_eq(calls[2].detail, std::string{ "#primary" }, "call 2 primary index");
+
+    const auto spans = sink->snapshot();
+    const auto top_spans = find_spans(spans, "manager_query_watch_indexes");
+    const auto wait_spans = find_spans(spans, "manager_query_wait_for_index_online");
+    const auto rpc_spans =
+      find_spans(spans, "couchbase.admin.query.v1.QueryAdminService/WaitForIndexOnline");
+    assert_eq(top_spans.size(), std::size_t{ 1 }, "one manager_query_watch_indexes span");
+    assert_eq(
+      wait_spans.size(), std::size_t{ 3 }, "three manager_query_wait_for_index_online spans");
+    assert_eq(rpc_spans.size(), std::size_t{ 3 }, "three WaitForIndexOnline gRPC client spans");
+    assert_true(find_spans(spans, "manager_query_get_all_indexes").empty(),
+                "couchbase2 watch_indexes does not poll GetAllIndexes");
+    assert_eq(top_spans[0].string_tags.at("couchbase.service"),
+              std::string{ "query" },
+              "watch_indexes service attribute");
+    assert_eq(top_spans[0].uint_tags.at("couchbase.retries"),
+              std::uint64_t{ 0 },
+              "watch_indexes records couchbase.retries");
+
+    for (std::size_t i = 0; i < 3; ++i) {
+      assert_eq(wait_spans[i].parent_id,
+                top_spans[0].id,
+                "wait_for_index_online parented to manager_query_watch_indexes");
+      assert_eq(wait_spans[i].string_tags.at("db.operation.name"),
+                std::string{ "manager_query_wait_for_index_online" },
+                "wait_for_index_online db.operation.name");
+      assert_eq(rpc_spans[i].parent_id,
+                wait_spans[i].id,
+                "gRPC span parented to manager_query_wait_for_index_online");
+      assert_eq(calls[i].traceparent,
+                rpc_spans[i].traceparent,
+                "WaitForIndexOnline RPC carried its own gRPC child traceparent");
+      assert_true(rpc_spans[i].end_seq > 0 && rpc_spans[i].end_seq < wait_spans[i].end_seq &&
+                    wait_spans[i].end_seq < top_spans[0].end_seq,
+                  "nested spans end strictly inside their parents");
+    }
+
+    assert_eq(sink->metrics_snapshot().size(),
+              std::size_t{ 1 },
+              "watch_indexes records one top-level duration metric");
+  }
+
+  // Missing index propagates index_not_found
+  {
+    sink->clear();
+    gw.log->clear();
+    couchbase::watch_query_indexes_options watch_opts{};
+    watch_opts.timeout(5000ms);
+    auto err = cluster.query_indexes().watch_indexes("travel", { "missing" }, watch_opts).get();
+    assert_true(err.ec() == errc::common::index_not_found, "missing index returns index_not_found");
+    const auto rpc_spans =
+      find_spans(sink->snapshot(), "couchbase.admin.query.v1.QueryAdminService/WaitForIndexOnline");
+    assert_eq(rpc_spans.size(), std::size_t{ 1 }, "one failed WaitForIndexOnline gRPC span");
+    assert_eq(rpc_spans[0].uint_tags.at("rpc.grpc.status_code"),
+              static_cast<std::uint64_t>(grpc::StatusCode::NOT_FOUND),
+              "NOT_FOUND status recorded");
+  }
+
+  // Timeout maps DEADLINE_EXCEEDED to unambiguous_timeout
+  {
+    sink->clear();
+    gw.log->clear();
+    couchbase::watch_query_indexes_options watch_opts{};
+    watch_opts.timeout(5000ms);
+    auto err = cluster.query_indexes().watch_indexes("travel", { "timeout" }, watch_opts).get();
+    assert_true(err.ec() == errc::common::unambiguous_timeout,
+                "DEADLINE_EXCEEDED on WaitForIndexOnline maps to unambiguous_timeout");
+    const auto rpc_spans =
+      find_spans(sink->snapshot(), "couchbase.admin.query.v1.QueryAdminService/WaitForIndexOnline");
+    assert_eq(rpc_spans.size(), std::size_t{ 1 }, "one timed-out WaitForIndexOnline gRPC span");
+    assert_eq(rpc_spans[0].uint_tags.at("rpc.grpc.status_code"),
+              static_cast<std::uint64_t>(grpc::StatusCode::DEADLINE_EXCEEDED),
+              "DEADLINE_EXCEEDED status recorded");
+  }
+
+  // Empty index list with watch_primary=false completes cleanly without RPCs
+  {
+    sink->clear();
+    gw.log->clear();
+    couchbase::watch_query_indexes_options watch_opts{};
+    watch_opts.timeout(5000ms);
+    auto err = cluster.query_indexes().watch_indexes("travel", {}, watch_opts).get();
+    assert_false(static_cast<bool>(err.ec()), "empty watch_indexes succeeds");
+    assert_true(gw.log->snapshot().empty(), "empty watch_indexes issues no RPCs");
+    const auto top_spans = find_spans(sink->snapshot(), "manager_query_watch_indexes");
+    assert_eq(top_spans.size(), std::size_t{ 1 }, "top-level span still recorded");
+    assert_eq(top_spans[0].uint_tags.at("couchbase.retries"),
+              std::uint64_t{ 0 },
+              "empty watch_indexes records couchbase.retries=0");
+  }
+
+  // Collection-level watch_indexes sends scope/collection and deduplicates index names + #primary
+  {
+    sink->clear();
+    gw.log->clear();
+    auto col = cluster.bucket("travel").scope("inventory").collection("airport");
+    couchbase::watch_query_indexes_options watch_opts{};
+    watch_opts.watch_primary(true);
+    watch_opts.timeout(5000ms);
+    auto err =
+      col.query_indexes().watch_indexes({ "idx_a", "idx_a", "#primary" }, watch_opts).get();
+    assert_false(static_cast<bool>(err.ec()), "collection watch_indexes succeeded");
+
+    const auto calls = gw.log->snapshot();
+    assert_eq(calls.size(), std::size_t{ 2 }, "duplicate names and #primary deduplicated");
+    assert_eq(calls[0].detail, std::string{ "inventory.airport:idx_a" }, "scoped idx_a sent");
+    assert_eq(calls[1].detail, std::string{ "inventory.airport:#primary" }, "scoped #primary sent");
+
+    const auto spans = sink->snapshot();
+    const auto top_spans = find_spans(spans, "manager_query_watch_indexes");
+    const auto wait_spans = find_spans(spans, "manager_query_wait_for_index_online");
+    assert_eq(top_spans.size(), std::size_t{ 1 }, "one collection watch_indexes span");
+    assert_eq(top_spans[0].string_tags.at("couchbase.scope.name"),
+              std::string{ "inventory" },
+              "top span carries scope");
+    assert_eq(top_spans[0].string_tags.at("couchbase.collection.name"),
+              std::string{ "airport" },
+              "top span carries collection");
+    assert_eq(wait_spans.size(), std::size_t{ 2 }, "two deduplicated wait_for_index_online spans");
+    assert_eq(wait_spans[0].string_tags.at("couchbase.scope.name"),
+              std::string{ "inventory" },
+              "wait span carries scope");
+    assert_eq(wait_spans[0].string_tags.at("couchbase.collection.name"),
+              std::string{ "airport" },
+              "wait span carries collection");
+  }
+
+  // Retried index 0 followed by failing index 1 propagates accumulated retries to span and error
+  {
+    sink->clear();
+    gw.log->clear();
+    gw.query_admin.retry_once_attempts.store(0);
+    couchbase::watch_query_indexes_options watch_opts{};
+    watch_opts.timeout(5000ms);
+    auto err = cluster.query_indexes()
+                 .watch_indexes("travel", { "retry_once", "missing" }, watch_opts)
+                 .get();
+    assert_true(err.ec() == errc::common::index_not_found, "second index failure surfaced");
+    const auto spans = sink->snapshot();
+    const auto top_spans = find_spans(spans, "manager_query_watch_indexes");
+    assert_eq(top_spans.size(), std::size_t{ 1 }, "one watch_indexes span");
+    assert_eq(top_spans[0].uint_tags.at("couchbase.retries"),
+              std::uint64_t{ 1 },
+              "accumulated retries recorded on watch_indexes span");
+    assert_contains(err.ctx().to_json(),
+                    R"("retry_attempts":1)",
+                    "accumulated retries propagated into returned error context");
+  }
+
+  // Pre-expired timeout completes with unambiguous_timeout without issuing RPCs
+  {
+    sink->clear();
+    gw.log->clear();
+    couchbase::watch_query_indexes_options watch_opts{};
+    watch_opts.timeout(0ms);
+    auto err = cluster.query_indexes().watch_indexes("travel", { "idx_a" }, watch_opts).get();
+    assert_true(err.ec() == errc::common::unambiguous_timeout,
+                "pre-expired watch_indexes returns unambiguous_timeout");
+    assert_true(gw.log->snapshot().empty(), "pre-expired watch_indexes issues zero RPCs");
+  }
+
+  cluster.close().get();
+}
 } // namespace
 
 auto
@@ -1092,6 +1322,7 @@ tests() -> test_suite
       { CASE(pre_dispatch_refusals_emit_no_grpc_client_span) },
       { CASE(threshold_and_noop_tracers_emit_no_grpc_client_span) },
       { CASE(empty_traceparent_suppresses_tracestate_metadata) },
+      { CASE(watch_indexes_uses_wait_for_index_online_and_emits_nested_spans) },
 #ifdef COUCHBASE_CXX_CLIENT_BUILD_OPENTELEMETRY
       { CASE(otel_request_tracer_propagates_w3c_traceparent_over_grpc) },
 #endif

@@ -253,6 +253,8 @@ struct query_index_get_all_request;
 struct query_index_get_all_response;
 struct query_index_get_all_deferred_request;
 struct query_index_get_all_deferred_response;
+struct query_index_wait_for_online_request;
+struct query_index_wait_for_online_response;
 
 struct bucket_describe_request;
 struct bucket_describe_response;

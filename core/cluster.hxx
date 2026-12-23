@@ -362,6 +362,8 @@ public:
                mf<void(om::query_index_get_all_response)>&& handler) const;
   void execute(om::query_index_get_all_deferred_request request,
                mf<void(om::query_index_get_all_deferred_response)>&& handler) const;
+  void execute(om::query_index_wait_for_online_request request,
+               mf<void(om::query_index_wait_for_online_response)>&& handler) const;
 
   void execute(om::freeform_request request, mf<void(om::freeform_response)>&& handler) const;
   void execute(om::bucket_describe_request request,

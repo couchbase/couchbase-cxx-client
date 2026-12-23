@@ -23,3 +23,4 @@
 #include "query_index_drop.hxx"
 #include "query_index_get_all.hxx"
 #include "query_index_get_all_deferred.hxx"
+#include "query_index_wait_for_online.hxx"

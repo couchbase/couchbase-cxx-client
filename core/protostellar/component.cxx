@@ -2419,6 +2419,40 @@ component::execute(
 
 auto
 component::execute(
+  const operations::management::query_index_wait_for_online_request& request,
+  utils::movable_function<void(operations::management::query_index_wait_for_online_response)>&&
+    handler) -> pending_call
+{
+  const auto client_context_id = request.client_context_id.value_or(std::string{});
+  auto proto = std::make_shared<query_admin_v1::WaitForIndexOnlineRequest>(
+    query_index_admin::encode_wait_for_index_online(request));
+  const auto timeout = request.timeout.value_or(timeouts_.management);
+  if (timeout <= std::chrono::milliseconds::zero()) {
+    return fail_expired_ctx(dispatcher_, handler, stamped_management(request));
+  }
+  const auto kind = operation_kind_for(request);
+  auto* stub = stubs_->query_admin.get();
+  return dispatch_unary<query_admin_v1::WaitForIndexOnlineResponse>(
+    "couchbase.admin.query.v1.QueryAdminService/WaitForIndexOnline",
+    request.parent_span,
+    timeout,
+    [stub, proto](grpc::ClientContext& ctx,
+                  query_admin_v1::WaitForIndexOnlineResponse& resp,
+                  std::function<void(grpc::Status)> cb) {
+      stub->async()->WaitForIndexOnline(&ctx, proto.get(), &resp, std::move(cb));
+    },
+    [handler = std::move(handler), proto, client_context_id, kind](
+      grpc::Status status, query_admin_v1::WaitForIndexOnlineResponse /* resp */) mutable {
+      (void)proto; // kept only to keep the request alive for the call
+      operations::management::query_index_wait_for_online_response response;
+      response.ctx.client_context_id = client_context_id;
+      set_management_status(response.ctx, status, kind);
+      handler(std::move(response));
+    });
+}
+
+auto
+component::execute(
   const operations::management::search_index_upsert_request& request,
   utils::movable_function<void(operations::management::search_index_upsert_response)>&& handler)
   -> pending_call

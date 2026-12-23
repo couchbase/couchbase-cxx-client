@@ -65,6 +65,7 @@
 #include "core/operations/management/query_index_create.hxx"
 #include "core/operations/management/query_index_drop.hxx"
 #include "core/operations/management/query_index_get_all.hxx"
+#include "core/operations/management/query_index_wait_for_online.hxx"
 #include "core/operations/management/scope_create.hxx"
 #include "core/operations/management/scope_drop.hxx"
 #include "core/operations/management/scope_get_all.hxx"
@@ -236,6 +237,7 @@ operation_kind_for(const Request& request) -> operation_kind
     std::is_same_v<Request, operations::management::bucket_get_request> ||
     std::is_same_v<Request, operations::management::scope_get_all_request> ||
     std::is_same_v<Request, operations::management::query_index_get_all_request> ||
+    std::is_same_v<Request, operations::management::query_index_wait_for_online_request> ||
     std::is_same_v<Request, operations::management::search_index_get_request> ||
     std::is_same_v<Request, operations::management::search_index_get_all_request> ||
     std::is_same_v<Request, operations::management::search_index_analyze_document_request> ||
@@ -429,6 +431,10 @@ public:
   auto execute(
     const operations::management::query_index_build_deferred_request& request,
     utils::movable_function<void(operations::management::query_index_build_deferred_response)>&&
+      handler) -> pending_call;
+  auto execute(
+    const operations::management::query_index_wait_for_online_request& request,
+    utils::movable_function<void(operations::management::query_index_wait_for_online_response)>&&
       handler) -> pending_call;
 
   // Search index management (unary admin RPCs over admin.search.v1).
