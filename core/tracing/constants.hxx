@@ -102,6 +102,7 @@ constexpr auto mgr_query_drop_index = "manager_query_drop_index";
 constexpr auto mgr_query_drop_primary_index = "manager_query_drop_primary_index";
 constexpr auto mgr_query_get_all_indexes = "manager_query_get_all_indexes";
 constexpr auto mgr_query_watch_indexes = "manager_query_watch_indexes";
+constexpr auto mgr_query_wait_for_index_online = "manager_query_wait_for_index_online";
 constexpr auto mgr_query_get_all_deferred_indexes = "manager_query_get_all_deferred_indexes";
 constexpr auto mgr_query_build_indexes = "manager_query_build_indexes";
 

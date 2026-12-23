@@ -29,6 +29,7 @@
 #include "core/operations/management/query_index_create.hxx"
 #include "core/operations/management/query_index_drop.hxx"
 #include "core/operations/management/query_index_get_all.hxx"
+#include "core/operations/management/query_index_wait_for_online.hxx"
 #include "core/utils/name_codec.hxx"
 #include "couchbase/management/query_index.hxx"
 
@@ -207,6 +208,16 @@ encode_build_deferred(const om::query_index_build_deferred_request& request)
                  request.scope_name.value_or(std::string{}),
                  request.collection_name.value_or(std::string{}),
                  proto);
+  return proto;
+}
+
+[[nodiscard]] inline auto
+encode_wait_for_index_online(const om::query_index_wait_for_online_request& request)
+  -> v1::WaitForIndexOnlineRequest
+{
+  v1::WaitForIndexOnlineRequest proto;
+  apply_keyspace(request.bucket_name, request.scope_name, request.collection_name, proto);
+  proto.set_name(request.index_name);
   return proto;
 }
 

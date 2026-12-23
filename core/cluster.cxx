@@ -142,6 +142,7 @@
 #include "core/operations/management/query_index_drop.hxx"
 #include "core/operations/management/query_index_get_all.hxx"
 #include "core/operations/management/query_index_get_all_deferred.hxx"
+#include "core/operations/management/query_index_wait_for_online.hxx"
 #include "core/operations/management/role_get_all.hxx"
 #include "core/operations/management/scope_create.hxx"
 #include "core/operations/management/scope_drop.hxx"
@@ -399,6 +400,15 @@ struct has_client_context_id<T, std::void_t<decltype(std::declval<T&>().client_c
   : std::true_type {
 };
 
+template<typename T, typename = void>
+struct has_encoded_response_type : std::false_type {
+};
+
+template<typename T>
+struct has_encoded_response_type<T, std::void_t<typename T::encoded_response_type>>
+  : std::true_type {
+};
+
 template<typename Request>
 auto
 is_feature_supported(const Request& /* request */,
@@ -563,7 +573,11 @@ make_protostellar_http_closed_response(Request& request, const io::retry_context
                 has_client_context_id<error_context_type>::value) {
     ctx.client_context_id = request.client_context_id.value_or(std::string{});
   }
-  return request.make_response(std::move(ctx), typename Request::encoded_response_type{});
+  if constexpr (has_encoded_response_type<Request>::value) {
+    return request.make_response(std::move(ctx), typename Request::encoded_response_type{});
+  } else {
+    return response_type{ std::move(ctx) };
+  }
 }
 #endif
 [[nodiscard]] auto
@@ -1191,6 +1205,30 @@ public:
       session.reauthenticate();
     }
     return {};
+  }
+
+  void execute(
+    operations::management::query_index_wait_for_online_request request,
+    utils::movable_function<void(operations::management::query_index_wait_for_online_response)>&&
+      handler)
+  {
+    if (stopped_) {
+      operations::management::query_index_wait_for_online_response response{};
+      response.ctx.client_context_id = request.client_context_id.value_or(std::string{});
+      response.ctx.ec = errc::network::cluster_closed;
+      return handler(std::move(response));
+    }
+#ifdef COUCHBASE_CXX_CLIENT_BUILD_COUCHBASE2
+    if (is_protostellar()) {
+      return execute_protostellar_http(std::move(request), std::move(handler));
+    }
+#endif
+    operations::management::query_index_wait_for_online_response response{};
+    response.ctx.client_context_id = request.client_context_id.value_or(std::string{});
+    response.ctx.ec = errc::common::feature_not_available;
+    asio::post(ctx_, [handler = std::move(handler), response = std::move(response)]() mutable {
+      handler(std::move(response));
+    });
   }
 
   template<class Request,
@@ -4652,6 +4690,15 @@ void
 cluster::execute(
   operations::management::query_index_get_all_deferred_request request,
   utils::movable_function<void(operations::management::query_index_get_all_deferred_response)>&&
+    handler) const
+{
+  return impl_->execute(std::move(request), std::move(handler));
+}
+
+void
+cluster::execute(
+  operations::management::query_index_wait_for_online_request request,
+  utils::movable_function<void(operations::management::query_index_wait_for_online_response)>&&
     handler) const
 {
   return impl_->execute(std::move(request), std::move(handler));

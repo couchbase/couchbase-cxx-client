@@ -463,6 +463,30 @@ unquoted_retry_is_restricted_to_plain_ascii_identifiers([[maybe_unused]] context
   assert_eq(unquoted.fields(1), std::string{ "select" }, "keyword copied unquoted for gateway");
 }
 
+void
+encode_wait_for_index_online_maps_keyspace_and_name([[maybe_unused]] context& ctx)
+{
+  om::query_index_wait_for_online_request bucket_req{};
+  bucket_req.bucket_name = "travel";
+  bucket_req.index_name = "#primary";
+  const auto bucket_proto = qi::encode_wait_for_index_online(bucket_req);
+  assert_eq(bucket_proto.bucket_name(), std::string{ "travel" }, "bucket encoded");
+  assert_true(bucket_proto.scope_name().empty(), "empty scope left empty");
+  assert_true(bucket_proto.collection_name().empty(), "empty collection left empty");
+  assert_eq(bucket_proto.name(), std::string{ "#primary" }, "index name encoded");
+
+  om::query_index_wait_for_online_request col_req{};
+  col_req.bucket_name = "travel";
+  col_req.scope_name = "inventory";
+  col_req.collection_name = "airport";
+  col_req.index_name = "idx_country";
+  const auto col_proto = qi::encode_wait_for_index_online(col_req);
+  assert_eq(col_proto.bucket_name(), std::string{ "travel" }, "bucket encoded");
+  assert_eq(col_proto.scope_name(), std::string{ "inventory" }, "scope encoded");
+  assert_eq(col_proto.collection_name(), std::string{ "airport" }, "collection encoded");
+  assert_eq(col_proto.name(), std::string{ "idx_country" }, "collection index name encoded");
+}
+
 } // namespace
 
 auto
@@ -485,6 +509,7 @@ tests() -> test_suite
       { CASE(an_explicitly_empty_condition_is_not_an_absent_one) },
       { CASE(a_decoded_key_re_encodes_to_itself) },
       { CASE(unquoted_retry_is_restricted_to_plain_ascii_identifiers) },
+      { CASE(encode_wait_for_index_online_maps_keyspace_and_name) },
     },
   };
 }
