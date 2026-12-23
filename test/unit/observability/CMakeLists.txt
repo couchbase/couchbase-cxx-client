@@ -22,6 +22,7 @@ if(COUCHBASE_CXX_CLIENT_BUILD_OPENTELEMETRY)
 endif()
 couchbase_add_test(unit/observability/recorder LABEL unit LINK_CLIENT)
 couchbase_add_test(unit/observability/request_span LABEL unit LINK_CLIENT)
+couchbase_add_test(unit/observability/stats_recorder LABEL unit LINK_CLIENT)
 # A shared client has its own copy of spdlog, so only a test linked to the static client reaches the
 # SDK's spdlog registry. Set last: it changes the library of every later test in this directory.
 if(TARGET couchbase_cxx_client::couchbase_cxx_client_static_intermediate)
