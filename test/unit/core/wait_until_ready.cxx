@@ -21,6 +21,7 @@
 #include "core/cluster.hxx"
 #include "core/diagnostics.hxx"
 #include "core/impl/wait_until_ready.hxx"
+#include "core/logger/logger.hxx"
 #include "core/origin.hxx"
 #include "core/service_type.hxx"
 #include "core/topology/configuration.hxx"
@@ -33,6 +34,7 @@
 #include <asio/io_context.hpp>
 #include <asio/post.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -40,6 +42,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -376,6 +379,29 @@ public:
   std::vector<std::string> messages{};
 };
 
+class scoped_log_redaction
+{
+public:
+  explicit scoped_log_redaction(bool enable)
+    : previous_{ couchbase::core::logger::is_log_redaction_enabled() }
+  {
+    couchbase::core::logger::set_log_redaction(enable);
+  }
+
+  scoped_log_redaction(const scoped_log_redaction&) = delete;
+  scoped_log_redaction(scoped_log_redaction&&) = delete;
+  auto operator=(const scoped_log_redaction&) -> scoped_log_redaction& = delete;
+  auto operator=(scoped_log_redaction&&) -> scoped_log_redaction& = delete;
+
+  ~scoped_log_redaction()
+  {
+    couchbase::core::logger::set_log_redaction(previous_);
+  }
+
+private:
+  bool previous_;
+};
+
 void
 unplaceable_replicas_are_warned_about_once_per_wait([[maybe_unused]] context& ctx)
 {
@@ -615,6 +641,105 @@ an_offline_wait_after_close_completes_with_cluster_closed([[maybe_unused]] conte
     start_wait(cluster.core(), std::nullopt, std::chrono::seconds(30), cluster_state::offline);
   assert_cluster_closed(wait, "an offline wait after close");
 }
+
+void
+closing_during_retry_backoff_cancels_timer_and_drains_io_context([[maybe_unused]] context& ctx)
+{
+  std::optional<std::error_code> outcome{};
+  int calls = 0;
+  bool closed = false;
+
+  asio::io_context io;
+  couchbase::core::cluster core{ io };
+
+  auto sentinel = std::make_shared<int>(0);
+  const std::weak_ptr<int> watched = sentinel;
+  couchbase::core::impl::wait_until_ready(
+    core,
+    std::nullopt,
+    std::chrono::seconds(30),
+    cluster_state::online,
+    {},
+    [&outcome, &calls, sentinel = std::move(sentinel)](couchbase::error err) {
+      ++calls;
+      outcome = err.ec();
+    });
+
+  // Drive startup, the empty ping on the unopened cluster, and retry-backoff scheduling.
+  while (io.poll_one() > 0) {
+  }
+  assert_false(outcome.has_value(), "wait is parked in retry backoff before close");
+
+  core.close([&closed]() {
+    closed = true;
+  });
+  while (io.poll_one() > 0) {
+  }
+
+  assert_true(closed, "cluster close handler ran");
+  assert_true(outcome.has_value(), "wait completed on close");
+  assert_eq(calls, 1, "wait handler invoked once");
+  assert_true(*outcome == couchbase::errc::network::cluster_closed,
+              "wait completed with cluster_closed: " + outcome->message());
+  assert_true(watched.expired(), "handler captures are released on completion");
+  assert_true(io.stopped(), "cancelling backoff timer lets io_context drain without io.stop()");
+}
+
+void
+a_throwing_close_hook_handler_does_not_skip_sibling_waits([[maybe_unused]] context& ctx)
+{
+  const scoped_log_redaction redaction{ true };
+  const captured_warnings warnings;
+
+  int throwing_calls = 0;
+  std::optional<std::error_code> sibling_ec{};
+  bool closed = false;
+
+  asio::io_context io;
+  couchbase::core::cluster core{ io };
+
+  couchbase::core::impl::wait_until_ready(core,
+                                          std::nullopt,
+                                          std::chrono::seconds(30),
+                                          cluster_state::online,
+                                          {},
+                                          [&throwing_calls](couchbase::error) {
+                                            ++throwing_calls;
+                                            throw std::runtime_error("user handler failure");
+                                          });
+
+  couchbase::core::impl::wait_until_ready(core,
+                                          std::nullopt,
+                                          std::chrono::seconds(30),
+                                          cluster_state::online,
+                                          {},
+                                          [&sibling_ec](couchbase::error err) {
+                                            sibling_ec = err.ec();
+                                          });
+
+  while (io.poll_one() > 0) {
+  }
+
+  core.close([&closed]() {
+    closed = true;
+  });
+  while (io.poll_one() > 0) {
+  }
+
+  assert_true(closed, "cluster close handler still runs after a throwing close hook");
+  assert_eq(throwing_calls, 1, "first wait handler invoked once");
+  assert_true(sibling_ec.has_value(), "sibling wait still completes on close");
+  assert_true(*sibling_ec == couchbase::errc::network::cluster_closed,
+              "sibling wait completes with cluster_closed: " + sibling_ec->message());
+  assert_true(io.stopped(), "sibling timer is cancelled so io_context drains immediately");
+  const bool saw_redacted_warning =
+    std::any_of(warnings.messages.begin(), warnings.messages.end(), [](const std::string& msg) {
+      return msg.find("close hook threw exception: <ud>user handler failure</ud>") !=
+             std::string::npos;
+    });
+  assert_true(saw_redacted_warning,
+              "close hook exception warning tags handler message as user data");
+}
 } // namespace
 
 auto
@@ -665,6 +790,10 @@ tests() -> test_suite
       { CASE(a_cluster_wait_after_close_completes_with_cluster_closed), {}, timeout::slow },
       { CASE(a_bucket_wait_after_close_completes_with_cluster_closed), {}, timeout::slow },
       { CASE(an_offline_wait_after_close_completes_with_cluster_closed), {}, timeout::slow },
+      { CASE(closing_during_retry_backoff_cancels_timer_and_drains_io_context),
+        {},
+        timeout::instant },
+      { CASE(a_throwing_close_hook_handler_does_not_skip_sibling_waits), {}, timeout::instant },
     },
   };
 }

@@ -608,6 +608,178 @@ wait_until_ready_omits_authorization_header([[maybe_unused]] context& ctx)
                "Health/Check omits authorization metadata even when credentials are configured");
 }
 
+class manual_health_env : private pins_callback_queue
+{
+public:
+  explicit manual_health_env(fake_health_service::check_handler handler,
+                             std::function<void()> on_shutdown)
+    : service_{ std::move(handler) }
+    , on_shutdown_{ std::move(on_shutdown) }
+    , core_{ io_ }
+  {
+    grpc::ServerBuilder builder;
+    builder.RegisterService(&service_);
+    builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port_);
+    server_ = builder.BuildAndStart();
+    assert_true(server_ != nullptr && port_ > 0, "local health gRPC server started");
+
+    auto parsed = ::couchbase::core::utils::parse_connection_string("couchbase2://127.0.0.1:" +
+                                                                    std::to_string(port_));
+    ::couchbase::core::origin cluster_origin{ ::couchbase::core::cluster_credentials{}, parsed };
+    cluster_origin.options().enable_tls = false;
+    cluster_origin.options().enable_metrics = false;
+    cluster_origin.options().enable_tracing = false;
+    cluster_origin.options().enable_orphan_reporting = false;
+    cluster_origin.options().enable_app_telemetry = false;
+
+    auto open_ec = std::make_shared<std::optional<std::error_code>>();
+    core_.open(cluster_origin, [open_ec](std::error_code ec) {
+      *open_ec = ec;
+    });
+    const auto open_deadline = std::chrono::steady_clock::now() + scaled_budget(5s);
+    while (!open_ec->has_value() && std::chrono::steady_clock::now() < open_deadline) {
+      io_.run_one_for(5ms);
+    }
+    assert_true(open_ec->has_value(), "open(couchbase2://) completed within budget");
+    assert_false(static_cast<bool>(**open_ec), "open(couchbase2://) succeeds");
+    opened_ = true;
+  }
+
+  manual_health_env(const manual_health_env&) = delete;
+  manual_health_env(manual_health_env&&) = delete;
+  auto operator=(const manual_health_env&) -> manual_health_env& = delete;
+  auto operator=(manual_health_env&&) -> manual_health_env& = delete;
+
+  ~manual_health_env()
+  {
+    if (on_shutdown_) {
+      on_shutdown_();
+    }
+    if (opened_ && !closed_) {
+      close();
+    }
+    if (server_ != nullptr) {
+      server_->Shutdown(std::chrono::system_clock::now());
+      server_->Wait();
+    }
+  }
+
+  auto close() -> bool
+  {
+    closed_ = true;
+    auto closed = std::make_shared<bool>(false);
+    core_.close([closed]() {
+      *closed = true;
+    });
+    const auto close_deadline = std::chrono::steady_clock::now() + scaled_budget(5s);
+    while (!*closed && std::chrono::steady_clock::now() < close_deadline) {
+      io_.run_one_for(5ms);
+    }
+    while (io_.poll_one() > 0) {
+    }
+    return *closed;
+  }
+
+  [[nodiscard]] auto io() -> asio::io_context&
+  {
+    return io_;
+  }
+
+  [[nodiscard]] auto core() -> ::couchbase::core::cluster&
+  {
+    return core_;
+  }
+
+private:
+  fake_health_service service_;
+  std::function<void()> on_shutdown_;
+  int port_{ 0 };
+  std::unique_ptr<grpc::Server> server_{};
+  asio::io_context io_{};
+  ::couchbase::core::cluster core_;
+  bool opened_{ false };
+  bool closed_{ false };
+};
+
+void
+closing_during_backoff_cancels_timer_and_drains_io_context([[maybe_unused]] context& ctx)
+{
+  const auto budget = scaled_budget(5s);
+  std::promise<void> sixth_call_entered;
+  auto sixth_entered_future = sixth_call_entered.get_future();
+  std::promise<void> release_sixth_call;
+  auto release_sixth_future = release_sixth_call.get_future().share();
+  std::atomic<bool> sixth_released{ false };
+  auto release_once = [&release_sixth_call, &sixth_released]() {
+    if (!sixth_released.exchange(true, std::memory_order_acq_rel)) {
+      release_sixth_call.set_value();
+    }
+  };
+
+  std::atomic<int> seen{ 0 };
+  manual_health_env env(
+    [&seen, &sixth_call_entered, release_sixth_future, budget](
+      grpc::ServerContext* srv_ctx,
+      const ::grpc::health::v1::HealthCheckRequest*,
+      ::grpc::health::v1::HealthCheckResponse* resp) {
+      if (++seen == 6) {
+        // retry_attempts_ == 5 -> controlled_backoff(5) == 1000ms.
+        sixth_call_entered.set_value();
+        const auto give_up = std::chrono::steady_clock::now() + budget;
+        while (!srv_ctx->IsCancelled() && std::chrono::steady_clock::now() < give_up) {
+          if (release_sixth_future.wait_for(5ms) == std::future_status::ready) {
+            break;
+          }
+        }
+      }
+      resp->set_status(::grpc::health::v1::HealthCheckResponse::NOT_SERVING);
+      return grpc::Status::OK;
+    },
+    release_once);
+
+  auto wait_ec = std::make_shared<std::optional<std::error_code>>();
+  auto wait_calls = std::make_shared<int>(0);
+  auto sentinel = std::make_shared<int>(0);
+  const std::weak_ptr<int> watched = sentinel;
+  ::couchbase::core::impl::wait_until_ready(
+    env.core(),
+    std::nullopt,
+    scaled_budget(30s),
+    couchbase::cluster_state::online,
+    {},
+    [wait_ec, wait_calls, sentinel = std::move(sentinel)](couchbase::error err) {
+      ++(*wait_calls);
+      *wait_ec = err.ec();
+    });
+
+  // Pump io until the 6th Health/Check RPC is blocked inside the server.
+  const auto enter_deadline = std::chrono::steady_clock::now() + budget;
+  while (sixth_entered_future.wait_for(0ms) != std::future_status::ready &&
+         std::chrono::steady_clock::now() < enter_deadline) {
+    env.io().run_one_for(5ms);
+  }
+  assert_true(sixth_entered_future.wait_for(0ms) == std::future_status::ready,
+              "reached 6th Health/Check attempt");
+
+  // Release the 6th NOT_SERVING response and drain all queued io handlers so the 1000ms backoff
+  // timer is armed before close().
+  release_once();
+  assert_true(env.io().run_one_for(budget) > 0, "6th Health/Check completion arrived on io");
+  while (env.io().poll_one() > 0) {
+  }
+  assert_false(wait_ec->has_value(), "wait is parked in backoff timer before close");
+
+  assert_true(env.close(), "cluster close handler ran");
+  assert_true(wait_ec->has_value(), "wait completed on close");
+  assert_eq(*wait_calls, 1, "wait handler invoked once");
+  assert_true(**wait_ec == couchbase::errc::network::cluster_closed,
+              "wait completed with cluster_closed: " + (*wait_ec)->message());
+  assert_eq(seen.load(), 6, "no further Health/Check RPC issued after close");
+  assert_true(watched.expired(), "handler captures are released on completion");
+  assert_true(env.io().stopped(),
+              "cancelling backoff timer lets io_context drain without waiting for backoff");
+}
+
 } // namespace
 
 auto
@@ -630,6 +802,7 @@ tests() -> test_suite
         timeout::integration },
       { CASE(wait_until_ready_fast_fails_on_non_retryable_error), {}, timeout::integration },
       { CASE(wait_until_ready_omits_authorization_header), {}, timeout::integration },
+      { CASE(closing_during_backoff_cancels_timer_and_drains_io_context), {}, timeout::slow },
       { CASE(wait_until_ready_succeeds_against_gateway),
         { needs::real_cluster() },
         timeout::integration },

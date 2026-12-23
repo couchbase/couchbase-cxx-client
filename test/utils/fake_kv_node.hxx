@@ -34,6 +34,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -70,11 +71,14 @@ public:
     clock::time_point time;
   };
 
-  fake_kv_node()
+  explicit fake_kv_node(std::optional<std::uint16_t> query_port = std::nullopt)
   {
+    std::string services = R"("kv":)" + std::to_string(port_);
+    if (query_port.has_value()) {
+      services += R"(,"n1ql":)" + std::to_string(*query_port);
+    }
     const auto nodes_ext =
-      R"("nodesExt":[{"thisNode":true,"hostname":"127.0.0.1","services":{"kv":)" +
-      std::to_string(port_) + "}}]";
+      R"("nodesExt":[{"thisNode":true,"hostname":"127.0.0.1","services":{)" + services + "}}]";
     cluster_config_ = R"({"rev":1,)" + nodes_ext + "}";
     std::string vbucket_map;
     for (std::uint16_t i = 0; i < 1024; ++i) {
