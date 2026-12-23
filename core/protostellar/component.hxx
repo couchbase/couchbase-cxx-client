@@ -88,8 +88,20 @@
 #include <chrono>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <type_traits>
+
+namespace couchbase::tracing
+{
+class request_span;
+} // namespace couchbase::tracing
+
+namespace couchbase::core::tracing
+{
+class tracer_wrapper;
+} // namespace couchbase::core::tracing
 
 namespace couchbase::core::protostellar
 {
@@ -118,6 +130,7 @@ struct component_config {
   cluster_credentials credentials{};
   component_timeouts timeouts{};
   kv::compression_settings compression{};
+  std::shared_ptr<tracing::tracer_wrapper> tracer{};
 };
 
 enum class health_status {
@@ -464,11 +477,27 @@ private:
 
   [[nodiscard]] auto current_authorization() const -> std::string;
 
+  template<typename Response, typename Invoker, typename Handler>
+  auto dispatch_unary(std::string_view full_method,
+                      const std::shared_ptr<couchbase::tracing::request_span>& parent_span,
+                      std::chrono::milliseconds timeout,
+                      Invoker&& invoker,
+                      Handler&& handler) -> pending_call;
+
+  template<typename Response, typename Invoker, typename OnMessage, typename OnDone>
+  auto dispatch_server_stream(std::string_view full_method,
+                              const std::shared_ptr<couchbase::tracing::request_span>& parent_span,
+                              std::chrono::milliseconds timeout,
+                              Invoker&& invoker,
+                              OnMessage&& on_message,
+                              OnDone&& on_done) -> pending_call;
+
   std::shared_ptr<stubs> stubs_;
   mutable std::mutex authorization_mutex_;
   std::string authorization_;
   component_timeouts timeouts_;
   kv::compression_settings compression_;
+  std::shared_ptr<tracing::tracer_wrapper> tracer_;
   // Declared last, so it is destroyed first: ~dispatcher() cancels and drains the calls issued
   // through the stubs above, which must therefore still be alive while it runs.
   dispatcher dispatcher_;

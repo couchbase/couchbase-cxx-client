@@ -199,6 +199,15 @@ namespace reserved
 {
 constexpr auto target_unit = "__unit";
 } // namespace reserved
+
+// OpenTelemetry RPC attributes for gRPC client spans on couchbase2://
+namespace rpc
+{
+constexpr auto system = "rpc.system";
+constexpr auto service = "rpc.service";
+constexpr auto method = "rpc.method";
+constexpr auto grpc_status_code = "rpc.grpc.status_code";
+} // namespace rpc
 } // namespace attributes
 
 namespace service

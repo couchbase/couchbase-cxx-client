@@ -104,6 +104,13 @@ if(COUCHBASE_CXX_CLIENT_BUILD_COUCHBASE2
 
   # Observability transport-agnostic recording (CXXCBC-902).
   add_cng_test(protostellar/live_observability LINK_CLIENT LIBS couchbase_cxx_protostellar)
+  # gRPC client tracing and W3C trace context propagation (CXXCBC-1251).
+  add_cng_test(protostellar/tracing LINK_CLIENT LIBS couchbase_cxx_protostellar)
+  if(COUCHBASE_CXX_CLIENT_BUILD_OPENTELEMETRY)
+    target_include_directories(
+      cng_protostellar_tracing SYSTEM
+      PRIVATE $<TARGET_PROPERTY:opentelemetry_api,INTERFACE_INCLUDE_DIRECTORIES>)
+  endif()
 
   # Streaming responses primitive (CXXCBC-895).
   add_cng_test(protostellar/streaming LINK_CLIENT LIBS couchbase_cxx_protostellar)
