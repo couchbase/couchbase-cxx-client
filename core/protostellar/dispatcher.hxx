@@ -194,16 +194,24 @@ public:
     : context_{ std::move(context) }
   {
   }
+  explicit pending_call(std::function<void()> cancel_fn)
+    : cancel_fn_{ std::move(cancel_fn) }
+  {
+  }
 
   void cancel() const
   {
     if (context_) {
       context_->TryCancel();
     }
+    if (cancel_fn_) {
+      cancel_fn_();
+    }
   }
 
 private:
   std::shared_ptr<grpc::ClientContext> context_{};
+  std::function<void()> cancel_fn_{};
 };
 
 // Every call gets a deadline, including one whose budget is already spent.
@@ -438,15 +446,24 @@ public:
 
   [[nodiscard]] auto channel() const -> const std::shared_ptr<grpc::Channel>&;
 
-  // Issue a unary RPC.
-  //   invoker(grpc::ClientContext&, Response&, callback) launches the async call, e.g.
-  //     stub->async()->Get(&ctx, &request, &response, std::move(callback));
-  //   handler(grpc::Status, Response&&) runs once, on the io_context, when the call completes.
-  // The request must outlive the call (the caller owns it). Returns a pending_call for
-  // cancellation.
+  [[nodiscard]] auto io_context() noexcept -> asio::io_context&
+  {
+    return io_;
+  }
+
+  [[nodiscard]] auto tracker() const noexcept -> const std::shared_ptr<call_tracker>&
+  {
+    return tracker_;
+  }
+
+  // Issue a unary RPC using an explicit io_context and call_tracker so follow-up dispatches from
+  // io_context callbacks stay independent of the owning component's lifetime.
   template<typename Response, typename Invoker, typename Handler>
-  auto unary(std::chrono::milliseconds timeout, Invoker&& invoker, Handler&& handler)
-    -> pending_call
+  static auto unary_on(asio::io_context& io,
+                       std::shared_ptr<call_tracker> tracker,
+                       std::chrono::milliseconds timeout,
+                       Invoker&& invoker,
+                       Handler&& handler) -> pending_call
   {
     struct call_state {
       std::shared_ptr<grpc::ClientContext> context{ std::make_shared<grpc::ClientContext>() };
@@ -459,7 +476,7 @@ public:
     // `state` (captured by the callback below) and by the tracker's own reference, so the raw
     // pointer the tracker keys on is valid for the TryCancel in cancel_and_drain().
     auto* context = state->context.get();
-    if (!tracker_->add(state->context)) {
+    if (!tracker->add(state->context)) {
       std::forward<Handler>(handler)(grpc::Status{ grpc::StatusCode::CANCELLED, "cluster closed" },
                                      Response{});
       return {};
@@ -470,32 +487,45 @@ public:
     try {
       // Hold the handler in a shared_ptr so the gRPC-thread callback can hand it to the posted
       // task. Capture the io_context by pointer (never a reference to a local) so nothing dangles
-      // once unary() returns; the dispatcher (and its io_context) must outlive the call. Capture
-      // the tracker (shared) so deregistration is safe even as the dispatcher is being destroyed.
+      // once unary_on() returns; the io_context must outlive the call. Capture the tracker
+      // (shared) so deregistration is safe even as the dispatcher is being destroyed.
       auto handler_holder = std::make_shared<std::decay_t<Handler>>(std::forward<Handler>(handler));
-      auto* io = &io_;
-      auto tracker = tracker_;
+      auto* io_ptr = &io;
       std::forward<Invoker>(invoker)(
         *state->context,
         state->response,
-        [state, handler_holder, io, tracker, context](grpc::Status status) {
+        [state, handler_holder, io_ptr, tracker, context](grpc::Status status) {
           // Post before deregistering. remove() is what releases cancel_and_drain(), so
           // deregistering first would let ~dispatcher() return -- and its owner tear the
-          // io_context down -- while this thread is still inside asio::post(*io, ...), which is
-          // the use-after-free the tracker exists to prevent. Ordered this way, the drain cannot
-          // return until the post has been issued. The captures keep state and the tracker alive,
-          // so nothing here depends on the dispatcher still existing.
-          asio::post(*io, [state, handler_holder, status = std::move(status)]() mutable {
+          // io_context down -- while this thread is still inside asio::post(*io_ptr, ...), which
+          // is the use-after-free the tracker exists to prevent. Ordered this way, the drain
+          // cannot return until the post has been issued. The captures keep state and the tracker
+          // alive, so nothing here depends on the dispatcher still existing.
+          asio::post(*io_ptr, [state, handler_holder, status = std::move(status)]() mutable {
             (*handler_holder)(std::move(status), std::move(state->response));
           });
           tracker->remove(context);
         });
     } catch (...) {
-      tracker_->remove(context);
+      tracker->remove(context);
       throw;
     }
 
     return pending_call{ state->context };
+  }
+
+  // Issue a unary RPC.
+  //   invoker(grpc::ClientContext&, Response&, callback) launches the async call, e.g.
+  //     stub->async()->Get(&ctx, &request, &response, std::move(callback));
+  //   handler(grpc::Status, Response&&) runs once, on the io_context, when the call completes.
+  // The request must outlive the call (the caller owns it). Returns a pending_call for
+  // cancellation.
+  template<typename Response, typename Invoker, typename Handler>
+  auto unary(std::chrono::milliseconds timeout, Invoker&& invoker, Handler&& handler)
+    -> pending_call
+  {
+    return unary_on<Response>(
+      io_, tracker_, timeout, std::forward<Invoker>(invoker), std::forward<Handler>(handler));
   }
 
   // Issue a server-streaming RPC.

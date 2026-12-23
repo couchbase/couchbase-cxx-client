@@ -464,7 +464,7 @@ private:
 
   [[nodiscard]] auto current_authorization() const -> std::string;
 
-  std::unique_ptr<stubs> stubs_;
+  std::shared_ptr<stubs> stubs_;
   mutable std::mutex authorization_mutex_;
   std::string authorization_;
   component_timeouts timeouts_;

@@ -226,10 +226,26 @@ set_management_status(error_context::http& ctx, const grpc::Status& status, oper
     ctx.http_body = error_message(status);
   }
 }
+
+// Matches N1QL error 3000 double-backtick syntax errors returned by auto-quoting gateways (such as
+// CNG 1.2.1 builds prior to ING-1551) when CreateIndexRequest.fields already carries backticks.
+[[nodiscard]] auto
+is_double_backtick_syntax_error(const grpc::Status& status) -> bool
+{
+  const auto code = status.error_code();
+  if (code != grpc::StatusCode::UNKNOWN && code != grpc::StatusCode::INTERNAL &&
+      code != grpc::StatusCode::INVALID_ARGUMENT) {
+    return false;
+  }
+  const auto message = error_message(status);
+  return message.find("3000") != std::string::npos &&
+         message.find("syntax error") != std::string::npos &&
+         message.find("``") != std::string::npos;
+}
 } // namespace
 
 component::component(asio::io_context& io, component_config config)
-  : stubs_{ std::make_unique<stubs>(
+  : stubs_{ std::make_shared<stubs>(
       stubs{ v1::KvService::NewStub(config.channel),
              query_v1::QueryService::NewStub(config.channel),
              analytics_v1::AnalyticsService::NewStub(config.channel),
@@ -2083,7 +2099,57 @@ component::execute(
 
   auto proto =
     std::make_shared<query_admin_v1::CreateIndexRequest>(query_index_admin::encode_create(request));
-  return dispatcher_.unary<query_admin_v1::CreateIndexResponse>(
+  if (!query_index_admin::can_retry_unquoted_keys(request)) {
+    return dispatcher_.unary<query_admin_v1::CreateIndexResponse>(
+      timeout,
+      [stub, proto, auth](grpc::ClientContext& ctx,
+                          query_admin_v1::CreateIndexResponse& resp,
+                          std::function<void(grpc::Status)> cb) {
+        if (!auth.empty()) {
+          ctx.AddMetadata("authorization", auth);
+        }
+        stub->async()->CreateIndex(&ctx, proto.get(), &resp, std::move(cb));
+      },
+      [handler = std::move(handler), proto, client_context_id, kind](
+        grpc::Status status, query_admin_v1::CreateIndexResponse /* resp */) mutable {
+        (void)proto; // kept only to keep the request alive for the call
+        operations::management::query_index_create_response response;
+        response.ctx.client_context_id = client_context_id;
+        set_management_status(response.ctx, status, kind);
+        handler(std::move(response));
+      });
+  }
+
+  // Plain ASCII identifier keys retry once unquoted if an auto-quoting gateway rejects the quoted
+  // form with a N1QL 3000 double-backtick syntax error. Verbatim gateways succeed on attempt 1.
+  struct fallback_call_state {
+    std::mutex mutex{};
+    bool cancelled{ false };
+    std::uint8_t active_attempt{ 0 };
+    pending_call active{};
+
+    // Monotonic attempt ordering keeps a later attempt handle authoritative when attempt 1
+    // finishes and publishes attempt 2 on an io_context thread before execute() publishes
+    // attempt 1.
+    auto publish(std::uint8_t attempt, pending_call call) -> bool
+    {
+      const std::scoped_lock lock{ mutex };
+      if (attempt > active_attempt) {
+        active_attempt = attempt;
+        active = std::move(call);
+      }
+      return cancelled;
+    }
+  };
+  auto call_state = std::make_shared<fallback_call_state>();
+  auto unquoted_proto = std::make_shared<query_admin_v1::CreateIndexRequest>(
+    query_index_admin::encode_create_unquoted(request));
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  auto stubs_ref = stubs_;
+  auto* io = &dispatcher_.io_context();
+  auto tracker = dispatcher_.tracker();
+
+  auto first_call = dispatcher_.unary<query_admin_v1::CreateIndexResponse>(
     timeout,
     [stub, proto, auth](grpc::ClientContext& ctx,
                         query_admin_v1::CreateIndexResponse& resp,
@@ -2093,14 +2159,72 @@ component::execute(
       }
       stub->async()->CreateIndex(&ctx, proto.get(), &resp, std::move(cb));
     },
-    [handler = std::move(handler), proto, client_context_id, kind](
-      grpc::Status status, query_admin_v1::CreateIndexResponse /* resp */) mutable {
+    [handler = std::move(handler),
+     proto,
+     unquoted_proto,
+     stubs_ref,
+     io,
+     tracker,
+     auth,
+     client_context_id,
+     kind,
+     deadline,
+     call_state](grpc::Status status, query_admin_v1::CreateIndexResponse /* resp */) mutable {
       (void)proto; // kept only to keep the request alive for the call
+      if (is_double_backtick_syntax_error(status)) {
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+          deadline - std::chrono::steady_clock::now());
+        bool allow_retry = false;
+        {
+          const std::scoped_lock lock{ call_state->mutex };
+          allow_retry = !call_state->cancelled && remaining > std::chrono::milliseconds::zero();
+        }
+        if (allow_retry) {
+          auto* retry_stub = stubs_ref->query_admin.get();
+          auto second_call = dispatcher::unary_on<query_admin_v1::CreateIndexResponse>(
+            *io,
+            std::move(tracker),
+            remaining,
+            [retry_stub, unquoted_proto, auth](grpc::ClientContext& ctx,
+                                               query_admin_v1::CreateIndexResponse& resp,
+                                               std::function<void(grpc::Status)> cb) {
+              if (!auth.empty()) {
+                ctx.AddMetadata("authorization", auth);
+              }
+              retry_stub->async()->CreateIndex(&ctx, unquoted_proto.get(), &resp, std::move(cb));
+            },
+            [handler = std::move(handler), unquoted_proto, stubs_ref, client_context_id, kind](
+              grpc::Status retry_status,
+              query_admin_v1::CreateIndexResponse /* retry_resp */) mutable {
+              (void)unquoted_proto;
+              (void)stubs_ref;
+              operations::management::query_index_create_response response;
+              response.ctx.client_context_id = client_context_id;
+              set_management_status(response.ctx, retry_status, kind);
+              handler(std::move(response));
+            });
+          if (call_state->publish(2, second_call)) {
+            second_call.cancel();
+          }
+          return;
+        }
+      }
       operations::management::query_index_create_response response;
       response.ctx.client_context_id = client_context_id;
       set_management_status(response.ctx, status, kind);
       handler(std::move(response));
     });
+
+  static_cast<void>(call_state->publish(1, std::move(first_call)));
+  return pending_call{ [call_state]() {
+    pending_call to_cancel{};
+    {
+      const std::scoped_lock lock{ call_state->mutex };
+      call_state->cancelled = true;
+      to_cancel = call_state->active;
+    }
+    to_cancel.cancel();
+  } };
 }
 
 auto

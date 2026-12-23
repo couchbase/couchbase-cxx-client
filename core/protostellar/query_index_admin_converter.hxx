@@ -34,18 +34,29 @@
 
 #include <couchbase/admin/query/v1/query.pb.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <string>
+#include <string_view>
 
 namespace couchbase::core::protostellar::query_index_admin
 {
 namespace v1 = ::couchbase::admin::query::v1;
 namespace om = ::couchbase::core::operations::management;
 
+// True when `key` is a bare ASCII identifier ([A-Za-z_][A-Za-z0-9_]*). Such keys cannot inject
+// SQL++ punctuation, whitespace, or delimiters and are eligible for the unquoted fallback on
+// gateways that wrap CreateIndexRequest.fields in backticks.
 [[nodiscard]] inline auto
-is_escaped_identifier(const std::string& key) -> bool
+is_ascii_identifier(std::string_view key) -> bool
 {
-  return utils::query::is_quoted_identifier(key);
+  const auto is_start = [](char ch) {
+    return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == '_';
+  };
+  const auto is_cont = [&is_start](char ch) {
+    return is_start(ch) || (ch >= '0' && ch <= '9');
+  };
+  return !key.empty() && is_start(key.front()) && std::all_of(key.begin() + 1, key.end(), is_cont);
 }
 
 // Escapes one index key into a Query SQL++ delimited identifier or dotted identifier path. The
@@ -55,6 +66,17 @@ is_escaped_identifier(const std::string& key) -> bool
 encode_index_key(const std::string& key) -> std::string
 {
   return utils::query::quote_index_key(key);
+}
+
+// True when a secondary CreateIndexRequest can safely retry unquoted after a double-backtick
+// syntax error from an auto-quoting gateway: every key must be a bare ASCII identifier.
+[[nodiscard]] inline auto
+can_retry_unquoted_keys(const om::query_index_create_request& request) -> bool
+{
+  return !request.is_primary && !request.keys.empty() &&
+         std::all_of(request.keys.begin(), request.keys.end(), [](const std::string& key) {
+           return is_ascii_identifier(key);
+         });
 }
 
 // Copies the keyspace onto a request whose scope/collection fields are `optional string`. An empty
@@ -121,6 +143,28 @@ encode_create(const om::query_index_create_request& request) -> v1::CreateIndexR
   proto.set_name(request.index_name);
   for (const auto& key : request.keys) {
     proto.add_fields(encode_index_key(key));
+  }
+  if (request.num_replicas.has_value()) {
+    proto.set_num_replicas(*request.num_replicas);
+  }
+  if (request.deferred.has_value()) {
+    proto.set_deferred(*request.deferred);
+  }
+  proto.set_ignore_if_exists(request.ignore_if_exists);
+  return proto;
+}
+
+// Encodes a secondary CreateIndexRequest with raw keys for the fail-closed fallback against
+// gateways that wrap each CreateIndexRequest.fields entry in backticks.
+// Preconditions: can_retry_unquoted_keys(request).
+[[nodiscard]] inline auto
+encode_create_unquoted(const om::query_index_create_request& request) -> v1::CreateIndexRequest
+{
+  v1::CreateIndexRequest proto;
+  apply_keyspace(request.bucket_name, request.scope_name, request.collection_name, proto);
+  proto.set_name(request.index_name);
+  for (const auto& key : request.keys) {
+    proto.add_fields(key);
   }
   if (request.num_replicas.has_value()) {
     proto.set_num_replicas(*request.num_replicas);
