@@ -80,21 +80,21 @@ wrap_collection_call(result& res, const std::function<void(result&)>& call)
 }
 
 void
-validate_operation_result(result& res, bool ignore_subdoc_errors)
+validate_operation_result(result& res, bool ignore_subdoc_errors, bool cluster_closed)
 {
   if (!res.is_success()) {
-    throw client_error(res);
+    throw client_error(res, cluster_closed);
   }
   // we should raise here, as we are doing a non-subdoc request and can't specify
   // access_deleted.  TODO: consider changing client to return document_not_found
   if (res.is_deleted && res.values.empty()) {
     res.ec = couchbase::errc::key_value::document_not_found;
-    throw client_error(res);
+    throw client_error(res, cluster_closed);
   }
   if (!res.values.empty() && !ignore_subdoc_errors) {
     for (const auto& v : res.values) {
       if (v.status != subdoc_result::status_type::success) {
-        throw client_error(res);
+        throw client_error(res, cluster_closed);
       }
     }
   }

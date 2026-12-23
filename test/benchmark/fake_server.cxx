@@ -63,6 +63,7 @@ constexpr std::uint8_t sasl_step = 0x22;
 constexpr std::uint8_t select_bucket = 0x89;
 constexpr std::uint8_t get_cluster_config = 0xb5;
 constexpr std::uint8_t subdoc_multi_lookup = 0xd0;
+constexpr std::uint8_t subdoc_multi_mutation = 0xd1;
 constexpr std::uint8_t get_error_map = 0xfe;
 } // namespace opcode
 
@@ -84,6 +85,7 @@ constexpr std::uint16_t select_bucket = 0x08;
 constexpr std::uint16_t snappy = 0x0a;
 constexpr std::uint16_t json = 0x0b;
 constexpr std::uint16_t collections = 0x12;
+constexpr std::uint16_t subdoc_create_as_deleted = 0x17;
 } // namespace feature
 
 constexpr std::uint8_t datatype_json = 0x01;
@@ -300,9 +302,10 @@ struct fake_server::impl {
   std::unordered_map<std::string, document> documents{};
   std::uint64_t last_cas{ 0x1000 };
   std::uint64_t last_seqno{ 0 };
+  bool accept_subdoc_mutations{ false };
   std::thread io_thread{};
 
-  explicit impl(nodes n);
+  explicit impl(nodes n, bool accept_subdoc_mutations);
   void accept();
 };
 
@@ -417,7 +420,8 @@ private:
         for (std::size_t i = 0; i + 1 < req.value.size(); i += 2) {
           const auto f = read16(reinterpret_cast<const unsigned char*>(req.value.data() + i));
           if (f == feature::xerror || f == feature::select_bucket || f == feature::snappy ||
-              f == feature::json || f == feature::collections || f == feature::mutation_seqno) {
+              f == feature::json || f == feature::collections || f == feature::mutation_seqno ||
+              (server_.accept_subdoc_mutations && f == feature::subdoc_create_as_deleted)) {
             put_be(accepted, f);
             mutation_seqno_ = mutation_seqno_ || f == feature::mutation_seqno;
           }
@@ -511,6 +515,17 @@ private:
                        server_.documents.count(std::string{ req.key }) == 0
                          ? status::not_found
                          : status::unknown_command);
+      case opcode::subdoc_multi_mutation: {
+        if (!server_.accept_subdoc_mutations) {
+          return respond(req, status::unknown_command);
+        }
+        std::string extras;
+        if (mutation_seqno_) {
+          put_be(extras, partition_uuid);
+          put_be(extras, ++server_.last_seqno);
+        }
+        return respond(req, status::success, extras, {}, 0, ++server_.last_cas);
+      }
       case opcode::noop:
         return respond(req, status::success);
       default:
@@ -551,7 +566,8 @@ private:
   std::string scram_server_first_{};
 };
 
-fake_server::impl::impl(nodes n)
+fake_server::impl::impl(nodes n, bool accept_subdoc_mutations)
+  : accept_subdoc_mutations{ accept_subdoc_mutations }
 {
   std::string nodes_ext =
     R"("nodesExt":[{"thisNode":true,"hostname":"127.0.0.1","services":{"kv":)" +
@@ -604,8 +620,8 @@ fake_server::impl::accept()
   });
 }
 
-fake_server::fake_server(nodes n)
-  : impl_{ std::make_unique<impl>(n) }
+fake_server::fake_server(nodes n, bool accept_subdoc_mutations)
+  : impl_{ std::make_unique<impl>(n, accept_subdoc_mutations) }
 {
   impl_->accept();
   impl_->io_thread = std::thread([this] {

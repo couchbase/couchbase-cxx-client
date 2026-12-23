@@ -21,6 +21,7 @@
 #include "exceptions.hxx"
 #include "get_multi_transaction_id.hxx"
 #include "internal/doc_record.hxx"
+#include "internal/exceptions_internal.hxx"
 
 #include <couchbase/error_codes.hxx>
 
@@ -50,6 +51,7 @@ enum class get_multi_atr_error_outcome : std::uint8_t {
   retry_round,
   bound_exceeded,
   fail_retryable,
+  fail_without_rollback,
 };
 
 enum class get_multi_staged_resolution : std::uint8_t {
@@ -66,9 +68,13 @@ enum class get_multi_staged_resolution : std::uint8_t {
  * the enclosing transaction can retry.
  */
 [[nodiscard]] inline auto
-classify_get_multi_atr_error(std::error_code ec, bool prioritise_read_skew_detection)
-  -> get_multi_atr_error_outcome
+classify_get_multi_atr_error(std::error_code ec,
+                             bool prioritise_read_skew_detection,
+                             bool cluster_closed = false) -> get_multi_atr_error_outcome
 {
+  if (is_cluster_closed_error(ec, cluster_closed)) {
+    return get_multi_atr_error_outcome::fail_without_rollback;
+  }
   if (ec == couchbase::errc::common::unambiguous_timeout ||
       ec == couchbase::errc::common::ambiguous_timeout) {
     return prioritise_read_skew_detection ? get_multi_atr_error_outcome::retry_round

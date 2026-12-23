@@ -18,12 +18,13 @@
 
 #include "core/utils/movable_function.hxx"
 #include "internal/logging.hxx"
+#include "internal/utils.hxx"
 
 #include <asio/any_io_executor.hpp>
-#include <asio/post.hpp>
 
 #include <cassert>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -71,12 +72,14 @@ public:
   {
   }
 
-  explicit waitable_op_list(asio::any_io_executor executor)
+  explicit waitable_op_list(asio::any_io_executor executor,
+                            std::shared_ptr<shutdown_registry> shutdown = nullptr)
     : count_(0)
     , allow_ops_(true)
     , mode_()
     , in_flight_(0)
     , executor_(std::move(executor))
+    , shutdown_(std::move(shutdown))
   {
   }
 
@@ -302,14 +305,17 @@ private:
   }
 
   // Post queued waiters onto the executor so waking the next op runs on a fresh stack frame,
-  // avoiding re-entrancy into locks held by the completing callback or hook.
+  // avoiding re-entrancy into locks held by the completing callback or hook. When shutdown closes
+  // before the posted task runs, run inline so waiters unblock before io_context::stop().
   void dispatch_waiter(utils::movable_function<void()>&& cb) const
   {
     if (!cb) {
       return;
     }
     if (executor_) {
-      asio::post(*executor_, std::move(cb));
+      post_or_abort_on_close(*executor_, shutdown_, [cb = std::move(cb)](bool) mutable {
+        cb();
+      });
     } else {
       cb();
     }
@@ -320,14 +326,10 @@ private:
     if (!waiter) {
       return;
     }
-    if (executor_) {
-      asio::post(*executor_,
-                 [cb = std::move(waiter.cb), needs_begin_work = waiter.needs_begin_work]() mutable {
-                   cb(needs_begin_work);
-                 });
-    } else {
-      waiter.cb(waiter.needs_begin_work);
-    }
+    dispatch_waiter(
+      [cb = std::move(waiter.cb), needs_begin_work = waiter.needs_begin_work]() mutable {
+        cb(needs_begin_work);
+      });
   }
 
 private:
@@ -336,6 +338,7 @@ private:
   attempt_mode mode_;
   int32_t in_flight_;
   std::optional<asio::any_io_executor> executor_{};
+  std::shared_ptr<shutdown_registry> shutdown_{};
   std::deque<utils::movable_function<void()>> drain_waiters_;
   std::deque<utils::movable_function<void(attempt_mode)>> mode_waiters_;
   std::deque<utils::movable_function<void(bool)>> query_mode_waiters_;

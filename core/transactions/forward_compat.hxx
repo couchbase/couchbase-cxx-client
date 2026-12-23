@@ -21,6 +21,7 @@
 #include <asio/io_context.hpp>
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -89,6 +90,7 @@ struct forward_compat_supported {
 };
 
 class transaction_operation_failed;
+class shutdown_registry;
 
 auto
 check_forward_compat(forward_compat_stage stage, std::optional<tao::json::value> json)
@@ -98,5 +100,6 @@ void
 check_forward_compat(asio::io_context& io,
                      forward_compat_stage stage,
                      std::optional<tao::json::value> json,
-                     utils::movable_function<void(std::optional<transaction_operation_failed>)> cb);
+                     utils::movable_function<void(std::optional<transaction_operation_failed>)> cb,
+                     std::shared_ptr<shutdown_registry> shutdown = nullptr);
 } // namespace couchbase::core::transactions

@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "core/cluster.hxx"
 #include "core/transactions/async_attempt_context.hxx"
 #include "core/utils/movable_function.hxx"
 #include "couchbase/transactions/transaction_options.hxx"
@@ -42,6 +43,7 @@ using txn_complete_callback =
                      std::optional<::couchbase::transactions::transaction_result>)>;
 
 struct async_timed_exp_delay;
+class shutdown_registry;
 
 class transaction_context : public std::enable_shared_from_this<transaction_context>
 {
@@ -68,13 +70,17 @@ public:
 
   [[nodiscard]] auto cluster_ref() const -> const core::cluster&;
 
+  [[nodiscard]] auto shutdown_registry_ptr() const -> const std::shared_ptr<shutdown_registry>&;
+
+  [[nodiscard]] auto is_closed() const -> bool;
+
   auto config() const -> const couchbase::transactions::transactions_config::built&;
 
   auto cleanup() -> transactions_cleanup&;
 
   [[nodiscard]] auto has_expired_client_side() -> bool;
 
-  void after_delay(std::chrono::milliseconds delay, utils::movable_function<void()>&& fn);
+  void after_delay(std::chrono::milliseconds delay, utils::movable_function<void(bool)>&& fn);
 
   [[nodiscard]] auto start_time_client() const
     -> std::chrono::time_point<std::chrono::steady_clock>;
@@ -154,7 +160,7 @@ private:
   /** The time this overall transaction started */
   const std::chrono::time_point<std::chrono::steady_clock> start_time_client_;
 
-  transactions& transactions_;
+  core::cluster cluster_;
 
   couchbase::transactions::transactions_config::built config_;
 
@@ -169,6 +175,7 @@ private:
   std::string atr_id_;
   std::string atr_collection_;
   transactions_cleanup& cleanup_;
+  std::shared_ptr<shutdown_registry> shutdown_registry_;
   std::shared_ptr<attempt_context_impl> current_attempt_context_;
   mutable std::mutex mutex_;
 

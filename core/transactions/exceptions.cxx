@@ -49,12 +49,15 @@ error_class_from_external_exception(external_exception e)
 }
 
 auto
-error_class_from_result(const result& res) -> error_class
+error_class_from_result(const result& res, bool cluster_closed) -> error_class
 {
   const subdoc_result::status_type subdoc_status = res.subdoc_status();
   assert(res.ec ||
          (!res.ignore_subdoc_errors && subdoc_status != subdoc_result::status_type::success));
   if (res.ec || res.ignore_subdoc_errors) {
+    if (is_cluster_closed_error(res.ec, cluster_closed)) {
+      return FAIL_HARD;
+    }
     if (res.ec == couchbase::errc::key_value::document_not_found) {
       return FAIL_DOC_NOT_FOUND;
     }

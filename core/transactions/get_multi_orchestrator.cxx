@@ -26,6 +26,7 @@
 #include "forward_compat.hxx"
 #include "get_multi_fetch.hxx"
 #include "get_multi_transaction_id.hxx"
+#include "internal/transaction_context.hxx"
 #include "internal/utils.hxx"
 
 #include <asio/post.hpp>
@@ -38,8 +39,10 @@
 #include <exception>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <queue>
 #include <set>
+#include <utility>
 #include <vector>
 
 namespace couchbase::core::transactions
@@ -212,7 +215,8 @@ public:
     bool use_replicas,
     utils::movable_function<void(std::exception_ptr, std::vector<get_multi_result>)> callback)
     : attempt_{ std::move(attempt) }
-    , strand_{ attempt_->cluster_ref().io_context().get_executor() }
+    , overall_{ attempt_->overall() }
+    , strand_{ overall_->cluster_ref().io_context().get_executor() }
     , responses_left_{ ids.size() }
     , mode_{ mode }
     , number_of_concurrent_requests_{ number_of_concurrent_requests }
@@ -249,16 +253,68 @@ public:
     return spec;
   }
 
+  [[nodiscard]] auto has_callback() const -> bool
+  {
+    const std::scoped_lock lock(callback_mutex_);
+    return static_cast<bool>(callback_);
+  }
+
   void invoke_callback(std::exception_ptr error = nullptr)
   {
-    if (auto callback = std::move(callback_); callback) {
-      callback(std::move(error), std::move(results_));
+    utils::movable_function<void(std::exception_ptr, std::vector<get_multi_result>)> callback;
+    std::uint64_t token{ 0 };
+    std::vector<get_multi_result> results;
+    {
+      const std::scoped_lock lock(callback_mutex_);
+      callback = std::move(callback_);
+      token = std::exchange(shutdown_token_, 0);
+      if (callback && !error) {
+        results = std::move(results_);
+      }
     }
+    if (token != 0) {
+      if (auto reg = overall_->shutdown_registry_ptr(); reg) {
+        reg->unregister(token);
+      }
+    }
+    if (callback) {
+      callback(std::move(error), std::move(results));
+    }
+  }
+
+  void cancel_for_close()
+  {
+    invoke_callback(make_hard_failure_ptr());
   }
 
   void start()
   {
+    if (overall_->is_closed()) {
+      return cancel_for_close();
+    }
+    std::uint64_t tok{ 0 };
+    if (auto reg = overall_->shutdown_registry_ptr(); reg) {
+      tok = reg->register_cancel([weak = weak_from_this()]() {
+        if (auto self = weak.lock(); self) {
+          self->cancel_for_close();
+        }
+      });
+      if (tok == 0) {
+        return cancel_for_close();
+      }
+    }
+    const std::scoped_lock lock(callback_mutex_);
+    if (!callback_) {
+      return;
+    }
+    shutdown_token_ = tok;
     asio::post(strand_, [self = shared_from_this()]() {
+      if (!self->has_callback()) {
+        return;
+      }
+      if (self->overall_->is_closed()) {
+        return self->cancel_for_close();
+      }
       if (self->specs_.empty()) {
         return self->completed();
       }
@@ -284,14 +340,17 @@ public:
   {
     try {
       check_forward_compat(
-        attempt_->cluster_ref().io_context(),
+        overall_->cluster_ref().io_context(),
         stage,
         fc,
         [self = shared_from_this(),
          cb = std::move(cb)](std::optional<transaction_operation_failed> fc_err) mutable {
+          if (self->overall_->is_closed()) {
+            return self->cancel_for_close();
+          }
           asio::post(self->strand_,
                      [self, cb = std::move(cb), fc_err = std::move(fc_err)]() mutable {
-                       if (!self->callback_) {
+                       if (!self->has_callback()) {
                          return;
                        }
                        if (fc_err) {
@@ -299,7 +358,8 @@ public:
                        }
                        return cb(std::nullopt);
                      });
-        });
+        },
+        overall_->shutdown_registry_ptr());
     } catch (const transaction_operation_failed&) {
       cb(std::current_exception());
     } catch (const std::exception& ex) {
@@ -327,8 +387,11 @@ public:
 
   void schedule_round_retry(utils::movable_function<void()>&& action)
   {
-    if (!callback_) {
+    if (!has_callback()) {
       return;
+    }
+    if (overall_->is_closed()) {
+      return cancel_for_close();
     }
     if (check_expiry(STAGE_GET_MULTI)) {
       return;
@@ -338,17 +401,24 @@ public:
     }
     if (!round_backoff_) {
       round_backoff_ = std::make_shared<async_exp_delay>(
-        std::make_shared<asio::steady_timer>(attempt_->cluster_ref().io_context()),
+        std::make_shared<asio::steady_timer>(overall_->cluster_ref().io_context()),
         std::chrono::milliseconds{ 1 },
         std::chrono::milliseconds{ 100 },
-        std::numeric_limits<std::size_t>::max());
+        std::numeric_limits<std::size_t>::max(),
+        overall_->shutdown_registry_ptr());
     }
     (*round_backoff_)(
       [action = std::move(action), self = shared_from_this()](std::exception_ptr err) mutable {
+        if (self->overall_->is_closed()) {
+          return self->cancel_for_close();
+        }
         asio::post(self->strand_,
                    [action = std::move(action), err = std::move(err), self]() mutable {
-                     if (!self->callback_) {
+                     if (!self->has_callback()) {
                        return;
+                     }
+                     if (self->overall_->is_closed()) {
+                       return self->cancel_for_close();
                      }
                      if (self->check_expiry(STAGE_GET_MULTI)) {
                        return;
@@ -468,23 +538,26 @@ public:
                                                      get_multi_key_value_read_timeout);
 
     active_transaction_record::get_atr(
-      attempt_->cluster_ref(),
+      overall_->cluster_ref(),
       atr_document_id,
       atr_timeout,
       [other_attempt_id, self = shared_from_this()](std::error_code ec,
                                                     std::optional<active_transaction_record> atr) {
         asio::post(self->strand_, [other_attempt_id, self, ec, atr = std::move(atr)]() mutable {
-          if (!self->callback_) {
+          if (!self->has_callback()) {
             return;
           }
           if (ec) {
-            if (self->check_expiry(STAGE_GET_MULTI)) {
-              return;
-            }
-            switch (classify_get_multi_atr_error(
+            const auto atr_outcome = classify_get_multi_atr_error(
               ec,
               self->mode_ == get_multi_mode::prioritise_read_skew_detection ||
-                self->specs_.size() == 1)) {
+                self->specs_.size() == 1,
+              self->overall_->is_closed());
+            if (atr_outcome != get_multi_atr_error_outcome::fail_without_rollback &&
+                self->check_expiry(STAGE_GET_MULTI)) {
+              return;
+            }
+            switch (atr_outcome) {
               case get_multi_atr_error_outcome::retry_round:
                 return self->schedule_round_retry([self]() {
                   self->disambiguate_results();
@@ -498,6 +571,8 @@ public:
                     fmt::format("error fetching ATR during get_multi read-skew resolution: {}",
                                 ec.message()))
                     .retry()));
+              case get_multi_atr_error_outcome::fail_without_rollback:
+                return self->cancel_for_close();
             }
           }
 
@@ -711,7 +786,7 @@ public:
            message = std::move(message),
            res = std::move(res),
            timed_out]() mutable {
-            if (!self->callback_) {
+            if (!self->has_callback()) {
               // The operation already completed (e.g. a sibling fetch hit a forward-compat failure
               // or expiry and invoked the callback, moving results_ out). Ignore late completions.
               return;
@@ -751,6 +826,9 @@ public:
 
             // No document: classify the failure per the spec's "Fetching an individual document /
             // Error handling" section.
+            if (self->overall_->is_closed()) {
+              return self->cancel_for_close();
+            }
             if (timed_out) {
               // A replica read that timed out fails with document_irretrievable, which would read
               // as an absent document.
@@ -842,14 +920,18 @@ public:
   {
     if (!backoff) {
       backoff = std::make_shared<async_exp_delay>(
-        std::make_shared<asio::steady_timer>(attempt_->cluster_ref().io_context()),
+        std::make_shared<asio::steady_timer>(overall_->cluster_ref().io_context()),
         std::chrono::milliseconds{ 1 },
         std::chrono::milliseconds{ 100 },
-        get_multi_max_transient_retries);
+        get_multi_max_transient_retries,
+        overall_->shutdown_registry_ptr());
     }
     (*backoff)(
       [spec, backoff, last_ec, last_cause, last_message, self = shared_from_this()](
         std::exception_ptr err) mutable {
+        if (self->overall_->is_closed()) {
+          return self->cancel_for_close();
+        }
         asio::post(self->strand_,
                    [spec,
                     backoff = std::move(backoff),
@@ -858,8 +940,11 @@ public:
                     last_message = std::move(last_message),
                     self,
                     err = std::move(err)]() mutable {
-                     if (!self->callback_) {
+                     if (!self->has_callback()) {
                        return;
+                     }
+                     if (self->overall_->is_closed()) {
+                       return self->cancel_for_close();
                      }
                      if (self->check_expiry(STAGE_GET_MULTI_INDIVIDUAL_DOCUMENT, spec.id.key())) {
                        return;
@@ -933,7 +1018,7 @@ public:
 
     std::size_t requests_scheduled{ 0 };
     while (requests_scheduled < number_of_concurrent_requests_) {
-      if (!callback_) {
+      if (!has_callback()) {
         break;
       }
       if (auto next_spec = pop_next_spec(); next_spec) {
@@ -947,12 +1032,15 @@ public:
 
 private:
   std::shared_ptr<attempt_context_impl> attempt_;
+  std::shared_ptr<transaction_context> overall_;
   asio::strand<asio::io_context::executor_type> strand_;
   std::size_t responses_left_;
   get_multi_mode mode_;
   std::size_t number_of_concurrent_requests_;
   bool use_replicas_;
+  mutable std::mutex callback_mutex_{};
   utils::movable_function<void(std::exception_ptr, std::vector<get_multi_result>)> callback_;
+  std::uint64_t shutdown_token_{ 0 };
 
   std::vector<get_multi_spec> specs_{};
   std::queue<get_multi_spec> to_fetch_{};

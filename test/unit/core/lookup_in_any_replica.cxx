@@ -95,6 +95,11 @@ public:
     return {};
   }
 
+  [[nodiscard]] auto is_closed() const -> bool
+  {
+    return false;
+  }
+
   [[nodiscard]] auto tracer() const -> std::shared_ptr<couchbase::core::tracing::tracer_wrapper>
   {
     return tracer_;
