@@ -1,0 +1,28 @@
+libcouchbase_cxx_client.so.1.6 against previous commit 3e0d87c: no ABI change
+
+Leaf changes summary: 0 artifact changed
+Changed leaf types summary: 0 leaf type changed
+Removed/Changed/Added functions summary: 0 Removed, 0 Changed, 0 Added function
+Removed/Changed/Added variables summary: 0 Removed, 0 Changed, 0 Added variable
+Unreachable types summary: 0 removed, 0 changed, 17 added types
+
+17 added types unreachable from any public interface:
+
+  [A] 'class std::reverse_iterator<__gnu_cxx::__normal_iterator<unsignedint*,std::vector<unsignedint,std::allocator<unsignedint>>>>'
+  [A] 'class std::reverse_iterator<__gnu_cxx::__normal_iterator<unsignedintconst*,std::vector<unsignedint,std::allocator<unsignedint>>>>'
+  [A] 'class std::reverse_iterator<conststd::atomic<longunsignedint>*>'
+  [A] 'class std::reverse_iterator<conststd::atomic<unsignedint>*>'
+  [A] 'class std::reverse_iterator<conststd::chrono::duration<longint,std::ratio<1,1000000>>*>'
+  [A] 'class std::reverse_iterator<std::atomic<longunsignedint>*>'
+  [A] 'class std::reverse_iterator<std::atomic<unsignedint>*>'
+  [A] 'class std::reverse_iterator<std::chrono::duration<longint,std::ratio<1,1000000>>*>'
+  [A] 'struct __gnu_cxx::__conditional_type<true,longunsignedintconst,longunsignedintconst&>' at type_traits.h:60:1
+  [A] 'struct __gnu_cxx::__conditional_type<true,unsignedintconst,unsignedintconst&>' at type_traits.h:60:1
+  [A] 'struct max_align_t' at stddef.h:440:1
+  [A] 'struct std::_Enable_copy_move<true,true,true,true,std::optional<couchbase::core::stats::latency_maximum>>' at enable_special_members.h:89:1
+  [A] 'struct std::_Optional_payload_base<couchbase::core::stats::latency_maximum>::_Empty_byte' at optional:203:1
+  [A] 'struct std::__array_traits<std::atomic<longunsignedint>,10>' at array:61:1
+  [A] 'struct std::__array_traits<std::atomic<unsignedint>,1600>' at array:61:1
+  [A] 'struct std::__array_traits<std::chrono::duration<longint,std::ratio<1,1000000>>,10>' at array:61:1
+  [A] 'struct std::enable_if<true,unsignedint*>' at type_traits:139:1
+
