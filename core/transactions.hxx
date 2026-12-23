@@ -52,6 +52,7 @@ namespace transactions
 /** @internal
  */
 class transactions_cleanup;
+class shutdown_registry;
 
 /** @brief Transaction logic should be contained in a lambda of this form */
 using logic = std::function<void(std::shared_ptr<attempt_context>)>;
@@ -258,6 +259,15 @@ public:
   }
 
   /**
+   * @internal
+   * Called internally
+   */
+  [[nodiscard]] auto shutdown_registry_ptr() const -> const std::shared_ptr<shutdown_registry>&
+  {
+    return shutdown_registry_;
+  }
+
+  /**
    * @brief Return a reference to the @ref core::cluster
    *
    * @return Ref to the cluster used by this transaction object.
@@ -287,6 +297,7 @@ private:
   core::cluster cluster_;
   couchbase::transactions::transactions_config::built config_;
   std::unique_ptr<transactions_cleanup> cleanup_;
+  std::shared_ptr<shutdown_registry> shutdown_registry_;
   std::atomic<std::size_t> max_attempts_{ 1000 };
   const std::chrono::milliseconds min_retry_delay_{ 1 };
 };

@@ -34,12 +34,15 @@ namespace couchbase::test::bench
 // - GET_CLUSTER_CONFIG
 // - GET, SET, DELETE and NOOP
 // - LOOKUP_IN, only for a missing key
+// - SUBDOC_MULTI_MUTATION, returning success with incremented CAS/seqno (and negotiating
+//   subdoc_create_as_deleted in HELLO) when accept_subdoc_mutations is true
 //
 // SET stores the value and its datatype as sent, compressed or not, and GET returns both. DELETE
 // removes the document; GET and DELETE answer not_found for a missing key, which the KV cases'
 // cleanup relies on. LOOKUP_IN answers not_found for a missing key and unknown_command otherwise.
-// Every other opcode is answered with unknown_command. The cluster config
-// names one node at this server's own port, maps every vbucket to it and never changes its rev.
+// When accept_subdoc_mutations is true, SUBDOC_MULTI_MUTATION succeeds without mutating the
+// in-memory document map; any other opcode returns unknown_command. The cluster config names one
+// node at this server's own port, maps every vbucket to it and never changes its rev.
 //
 // With nodes::with_refusing_node, the config names a second node at a loopback port with no
 // listener and maps every odd vbucket to it, so connections to it are refused. With
@@ -57,7 +60,7 @@ public:
     with_unreachable_replica
   };
 
-  explicit fake_server(nodes n = nodes::one);
+  explicit fake_server(nodes n = nodes::one, bool accept_subdoc_mutations = false);
   ~fake_server();
   fake_server(const fake_server&) = delete;
   fake_server(fake_server&&) = delete;

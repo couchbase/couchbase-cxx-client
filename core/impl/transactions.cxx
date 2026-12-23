@@ -54,6 +54,9 @@ public:
   auto run(txn_logic&& logic, const transaction_options& options) const
     -> std::pair<error, transaction_result>
   {
+    if (!core_txns_) {
+      return { { errc::transaction::failed, "transactions instance is not available" }, {} };
+    }
     try {
       auto res = core_txns_->run(options, [logic = std::move(logic)](auto ctx) mutable {
         const auto err =
@@ -71,6 +74,9 @@ public:
            async_txn_complete_logic&& callback,
            const transaction_options& options) const
   {
+    if (!core_txns_) {
+      return callback({ errc::transaction::failed, "transactions instance is not available" }, {});
+    }
     core_txns_->run(
       options,
       [logic = std::move(logic)](auto ctx) mutable {

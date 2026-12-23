@@ -28,7 +28,6 @@
 #include "internal/transactions_cleanup.hxx"
 #include "internal/utils.hxx"
 
-#include <asio/post.hpp>
 #include <couchbase/error.hxx>
 #include <couchbase/fmt/error.hxx>
 
@@ -48,7 +47,16 @@ transactions::transactions(core::cluster cluster,
   : cluster_(std::move(cluster))
   , config_(std::move(config))
   , cleanup_(new transactions_cleanup(cluster_, config_))
+  , shutdown_registry_(std::make_shared<shutdown_registry>())
 {
+  const std::weak_ptr<shutdown_registry> weak_reg = shutdown_registry_;
+  if (!cluster_.add_close_hook(weak_reg, [weak_reg]() {
+        if (auto reg = weak_reg.lock(); reg) {
+          reg->close();
+        }
+      })) {
+    shutdown_registry_->close();
+  }
 }
 
 transactions::~transactions() = default;
@@ -111,6 +119,9 @@ map_new_attempt_error(const transaction_context& overall, const std::exception_p
     }
     const auto fallback = transaction_operation_failed(FAIL_OTHER, e.what()).no_rollback();
     return transaction_exception{ fallback, overall, failure_type::FAIL };
+  } catch (const retry_operation_cluster_closed& e) {
+    const auto cause = transaction_operation_failed(FAIL_HARD, e.what()).no_rollback();
+    return transaction_exception{ cause, overall, failure_type::FAIL };
   } catch (const retry_operation_timeout& e) {
     const auto cause = transaction_operation_failed(FAIL_EXPIRY, e.what()).no_rollback().expired();
     return transaction_exception{ cause, overall, failure_type::EXPIRY };
@@ -217,9 +228,12 @@ public:
   {
     if (attempts_++ >= max_attempts_) {
       if (attempts_ == 1) {
-        asio::post(overall_->cluster_ref().io_context(), [self = shared_from_this()]() mutable {
-          self->complete(max_attempts_exceeded_exception(*self->overall_), std::nullopt);
-        });
+        post_or_abort_on_close(overall_->cluster_ref().io_context(),
+                               overall_->shutdown_registry_ptr(),
+                               [self = shared_from_this()](bool) mutable {
+                                 self->complete(max_attempts_exceeded_exception(*self->overall_),
+                                                std::nullopt);
+                               });
         return;
       }
       return complete(max_attempts_exceeded_exception(*overall_), std::nullopt);

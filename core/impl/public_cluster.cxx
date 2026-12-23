@@ -724,9 +724,9 @@ private:
       f.get();
       opened_future_.wait();
     }
-    if (auto txns = std::move(transactions_); txns != nullptr) {
+    if (transactions_ != nullptr) {
       // blocks until cleanup is finished
-      txns->close();
+      transactions_->close();
     }
     std::promise<void> core_stopped;
     auto f = core_stopped.get_future();

@@ -112,7 +112,7 @@ struct lookup_in_any_replica_request {
 
         auto nodes =
           impl::effective_nodes(id, config, read_preference, origin.options().server_group);
-        if (nodes.empty()) {
+        if (!ec && nodes.empty()) {
           CB_LOG_DEBUG(
             "Unable to retrieve replicas for \"{}\", server_group={}, number_of_replicas={}",
             logger::document(id),
@@ -155,10 +155,14 @@ struct lookup_in_any_replica_request {
             return tokens;
           }
 
-          // Both require mutex_.
-          void record_failure(std::error_code ec, bool is_active)
+          // Require mutex_.
+          void record_failure(std::error_code ec, bool is_active, bool cluster_closed)
           {
-            if (ec == errc::common::unambiguous_timeout || ec == errc::common::ambiguous_timeout) {
+            if (ec == errc::network::cluster_closed ||
+                (cluster_closed && ec == errc::common::request_canceled)) {
+              copy_cluster_closed_ = true;
+            } else if (ec == errc::common::unambiguous_timeout ||
+                       ec == errc::common::ambiguous_timeout) {
               copy_timed_out_ = true;
             } else if (is_active && ec == errc::key_value::document_not_found) {
               missing_from_active_ = true;
@@ -167,12 +171,18 @@ struct lookup_in_any_replica_request {
 
           [[nodiscard]] auto timed_out() const -> bool
           {
-            return copy_timed_out_ && !missing_from_active_;
+            return copy_timed_out_ && !missing_from_active_ && !copy_cluster_closed_;
+          }
+
+          [[nodiscard]] auto cluster_closed() const -> bool
+          {
+            return copy_cluster_closed_;
           }
 
           handler_type handler_;
           std::size_t expected_responses_;
           bool complete_on_missing_from_active_{ false };
+          bool copy_cluster_closed_{ false };
           bool copy_timed_out_{ false };
           bool missing_from_active_{ false };
           bool done_{ false };
@@ -212,7 +222,7 @@ struct lookup_in_any_replica_request {
             };
             ctx->add_cancellation_token(replica_req.cancel_token);
             replica_req.access_deleted = access_deleted;
-            core->execute(replica_req, [ctx, subop_span](auto&& resp) {
+            core->execute(replica_req, [ctx, core, subop_span](auto&& resp) {
               {
                 if (subop_span->uses_tags()) {
                   subop_span->add_tag(tracing::attributes::op::retry_count,
@@ -235,13 +245,16 @@ struct lookup_in_any_replica_request {
                   // is successfully fetched; ctx.ec() is used only for
                   // document-level errors, and per-path failures (such as
                   // subdoc_multi_path_failure) still produce non-empty fields
-                  ctx->record_failure(resp.ctx.ec(), /* is_active = */ false);
+                  ctx->record_failure(resp.ctx.ec(), /* is_active = */ false, core->is_closed());
                   if (ctx->expected_responses_ > 0) {
                     // just ignore the response
                     return;
                   }
-                  // consider document irretrievable and give up
-                  resp.ctx.override_ec(errc::key_value::document_irretrievable);
+                  // consider document irretrievable and give up, unless the cluster closed
+                  resp.ctx.override_ec(
+                    ctx->cluster_closed()
+                      ? std::error_code{ errc::network::cluster_closed }
+                      : std::error_code{ errc::key_value::document_irretrievable });
                   timed_out = ctx->timed_out();
                 }
                 ctx->done_ = true;
@@ -286,7 +299,7 @@ struct lookup_in_any_replica_request {
               },
             };
             ctx->add_cancellation_token(req.cancel_token);
-            core->execute(std::move(req), [subop_span, ctx](auto&& resp) {
+            core->execute(std::move(req), [subop_span, core, ctx](auto&& resp) {
               {
                 if (subop_span->uses_tags()) {
                   subop_span->add_tag(tracing::attributes::op::retry_count,
@@ -307,14 +320,17 @@ struct lookup_in_any_replica_request {
                   // document was not retrieved (e.g. not_found, access error) —
                   // use fields.empty() to distinguish this from successful multi-lookups
                   // (including those with per-path failures), which still return fields
-                  ctx->record_failure(resp.ctx.ec(), /* is_active = */ true);
+                  ctx->record_failure(resp.ctx.ec(), /* is_active = */ true, core->is_closed());
                   if (ctx->expected_responses_ > 0 &&
                       !(ctx->complete_on_missing_from_active_ && ctx->missing_from_active_)) {
                     // just ignore the response
                     return;
                   }
-                  // consider document irretrievable and give up
-                  resp.ctx.override_ec(errc::key_value::document_irretrievable);
+                  // consider document irretrievable and give up, unless the cluster closed
+                  resp.ctx.override_ec(
+                    ctx->cluster_closed()
+                      ? std::error_code{ errc::network::cluster_closed }
+                      : std::error_code{ errc::key_value::document_irretrievable });
                   timed_out = ctx->timed_out();
                 }
                 ctx->done_ = true;

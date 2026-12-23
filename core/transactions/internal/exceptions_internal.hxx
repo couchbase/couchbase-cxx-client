@@ -23,6 +23,7 @@
 #include "core/error_context/transaction_op_error_context.hxx"
 
 #include <algorithm>
+#include <cstdint>
 #include <list>
 
 namespace couchbase::core::transactions
@@ -66,6 +67,22 @@ public:
   }
 };
 
+class retry_operation_cluster_closed : public std::runtime_error
+{
+public:
+  explicit retry_operation_cluster_closed(const std::string& what)
+    : std::runtime_error(what)
+  {
+  }
+};
+
+[[nodiscard]] inline auto
+is_cluster_closed_error(std::error_code ec, bool cluster_closed) -> bool
+{
+  return ec == couchbase::errc::network::cluster_closed ||
+         (cluster_closed && ec == couchbase::errc::common::request_canceled);
+}
+
 external_exception
 external_exception_from_error_class(error_class ec);
 
@@ -77,7 +94,7 @@ enum final_error {
 };
 
 error_class
-error_class_from_result(const result& res);
+error_class_from_result(const result& res, bool cluster_closed = false);
 
 class client_error : public std::runtime_error
 {
@@ -86,9 +103,9 @@ private:
   std::optional<result> res_;
 
 public:
-  explicit client_error(const result& res)
+  explicit client_error(const result& res, bool cluster_closed = false)
     : runtime_error(res.strerror())
-    , ec_(error_class_from_result(res))
+    , ec_(error_class_from_result(res, cluster_closed))
     , res_(res)
   {
   }
@@ -119,6 +136,20 @@ public:
   {
   }
 };
+
+enum class merge_precedence : std::uint8_t {
+  retryable_with_rollback = 0,
+  non_retryable_with_rollback,
+  retryable_no_rollback,
+  non_retryable_no_rollback,
+  hard_failure,
+};
+
+constexpr auto
+operator>(merge_precedence lhs, merge_precedence rhs) -> bool
+{
+  return static_cast<std::uint8_t>(lhs) > static_cast<std::uint8_t>(rhs);
+}
 
 /**
  * All exceptions within a transaction are, or are converted to, an exception
@@ -172,18 +203,46 @@ public:
     // is false.  Not rolling back takes precedence over retry.  Otherwise, we
     // just retain the first.
     assert(errors.size() > 0);
-    // start with first error
-    auto error_to_throw = errors.front();
-    for (const auto& ex : errors) {
-      if (!ex.retry_) {
-        error_to_throw = ex;
+    auto classify = [](const transaction_operation_failed& ex) -> merge_precedence {
+      if (ex.ec_ == FAIL_HARD) {
+        return merge_precedence::hard_failure;
+      }
+      if (!ex.rollback_ && !ex.retry_) {
+        return merge_precedence::non_retryable_no_rollback;
       }
       if (!ex.rollback_) {
-        // this takes precedence, (no_rollback means no_retry as well), so just
-        // throw this
-        error_to_throw = ex;
-        break;
+        return merge_precedence::retryable_no_rollback;
       }
+      if (!ex.retry_) {
+        return merge_precedence::non_retryable_with_rollback;
+      }
+      return merge_precedence::retryable_with_rollback;
+    };
+
+    auto error_to_throw = errors.front();
+    merge_precedence best_precedence = classify(error_to_throw);
+    bool has_no_rollback{ false };
+    bool has_non_retryable{ false };
+    std::optional<final_error> commit_outcome{};
+    for (const auto& ex : errors) {
+      if (!commit_outcome && (ex.to_raise_ == AMBIGUOUS || ex.to_raise_ == FAILED_POST_COMMIT)) {
+        commit_outcome = ex.to_raise_;
+      }
+      has_no_rollback |= !ex.rollback_ || ex.ec_ == FAIL_HARD;
+      has_non_retryable |= !ex.retry_ || ex.ec_ == FAIL_HARD;
+      if (const merge_precedence precedence = classify(ex); precedence > best_precedence) {
+        error_to_throw = ex;
+        best_precedence = precedence;
+      }
+    }
+    if (commit_outcome) {
+      error_to_throw.to_raise_ = *commit_outcome;
+    }
+    if (has_no_rollback) {
+      error_to_throw.no_rollback();
+    }
+    if (has_non_retryable) {
+      error_to_throw.retry_ = false;
     }
     if (cause) {
       error_to_throw.cause(*cause);
@@ -302,6 +361,18 @@ private:
   final_error to_raise_;
   external_exception cause_;
 };
+
+[[nodiscard]] inline auto
+make_hard_failure(const std::string& what = "cluster closed") -> transaction_operation_failed
+{
+  return transaction_operation_failed(FAIL_HARD, what).no_rollback();
+}
+
+[[nodiscard]] inline auto
+make_hard_failure_ptr(const std::string& what = "cluster closed") -> std::exception_ptr
+{
+  return std::make_exception_ptr(make_hard_failure(what));
+}
 
 namespace internal
 {

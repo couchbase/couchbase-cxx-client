@@ -103,7 +103,8 @@ run_bounded_async_batch(
   utils::movable_function<void(std::size_t, utils::movable_function<void(std::exception_ptr)>)>
     launch_item,
   utils::movable_function<std::exception_ptr()> make_timeout_error,
-  utils::movable_function<void(std::exception_ptr)> callback);
+  utils::movable_function<void(std::exception_ptr)> callback,
+  std::shared_ptr<shutdown_registry> shutdown = nullptr);
 } // namespace detail
 
 class staged_mutation_queue

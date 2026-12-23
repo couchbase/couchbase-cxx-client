@@ -26,7 +26,6 @@
 #include "internal/transactions_cleanup.hxx"
 #include "internal/utils.hxx"
 
-#include <asio/post.hpp>
 #include <asio/steady_timer.hpp>
 #include <limits>
 #include <optional>
@@ -58,15 +57,17 @@ transaction_context::transaction_context(transactions& txns,
                                          const couchbase::transactions::transaction_options& config)
   : transaction_id_(uid_generator::next())
   , start_time_client_(std::chrono::steady_clock::now())
-  , transactions_(txns)
+  , cluster_(txns.cluster_ref())
   , config_(config.apply(txns.config()))
   , deferred_elapsed_(0)
   , cleanup_(txns.cleanup())
+  , shutdown_registry_(txns.shutdown_registry_ptr())
   , delay_(std::make_unique<async_timed_exp_delay>(
-      std::make_shared<asio::steady_timer>(txns.cluster_ref().io_context()),
+      std::make_shared<asio::steady_timer>(cluster_.io_context()),
       std::chrono::milliseconds(1),
       std::chrono::milliseconds(100),
-      2 * config_.timeout))
+      2 * config_.timeout,
+      shutdown_registry_))
 {
   // Bound attempt count by transactions::max_attempts_ and expiry checks; keep delay_ capped only
   // by its timeout.
@@ -127,40 +128,57 @@ transaction_context::has_expired_client_side() -> bool
 
 void
 transaction_context::after_delay(std::chrono::milliseconds delay,
-                                 utils::movable_function<void()>&& fn)
+                                 utils::movable_function<void(bool)>&& fn)
 {
-  auto timer = std::make_shared<asio::steady_timer>(this->transactions_.cluster_ref().io_context());
-  timer->expires_after(delay);
-  timer->async_wait([timer, fn = std::move(fn)](std::error_code) mutable {
-    // Always invoke the callback, even if the timer was canceled.
-    fn();
-  });
+  if (is_closed()) {
+    fn(true);
+    return;
+  }
+  auto timer = std::make_shared<asio::steady_timer>(cluster_.io_context());
+  arm_cancellable_wait(std::move(timer),
+                       shutdown_registry_,
+                       delay,
+                       [fn = std::move(fn)](std::error_code, bool closed) mutable {
+                         fn(closed);
+                       });
 }
 
 void
 transaction_context::new_attempt_context(async_attempt_context::VoidCallback&& cb)
 {
-  asio::post(transactions_.cluster_ref().io_context(),
-             [self = shared_from_this(), cb = std::move(cb)]() mutable {
-               // the first time we call the delay, it just records an end time.  After
-               // that, it actually delays.
-               (*self->delay_)([self, cb = std::move(cb)](const std::exception_ptr& err) mutable {
-                 if (err) {
-                   return cb(err);
-                 }
-                 try {
-                   self->current_attempt_context_ = attempt_context_impl::create(self);
-                   CB_ATTEMPT_CTX_LOG_INFO(self->current_attempt_context_,
-                                           "starting attempt {}/{}/{}/",
-                                           self->num_attempts(),
-                                           self->transaction_id(),
-                                           self->current_attempt_context_->id());
-                   cb(nullptr);
-                 } catch (...) {
-                   cb(std::current_exception());
-                 }
-               });
-             });
+  if (is_closed()) {
+    cb(detail::cluster_closed_retry_error());
+    return;
+  }
+  post_or_abort_on_close(
+    cluster_.io_context(),
+    shutdown_registry_,
+    [self = shared_from_this(), cb = std::move(cb)](bool closed) mutable {
+      if (closed || self->is_closed()) {
+        return cb(detail::cluster_closed_retry_error());
+      }
+      // the first time we call the delay, it just records an end time.  After
+      // that, it actually delays.
+      (*self->delay_)([self, cb = std::move(cb)](const std::exception_ptr& err) mutable {
+        if (err) {
+          return cb(err);
+        }
+        if (self->is_closed()) {
+          return cb(detail::cluster_closed_retry_error());
+        }
+        try {
+          self->current_attempt_context_ = attempt_context_impl::create(self);
+          CB_ATTEMPT_CTX_LOG_INFO(self->current_attempt_context_,
+                                  "starting attempt {}/{}/{}/",
+                                  self->num_attempts(),
+                                  self->transaction_id(),
+                                  self->current_attempt_context_->id());
+          cb(nullptr);
+        } catch (...) {
+          cb(std::current_exception());
+        }
+      });
+    });
 }
 
 auto
@@ -353,6 +371,9 @@ transaction_context::handle_error(const std::exception_ptr& err, txn_complete_ca
     auto finish_after_rollback = [self, er](txn_complete_callback&& cb) mutable {
       self->cleanup().add_attempt(self->current_attempt_context_);
       if (er.should_retry()) {
+        if (self->is_closed()) {
+          return cb(make_hard_failure().get_final_exception(*self), std::nullopt);
+        }
         bool expired_before_retry{ false };
         try {
           expired_before_retry =
@@ -490,7 +511,19 @@ transaction_context::current_attempt_state(attempt_state s)
 auto
 transaction_context::cluster_ref() const -> const core::cluster&
 {
-  return transactions_.cluster_ref();
+  return cluster_;
+}
+
+auto
+transaction_context::shutdown_registry_ptr() const -> const std::shared_ptr<shutdown_registry>&
+{
+  return shutdown_registry_;
+}
+
+auto
+transaction_context::is_closed() const -> bool
+{
+  return cluster_.is_closed() || (shutdown_registry_ && shutdown_registry_->is_closed());
 }
 
 auto

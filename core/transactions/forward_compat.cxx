@@ -18,6 +18,7 @@
 
 #include "internal/exceptions_internal.hxx"
 #include "internal/logging.hxx"
+#include "internal/utils.hxx"
 
 #include "core/utils/split_string.hxx"
 
@@ -273,10 +274,14 @@ void
 check_forward_compat(asio::io_context& io,
                      forward_compat_stage stage,
                      std::optional<tao::json::value> json,
-                     utils::movable_function<void(std::optional<transaction_operation_failed>)> cb)
+                     utils::movable_function<void(std::optional<transaction_operation_failed>)> cb,
+                     std::shared_ptr<shutdown_registry> shutdown)
 {
   if (!json) {
     return cb(std::nullopt);
+  }
+  if (shutdown && shutdown->is_closed()) {
+    return cb(make_hard_failure());
   }
   forward_compat::check_result res;
   try {
@@ -295,9 +300,14 @@ check_forward_compat(asio::io_context& io,
   }
   CB_TXN_LOG_TRACE("delay {}ms before retrying", res.retry_delay->count());
   auto timer = std::make_shared<asio::steady_timer>(io);
-  timer->expires_after(*res.retry_delay);
-  timer->async_wait(
-    [timer, err = std::move(res.error), cb = std::move(cb)](const asio::error_code&) mutable {
+  arm_cancellable_wait(
+    std::move(timer),
+    std::move(shutdown),
+    *res.retry_delay,
+    [cb = std::move(cb), err = std::move(res.error)](const std::error_code&, bool closed) mutable {
+      if (closed) {
+        return cb(make_hard_failure());
+      }
       cb(std::move(err));
     });
 }

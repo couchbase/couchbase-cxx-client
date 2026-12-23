@@ -42,7 +42,6 @@
 #include "internal/utils.hxx"
 #include "staged_mutation.hxx"
 
-#include <asio/post.hpp>
 #include <asio/steady_timer.hpp>
 
 #include <cassert>
@@ -139,6 +138,22 @@ wrap_callback_for_async_public_api(
   return cb({ errc::transaction_op::generic }, {});
 }
 
+auto
+open_bucket_error(std::error_code ec, bool cluster_closed) -> transaction_operation_failed
+{
+  if (is_cluster_closed_error(ec, cluster_closed)) {
+    return make_hard_failure(ec.message());
+  }
+  return transaction_operation_failed(FAIL_OTHER, ec.message());
+}
+
+auto
+xattr_support_error_class(std::error_code ec, bool cluster_closed) -> error_class
+{
+  return (ec == couchbase::errc::network::cluster_closed || cluster_closed) ? FAIL_HARD
+                                                                            : FAIL_OTHER;
+}
+
 } // namespace
 
 auto
@@ -154,7 +169,8 @@ attempt_context_impl::attempt_context_impl(
   , hooks_(transaction_ctx->config().attempt_context_hooks
              ? *transaction_ctx->config().attempt_context_hooks
              : noop_hooks)
-  , op_list_(transaction_ctx->cluster_ref().io_context().get_executor())
+  , op_list_(transaction_ctx->cluster_ref().io_context().get_executor(),
+             transaction_ctx->shutdown_registry_ptr())
 {
   // put a new transaction_attempt in the context...
   overall()->add_attempt();
@@ -218,9 +234,11 @@ attempt_context_impl::check_and_handle_blocking_transactions(const transaction_g
               std::make_shared<asio::steady_timer>(self->cluster_ref().io_context()),
               std::chrono::milliseconds(50),
               std::chrono::milliseconds(500),
-              std::chrono::seconds(1)),
+              std::chrono::seconds(1),
+              self->overall()->shutdown_registry_ptr()),
             std::move(cb));
-        });
+        },
+        overall()->shutdown_registry_ptr());
     }
     CB_ATTEMPT_CTX_LOG_DEBUG(this,
                              "doc \"{}\" is in another transaction {}, but doesn't have enough "
@@ -317,7 +335,8 @@ attempt_context_impl::get(const core::document_id& id, Callback&& cb)
                     return self->op_completed_with_error(std::move(cb), *err);
                   }
                   return self->op_completed_with_callback(std::move(cb), std::move(res));
-                });
+                },
+                self->overall()->shutdown_registry_ptr());
             }
           };
 
@@ -361,7 +380,7 @@ attempt_context_impl::get_optional(const core::document_id& id, Callback&& cb)
         id.bucket(), [self, id, cb = std::move(cb)](std::error_code ec) mutable {
           if (ec) {
             return self->op_completed_with_error(
-              std::move(cb), transaction_operation_failed(FAIL_OTHER, ec.message()));
+              std::move(cb), open_bucket_error(ec, self->overall()->is_closed()));
           }
           self->do_get(
             id,
@@ -423,7 +442,8 @@ attempt_context_impl::get_optional(const core::document_id& id, Callback&& cb)
                           return self->op_completed_with_error(std::move(cb), *err);
                         }
                         return self->op_completed_with_callback(std::move(cb), std::move(res));
-                      });
+                      },
+                      self->overall()->shutdown_registry_ptr());
                   }
                   return self->op_completed_with_callback(std::move(cb), res);
                 }
@@ -522,7 +542,8 @@ attempt_context_impl::get_replica_from_preferred_server_group(const core::docume
                     return self->op_completed_with_error(std::move(cb), *err);
                   }
                   return self->op_completed_with_callback(std::move(cb), std::move(res));
-                });
+                },
+                self->overall()->shutdown_registry_ptr());
             }
           };
 
@@ -580,7 +601,7 @@ attempt_context_impl::get_replica_from_preferred_server_group(
     { coll.bucket_name(), coll.scope_name(), coll.name(), id },
     [handler = std::move(handler)](const std::exception_ptr& err,
                                    std::optional<transaction_get_result> res) mutable {
-      if (!res) {
+      if (!err && !res) {
         return handler({ errc::transaction_op::document_not_found }, {});
       }
       return wrap_callback_for_async_public_api(err, std::move(res), std::move(handler));
@@ -955,7 +976,7 @@ attempt_context_impl::replace(const transaction_get_result& document,
           std::error_code ec) mutable {
           if (ec) {
             return self->op_completed_with_error(
-              std::move(cb), transaction_operation_failed(FAIL_OTHER, ec.message()));
+              std::move(cb), open_bucket_error(ec, self->overall()->is_closed()));
           }
           std::string op_id;
           const staged_mutation* existing_sm = nullptr;
@@ -1168,7 +1189,7 @@ attempt_context_impl::create_staged_replace(
          cb = std::move(cb),
          error_handler =
            std::move(error_handler)](core::operations::mutate_in_response resp) mutable {
-          if (auto ec2 = error_class_from_response(resp); ec2) {
+          if (auto ec2 = error_class_from_response(resp, self->overall()->is_closed()); ec2) {
             return error_handler(
               *ec2,
               external_exception_from_response(resp),
@@ -1239,7 +1260,7 @@ attempt_context_impl::create_staged_replace(
                  cb = std::forward<Handler>(cb)](auto ec, bool supports) mutable {
                   if (ec) {
                     return error_handler(
-                      FAIL_OTHER,
+                      xattr_support_error_class(ec, self->overall()->is_closed()),
                       UNKNOWN,
                       "failed to check whether replace_body_with_xattr is supported: " +
                         ec.message(),
@@ -1378,7 +1399,7 @@ attempt_context_impl::insert(const core::document_id& id,
         [self, id, content = std::move(content), cb = std::move(cb)](std::error_code ec) mutable {
           if (ec) {
             return self->op_completed_with_error(
-              std::move(cb), transaction_operation_failed(FAIL_OTHER, ec.message()));
+              std::move(cb), open_bucket_error(ec, self->overall()->is_closed()));
           }
           std::string op_id;
           const staged_mutation* existing_sm = nullptr;
@@ -1535,15 +1556,26 @@ attempt_context_impl::check_atr_entry_for_blocking_document(
   (*delay)([self = shared_from_this(), doc, delay, cb = std::forward<Handler>(cb)](
              const std::exception_ptr& delay_err) mutable {
     if (delay_err) {
-      return cb(transaction_operation_failed(FAIL_WRITE_WRITE_CONFLICT,
-                                             "document is in another transaction")
-                  .retry());
+      try {
+        std::rethrow_exception(delay_err);
+      } catch (const retry_operation_cluster_closed& e) {
+        return cb(transaction_operation_failed(FAIL_HARD, e.what()).no_rollback());
+      } catch (...) {
+        return cb(transaction_operation_failed(FAIL_WRITE_WRITE_CONFLICT,
+                                               "document is in another transaction")
+                    .retry());
+      }
     }
     return self->hooks_.before_check_atr_entry_for_blocking_doc(
       self,
       doc.id().key(),
       [self, delay = std::move(delay), cb = std::move(cb), doc](auto ec) mutable {
         if (ec) {
+          if (*ec == FAIL_HARD) {
+            return cb(transaction_operation_failed(
+                        FAIL_HARD, "before_check_atr_entry_for_blocking_doc hook raised FAIL_HARD")
+                        .no_rollback());
+          }
           return cb(transaction_operation_failed(FAIL_WRITE_WRITE_CONFLICT,
                                                  "document is in another transaction")
                       .retry());
@@ -1590,11 +1622,15 @@ attempt_context_impl::check_atr_entry_for_blocking_document(
                       }
                       return self->check_atr_entry_for_blocking_document(
                         doc, std::move(delay), std::move(cb));
-                    });
+                    },
+                    self->overall()->shutdown_registry_ptr());
                 }
               }
               CB_ATTEMPT_CTX_LOG_DEBUG(self, "no blocking atr entry");
               return cb(std::nullopt);
+            }
+            if (is_cluster_closed_error(err, self->overall()->is_closed())) {
+              return cb(transaction_operation_failed(FAIL_HARD, err.message()).no_rollback());
             }
             // if we are here, there is still a write-write conflict
             return cb(transaction_operation_failed(FAIL_WRITE_WRITE_CONFLICT,
@@ -1621,7 +1657,7 @@ attempt_context_impl::remove(const transaction_get_result& document, VoidCallbac
         document.bucket(), [self, document, cb = std::move(cb)](std::error_code ec) mutable {
           if (ec) {
             return self->op_completed_with_error(
-              std::move(cb), transaction_operation_failed(FAIL_OTHER, ec.message()));
+              std::move(cb), open_bucket_error(ec, self->overall()->is_closed()));
           }
           auto error_handler =
             [self](error_class ec, const std::string& msg, VoidCallback&& cb) mutable {
@@ -1759,7 +1795,7 @@ attempt_context_impl::remove(const transaction_get_result& document, VoidCallbac
                          cb = std::move(cb),
                          error_handler = std::move(error_handler)](
                           core::operations::mutate_in_response resp) mutable {
-                          auto ec = error_class_from_response(resp);
+                          auto ec = error_class_from_response(resp, self->overall()->is_closed());
                           if (ec) {
                             return error_handler(*ec, resp.ctx.ec().message(), std::move(cb));
                           }
@@ -1865,7 +1901,7 @@ attempt_context_impl::remove_staged_insert(const core::document_id& id, VoidCall
         req,
         [self, id, cb = std::move(cb), error_handler = std::move(error_handler)](
           const core::operations::mutate_in_response& resp) mutable {
-          auto ec = error_class_from_response(resp);
+          auto ec = error_class_from_response(resp, self->overall()->is_closed());
           if (ec) {
             CB_ATTEMPT_CTX_LOG_DEBUG(self, "remove_staged_insert got error {}", *ec);
             return error_handler(*ec, resp.ctx.ec().message(), std::move(cb));
@@ -1997,6 +2033,10 @@ attempt_context_impl::query_begin_work(const std::optional<std::string>& query_c
         CB_ATTEMPT_CTX_LOG_TRACE(self, "begin_work setting query node to {}", resp.served_by_node);
         self->op_list_.set_query_node(resp.served_by_node);
       }
+      // Preserve cluster-closed FAIL_HARD over client-side expiry.
+      if (err && self->overall()->is_closed()) {
+        return cb(err);
+      }
       // we check for expiry _after_ this call, so we always set the query
       // node if we can.
       try {
@@ -2065,6 +2105,10 @@ attempt_context_impl::handle_query_error(const core::operations::query_response&
   }
   if (resp.ctx.ec == couchbase::errc::common::parsing_failure) {
     return std::make_exception_ptr(query_parsing_failure(tx_err));
+  }
+  if (is_cluster_closed_error(resp.ctx.ec, overall()->is_closed())) {
+    return std::make_exception_ptr(
+      transaction_operation_failed(FAIL_HARD, resp.ctx.ec.message()).no_rollback());
   }
   if (!resp.meta.errors) {
     // can't choose an error, map using the ec...
@@ -2727,12 +2771,16 @@ attempt_context_impl::commit_with_query(VoidCallback&& cb)
     true,
     {},
     [self = shared_from_this(), cb = std::move(cb)](
-      const std::exception_ptr& err, const core::operations::query_response& /* resp */) mutable {
+      const std::exception_ptr& err, const core::operations::query_response& resp) mutable {
       self->is_done_ = true;
       if (err) {
         try {
           std::rethrow_exception(err);
-        } catch (const transaction_operation_failed&) {
+        } catch (const transaction_operation_failed& e) {
+          if (resp.ctx.ec == couchbase::errc::common::request_canceled) {
+            auto out = e;
+            return cb(std::make_exception_ptr(out.no_rollback().ambiguous()));
+          }
           return cb(std::current_exception());
         } catch (const query_attempt_expired& e) {
           return cb(std::make_exception_ptr(
@@ -2799,52 +2847,92 @@ attempt_context_impl::rollback_with_query(VoidCallback&& cb)
 namespace
 {
 auto
-normalize_commit_exception(const std::exception_ptr& err) -> std::exception_ptr
+normalize_stage_exception(const std::exception_ptr& err,
+                          bool no_rollback,
+                          std::optional<final_error> raise,
+                          const char* fallback_msg) -> std::exception_ptr
 {
+  auto finalize = [no_rollback, raise](transaction_operation_failed out) -> std::exception_ptr {
+    if (no_rollback) {
+      out.no_rollback();
+    }
+    if (raise == AMBIGUOUS) {
+      out.ambiguous();
+    } else if (raise == FAILED_POST_COMMIT) {
+      out.failed_post_commit();
+    }
+    return std::make_exception_ptr(std::move(out));
+  };
   try {
     std::rethrow_exception(err);
   } catch (const transaction_operation_failed&) {
     return err;
+  } catch (const retry_operation_cluster_closed& e) {
+    return finalize(make_hard_failure(e.what()));
   } catch (const std::exception& e) {
-    return std::make_exception_ptr(transaction_operation_failed(FAIL_OTHER, e.what()));
+    return finalize(transaction_operation_failed(FAIL_OTHER, e.what()));
   } catch (...) {
-    return std::make_exception_ptr(
-      transaction_operation_failed(FAIL_OTHER, "unexpected exception during commit"));
+    return finalize(transaction_operation_failed(FAIL_OTHER, fallback_msg));
   }
+}
+
+auto
+normalize_commit_exception(const std::exception_ptr& err) -> std::exception_ptr
+{
+  return normalize_stage_exception(err, false, std::nullopt, "unexpected exception during commit");
+}
+
+auto
+normalize_ambiguous_commit_exception(const std::exception_ptr& err) -> std::exception_ptr
+{
+  return normalize_stage_exception(
+    err, true, AMBIGUOUS, "unexpected exception during commit ambiguity");
 }
 
 auto
 normalize_post_commit_exception(const std::exception_ptr& err) -> std::exception_ptr
 {
-  try {
-    std::rethrow_exception(err);
-  } catch (const transaction_operation_failed&) {
-    return err;
-  } catch (const std::exception& e) {
-    return std::make_exception_ptr(
-      transaction_operation_failed(FAIL_OTHER, e.what()).no_rollback().failed_post_commit());
-  } catch (...) {
-    return std::make_exception_ptr(
-      transaction_operation_failed(FAIL_OTHER, "unexpected exception after commit")
-        .no_rollback()
-        .failed_post_commit());
-  }
+  return normalize_stage_exception(
+    err, true, FAILED_POST_COMMIT, "unexpected exception after commit");
 }
 
 auto
 normalize_rollback_exception(const std::exception_ptr& err) -> std::exception_ptr
 {
-  try {
-    std::rethrow_exception(err);
-  } catch (const transaction_operation_failed&) {
-    return err;
-  } catch (const std::exception& e) {
-    return std::make_exception_ptr(
-      transaction_operation_failed(FAIL_OTHER, e.what()).no_rollback());
-  } catch (...) {
-    return std::make_exception_ptr(
-      transaction_operation_failed(FAIL_OTHER, "unexpected exception during rollback"));
+  return normalize_stage_exception(err, true, std::nullopt, "unexpected exception during rollback");
+}
+
+template<typename Callback, typename RetryFn>
+void
+schedule_rollback_retry(const std::shared_ptr<attempt_context_impl>& self,
+                        std::shared_ptr<async_exp_delay> delay,
+                        bool in_overtime,
+                        Callback&& cb,
+                        RetryFn&& retry_fn)
+{
+  std::optional<std::chrono::steady_clock::time_point> deadline;
+  if (!in_overtime) {
+    deadline = self->overall()->expiry_time();
   }
+  (*delay)(
+    [self, delay, cb = std::forward<Callback>(cb), retry_fn = std::forward<RetryFn>(retry_fn)](
+      const std::exception_ptr& delay_err) mutable {
+      if (delay_err) {
+        return cb(normalize_rollback_exception(delay_err));
+      }
+      // Re-post retries so inline completions past deadline do not recurse on the caller stack.
+      post_or_abort_on_close(
+        self->cluster_ref().io_context(),
+        self->overall()->shutdown_registry_ptr(),
+        [self, delay = std::move(delay), cb = std::move(cb), retry_fn = std::move(retry_fn)](
+          bool closed) mutable {
+          if (closed || self->overall()->is_closed()) {
+            return cb(make_hard_failure_ptr());
+          }
+          retry_fn(self, std::move(delay), std::move(cb));
+        });
+    },
+    deadline);
 }
 } // namespace
 
@@ -2872,7 +2960,7 @@ attempt_context_impl::atr_commit(bool ambiguity_resolution_mode,
         CB_ATTEMPT_CTX_LOG_DEBUG(self, "atr_commit got FAIL_AMBIGUOUS, resolving ambiguity...");
         (*delay)([self, delay, cb = std::move(cb)](const std::exception_ptr& delay_err) mutable {
           if (delay_err) {
-            return cb(normalize_commit_exception(delay_err));
+            return cb(normalize_ambiguous_commit_exception(delay_err));
           }
           self->atr_commit(true, std::move(delay), std::move(cb));
         });
@@ -2882,7 +2970,7 @@ attempt_context_impl::atr_commit(bool ambiguity_resolution_mode,
         if (ambiguity_resolution_mode) {
           (*delay)([self, delay, cb = std::move(cb)](const std::exception_ptr& delay_err) mutable {
             if (delay_err) {
-              return cb(normalize_commit_exception(delay_err));
+              return cb(normalize_ambiguous_commit_exception(delay_err));
             }
             self->atr_commit(true, std::move(delay), std::move(cb));
           });
@@ -2894,12 +2982,14 @@ attempt_context_impl::atr_commit(bool ambiguity_resolution_mode,
         auto amb_delay = std::make_shared<async_constant_delay>(
           std::make_shared<asio::steady_timer>(self->cluster_ref().io_context()),
           DEFAULT_RETRY_OP_DELAY,
-          std::numeric_limits<std::size_t>::max());
+          std::numeric_limits<std::size_t>::max(),
+          self->overall()->shutdown_registry_ptr());
         return self->atr_commit_ambiguity_resolution(std::move(amb_delay), std::move(cb));
       }
       case FAIL_HARD: {
         auto out = transaction_operation_failed(ec, e.what()).no_rollback();
-        if (ambiguity_resolution_mode) {
+        if (ambiguity_resolution_mode ||
+            (e.res() && e.res()->ec == couchbase::errc::common::request_canceled)) {
           out.ambiguous();
         }
         return cb(std::make_exception_ptr(out));
@@ -2957,8 +3047,10 @@ attempt_context_impl::atr_commit(bool ambiguity_resolution_mode,
 
   self->hooks_.before_atr_commit(
     self,
-    [self, handle_client_error = std::move(handle_client_error), cb = std::move(cb)](
-      std::optional<error_class> ec) mutable {
+    [self,
+     ambiguity_resolution_mode,
+     handle_client_error = std::move(handle_client_error),
+     cb = std::move(cb)](std::optional<error_class> ec) mutable {
       if (ec) {
         return handle_client_error(
           client_error(
@@ -2986,17 +3078,21 @@ attempt_context_impl::atr_commit(bool ambiguity_resolution_mode,
                                attempt_state_name(attempt_state::COMMITTED));
       self->overall()->cluster_ref().execute(
         req,
-        [self, handle_client_error = std::move(handle_client_error), cb = std::move(cb)](
-          const core::operations::mutate_in_response& resp) mutable {
+        [self,
+         ambiguity_resolution_mode,
+         handle_client_error = std::move(handle_client_error),
+         cb = std::move(cb)](const core::operations::mutate_in_response& resp) mutable {
           auto res = result::create_from_subdoc_response(resp);
           try {
             // Subdoc path_exists on ATR_FIELD_PREVENT_COLLLISION must surface as
             // FAIL_PATH_ALREADY_EXISTS so atr_commit_ambiguity_resolution runs.
-            validate_operation_result(res, false);
+            validate_operation_result(res, false, self->overall()->is_closed());
           } catch (const client_error& e) {
             return handle_client_error(e, std::move(cb));
           } catch (...) {
-            return cb(normalize_commit_exception(std::current_exception()));
+            return cb(ambiguity_resolution_mode
+                        ? normalize_ambiguous_commit_exception(std::current_exception())
+                        : normalize_commit_exception(std::current_exception()));
           }
           self->hooks_.after_atr_commit(
             self,
@@ -3030,7 +3126,7 @@ attempt_context_impl::atr_commit_ambiguity_resolution(std::shared_ptr<async_cons
       case FAIL_OTHER:
         (*delay)([self, delay, cb = std::move(cb)](const std::exception_ptr& delay_err) mutable {
           if (delay_err) {
-            return cb(normalize_commit_exception(delay_err));
+            return cb(normalize_ambiguous_commit_exception(delay_err));
           }
           self->atr_commit_ambiguity_resolution(std::move(delay), std::move(cb));
         });
@@ -3079,12 +3175,12 @@ attempt_context_impl::atr_commit_ambiguity_resolution(std::shared_ptr<async_cons
           auto res = result::create_from_subdoc_response(resp);
           std::string atr_status_raw;
           try {
-            validate_operation_result(res);
+            validate_operation_result(res, true, self->overall()->is_closed());
             atr_status_raw = res.values[0].content_as<std::string>();
           } catch (const client_error& e) {
             return handle_client_error(e, std::move(cb));
           } catch (...) {
-            return cb(normalize_commit_exception(std::current_exception()));
+            return cb(normalize_ambiguous_commit_exception(std::current_exception()));
           }
           CB_ATTEMPT_CTX_LOG_DEBUG(
             self, "atr_commit_ambiguity_resolution read atr state {}", atr_status_raw);
@@ -3151,11 +3247,11 @@ attempt_context_impl::atr_complete(VoidCallback&& cb)
           const core::operations::mutate_in_response& resp) mutable {
           auto res = result::create_from_subdoc_response(resp);
           try {
-            validate_operation_result(res);
+            validate_operation_result(res, true, self->overall()->is_closed());
           } catch (const client_error& er) {
             return handle_client_error(er, std::move(cb));
           } catch (...) {
-            return cb(normalize_commit_exception(std::current_exception()));
+            return cb(normalize_post_commit_exception(std::current_exception()));
           }
           self->hooks_.after_atr_complete(
             self,
@@ -3185,17 +3281,26 @@ attempt_context_impl::commit(VoidCallback&& cb)
     CB_ATTEMPT_CTX_LOG_DEBUG(self, "commit {}", self->id());
     self->op_list_.get_mode([self, cb = std::move(cb)](attempt_mode mode) mutable {
       if (mode.is_query()) {
+        if (self->overall()->is_closed()) {
+          return cb(make_hard_failure_ptr());
+        }
         return self->commit_with_query(std::move(cb));
+      }
+      const bool has_pending_atr =
+        self->atr_id_ && !self->atr_id_->key().empty() && !self->is_done_;
+      if (has_pending_atr && self->overall()->is_closed()) {
+        return cb(make_hard_failure_ptr());
       }
       if (self->check_expiry_pre_commit(STAGE_BEFORE_COMMIT, {})) {
         return cb(std::make_exception_ptr(
           transaction_operation_failed(FAIL_EXPIRY, "transaction expired").expired()));
       }
-      if (self->atr_id_ && !self->atr_id_->key().empty() && !self->is_done_) {
+      if (has_pending_atr) {
         auto delay = std::make_shared<async_constant_delay>(
           std::make_shared<asio::steady_timer>(self->cluster_ref().io_context()),
           DEFAULT_RETRY_OP_DELAY,
-          std::numeric_limits<std::size_t>::max());
+          std::numeric_limits<std::size_t>::max(),
+          self->overall()->shutdown_registry_ptr());
         return self->atr_commit(
           false, std::move(delay), [self, cb = std::move(cb)](std::exception_ptr err) mutable {
             if (err) {
@@ -3250,28 +3355,24 @@ attempt_context_impl::atr_abort(std::shared_ptr<async_exp_delay> delay, VoidCall
 {
   auto self = shared_from_this();
   auto schedule_retry = [self, delay](VoidCallback&& cb) mutable {
-    std::optional<std::chrono::steady_clock::time_point> deadline;
-    if (!self->expiry_overtime_mode_.load()) {
-      deadline = self->overall()->expiry_time();
-    }
-    (*delay)(
-      [self, delay, cb = std::move(cb)](const std::exception_ptr& delay_err) mutable {
-        if (delay_err) {
-          return cb(normalize_rollback_exception(delay_err));
-        }
-        // Re-post retries so inline completions past deadline do not recurse on the caller stack.
-        asio::post(self->cluster_ref().io_context(),
-                   [self, delay = std::move(delay), cb = std::move(cb)]() mutable {
-                     self->atr_abort(std::move(delay), std::move(cb));
-                   });
-      },
-      deadline);
+    schedule_rollback_retry(self,
+                            delay,
+                            self->expiry_overtime_mode_.load(),
+                            std::move(cb),
+                            [](const std::shared_ptr<attempt_context_impl>& ctx,
+                               std::shared_ptr<async_exp_delay> next_delay,
+                               VoidCallback&& next_cb) {
+                              ctx->atr_abort(std::move(next_delay), std::move(next_cb));
+                            });
   };
 
   auto handle_client_error = [self, schedule_retry = std::move(schedule_retry)](
                                const client_error& e, VoidCallback&& cb) mutable {
     const auto ec = e.ec();
     CB_ATTEMPT_CTX_LOG_TRACE(self, "atr_abort got {} {}", ec, e.what());
+    if (ec == FAIL_HARD) {
+      return cb(make_hard_failure_ptr(e.what()));
+    }
     if (self->expiry_overtime_mode_.load()) {
       CB_ATTEMPT_CTX_LOG_DEBUG(self, "atr_abort got error \"{}\" while in overtime mode", e.what());
       return cb(std::make_exception_ptr(
@@ -3297,9 +3398,6 @@ attempt_context_impl::atr_abort(std::shared_ptr<async_exp_delay> delay, VoidCall
         return cb(std::make_exception_ptr(transaction_operation_failed(ec, e.what())
                                             .no_rollback()
                                             .cause(ACTIVE_TRANSACTION_RECORD_FULL)));
-      case FAIL_HARD:
-        return cb(
-          std::make_exception_ptr(transaction_operation_failed(ec, e.what()).no_rollback()));
       default:
         return schedule_retry(std::move(cb));
     }
@@ -3341,7 +3439,7 @@ attempt_context_impl::atr_abort(std::shared_ptr<async_exp_delay> delay, VoidCall
           const core::operations::mutate_in_response& resp) mutable {
           auto res = result::create_from_subdoc_response(resp);
           try {
-            validate_operation_result(res);
+            validate_operation_result(res, true, self->overall()->is_closed());
           } catch (const client_error& e) {
             return handle_client_error(e, std::move(cb));
           } catch (...) {
@@ -3369,27 +3467,23 @@ attempt_context_impl::atr_rollback_complete(std::shared_ptr<async_exp_delay> del
 {
   auto self = shared_from_this();
   auto schedule_retry = [self, delay](VoidCallback&& cb) mutable {
-    std::optional<std::chrono::steady_clock::time_point> deadline;
-    if (!self->expiry_overtime_mode_.load()) {
-      deadline = self->overall()->expiry_time();
-    }
-    (*delay)(
-      [self, delay, cb = std::move(cb)](const std::exception_ptr& delay_err) mutable {
-        if (delay_err) {
-          return cb(normalize_rollback_exception(delay_err));
-        }
-        // Re-post retries so inline completions past deadline do not recurse on the caller stack.
-        asio::post(self->cluster_ref().io_context(),
-                   [self, delay = std::move(delay), cb = std::move(cb)]() mutable {
-                     self->atr_rollback_complete(std::move(delay), std::move(cb));
-                   });
-      },
-      deadline);
+    schedule_rollback_retry(self,
+                            delay,
+                            self->expiry_overtime_mode_.load(),
+                            std::move(cb),
+                            [](const std::shared_ptr<attempt_context_impl>& ctx,
+                               std::shared_ptr<async_exp_delay> next_delay,
+                               VoidCallback&& next_cb) {
+                              ctx->atr_rollback_complete(std::move(next_delay), std::move(next_cb));
+                            });
   };
 
   auto handle_client_error = [self, schedule_retry = std::move(schedule_retry)](
                                const client_error& e, VoidCallback&& cb) mutable {
     const auto ec = e.ec();
+    if (ec == FAIL_HARD) {
+      return cb(make_hard_failure_ptr(e.what()));
+    }
     if (self->expiry_overtime_mode_.load()) {
       CB_ATTEMPT_CTX_LOG_DEBUG(
         self, "atr_rollback_complete error while in overtime mode {}", e.what());
@@ -3410,9 +3504,6 @@ attempt_context_impl::atr_rollback_complete(std::shared_ptr<async_exp_delay> del
       case FAIL_ATR_FULL:
         CB_ATTEMPT_CTX_LOG_DEBUG(self, "atr {} full!", self->atr_id_->key());
         return schedule_retry(std::move(cb));
-      case FAIL_HARD:
-        return cb(
-          std::make_exception_ptr(transaction_operation_failed(ec, e.what()).no_rollback()));
       case FAIL_EXPIRY:
         CB_ATTEMPT_CTX_LOG_DEBUG(self, "timed out writing atr {}", self->atr_id_->key());
         return cb(std::make_exception_ptr(
@@ -3454,7 +3545,7 @@ attempt_context_impl::atr_rollback_complete(std::shared_ptr<async_exp_delay> del
           const core::operations::mutate_in_response& resp) mutable {
           auto res = result::create_from_subdoc_response(resp);
           try {
-            validate_operation_result(res);
+            validate_operation_result(res, true, self->overall()->is_closed());
           } catch (const client_error& e) {
             return handle_client_error(e, std::move(cb));
           } catch (...) {
@@ -3484,6 +3575,10 @@ attempt_context_impl::rollback(VoidCallback&& cb)
     CB_ATTEMPT_CTX_LOG_DEBUG(self, "rolling back {}", self->id());
     self->op_list_.get_mode([self, cb = std::move(cb)](attempt_mode mode) mutable {
       if (mode.is_query()) {
+        if (self->overall()->is_closed()) {
+          return cb(std::make_exception_ptr(
+            transaction_operation_failed(FAIL_HARD, "cluster closed").no_rollback()));
+        }
         return self->rollback_with_query(std::move(cb));
       }
       self->check_expiry_during_commit_or_rollback(STAGE_ROLLBACK, std::nullopt);
@@ -3499,8 +3594,13 @@ attempt_context_impl::rollback(VoidCallback&& cb)
         return cb(
           std::make_exception_ptr(transaction_operation_failed(FAIL_OTHER, msg).no_rollback()));
       }
+      if (self->overall()->is_closed()) {
+        return cb(std::make_exception_ptr(
+          transaction_operation_failed(FAIL_HARD, "cluster closed").no_rollback()));
+      }
       auto abort_delay = std::make_shared<async_exp_delay>(
-        std::make_shared<asio::steady_timer>(self->cluster_ref().io_context()));
+        std::make_shared<asio::steady_timer>(self->cluster_ref().io_context()),
+        self->overall()->shutdown_registry_ptr());
       self->atr_abort(
         std::move(abort_delay), [self, cb = std::move(cb)](std::exception_ptr err) mutable {
           if (err) {
@@ -3513,7 +3613,8 @@ attempt_context_impl::rollback(VoidCallback&& cb)
               }
               CB_ATTEMPT_CTX_LOG_DEBUG(self, "rollback completed unstaging docs");
               auto complete_delay = std::make_shared<async_exp_delay>(
-                std::make_shared<asio::steady_timer>(self->cluster_ref().io_context()));
+                std::make_shared<asio::steady_timer>(self->cluster_ref().io_context()),
+                self->overall()->shutdown_registry_ptr());
               self->atr_rollback_complete(std::move(complete_delay), std::move(cb));
             });
         });
@@ -3628,6 +3729,9 @@ attempt_context_impl::set_atr_pending(const core::document_id& id,
                                                              atr_selection_callback&& fn) mutable {
       transaction_operation_failed err(ec, message);
       CB_ATTEMPT_CTX_LOG_TRACE(self, "got {} trying to set atr to pending", message);
+      if (ec == FAIL_HARD) {
+        return fn(err.no_rollback());
+      }
       if (self->expiry_overtime_mode_.load()) {
         return fn(err.no_rollback().expired());
       }
@@ -3647,13 +3751,15 @@ attempt_context_impl::set_atr_pending(const core::document_id& id,
         case FAIL_AMBIGUOUS:
           CB_ATTEMPT_CTX_LOG_DEBUG(self, "got FAIL_AMBIGUOUS, retrying set atr pending", ec);
           return self->overall()->after_delay(
-            std::chrono::milliseconds(1), [self, doc_id, atr_id, fn = std::move(fn)]() mutable {
+            std::chrono::milliseconds(1),
+            [self, doc_id, atr_id, fn = std::move(fn)](bool closed) mutable {
+              if (closed || self->overall()->is_closed()) {
+                return fn(transaction_operation_failed(FAIL_HARD, "cluster closed").no_rollback());
+              }
               self->set_atr_pending(doc_id, atr_id, std::move(fn));
             });
         case FAIL_TRANSIENT:
           return fn(err.retry());
-        case FAIL_HARD:
-          return fn(err.no_rollback());
         default:
           return fn(err);
       }
@@ -3718,7 +3824,7 @@ attempt_context_impl::set_atr_pending(const core::document_id& id,
           req,
           [self, atr_id, fn = std::move(fn), error_handler = std::move(error_handler)](
             core::operations::mutate_in_response resp) mutable {
-            auto ec = error_class_from_response(resp);
+            auto ec = error_class_from_response(resp, self->overall()->is_closed());
             if (!ec || (*ec == FAIL_AMBIGUOUS && self->overall()->cluster_ref().find_bucket_by_name(
                                                    atr_id.bucket()) != nullptr)) {
               self->overall()->cleanup().add_collection(
@@ -3929,6 +4035,9 @@ attempt_context_impl::do_get(const core::document_id& id,
             doc_atr_id,
             [self, id, allow_replica, doc, cb = std::move(cb)](
               std::error_code ec2, std::optional<active_transaction_record> atr) mutable {
+              if (is_cluster_closed_error(ec2, self->overall()->is_closed())) {
+                return cb(FAIL_HARD, std::nullopt, ec2.message(), std::nullopt);
+              }
               if (!ec2 && atr) {
                 const active_transaction_record& atr_doc = atr.value();
                 std::optional<atr_entry> entry;
@@ -3954,7 +4063,7 @@ attempt_context_impl::do_get(const core::document_id& id,
                       [doc, entry_state, cb = std::move(cb)](
                         std::optional<transaction_operation_failed> err) mutable {
                         if (err) {
-                          return cb(FAIL_OTHER, err->cause(), err->what(), std::nullopt);
+                          return cb(err->ec(), err->cause(), err->what(), std::nullopt);
                         }
                         bool ignore_doc = false;
                         auto content = doc->content();
@@ -3982,7 +4091,8 @@ attempt_context_impl::do_get(const core::document_id& id,
                                   std::nullopt,
                                   std::nullopt,
                                   transaction_get_result::create_from(*doc, content));
-                      });
+                      },
+                      self->overall()->shutdown_registry_ptr());
                   }
                 } else {
                   // failed to get the ATR entry
@@ -4035,7 +4145,11 @@ execute_lookup(std::shared_ptr<attempt_context_impl> ctx,
     req,
     [ctx = std::move(ctx), overall = std::move(overall), cb = std::forward<Callback>(cb)](
       const auto& resp) mutable {
-      auto ec = error_class_from_response(resp);
+      const bool closed = overall->is_closed();
+      auto ec = error_class_from_response(resp, closed);
+      if (closed && resp.ctx.ec() == errc::key_value::document_irretrievable) {
+        ec = FAIL_HARD;
+      }
       if (ec) {
         CB_ATTEMPT_CTX_LOG_TRACE(ctx, "get_doc got error {} : {}", resp.ctx.ec().message(), *ec);
         switch (*ec) {
@@ -4045,6 +4159,8 @@ execute_lookup(std::shared_ptr<attempt_context_impl> ctx,
                       resp.ctx.ec().message(),
                       transaction_get_result::create_from(resp),
                       false);
+          case FAIL_HARD:
+            return cb(ec, UNKNOWN, resp.ctx.ec().message(), std::nullopt, false);
           default:
             return cb(ec,
                       external_exception_from_response(resp),
@@ -4136,6 +4252,11 @@ attempt_context_impl::create_staged_insert_error_handler(const core::document_id
                                                          const std::string& message)
 {
   CB_ATTEMPT_CTX_LOG_TRACE(this, "create_staged_insert got error class {}: {}", ec, message);
+  if (ec == FAIL_HARD) {
+    return op_completed_with_error(
+      std::forward<Handler>(cb),
+      transaction_operation_failed(ec, "error in create_staged_insert").no_rollback());
+  }
   if (expiry_overtime_mode_.load()) {
     return op_completed_with_error(
       std::forward<Handler>(cb),
@@ -4158,10 +4279,6 @@ attempt_context_impl::create_staged_insert_error_handler(const core::document_id
       return op_completed_with_error(
         std::forward<Handler>(cb),
         transaction_operation_failed(ec, "error in create_staged_insert").cause(cause));
-    case FAIL_HARD:
-      return op_completed_with_error(
-        std::forward<Handler>(cb),
-        transaction_operation_failed(ec, "error in create_staged_insert").no_rollback());
     case FAIL_DOC_ALREADY_EXISTS:
     case FAIL_CAS_MISMATCH: {
       // special handling for doc already existing
@@ -4173,6 +4290,13 @@ attempt_context_impl::create_staged_insert_error_handler(const core::document_id
                                    "after a CAS_MISMATCH or DOC_ALREADY_EXISTS, "
                                    "then got error {} in create_staged_insert",
                                    ec2);
+          if (ec2 == FAIL_HARD) {
+            return self->op_completed_with_error(
+              std::move(cb),
+              transaction_operation_failed(
+                ec2, fmt::format("failed getting doc in create_staged_insert with {}", err_message))
+                .no_rollback());
+          }
           if (self->expiry_overtime_mode_.load()) {
             return self->op_completed_with_error(
               std::move(cb),
@@ -4308,7 +4432,8 @@ attempt_context_impl::create_staged_insert_error_handler(const core::document_id
                           return self->retry_create_staged_insert(
                             id, content, doc->cas().value(), delay, op_id, std::move(cb));
                         });
-                    });
+                    },
+                    self->overall()->shutdown_registry_ptr());
                 }
                 // no doc now, just retry entire txn
                 CB_ATTEMPT_CTX_LOG_TRACE(
@@ -4338,7 +4463,8 @@ attempt_context_impl::staged_insert_delay() const -> std::shared_ptr<async_timed
     std::make_shared<asio::steady_timer>(cluster_ref().io_context()),
     std::chrono::milliseconds(5),
     std::chrono::milliseconds(300),
-    overall()->config().timeout);
+    overall()->config().timeout,
+    overall()->shutdown_registry_ptr());
   // The transaction expiry bounds the retries; a retry limit would fail a long transaction early.
   delay->max_retries = std::numeric_limits<std::size_t>::max();
   return delay;
@@ -4366,6 +4492,9 @@ attempt_context_impl::retry_create_staged_insert(const core::document_id& id,
     if (delay_err) {
       try {
         std::rethrow_exception(delay_err);
+      } catch (const retry_operation_cluster_closed& e) {
+        return self->op_completed_with_error(
+          std::move(cb), transaction_operation_failed(FAIL_HARD, e.what()).no_rollback());
       } catch (const retry_operation_timeout&) {
         return self->create_staged_insert_error_handler(id,
                                                         content,
@@ -4384,17 +4513,21 @@ attempt_context_impl::retry_create_staged_insert(const core::document_id& id,
     if (first_retry) {
       // async_timed_exp_delay completes its first call inline; post the retry onto io_context so
       // any synchronous hook error callback unwinds before create_staged_insert re-enters.
-      return asio::post(self->cluster_ref().io_context(),
-                        [self,
-                         id,
-                         content = std::move(content),
-                         cas,
-                         delay = std::move(delay),
-                         op_id,
-                         cb = std::move(cb)]() mutable {
-                          self->create_staged_insert(
-                            id, std::move(content), cas, delay, op_id, std::move(cb));
-                        });
+      return post_or_abort_on_close(
+        self->cluster_ref().io_context(),
+        self->overall()->shutdown_registry_ptr(),
+        [self,
+         id,
+         content = std::move(content),
+         cas,
+         delay = std::move(delay),
+         op_id,
+         cb = std::move(cb)](bool closed) mutable {
+          if (closed || self->overall()->is_closed()) {
+            return self->op_completed_with_error(std::move(cb), make_hard_failure());
+          }
+          self->create_staged_insert(id, std::move(content), cas, delay, op_id, std::move(cb));
+        });
     }
     return self->create_staged_insert(id, std::move(content), cas, delay, op_id, std::move(cb));
   });
@@ -4504,7 +4637,7 @@ attempt_context_impl::create_staged_insert(const core::document_id& id,
          op_id,
          cb = std::move(cb),
          delay = std::move(delay)](core::operations::mutate_in_response resp) mutable {
-          if (auto ec = error_class_from_response(resp); ec) {
+          if (auto ec = error_class_from_response(resp, self->overall()->is_closed()); ec) {
             return self->create_staged_insert_error_handler(id,
                                                             std::move(content),
                                                             cas,
@@ -4562,7 +4695,7 @@ attempt_context_impl::create_staged_insert(const core::document_id& id,
                       std::forward<Delay>(delay),
                       op_id,
                       std::forward<Handler>(cb),
-                      FAIL_OTHER,
+                      xattr_support_error_class(ec, self->overall()->is_closed()),
                       UNKNOWN,
                       "failed to check whether replace_body_with_xattr is supported: " +
                         ec.message());
@@ -4708,7 +4841,7 @@ attempt_context_impl::get(const couchbase::collection& coll,
   get_optional({ coll.bucket_name(), coll.scope_name(), coll.name(), std::move(id) },
                [handler = std::move(handler)](const std::exception_ptr& err,
                                               std::optional<transaction_get_result> res) mutable {
-                 if (!res) {
+                 if (!err && !res) {
                    return handler({ errc::transaction_op::document_not_found }, {});
                  }
                  return wrap_callback_for_async_public_api(err, std::move(res), std::move(handler));

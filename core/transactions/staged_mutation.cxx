@@ -30,7 +30,6 @@
 #include "result.hxx"
 #include "result_fmt.hxx"
 
-#include <asio/post.hpp>
 #include <asio/steady_timer.hpp>
 
 #include <memory>
@@ -160,7 +159,8 @@ public:
     utils::movable_function<void(std::size_t, utils::movable_function<void(std::exception_ptr)>)>
       launch_item,
     utils::movable_function<std::exception_ptr()> make_timeout_error,
-    utils::movable_function<void(std::exception_ptr)> callback)
+    utils::movable_function<void(std::exception_ptr)> callback,
+    std::shared_ptr<shutdown_registry> shutdown)
     : io_{ io }
     , item_count_{ item_count }
     , max_parallelism_{ max_parallelism == 0 ? std::size_t{ 1 } : max_parallelism }
@@ -168,6 +168,7 @@ public:
     , launch_item_{ std::move(launch_item) }
     , make_timeout_error_{ std::move(make_timeout_error) }
     , callback_{ std::move(callback) }
+    , shutdown_{ std::move(shutdown) }
   {
   }
 
@@ -186,20 +187,52 @@ private:
   void arm_timer()
   {
     auto timer = std::make_shared<asio::steady_timer>(io_);
+    auto handle =
+      arm_cancellable_wait(std::move(timer),
+                           shutdown_,
+                           deadline_,
+                           [self = shared_from_this()](const std::error_code& ec, bool closed) {
+                             if (closed) {
+                               self->on_closed();
+                               return;
+                             }
+                             if (ec == asio::error::operation_aborted) {
+                               return;
+                             }
+                             self->on_timeout();
+                           });
+    bool already_completed{ false };
+    {
+      const std::scoped_lock lock(mutex_);
+      if (completed_) {
+        already_completed = true;
+      } else {
+        timer_handle_ = handle;
+      }
+    }
+    if (already_completed) {
+      handle.cancel();
+    }
+  }
+
+  void abort_for_close_locked()
+  {
+    aborted_ = true;
+    if (!first_error_) {
+      first_error_ = detail::cluster_closed_retry_error();
+    }
+  }
+
+  void on_closed()
+  {
     {
       const std::scoped_lock lock(mutex_);
       if (completed_) {
         return;
       }
-      timer_ = timer;
+      abort_for_close_locked();
     }
-    timer->expires_at(deadline_);
-    timer->async_wait([self = shared_from_this()](const asio::error_code& ec) {
-      if (ec == asio::error::operation_aborted) {
-        return;
-      }
-      self->on_timeout();
-    });
+    maybe_finish();
   }
 
   void on_timeout()
@@ -250,7 +283,9 @@ private:
           return;
         }
         if (!aborted_ && next_index_ < item_count_ && in_flight_ < max_parallelism_) {
-          if (timer_armed_ && std::chrono::steady_clock::now() >= deadline_) {
+          if (shutdown_ && shutdown_->is_closed()) {
+            abort_for_close_locked();
+          } else if (timer_armed_ && std::chrono::steady_clock::now() >= deadline_) {
             aborted_ = true;
           } else {
             idx = next_index_++;
@@ -289,7 +324,7 @@ private:
   {
     utils::movable_function<void(std::exception_ptr)> cb;
     std::exception_ptr result_err;
-    std::shared_ptr<asio::steady_timer> timer;
+    cancellable_wait_handle timer_handle;
     {
       const std::scoped_lock lock(mutex_);
       if (completed_ || pumping_ || in_flight_ != 0) {
@@ -299,7 +334,7 @@ private:
         return;
       }
       completed_ = true;
-      timer = std::move(timer_);
+      timer_handle = std::exchange(timer_handle_, {});
       cb = std::move(callback_);
       if (first_error_) {
         result_err = std::move(first_error_);
@@ -307,9 +342,7 @@ private:
         result_err = make_timeout_error_();
       }
     }
-    if (timer) {
-      timer->cancel();
-    }
+    timer_handle.cancel();
     if (cb) {
       cb(std::move(result_err));
     }
@@ -323,6 +356,7 @@ private:
     launch_item_;
   utils::movable_function<std::exception_ptr()> make_timeout_error_;
   utils::movable_function<void(std::exception_ptr)> callback_;
+  std::shared_ptr<shutdown_registry> shutdown_{};
 
   std::mutex mutex_{};
   std::size_t next_index_{ 0 };
@@ -332,7 +366,7 @@ private:
   bool pumping_{ false };
   bool completed_{ false };
   std::exception_ptr first_error_{};
-  std::shared_ptr<asio::steady_timer> timer_{};
+  cancellable_wait_handle timer_handle_{};
 };
 } // namespace
 
@@ -345,7 +379,8 @@ run_bounded_async_batch(
   utils::movable_function<void(std::size_t, utils::movable_function<void(std::exception_ptr)>)>
     launch_item,
   utils::movable_function<std::exception_ptr()> make_timeout_error,
-  utils::movable_function<void(std::exception_ptr)> callback)
+  utils::movable_function<void(std::exception_ptr)> callback,
+  std::shared_ptr<shutdown_registry> shutdown)
 {
   auto runner = std::make_shared<bounded_async_batch_runner>(io,
                                                              item_count,
@@ -353,7 +388,8 @@ run_bounded_async_batch(
                                                              remaining,
                                                              std::move(launch_item),
                                                              std::move(make_timeout_error),
-                                                             std::move(callback));
+                                                             std::move(callback),
+                                                             std::move(shutdown));
   runner->start();
 }
 } // namespace detail
@@ -516,7 +552,8 @@ staged_mutation_queue::commit(const std::shared_ptr<attempt_context_impl>& ctx,
     [this, ctx](std::size_t idx, utils::movable_function<void(std::exception_ptr)> done) {
       auto& item = queue_[idx];
       auto timer = std::make_shared<asio::steady_timer>(ctx->cluster_ref().io_context());
-      auto delay = std::make_shared<async_constant_delay>(std::move(timer));
+      auto delay = std::make_shared<async_constant_delay>(std::move(timer),
+                                                          ctx->overall()->shutdown_registry_ptr());
 
       switch (item.type()) {
         case staged_mutation_type::REMOVE:
@@ -533,7 +570,8 @@ staged_mutation_queue::commit(const std::shared_ptr<attempt_context_impl>& ctx,
                                        .no_rollback()
                                        .failed_post_commit());
     },
-    std::move(cb));
+    std::move(cb),
+    ctx->overall()->shutdown_registry_ptr());
 }
 
 void
@@ -555,7 +593,8 @@ staged_mutation_queue::rollback(const std::shared_ptr<attempt_context_impl>& ctx
     [this, ctx](std::size_t idx, utils::movable_function<void(std::exception_ptr)> done) {
       auto& item = queue_[idx];
       auto timer = std::make_shared<asio::steady_timer>(ctx->cluster_ref().io_context());
-      auto delay = std::make_shared<async_exp_delay>(std::move(timer));
+      auto delay = std::make_shared<async_exp_delay>(std::move(timer),
+                                                     ctx->overall()->shutdown_registry_ptr());
 
       switch (item.type()) {
         case staged_mutation_type::INSERT:
@@ -571,8 +610,46 @@ staged_mutation_queue::rollback(const std::shared_ptr<attempt_context_impl>& ctx
       return std::make_exception_ptr(
         transaction_operation_failed(FAIL_OTHER, "rollback aborted").no_rollback());
     },
-    std::move(cb));
+    std::move(cb),
+    ctx->overall()->shutdown_registry_ptr());
 }
+
+namespace
+{
+auto
+staged_close_error(bool post_commit) -> std::exception_ptr
+{
+  auto err = make_hard_failure();
+  if (post_commit) {
+    err.failed_post_commit();
+  }
+  return std::make_exception_ptr(std::move(err));
+}
+
+template<typename Fn>
+void
+post_staged_op(const std::shared_ptr<attempt_context_impl>& ctx,
+               utils::movable_function<void(std::exception_ptr)> callback,
+               bool post_commit,
+               Fn&& fn)
+{
+  if (ctx->overall()->is_closed()) {
+    callback(staged_close_error(post_commit));
+    return;
+  }
+  post_or_abort_on_close(
+    ctx->cluster_ref().io_context(),
+    ctx->overall()->shutdown_registry_ptr(),
+    [ctx, callback = std::move(callback), post_commit, fn = std::forward<Fn>(fn)](
+      bool closed) mutable {
+      if (closed || ctx->overall()->is_closed()) {
+        callback(staged_close_error(post_commit));
+        return;
+      }
+      fn(std::move(callback));
+    });
+}
+} // namespace
 
 void
 staged_mutation_queue::rollback_insert(const std::shared_ptr<attempt_context_impl>& ctx,
@@ -583,9 +660,12 @@ staged_mutation_queue::rollback_insert(const std::shared_ptr<attempt_context_imp
   CB_ATTEMPT_CTX_LOG_TRACE(
     ctx, "rolling back staged insert for {} with cas {}", item.id(), item.cas().value());
 
-  asio::post(
-    ctx->cluster_ref().io_context(),
-    [this, callback = std::move(callback), ctx, &item, delay = std::move(delay)]() mutable {
+  post_staged_op(
+    ctx,
+    std::move(callback),
+    false,
+    [this, ctx, &item, delay = std::move(delay)](
+      utils::movable_function<void(std::exception_ptr)> callback) mutable {
       auto handler = [this, callback = std::move(callback), ctx, &item, delay = std::move(delay)](
                        const std::optional<client_error>& e) mutable {
         if (e) {
@@ -640,9 +720,12 @@ staged_mutation_queue::rollback_remove_or_replace(
   CB_ATTEMPT_CTX_LOG_TRACE(
     ctx, "rolling back staged remove/replace for {} with cas {}", item.id(), item.cas().value());
 
-  asio::post(
-    ctx->cluster_ref().io_context(),
-    [this, callback = std::move(callback), ctx, &item, delay = std::move(delay)]() mutable {
+  post_staged_op(
+    ctx,
+    std::move(callback),
+    false,
+    [this, ctx, &item, delay = std::move(delay)](
+      utils::movable_function<void(std::exception_ptr)> callback) mutable {
       auto handler = [this, callback = std::move(callback), ctx, &item, delay = std::move(delay)](
                        const std::optional<client_error>& e) mutable {
         if (e) {
@@ -697,15 +780,12 @@ staged_mutation_queue::commit_doc(const std::shared_ptr<attempt_context_impl>& c
                            cas_zero_mode,
                            ambiguity_resolution_mode);
 
-  asio::post(
-    ctx->cluster_ref().io_context(),
-    [this,
-     callback = std::move(callback),
-     ctx,
-     &item,
-     delay = std::move(delay),
-     cas_zero_mode,
-     ambiguity_resolution_mode]() mutable {
+  post_staged_op(
+    ctx,
+    std::move(callback),
+    true,
+    [this, ctx, &item, delay = std::move(delay), cas_zero_mode, ambiguity_resolution_mode](
+      utils::movable_function<void(std::exception_ptr)> callback) mutable {
       ctx->check_expiry_during_commit_or_rollback(
         STAGE_COMMIT_DOC, std::optional<const std::string>(item.id().key()));
 
@@ -907,9 +987,12 @@ staged_mutation_queue::remove_doc(const std::shared_ptr<attempt_context_impl>& c
 {
   CB_ATTEMPT_CTX_LOG_TRACE(ctx, "remove doc {}", item.id());
 
-  asio::post(
-    ctx->cluster_ref().io_context(),
-    [this, callback = std::move(callback), ctx, &item, delay = std::move(delay)]() mutable {
+  post_staged_op(
+    ctx,
+    std::move(callback),
+    true,
+    [this, ctx, &item, delay = std::move(delay)](
+      utils::movable_function<void(std::exception_ptr)> callback) mutable {
       auto handler = [this, ctx, &item, delay = std::move(delay), callback = std::move(callback)](
                        const std::optional<client_error>& e) mutable {
         if (e) {
@@ -946,7 +1029,7 @@ staged_mutation_queue::validate_commit_doc_result(const std::shared_ptr<attempt_
                                                   client_error_handler&& handler)
 {
   try {
-    validate_operation_result(res);
+    validate_operation_result(res, true, ctx->overall()->is_closed());
   } catch (const client_error& e) {
     return handler(e);
   }
@@ -976,7 +1059,7 @@ staged_mutation_queue::validate_remove_doc_result(const std::shared_ptr<attempt_
                                                   client_error_handler&& handler)
 {
   try {
-    validate_operation_result(res);
+    validate_operation_result(res, true, ctx->overall()->is_closed());
   } catch (const client_error& e) {
     return handler(e);
   }
@@ -998,7 +1081,7 @@ staged_mutation_queue::validate_rollback_insert_result(
   client_error_handler&& handler)
 {
   try {
-    validate_operation_result(res);
+    validate_operation_result(res, true, ctx->overall()->is_closed());
   } catch (const client_error& e) {
     return handler(e);
   }
@@ -1020,7 +1103,7 @@ staged_mutation_queue::validate_rollback_remove_or_replace_result(
   client_error_handler&& handler)
 {
   try {
-    validate_operation_result(res);
+    validate_operation_result(res, true, ctx->overall()->is_closed());
   } catch (const client_error& e) {
     return handler(e);
   }
@@ -1046,6 +1129,9 @@ staged_mutation_queue::handle_commit_doc_error(
 {
   const error_class ec = e.ec();
   try {
+    if (ec == FAIL_HARD) {
+      throw make_hard_failure(e.what()).failed_post_commit();
+    }
     if (ctx->expiry_overtime_mode_.load()) {
       CB_ATTEMPT_CTX_LOG_TRACE(
         ctx, "commit_doc for {} error while in overtime mode {}", item.id(), e.what());
@@ -1141,6 +1227,9 @@ staged_mutation_queue::handle_rollback_insert_error(
   utils::movable_function<void(std::exception_ptr)> callback)
 {
   try {
+    if (e.ec() == FAIL_HARD) {
+      throw make_hard_failure(e.what());
+    }
     if (ctx->expiry_overtime_mode_.load()) {
       CB_ATTEMPT_CTX_LOG_TRACE(
         ctx, "rollback_insert for {} error while in overtime mode {}", item.id(), e.what());
@@ -1151,7 +1240,6 @@ staged_mutation_queue::handle_rollback_insert_error(
     }
     CB_ATTEMPT_CTX_LOG_TRACE(ctx, "rollback_insert for {} error {}", item.id(), e.what());
     switch (const auto ec = e.ec(); ec) {
-      case FAIL_HARD:
       case FAIL_CAS_MISMATCH:
         throw transaction_operation_failed(ec, e.what()).no_rollback();
       case FAIL_EXPIRY:
@@ -1190,6 +1278,9 @@ staged_mutation_queue::handle_rollback_remove_or_replace_error(
   utils::movable_function<void(std::exception_ptr)> callback)
 {
   try {
+    if (e.ec() == FAIL_HARD) {
+      throw make_hard_failure(e.what());
+    }
     if (ctx->expiry_overtime_mode_.load()) {
       CB_ATTEMPT_CTX_LOG_TRACE(
         ctx,
@@ -1203,7 +1294,6 @@ staged_mutation_queue::handle_rollback_remove_or_replace_error(
     CB_ATTEMPT_CTX_LOG_TRACE(
       ctx, "rollback_remove_or_replace_error for {} error {}", item.id(), e.what());
     switch (const auto ec = e.ec(); ec) {
-      case FAIL_HARD:
       case FAIL_DOC_NOT_FOUND:
       case FAIL_CAS_MISMATCH:
         throw transaction_operation_failed(ec, e.what()).no_rollback();
