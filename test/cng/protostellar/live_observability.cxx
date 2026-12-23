@@ -262,16 +262,29 @@ kv_op_emits_span_and_metric_over_couchbase2([[maybe_unused]] context& ctx)
 
   // The shape, not the count. Each assertion below names a regression it would catch.
 
-  // A KV operation keeps the classic top-level span and its request_encoding child. Losing the
-  // child -- the likeliest casualty of transport-specific code creeping into the public layer --
-  // leaves the counters non-zero and would pass a "something was emitted" check.
-  assert_true(observed->span_names == std::vector<std::string>{ "upsert", "request_encoding" },
-              "KV emits exactly the upsert span and its request_encoding child; " + seen);
+  // A KV operation emits its top-level span, request_encoding child, and the gRPC client span
+  // (<package>.<Service>/<Method>) without a classic dispatch_to_server span.
+  assert_true(
+    observed->span_names ==
+      std::vector<std::string>{ "upsert", "request_encoding", "couchbase.kv.v1.KvService/Upsert" },
+    "KV emits upsert, request_encoding, and the gRPC client span; " + seen);
 
-  // RFC 77: couchbase2 must NOT emit dispatch_to_server -- the gRPC library's own span replaces it.
-  // Reintroducing it would double-count dispatch in every trace.
+  // RFC 77: couchbase2 emits the gRPC client span in place of dispatch_to_server.
   assert_false(observed->has_span("dispatch_to_server"),
-               "couchbase2 leaves dispatch_to_server to the gRPC layer; " + seen);
+               "couchbase2 omits dispatch_to_server; " + seen);
+
+  assert_eq(observed->tag("couchbase.kv.v1.KvService/Upsert", "rpc.system"),
+            std::string{ "grpc" },
+            "gRPC client span records rpc.system=grpc");
+  assert_eq(observed->tag("couchbase.kv.v1.KvService/Upsert", "rpc.service"),
+            std::string{ "couchbase.kv.v1.KvService" },
+            "gRPC client span records rpc.service");
+  assert_eq(observed->tag("couchbase.kv.v1.KvService/Upsert", "rpc.method"),
+            std::string{ "Upsert" },
+            "gRPC client span records rpc.method");
+  assert_eq(observed->tag("couchbase.kv.v1.KvService/Upsert", "rpc.grpc.status_code"),
+            std::string{ "0" },
+            "gRPC client span records rpc.grpc.status_code=0");
 
   // db.operation.name matches the span name on both transports; compared against it rather than a
   // literal so the two cannot drift apart.

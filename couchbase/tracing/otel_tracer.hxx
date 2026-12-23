@@ -22,6 +22,7 @@
 #include <opentelemetry/trace/tracer.h>
 
 #include <chrono>
+#include <cstddef>
 #include <optional>
 
 namespace couchbase::tracing
@@ -29,6 +30,7 @@ namespace couchbase::tracing
 class otel_request_span
   : public couchbase::tracing::request_span
   , public couchbase::tracing::boolean_tag_request_span
+  , public couchbase::tracing::w3c_trace_context_span
 {
 public:
   using couchbase::tracing::request_span::add_tag;
@@ -48,6 +50,47 @@ public:
   void add_bool_tag(const std::string& name, bool value) override
   {
     span_->SetAttribute(name, value);
+  }
+  [[nodiscard]] auto traceparent() const -> std::string override
+  {
+    if (!span_) {
+      return {};
+    }
+    const auto span_context = span_->GetContext();
+    if (!span_context.IsValid()) {
+      return {};
+    }
+    constexpr std::size_t version_size = 2;
+    constexpr std::size_t trace_id_hex_size = 2 * opentelemetry::trace::TraceId::kSize;
+    constexpr std::size_t span_id_hex_size = 2 * opentelemetry::trace::SpanId::kSize;
+    constexpr std::size_t trace_flags_hex_size = 2;
+    constexpr std::size_t trace_id_offset = version_size + 1;
+    constexpr std::size_t span_id_offset = trace_id_offset + trace_id_hex_size + 1;
+    constexpr std::size_t trace_flags_offset = span_id_offset + span_id_hex_size + 1;
+    std::string header(trace_flags_offset + trace_flags_hex_size, '-');
+    header[0] = '0';
+    header[1] = '0';
+    span_context.trace_id().ToLowerBase16(opentelemetry::nostd::span<char, trace_id_hex_size>{
+      &header[trace_id_offset], trace_id_hex_size });
+    span_context.span_id().ToLowerBase16(opentelemetry::nostd::span<char, span_id_hex_size>{
+      &header[span_id_offset], span_id_hex_size });
+    // Format trace-flags in lowercase hex per the W3C Trace Context specification.
+    constexpr char hex_digits[] = "0123456789abcdef";
+    const auto flags = span_context.trace_flags().flags();
+    header[trace_flags_offset] = hex_digits[(flags >> 4U) & 0x0fU];
+    header[trace_flags_offset + 1] = hex_digits[flags & 0x0fU];
+    return header;
+  }
+  [[nodiscard]] auto tracestate() const -> std::string override
+  {
+    if (!span_) {
+      return {};
+    }
+    const auto span_context = span_->GetContext();
+    if (!span_context.IsValid() || !span_context.trace_state()) {
+      return {};
+    }
+    return span_context.trace_state()->ToHeader();
   }
   void end() override
   {
@@ -94,7 +137,7 @@ public:
     const auto wrapped_parent = std::dynamic_pointer_cast<otel_request_span>(parent);
     opentelemetry::trace::StartSpanOptions opts;
     opts.kind = opentelemetry::trace::SpanKind::kClient;
-    if (wrapped_parent) {
+    if (wrapped_parent && wrapped_parent->wrapped_span()) {
       opts.parent = wrapped_parent->wrapped_span()->GetContext();
     }
     // The OpenTelemetry SDK exports a span's end as its system start plus its steady duration.

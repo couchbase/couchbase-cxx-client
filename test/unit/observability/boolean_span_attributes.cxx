@@ -27,9 +27,10 @@
 #include <couchbase/tracing/request_span.hxx>
 
 #ifdef COUCHBASE_CXX_CLIENT_BUILD_OPENTELEMETRY
+#include "framework/otel_stub_span.hxx"
+
 #include <couchbase/tracing/otel_tracer.hxx>
 #include <opentelemetry/nostd/variant.h>
-#include <opentelemetry/trace/span.h>
 #endif
 
 #include <asio/io_context.hpp>
@@ -226,7 +227,7 @@ noop_and_threshold_spans_ignore_boolean_tags([[maybe_unused]] context& ctx)
 }
 
 #ifdef COUCHBASE_CXX_CLIENT_BUILD_OPENTELEMETRY
-class recording_otel_span final : public opentelemetry::trace::Span
+class recording_otel_span final : public stub_otel_span
 {
 public:
   enum class kind {
@@ -264,56 +265,6 @@ public:
       e.str_val = opentelemetry::nostd::get<const char*>(value);
     }
     attributes[std::string{ key.data(), key.size() }] = std::move(e);
-  }
-
-  void AddEvent(opentelemetry::nostd::string_view /* name */) noexcept override
-  {
-  }
-
-  void AddEvent(opentelemetry::nostd::string_view /* name */,
-                opentelemetry::common::SystemTimestamp /* timestamp */) noexcept override
-  {
-  }
-
-  void AddEvent(opentelemetry::nostd::string_view /* name */,
-                opentelemetry::common::SystemTimestamp /* timestamp */,
-                const opentelemetry::common::KeyValueIterable& /* attributes */) noexcept override
-  {
-  }
-
-#if OPENTELEMETRY_ABI_VERSION_NO >= 2
-  void AddLink(const opentelemetry::trace::SpanContext& /* target */,
-               const opentelemetry::common::KeyValueIterable& /* attrs */) noexcept override
-  {
-  }
-
-  void AddLinks(
-    const opentelemetry::trace::SpanContextKeyValueIterable& /* links */) noexcept override
-  {
-  }
-#endif
-
-  void SetStatus(opentelemetry::trace::StatusCode /* code */,
-                 opentelemetry::nostd::string_view /* description */) noexcept override
-  {
-  }
-
-  void UpdateName(opentelemetry::nostd::string_view /* name */) noexcept override
-  {
-  }
-
-  void End(const opentelemetry::trace::EndSpanOptions& /* options */) noexcept override
-  {
-  }
-
-  [[nodiscard]] auto IsRecording() const noexcept -> bool override
-  {
-    return true;
-  }
-
-  [[nodiscard]] auto GetContext() const noexcept -> opentelemetry::trace::SpanContext override
-  {
-    return opentelemetry::trace::SpanContext::GetInvalid();
   }
 };
 

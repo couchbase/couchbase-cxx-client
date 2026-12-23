@@ -135,6 +135,28 @@ public:
   virtual void add_bool_tag(const std::string& name, bool value) = 0;
 };
 
+/**
+ * Optional mixin for request_span implementations that expose W3C Trace Context headers for
+ * outbound transport propagation (for example gRPC metadata on couchbase2://).
+ */
+class w3c_trace_context_span
+{
+public:
+  w3c_trace_context_span() = default;
+  w3c_trace_context_span(const w3c_trace_context_span& other) = default;
+  w3c_trace_context_span(w3c_trace_context_span&& other) = default;
+  auto operator=(const w3c_trace_context_span& other) -> w3c_trace_context_span& = default;
+  auto operator=(w3c_trace_context_span&& other) -> w3c_trace_context_span& = default;
+  virtual ~w3c_trace_context_span() = default;
+
+  [[nodiscard]] virtual auto traceparent() const -> std::string = 0;
+
+  [[nodiscard]] virtual auto tracestate() const -> std::string
+  {
+    return {};
+  }
+};
+
 template<typename T, std::enable_if_t<std::is_same_v<std::remove_cv_t<T>, bool>, int>>
 inline void
 request_span::add_tag(const std::string& name, T value)

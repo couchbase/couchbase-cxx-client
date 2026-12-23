@@ -26,6 +26,7 @@
 #include <optional>
 #include <shared_mutex>
 #include <string>
+#include <string_view>
 
 namespace couchbase::core::tracing
 {
@@ -42,6 +43,12 @@ public:
                    std::shared_ptr<couchbase::tracing::request_span> parent_span)
     -> std::shared_ptr<couchbase::tracing::request_span>;
 
+  [[nodiscard]] auto emits_rpc_spans() const noexcept -> bool;
+
+  auto create_rpc_span(std::string_view full_method,
+                       std::shared_ptr<couchbase::tracing::request_span> parent_span)
+    -> std::shared_ptr<couchbase::tracing::request_span>;
+
   [[nodiscard]] auto wrapped() -> std::shared_ptr<couchbase::tracing::request_tracer>;
 
   [[nodiscard]] static auto create(std::shared_ptr<couchbase::tracing::request_tracer> tracer,
@@ -51,6 +58,7 @@ public:
 private:
   std::shared_ptr<couchbase::tracing::request_tracer> tracer_;
   bool is_threshold_tracer_{ false };
+  bool emits_rpc_spans_{ false };
   std::shared_ptr<couchbase::core::cluster_label_listener> cluster_label_listener_;
 };
 } // namespace couchbase::core::tracing

@@ -1530,7 +1530,8 @@ public:
         protostellar::component_config{ std::move(channel),
                                         origin_.credentials(),
                                         make_component_timeouts(options),
-                                        make_compression_settings(options) });
+                                        make_compression_settings(options),
+                                        tracer_ });
     }
     CB_LOG_INFO(
       R"(open couchbase2 cluster, id: "{}", endpoint: "{}")", id_, logger::system_data(endpoint));

@@ -19,6 +19,7 @@
 
 #include "constants.hxx"
 #include "core/logger/logger.hxx"
+#include "noop_tracer.hxx"
 #include "threshold_logging_tracer.hxx"
 
 namespace couchbase::core::tracing
@@ -27,6 +28,8 @@ tracer_wrapper::tracer_wrapper(std::shared_ptr<couchbase::tracing::request_trace
                                std::shared_ptr<cluster_label_listener> label_listener)
   : tracer_{ std::move(tracer) }
   , is_threshold_tracer_{ std::dynamic_pointer_cast<threshold_logging_tracer>(tracer_) != nullptr }
+  , emits_rpc_spans_{ tracer_ != nullptr && !is_threshold_tracer_ &&
+                      std::dynamic_pointer_cast<noop_tracer>(tracer_) == nullptr }
   , cluster_label_listener_{ std::move(label_listener) }
 {
 }
@@ -65,6 +68,36 @@ tracer_wrapper::create_span(std::string span_name,
     }
   }
 
+  return span;
+}
+
+auto
+tracer_wrapper::emits_rpc_spans() const noexcept -> bool
+{
+  return emits_rpc_spans_;
+}
+
+auto
+tracer_wrapper::create_rpc_span(std::string_view full_method,
+                                std::shared_ptr<couchbase::tracing::request_span> parent_span)
+  -> std::shared_ptr<couchbase::tracing::request_span>
+{
+  if (!emits_rpc_spans_ || !parent_span) {
+    return {};
+  }
+  if (!full_method.empty() && full_method.front() == '/') {
+    full_method.remove_prefix(1);
+  }
+  auto span = tracer_->start_span(std::string{ full_method }, std::move(parent_span));
+  if (!span || !span->uses_tags()) {
+    return span;
+  }
+  span->add_tag(attributes::rpc::system, "grpc");
+  if (const auto slash = full_method.find('/');
+      slash != std::string_view::npos && slash > 0 && slash + 1 < full_method.size()) {
+    span->add_tag(attributes::rpc::service, std::string{ full_method.substr(0, slash) });
+    span->add_tag(attributes::rpc::method, std::string{ full_method.substr(slash + 1) });
+  }
   return span;
 }
 

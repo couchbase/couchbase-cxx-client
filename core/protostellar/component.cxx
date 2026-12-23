@@ -36,9 +36,12 @@
 #include "core/protostellar/search_converter.hxx"
 #include "core/protostellar/search_index_admin_converter.hxx"
 #include "core/protostellar/view_converter.hxx"
+#include "core/tracing/constants.hxx"
+#include "core/tracing/tracer_wrapper.hxx"
 #include "core/utils/json_stream_control.hxx"
 
 #include <couchbase/error_codes.hxx>
+#include <couchbase/tracing/request_span.hxx>
 
 #include "core/protostellar/query_proto.hxx"
 #include <couchbase/analytics/v1/analytics.grpc.pb.h>
@@ -58,6 +61,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -242,6 +246,104 @@ is_double_backtick_syntax_error(const grpc::Status& status) -> bool
          message.find("syntax error") != std::string::npos &&
          message.find("``") != std::string::npos;
 }
+
+void
+apply_call_metadata(grpc::ClientContext& ctx,
+                    const std::string& auth,
+                    const couchbase::tracing::request_span* rpc_span)
+{
+  if (!auth.empty()) {
+    ctx.AddMetadata("authorization", auth);
+  }
+  if (const auto* w3c = dynamic_cast<const couchbase::tracing::w3c_trace_context_span*>(rpc_span);
+      w3c != nullptr) {
+    if (const auto traceparent = w3c->traceparent(); !traceparent.empty()) {
+      ctx.AddMetadata("traceparent", traceparent);
+      if (const auto tracestate = w3c->tracestate(); !tracestate.empty()) {
+        ctx.AddMetadata("tracestate", tracestate);
+      }
+    }
+  }
+}
+
+// Owns an active gRPC client span across an async dispatch so it finishes with the gRPC status
+// before the completion handler ends the parent operation span, and still ends on abnormal
+// teardown or early destruction.
+struct rpc_span_guard {
+  std::shared_ptr<couchbase::tracing::request_span> span{};
+
+  rpc_span_guard() = default;
+  rpc_span_guard(const rpc_span_guard&) = delete;
+  rpc_span_guard(rpc_span_guard&&) = delete;
+  auto operator=(const rpc_span_guard&) -> rpc_span_guard& = delete;
+  auto operator=(rpc_span_guard&&) -> rpc_span_guard& = delete;
+
+  void finish(const grpc::Status& status)
+  {
+    auto active = std::move(span);
+    if (!active) {
+      return;
+    }
+    if (active->uses_tags()) {
+      active->add_tag(tracing::attributes::rpc::grpc_status_code,
+                      static_cast<std::uint64_t>(status.error_code()));
+    }
+    active->end();
+  }
+
+  ~rpc_span_guard() noexcept
+  {
+    if (auto active = std::move(span)) {
+      try {
+        active->end();
+      } catch (...) { // NOLINT(bugprone-empty-catch)
+      }
+    }
+  }
+};
+
+template<typename Response, typename AuthProvider, typename Invoker, typename Handler>
+auto
+dispatch_unary_on(asio::io_context& io,
+                  std::shared_ptr<call_tracker> tracker,
+                  const std::shared_ptr<tracing::tracer_wrapper>& tracer,
+                  std::string_view full_method,
+                  const std::shared_ptr<couchbase::tracing::request_span>& parent_span,
+                  std::chrono::milliseconds timeout,
+                  AuthProvider&& auth_provider,
+                  Invoker&& invoker,
+                  Handler&& handler) -> pending_call
+{
+  if (!tracer || !parent_span || !tracer->emits_rpc_spans()) {
+    return dispatcher::unary_on<Response>(
+      io,
+      std::move(tracker),
+      timeout,
+      [&auth_provider,
+       &invoker](grpc::ClientContext& ctx, Response& resp, std::function<void(grpc::Status)> cb) {
+        apply_call_metadata(ctx, auth_provider(), nullptr);
+        invoker(ctx, resp, std::move(cb));
+      },
+      std::forward<Handler>(handler));
+  }
+  auto guard = std::make_unique<rpc_span_guard>();
+  auto* guard_raw = guard.get();
+  return dispatcher::unary_on<Response>(
+    io,
+    std::move(tracker),
+    timeout,
+    [&tracer, full_method, &parent_span, guard_raw, &auth_provider, &invoker](
+      grpc::ClientContext& ctx, Response& resp, std::function<void(grpc::Status)> cb) {
+      guard_raw->span = tracer->create_rpc_span(full_method, parent_span);
+      apply_call_metadata(ctx, auth_provider(), guard_raw->span.get());
+      invoker(ctx, resp, std::move(cb));
+    },
+    [guard = std::move(guard), handler = std::forward<Handler>(handler)](grpc::Status status,
+                                                                         Response resp) mutable {
+      guard->finish(status);
+      handler(std::move(status), std::move(resp));
+    });
+}
 } // namespace
 
 component::component(asio::io_context& io, component_config config)
@@ -259,6 +361,7 @@ component::component(asio::io_context& io, component_config config)
   , authorization_{ authorization_header(config.credentials) }
   , timeouts_{ config.timeouts }
   , compression_{ config.compression }
+  , tracer_{ std::move(config.tracer) }
   // Initialised last (see the declaration order in the header), so the channel can be moved in.
   , dispatcher_{ io, std::move(config.channel) }
 {
@@ -291,6 +394,66 @@ component::current_authorization() const -> std::string
 {
   const std::scoped_lock lock(authorization_mutex_);
   return authorization_;
+}
+
+template<typename Response, typename Invoker, typename Handler>
+auto
+component::dispatch_unary(std::string_view full_method,
+                          const std::shared_ptr<couchbase::tracing::request_span>& parent_span,
+                          std::chrono::milliseconds timeout,
+                          Invoker&& invoker,
+                          Handler&& handler) -> pending_call
+{
+  return dispatch_unary_on<Response>(
+    dispatcher_.io_context(),
+    dispatcher_.tracker(),
+    tracer_,
+    full_method,
+    parent_span,
+    timeout,
+    [this]() {
+      return current_authorization();
+    },
+    std::forward<Invoker>(invoker),
+    std::forward<Handler>(handler));
+}
+
+template<typename Response, typename Invoker, typename OnMessage, typename OnDone>
+auto
+component::dispatch_server_stream(
+  std::string_view full_method,
+  const std::shared_ptr<couchbase::tracing::request_span>& parent_span,
+  std::chrono::milliseconds timeout,
+  Invoker&& invoker,
+  OnMessage&& on_message,
+  OnDone&& on_done) -> pending_call
+{
+  if (!tracer_ || !parent_span || !tracer_->emits_rpc_spans()) {
+    return dispatcher_.server_stream<Response>(
+      timeout,
+      [this, &invoker](grpc::ClientContext& ctx, grpc::ClientReadReactor<Response>* reactor) {
+        apply_call_metadata(ctx, current_authorization(), nullptr);
+        invoker(ctx, reactor);
+      },
+      std::forward<OnMessage>(on_message),
+      std::forward<OnDone>(on_done));
+  }
+  auto guard = std::make_unique<rpc_span_guard>();
+  auto* guard_raw = guard.get();
+  return dispatcher_.server_stream<Response>(
+    timeout,
+    [this, full_method, &parent_span, guard_raw, &invoker](
+      grpc::ClientContext& ctx, grpc::ClientReadReactor<Response>* reactor) {
+      guard_raw->span = tracer_->create_rpc_span(full_method, parent_span);
+      apply_call_metadata(ctx, current_authorization(), guard_raw->span.get());
+      invoker(ctx, reactor);
+    },
+    std::forward<OnMessage>(on_message),
+    [guard = std::move(guard),
+     on_done = std::forward<OnDone>(on_done)](grpc::Status status) mutable {
+      guard->finish(status);
+      on_done(std::move(status));
+    });
 }
 
 auto
@@ -356,15 +519,13 @@ component::execute(const operations::get_request& request,
   const auto id = request.id;
   const auto retry_attempts = request.retries.retry_attempts();
   const auto retry_reasons = request.retries.retry_reasons();
-  const auto auth = current_authorization();
   auto* stub = stubs_->kv.get();
-  return dispatcher_.unary<v1::GetResponse>(
+  return dispatch_unary<v1::GetResponse>(
+    "couchbase.kv.v1.KvService/Get",
+    request.parent_span,
     timeout,
-    [stub, proto, auth](
-      grpc::ClientContext& ctx, v1::GetResponse& resp, std::function<void(grpc::Status)> cb) {
-      if (!auth.empty()) {
-        ctx.AddMetadata("authorization", auth);
-      }
+    [stub,
+     proto](grpc::ClientContext& ctx, v1::GetResponse& resp, std::function<void(grpc::Status)> cb) {
       stub->async()->Get(&ctx, proto.get(), &resp, std::move(cb));
     },
     // `proto` is captured here too so the request outlives the in-flight call.
@@ -393,15 +554,13 @@ component::execute(const operations::get_projected_request& request,
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired(dispatcher_, request, handler);
   }
-  const auto auth = current_authorization();
   auto* stub = stubs_->kv.get();
-  return dispatcher_.unary<v1::GetResponse>(
+  return dispatch_unary<v1::GetResponse>(
+    "couchbase.kv.v1.KvService/Get",
+    request.parent_span,
     timeout,
-    [stub, proto, auth](
-      grpc::ClientContext& ctx, v1::GetResponse& resp, std::function<void(grpc::Status)> cb) {
-      if (!auth.empty()) {
-        ctx.AddMetadata("authorization", auth);
-      }
+    [stub,
+     proto](grpc::ClientContext& ctx, v1::GetResponse& resp, std::function<void(grpc::Status)> cb) {
       stub->async()->Get(&ctx, proto.get(), &resp, std::move(cb));
     },
     [handler = std::move(handler), id, proto, request, retry_attempts, retry_reasons](
@@ -426,15 +585,13 @@ component::execute(const operations::upsert_request& request,
   const auto id = request.id;
   const auto retry_attempts = request.retries.retry_attempts();
   const auto retry_reasons = request.retries.retry_reasons();
-  const auto auth = current_authorization();
   auto* stub = stubs_->kv.get();
-  return dispatcher_.unary<v1::UpsertResponse>(
+  return dispatch_unary<v1::UpsertResponse>(
+    "couchbase.kv.v1.KvService/Upsert",
+    request.parent_span,
     timeout,
-    [stub, proto, auth](
+    [stub, proto](
       grpc::ClientContext& ctx, v1::UpsertResponse& resp, std::function<void(grpc::Status)> cb) {
-      if (!auth.empty()) {
-        ctx.AddMetadata("authorization", auth);
-      }
       stub->async()->Upsert(&ctx, proto.get(), &resp, std::move(cb));
     },
     [handler = std::move(handler), id, proto, retry_attempts, retry_reasons](
@@ -459,15 +616,13 @@ component::execute(const operations::insert_request& request,
   const auto id = request.id;
   const auto retry_attempts = request.retries.retry_attempts();
   const auto retry_reasons = request.retries.retry_reasons();
-  const auto auth = current_authorization();
   auto* stub = stubs_->kv.get();
-  return dispatcher_.unary<v1::InsertResponse>(
+  return dispatch_unary<v1::InsertResponse>(
+    "couchbase.kv.v1.KvService/Insert",
+    request.parent_span,
     timeout,
-    [stub, proto, auth](
+    [stub, proto](
       grpc::ClientContext& ctx, v1::InsertResponse& resp, std::function<void(grpc::Status)> cb) {
-      if (!auth.empty()) {
-        ctx.AddMetadata("authorization", auth);
-      }
       stub->async()->Insert(&ctx, proto.get(), &resp, std::move(cb));
     },
     [handler = std::move(handler), id, proto, retry_attempts, retry_reasons](
@@ -492,15 +647,13 @@ component::execute(const operations::replace_request& request,
   const auto id = request.id;
   const auto retry_attempts = request.retries.retry_attempts();
   const auto retry_reasons = request.retries.retry_reasons();
-  const auto auth = current_authorization();
   auto* stub = stubs_->kv.get();
-  return dispatcher_.unary<v1::ReplaceResponse>(
+  return dispatch_unary<v1::ReplaceResponse>(
+    "couchbase.kv.v1.KvService/Replace",
+    request.parent_span,
     timeout,
-    [stub, proto, auth](
+    [stub, proto](
       grpc::ClientContext& ctx, v1::ReplaceResponse& resp, std::function<void(grpc::Status)> cb) {
-      if (!auth.empty()) {
-        ctx.AddMetadata("authorization", auth);
-      }
       stub->async()->Replace(&ctx, proto.get(), &resp, std::move(cb));
     },
     [handler = std::move(handler), id, proto, retry_attempts, retry_reasons](
@@ -525,15 +678,13 @@ component::execute(const operations::remove_request& request,
   const auto id = request.id;
   const auto retry_attempts = request.retries.retry_attempts();
   const auto retry_reasons = request.retries.retry_reasons();
-  const auto auth = current_authorization();
   auto* stub = stubs_->kv.get();
-  return dispatcher_.unary<v1::RemoveResponse>(
+  return dispatch_unary<v1::RemoveResponse>(
+    "couchbase.kv.v1.KvService/Remove",
+    request.parent_span,
     timeout,
-    [stub, proto, auth](
+    [stub, proto](
       grpc::ClientContext& ctx, v1::RemoveResponse& resp, std::function<void(grpc::Status)> cb) {
-      if (!auth.empty()) {
-        ctx.AddMetadata("authorization", auth);
-      }
       stub->async()->Remove(&ctx, proto.get(), &resp, std::move(cb));
     },
     [handler = std::move(handler), id, proto, retry_attempts, retry_reasons](
@@ -558,15 +709,13 @@ component::execute(const operations::touch_request& request,
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired(dispatcher_, request, handler);
   }
-  const auto auth = current_authorization();
   auto* stub = stubs_->kv.get();
-  return dispatcher_.unary<v1::TouchResponse>(
+  return dispatch_unary<v1::TouchResponse>(
+    "couchbase.kv.v1.KvService/Touch",
+    request.parent_span,
     timeout,
-    [stub, proto, auth](
+    [stub, proto](
       grpc::ClientContext& ctx, v1::TouchResponse& resp, std::function<void(grpc::Status)> cb) {
-      if (!auth.empty()) {
-        ctx.AddMetadata("authorization", auth);
-      }
       stub->async()->Touch(&ctx, proto.get(), &resp, std::move(cb));
     },
     [handler = std::move(handler), id, proto, retry_attempts, retry_reasons](
@@ -591,15 +740,13 @@ component::execute(const operations::exists_request& request,
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired(dispatcher_, request, handler, operation_kind::read_only);
   }
-  const auto auth = current_authorization();
   auto* stub = stubs_->kv.get();
-  return dispatcher_.unary<v1::ExistsResponse>(
+  return dispatch_unary<v1::ExistsResponse>(
+    "couchbase.kv.v1.KvService/Exists",
+    request.parent_span,
     timeout,
-    [stub, proto, auth](
+    [stub, proto](
       grpc::ClientContext& ctx, v1::ExistsResponse& resp, std::function<void(grpc::Status)> cb) {
-      if (!auth.empty()) {
-        ctx.AddMetadata("authorization", auth);
-      }
       stub->async()->Exists(&ctx, proto.get(), &resp, std::move(cb));
     },
     [handler = std::move(handler), id, proto, retry_attempts, retry_reasons](
@@ -624,16 +771,14 @@ component::execute(const operations::get_and_lock_request& request,
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired(dispatcher_, request, handler);
   }
-  const auto auth = current_authorization();
   auto* stub = stubs_->kv.get();
-  return dispatcher_.unary<v1::GetAndLockResponse>(
+  return dispatch_unary<v1::GetAndLockResponse>(
+    "couchbase.kv.v1.KvService/GetAndLock",
+    request.parent_span,
     timeout,
-    [stub, proto, auth](grpc::ClientContext& ctx,
-                        v1::GetAndLockResponse& resp,
-                        std::function<void(grpc::Status)> cb) {
-      if (!auth.empty()) {
-        ctx.AddMetadata("authorization", auth);
-      }
+    [stub, proto](grpc::ClientContext& ctx,
+                  v1::GetAndLockResponse& resp,
+                  std::function<void(grpc::Status)> cb) {
       stub->async()->GetAndLock(&ctx, proto.get(), &resp, std::move(cb));
     },
     [handler = std::move(handler), id, proto, retry_attempts, retry_reasons](
@@ -658,15 +803,13 @@ component::execute(const operations::unlock_request& request,
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired(dispatcher_, request, handler);
   }
-  const auto auth = current_authorization();
   auto* stub = stubs_->kv.get();
-  return dispatcher_.unary<v1::UnlockResponse>(
+  return dispatch_unary<v1::UnlockResponse>(
+    "couchbase.kv.v1.KvService/Unlock",
+    request.parent_span,
     timeout,
-    [stub, proto, auth](
+    [stub, proto](
       grpc::ClientContext& ctx, v1::UnlockResponse& resp, std::function<void(grpc::Status)> cb) {
-      if (!auth.empty()) {
-        ctx.AddMetadata("authorization", auth);
-      }
       stub->async()->Unlock(&ctx, proto.get(), &resp, std::move(cb));
     },
     [handler = std::move(handler), id, proto, retry_attempts, retry_reasons](
@@ -691,16 +834,14 @@ component::execute(const operations::get_and_touch_request& request,
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired(dispatcher_, request, handler);
   }
-  const auto auth = current_authorization();
   auto* stub = stubs_->kv.get();
-  return dispatcher_.unary<v1::GetAndTouchResponse>(
+  return dispatch_unary<v1::GetAndTouchResponse>(
+    "couchbase.kv.v1.KvService/GetAndTouch",
+    request.parent_span,
     timeout,
-    [stub, proto, auth](grpc::ClientContext& ctx,
-                        v1::GetAndTouchResponse& resp,
-                        std::function<void(grpc::Status)> cb) {
-      if (!auth.empty()) {
-        ctx.AddMetadata("authorization", auth);
-      }
+    [stub, proto](grpc::ClientContext& ctx,
+                  v1::GetAndTouchResponse& resp,
+                  std::function<void(grpc::Status)> cb) {
       stub->async()->GetAndTouch(&ctx, proto.get(), &resp, std::move(cb));
     },
     [handler = std::move(handler), id, proto, retry_attempts, retry_reasons](
@@ -775,15 +916,13 @@ component::execute(const operations::increment_request& request,
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired(dispatcher_, request, handler);
   }
-  const auto auth = current_authorization();
   auto* stub = stubs_->kv.get();
-  return dispatcher_.unary<v1::IncrementResponse>(
+  return dispatch_unary<v1::IncrementResponse>(
+    "couchbase.kv.v1.KvService/Increment",
+    request.parent_span,
     timeout,
-    [stub, proto, auth](
+    [stub, proto](
       grpc::ClientContext& ctx, v1::IncrementResponse& resp, std::function<void(grpc::Status)> cb) {
-      if (!auth.empty()) {
-        ctx.AddMetadata("authorization", auth);
-      }
       stub->async()->Increment(&ctx, proto.get(), &resp, std::move(cb));
     },
     [handler = std::move(handler), id, proto, retry_attempts, retry_reasons](
@@ -811,15 +950,13 @@ component::execute(const operations::decrement_request& request,
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired(dispatcher_, request, handler);
   }
-  const auto auth = current_authorization();
   auto* stub = stubs_->kv.get();
-  return dispatcher_.unary<v1::DecrementResponse>(
+  return dispatch_unary<v1::DecrementResponse>(
+    "couchbase.kv.v1.KvService/Decrement",
+    request.parent_span,
     timeout,
-    [stub, proto, auth](
+    [stub, proto](
       grpc::ClientContext& ctx, v1::DecrementResponse& resp, std::function<void(grpc::Status)> cb) {
-      if (!auth.empty()) {
-        ctx.AddMetadata("authorization", auth);
-      }
       stub->async()->Decrement(&ctx, proto.get(), &resp, std::move(cb));
     },
     [handler = std::move(handler), id, proto, retry_attempts, retry_reasons](
@@ -844,15 +981,13 @@ component::execute(const operations::append_request& request,
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired(dispatcher_, request, handler);
   }
-  const auto auth = current_authorization();
   auto* stub = stubs_->kv.get();
-  return dispatcher_.unary<v1::AppendResponse>(
+  return dispatch_unary<v1::AppendResponse>(
+    "couchbase.kv.v1.KvService/Append",
+    request.parent_span,
     timeout,
-    [stub, proto, auth](
+    [stub, proto](
       grpc::ClientContext& ctx, v1::AppendResponse& resp, std::function<void(grpc::Status)> cb) {
-      if (!auth.empty()) {
-        ctx.AddMetadata("authorization", auth);
-      }
       stub->async()->Append(&ctx, proto.get(), &resp, std::move(cb));
     },
     [handler = std::move(handler), id, proto, retry_attempts, retry_reasons](
@@ -983,15 +1118,13 @@ component::execute(const operations::prepend_request& request,
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired(dispatcher_, request, handler);
   }
-  const auto auth = current_authorization();
   auto* stub = stubs_->kv.get();
-  return dispatcher_.unary<v1::PrependResponse>(
+  return dispatch_unary<v1::PrependResponse>(
+    "couchbase.kv.v1.KvService/Prepend",
+    request.parent_span,
     timeout,
-    [stub, proto, auth](
+    [stub, proto](
       grpc::ClientContext& ctx, v1::PrependResponse& resp, std::function<void(grpc::Status)> cb) {
-      if (!auth.empty()) {
-        ctx.AddMetadata("authorization", auth);
-      }
       stub->async()->Prepend(&ctx, proto.get(), &resp, std::move(cb));
     },
     [handler = std::move(handler), id, proto, retry_attempts, retry_reasons](
@@ -1022,15 +1155,13 @@ component::execute(const operations::lookup_in_request& request,
   const auto id = request.id;
   const auto retry_attempts = request.retries.retry_attempts();
   const auto retry_reasons = request.retries.retry_reasons();
-  const auto auth = current_authorization();
   auto* stub = stubs_->kv.get();
-  return dispatcher_.unary<v1::LookupInResponse>(
+  return dispatch_unary<v1::LookupInResponse>(
+    "couchbase.kv.v1.KvService/LookupIn",
+    request.parent_span,
     timeout,
-    [stub, proto, auth](
+    [stub, proto](
       grpc::ClientContext& ctx, v1::LookupInResponse& resp, std::function<void(grpc::Status)> cb) {
-      if (!auth.empty()) {
-        ctx.AddMetadata("authorization", auth);
-      }
       stub->async()->LookupIn(&ctx, proto.get(), &resp, std::move(cb));
     },
     [handler = std::move(handler), id, proto, request, retry_attempts, retry_reasons](
@@ -1063,15 +1194,13 @@ component::execute(const operations::mutate_in_request& request,
   const auto id = request.id;
   const auto retry_attempts = request.retries.retry_attempts();
   const auto retry_reasons = request.retries.retry_reasons();
-  const auto auth = current_authorization();
   auto* stub = stubs_->kv.get();
-  return dispatcher_.unary<v1::MutateInResponse>(
+  return dispatch_unary<v1::MutateInResponse>(
+    "couchbase.kv.v1.KvService/MutateIn",
+    request.parent_span,
     timeout,
-    [stub, proto, auth](
+    [stub, proto](
       grpc::ClientContext& ctx, v1::MutateInResponse& resp, std::function<void(grpc::Status)> cb) {
-      if (!auth.empty()) {
-        ctx.AddMetadata("authorization", auth);
-      }
       stub->async()->MutateIn(&ctx, proto.get(), &resp, std::move(cb));
     },
     [handler = std::move(handler),
@@ -1126,7 +1255,6 @@ component::execute(const operations::query_request& request,
   }
 
   auto proto = std::make_shared<query_v1::QueryRequest>(query::encode(request));
-  const auto auth = current_authorization();
   // N1QL is the one service where read-only-ness is a property of the statement rather than of
   // the operation, and the request already carries the flag, so a timed-out read-only query is
   // reported as unambiguous exactly like a KV read.
@@ -1146,13 +1274,12 @@ component::execute(const operations::query_request& request,
     stream->callback = std::move(*request.row_callback);
   }
 
-  return dispatcher_.server_stream<query_v1::QueryResponse>(
+  return dispatch_server_stream<query_v1::QueryResponse>(
+    "couchbase.query.v1.QueryService/Query",
+    request.parent_span,
     timeout,
-    [stub, proto, auth](grpc::ClientContext& ctx,
-                        grpc::ClientReadReactor<query_v1::QueryResponse>* reactor) {
-      if (!auth.empty()) {
-        ctx.AddMetadata("authorization", auth);
-      }
+    [stub, proto](grpc::ClientContext& ctx,
+                  grpc::ClientReadReactor<query_v1::QueryResponse>* reactor) {
       stub->async()->Query(&ctx, proto.get(), reactor);
     },
     [rows, meta, meta_received, stream](query_v1::QueryResponse message) {
@@ -1243,7 +1370,6 @@ component::execute(const operations::analytics_request& request,
   }
 
   auto proto = std::make_shared<analytics_v1::AnalyticsQueryRequest>(analytics::encode(request));
-  const auto auth = current_authorization();
   // Analytics carries the same readonly flag as N1QL, so the same RFC 77 rule applies.
   const auto kind = operation_kind_for(request);
   auto* stub = stubs_->analytics.get();
@@ -1260,13 +1386,12 @@ component::execute(const operations::analytics_request& request,
     stream->callback = std::move(*request.row_callback);
   }
 
-  return dispatcher_.server_stream<analytics_v1::AnalyticsQueryResponse>(
+  return dispatch_server_stream<analytics_v1::AnalyticsQueryResponse>(
+    "couchbase.analytics.v1.AnalyticsService/AnalyticsQuery",
+    request.parent_span,
     timeout,
-    [stub, proto, auth](grpc::ClientContext& ctx,
-                        grpc::ClientReadReactor<analytics_v1::AnalyticsQueryResponse>* reactor) {
-      if (!auth.empty()) {
-        ctx.AddMetadata("authorization", auth);
-      }
+    [stub, proto](grpc::ClientContext& ctx,
+                  grpc::ClientReadReactor<analytics_v1::AnalyticsQueryResponse>* reactor) {
       stub->async()->AnalyticsQuery(&ctx, proto.get(), reactor);
     },
     [rows, meta, meta_received, stream](analytics_v1::AnalyticsQueryResponse message) {
@@ -1363,18 +1488,16 @@ component::execute(const operations::search_request& request,
   }
 
   auto proto = std::make_shared<search_v1::SearchQueryRequest>(std::move(*encoded));
-  const auto auth = current_authorization();
   const auto kind = operation_kind_for(request);
   auto* stub = stubs_->search.get();
   auto response = std::make_shared<operations::search_response>();
 
-  return dispatcher_.server_stream<search_v1::SearchQueryResponse>(
+  return dispatch_server_stream<search_v1::SearchQueryResponse>(
+    "couchbase.search.v1.SearchService/SearchQuery",
+    request.parent_span,
     timeout,
-    [stub, proto, auth](grpc::ClientContext& ctx,
-                        grpc::ClientReadReactor<search_v1::SearchQueryResponse>* reactor) {
-      if (!auth.empty()) {
-        ctx.AddMetadata("authorization", auth);
-      }
+    [stub, proto](grpc::ClientContext& ctx,
+                  grpc::ClientReadReactor<search_v1::SearchQueryResponse>* reactor) {
       stub->async()->SearchQuery(&ctx, proto.get(), reactor);
     },
     [response](search_v1::SearchQueryResponse message) {
@@ -1429,18 +1552,16 @@ component::execute(const operations::document_view_request& request,
   }
 
   auto proto = std::make_shared<view_v1::ViewQueryRequest>(view::encode(request));
-  const auto auth = current_authorization();
   const auto kind = operation_kind_for(request);
   auto* stub = stubs_->view.get();
   auto response = std::make_shared<operations::document_view_response>();
 
-  return dispatcher_.server_stream<view_v1::ViewQueryResponse>(
+  return dispatch_server_stream<view_v1::ViewQueryResponse>(
+    "couchbase.view.v1.ViewService/ViewQuery",
+    request.parent_span,
     timeout,
-    [stub, proto, auth](grpc::ClientContext& ctx,
-                        grpc::ClientReadReactor<view_v1::ViewQueryResponse>* reactor) {
-      if (!auth.empty()) {
-        ctx.AddMetadata("authorization", auth);
-      }
+    [stub, proto](grpc::ClientContext& ctx,
+                  grpc::ClientReadReactor<view_v1::ViewQueryResponse>* reactor) {
       stub->async()->ViewQuery(&ctx, proto.get(), reactor);
     },
     [response](view_v1::ViewQueryResponse message) {
@@ -1475,17 +1596,15 @@ component::execute(
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired_ctx(dispatcher_, handler, stamped_management(request));
   }
-  const auto auth = current_authorization();
   const auto kind = operation_kind_for(request);
   auto* stub = stubs_->bucket_admin.get();
-  return dispatcher_.unary<bucket_admin_v1::ListBucketsResponse>(
+  return dispatch_unary<bucket_admin_v1::ListBucketsResponse>(
+    "couchbase.admin.bucket.v1.BucketAdminService/ListBuckets",
+    request.parent_span,
     timeout,
-    [stub, proto, auth](grpc::ClientContext& ctx,
-                        bucket_admin_v1::ListBucketsResponse& resp,
-                        std::function<void(grpc::Status)> cb) {
-      if (!auth.empty()) {
-        ctx.AddMetadata("authorization", auth);
-      }
+    [stub, proto](grpc::ClientContext& ctx,
+                  bucket_admin_v1::ListBucketsResponse& resp,
+                  std::function<void(grpc::Status)> cb) {
       stub->async()->ListBuckets(&ctx, proto.get(), &resp, std::move(cb));
     },
     [handler = std::move(handler), proto, client_context_id, kind](
@@ -1514,18 +1633,16 @@ component::execute(
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired_ctx(dispatcher_, handler, stamped_management(request));
   }
-  const auto auth = current_authorization();
   const auto kind = operation_kind_for(request);
   const auto name = request.name;
   auto* stub = stubs_->bucket_admin.get();
-  return dispatcher_.unary<bucket_admin_v1::ListBucketsResponse>(
+  return dispatch_unary<bucket_admin_v1::ListBucketsResponse>(
+    "couchbase.admin.bucket.v1.BucketAdminService/ListBuckets",
+    request.parent_span,
     timeout,
-    [stub, proto, auth](grpc::ClientContext& ctx,
-                        bucket_admin_v1::ListBucketsResponse& resp,
-                        std::function<void(grpc::Status)> cb) {
-      if (!auth.empty()) {
-        ctx.AddMetadata("authorization", auth);
-      }
+    [stub, proto](grpc::ClientContext& ctx,
+                  bucket_admin_v1::ListBucketsResponse& resp,
+                  std::function<void(grpc::Status)> cb) {
       stub->async()->ListBuckets(&ctx, proto.get(), &resp, std::move(cb));
     },
     [handler = std::move(handler), proto, client_context_id, name, kind](
@@ -1576,17 +1693,15 @@ component::execute(
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired_ctx(dispatcher_, handler, stamped_management(request));
   }
-  const auto auth = current_authorization();
   const auto kind = operation_kind_for(request);
   auto* stub = stubs_->bucket_admin.get();
-  return dispatcher_.unary<bucket_admin_v1::CreateBucketResponse>(
+  return dispatch_unary<bucket_admin_v1::CreateBucketResponse>(
+    "couchbase.admin.bucket.v1.BucketAdminService/CreateBucket",
+    request.parent_span,
     timeout,
-    [stub, proto, auth](grpc::ClientContext& ctx,
-                        bucket_admin_v1::CreateBucketResponse& resp,
-                        std::function<void(grpc::Status)> cb) {
-      if (!auth.empty()) {
-        ctx.AddMetadata("authorization", auth);
-      }
+    [stub, proto](grpc::ClientContext& ctx,
+                  bucket_admin_v1::CreateBucketResponse& resp,
+                  std::function<void(grpc::Status)> cb) {
       stub->async()->CreateBucket(&ctx, proto.get(), &resp, std::move(cb));
     },
     [handler = std::move(handler), proto, client_context_id, kind](
@@ -1615,17 +1730,15 @@ component::execute(
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired_ctx(dispatcher_, handler, stamped_management(request));
   }
-  const auto auth = current_authorization();
   const auto kind = operation_kind_for(request);
   auto* stub = stubs_->bucket_admin.get();
-  return dispatcher_.unary<bucket_admin_v1::UpdateBucketResponse>(
+  return dispatch_unary<bucket_admin_v1::UpdateBucketResponse>(
+    "couchbase.admin.bucket.v1.BucketAdminService/UpdateBucket",
+    request.parent_span,
     timeout,
-    [stub, proto, auth](grpc::ClientContext& ctx,
-                        bucket_admin_v1::UpdateBucketResponse& resp,
-                        std::function<void(grpc::Status)> cb) {
-      if (!auth.empty()) {
-        ctx.AddMetadata("authorization", auth);
-      }
+    [stub, proto](grpc::ClientContext& ctx,
+                  bucket_admin_v1::UpdateBucketResponse& resp,
+                  std::function<void(grpc::Status)> cb) {
       stub->async()->UpdateBucket(&ctx, proto.get(), &resp, std::move(cb));
     },
     [handler = std::move(handler), proto, client_context_id, kind](
@@ -1654,17 +1767,15 @@ component::execute(
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired_ctx(dispatcher_, handler, stamped_management(request));
   }
-  const auto auth = current_authorization();
   const auto kind = operation_kind_for(request);
   auto* stub = stubs_->bucket_admin.get();
-  return dispatcher_.unary<bucket_admin_v1::DeleteBucketResponse>(
+  return dispatch_unary<bucket_admin_v1::DeleteBucketResponse>(
+    "couchbase.admin.bucket.v1.BucketAdminService/DeleteBucket",
+    request.parent_span,
     timeout,
-    [stub, proto, auth](grpc::ClientContext& ctx,
-                        bucket_admin_v1::DeleteBucketResponse& resp,
-                        std::function<void(grpc::Status)> cb) {
-      if (!auth.empty()) {
-        ctx.AddMetadata("authorization", auth);
-      }
+    [stub, proto](grpc::ClientContext& ctx,
+                  bucket_admin_v1::DeleteBucketResponse& resp,
+                  std::function<void(grpc::Status)> cb) {
       stub->async()->DeleteBucket(&ctx, proto.get(), &resp, std::move(cb));
     },
     [handler = std::move(handler), proto, client_context_id, kind](
@@ -1690,17 +1801,15 @@ component::execute(
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired_ctx(dispatcher_, handler, stamped_management(request));
   }
-  const auto auth = current_authorization();
   const auto kind = operation_kind_for(request);
   auto* stub = stubs_->bucket_admin.get();
-  return dispatcher_.unary<bucket_admin_v1::FlushBucketResponse>(
+  return dispatch_unary<bucket_admin_v1::FlushBucketResponse>(
+    "couchbase.admin.bucket.v1.BucketAdminService/FlushBucket",
+    request.parent_span,
     timeout,
-    [stub, proto, auth](grpc::ClientContext& ctx,
-                        bucket_admin_v1::FlushBucketResponse& resp,
-                        std::function<void(grpc::Status)> cb) {
-      if (!auth.empty()) {
-        ctx.AddMetadata("authorization", auth);
-      }
+    [stub, proto](grpc::ClientContext& ctx,
+                  bucket_admin_v1::FlushBucketResponse& resp,
+                  std::function<void(grpc::Status)> cb) {
       stub->async()->FlushBucket(&ctx, proto.get(), &resp, std::move(cb));
     },
     [handler = std::move(handler), proto, client_context_id, kind](
@@ -1726,17 +1835,15 @@ component::execute(
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired_ctx(dispatcher_, handler, stamped_management(request));
   }
-  const auto auth = current_authorization();
   const auto kind = operation_kind_for(request);
   auto* stub = stubs_->collection_admin.get();
-  return dispatcher_.unary<collection_admin_v1::ListCollectionsResponse>(
+  return dispatch_unary<collection_admin_v1::ListCollectionsResponse>(
+    "couchbase.admin.collection.v1.CollectionAdminService/ListCollections",
+    request.parent_span,
     timeout,
-    [stub, proto, auth](grpc::ClientContext& ctx,
-                        collection_admin_v1::ListCollectionsResponse& resp,
-                        std::function<void(grpc::Status)> cb) {
-      if (!auth.empty()) {
-        ctx.AddMetadata("authorization", auth);
-      }
+    [stub, proto](grpc::ClientContext& ctx,
+                  collection_admin_v1::ListCollectionsResponse& resp,
+                  std::function<void(grpc::Status)> cb) {
       stub->async()->ListCollections(&ctx, proto.get(), &resp, std::move(cb));
     },
     [handler = std::move(handler), proto, client_context_id, kind](
@@ -1766,17 +1873,15 @@ component::execute(
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired_ctx(dispatcher_, handler, stamped_management(request));
   }
-  const auto auth = current_authorization();
   const auto kind = operation_kind_for(request);
   auto* stub = stubs_->collection_admin.get();
-  return dispatcher_.unary<collection_admin_v1::CreateScopeResponse>(
+  return dispatch_unary<collection_admin_v1::CreateScopeResponse>(
+    "couchbase.admin.collection.v1.CollectionAdminService/CreateScope",
+    request.parent_span,
     timeout,
-    [stub, proto, auth](grpc::ClientContext& ctx,
-                        collection_admin_v1::CreateScopeResponse& resp,
-                        std::function<void(grpc::Status)> cb) {
-      if (!auth.empty()) {
-        ctx.AddMetadata("authorization", auth);
-      }
+    [stub, proto](grpc::ClientContext& ctx,
+                  collection_admin_v1::CreateScopeResponse& resp,
+                  std::function<void(grpc::Status)> cb) {
       stub->async()->CreateScope(&ctx, proto.get(), &resp, std::move(cb));
     },
     [handler = std::move(handler), proto, client_context_id, kind](
@@ -1804,17 +1909,15 @@ component::execute(
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired_ctx(dispatcher_, handler, stamped_management(request));
   }
-  const auto auth = current_authorization();
   const auto kind = operation_kind_for(request);
   auto* stub = stubs_->collection_admin.get();
-  return dispatcher_.unary<collection_admin_v1::DeleteScopeResponse>(
+  return dispatch_unary<collection_admin_v1::DeleteScopeResponse>(
+    "couchbase.admin.collection.v1.CollectionAdminService/DeleteScope",
+    request.parent_span,
     timeout,
-    [stub, proto, auth](grpc::ClientContext& ctx,
-                        collection_admin_v1::DeleteScopeResponse& resp,
-                        std::function<void(grpc::Status)> cb) {
-      if (!auth.empty()) {
-        ctx.AddMetadata("authorization", auth);
-      }
+    [stub, proto](grpc::ClientContext& ctx,
+                  collection_admin_v1::DeleteScopeResponse& resp,
+                  std::function<void(grpc::Status)> cb) {
       stub->async()->DeleteScope(&ctx, proto.get(), &resp, std::move(cb));
     },
     [handler = std::move(handler), proto, client_context_id, kind](
@@ -1869,17 +1972,15 @@ component::execute(
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired_ctx(dispatcher_, handler, stamped_management(request));
   }
-  const auto auth = current_authorization();
   const auto kind = operation_kind_for(request);
   auto* stub = stubs_->collection_admin.get();
-  return dispatcher_.unary<collection_admin_v1::CreateCollectionResponse>(
+  return dispatch_unary<collection_admin_v1::CreateCollectionResponse>(
+    "couchbase.admin.collection.v1.CollectionAdminService/CreateCollection",
+    request.parent_span,
     timeout,
-    [stub, proto, auth](grpc::ClientContext& ctx,
-                        collection_admin_v1::CreateCollectionResponse& resp,
-                        std::function<void(grpc::Status)> cb) {
-      if (!auth.empty()) {
-        ctx.AddMetadata("authorization", auth);
-      }
+    [stub, proto](grpc::ClientContext& ctx,
+                  collection_admin_v1::CreateCollectionResponse& resp,
+                  std::function<void(grpc::Status)> cb) {
       stub->async()->CreateCollection(&ctx, proto.get(), &resp, std::move(cb));
     },
     [handler = std::move(handler), proto, client_context_id, kind](
@@ -1946,17 +2047,15 @@ component::execute(
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired_ctx(dispatcher_, handler, stamped_management(request));
   }
-  const auto auth = current_authorization();
   const auto kind = operation_kind_for(request);
   auto* stub = stubs_->collection_admin.get();
-  return dispatcher_.unary<collection_admin_v1::UpdateCollectionResponse>(
+  return dispatch_unary<collection_admin_v1::UpdateCollectionResponse>(
+    "couchbase.admin.collection.v1.CollectionAdminService/UpdateCollection",
+    request.parent_span,
     timeout,
-    [stub, proto, auth](grpc::ClientContext& ctx,
-                        collection_admin_v1::UpdateCollectionResponse& resp,
-                        std::function<void(grpc::Status)> cb) {
-      if (!auth.empty()) {
-        ctx.AddMetadata("authorization", auth);
-      }
+    [stub, proto](grpc::ClientContext& ctx,
+                  collection_admin_v1::UpdateCollectionResponse& resp,
+                  std::function<void(grpc::Status)> cb) {
       stub->async()->UpdateCollection(&ctx, proto.get(), &resp, std::move(cb));
     },
     [handler = std::move(handler), proto, client_context_id, kind](
@@ -1985,17 +2084,15 @@ component::execute(
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired_ctx(dispatcher_, handler, stamped_management(request));
   }
-  const auto auth = current_authorization();
   const auto kind = operation_kind_for(request);
   auto* stub = stubs_->collection_admin.get();
-  return dispatcher_.unary<collection_admin_v1::DeleteCollectionResponse>(
+  return dispatch_unary<collection_admin_v1::DeleteCollectionResponse>(
+    "couchbase.admin.collection.v1.CollectionAdminService/DeleteCollection",
+    request.parent_span,
     timeout,
-    [stub, proto, auth](grpc::ClientContext& ctx,
-                        collection_admin_v1::DeleteCollectionResponse& resp,
-                        std::function<void(grpc::Status)> cb) {
-      if (!auth.empty()) {
-        ctx.AddMetadata("authorization", auth);
-      }
+    [stub, proto](grpc::ClientContext& ctx,
+                  collection_admin_v1::DeleteCollectionResponse& resp,
+                  std::function<void(grpc::Status)> cb) {
       stub->async()->DeleteCollection(&ctx, proto.get(), &resp, std::move(cb));
     },
     [handler = std::move(handler), proto, client_context_id, kind](
@@ -2022,17 +2119,15 @@ component::execute(
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired_ctx(dispatcher_, handler, stamped_management(request));
   }
-  const auto auth = current_authorization();
   const auto kind = operation_kind_for(request);
   auto* stub = stubs_->query_admin.get();
-  return dispatcher_.unary<query_admin_v1::GetAllIndexesResponse>(
+  return dispatch_unary<query_admin_v1::GetAllIndexesResponse>(
+    "couchbase.admin.query.v1.QueryAdminService/GetAllIndexes",
+    request.parent_span,
     timeout,
-    [stub, proto, auth](grpc::ClientContext& ctx,
-                        query_admin_v1::GetAllIndexesResponse& resp,
-                        std::function<void(grpc::Status)> cb) {
-      if (!auth.empty()) {
-        ctx.AddMetadata("authorization", auth);
-      }
+    [stub, proto](grpc::ClientContext& ctx,
+                  query_admin_v1::GetAllIndexesResponse& resp,
+                  std::function<void(grpc::Status)> cb) {
       stub->async()->GetAllIndexes(&ctx, proto.get(), &resp, std::move(cb));
     },
     [handler = std::move(handler), proto, client_context_id, kind](
@@ -2070,21 +2165,19 @@ component::execute(
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired_ctx(dispatcher_, handler, stamped_management(request));
   }
-  const auto auth = current_authorization();
   const auto kind = operation_kind_for(request);
   auto* stub = stubs_->query_admin.get();
 
   if (request.is_primary) {
     auto proto = std::make_shared<query_admin_v1::CreatePrimaryIndexRequest>(
       query_index_admin::encode_create_primary(request));
-    return dispatcher_.unary<query_admin_v1::CreatePrimaryIndexResponse>(
+    return dispatch_unary<query_admin_v1::CreatePrimaryIndexResponse>(
+      "couchbase.admin.query.v1.QueryAdminService/CreatePrimaryIndex",
+      request.parent_span,
       timeout,
-      [stub, proto, auth](grpc::ClientContext& ctx,
-                          query_admin_v1::CreatePrimaryIndexResponse& resp,
-                          std::function<void(grpc::Status)> cb) {
-        if (!auth.empty()) {
-          ctx.AddMetadata("authorization", auth);
-        }
+      [stub, proto](grpc::ClientContext& ctx,
+                    query_admin_v1::CreatePrimaryIndexResponse& resp,
+                    std::function<void(grpc::Status)> cb) {
         stub->async()->CreatePrimaryIndex(&ctx, proto.get(), &resp, std::move(cb));
       },
       [handler = std::move(handler), proto, client_context_id, kind](
@@ -2100,14 +2193,13 @@ component::execute(
   auto proto =
     std::make_shared<query_admin_v1::CreateIndexRequest>(query_index_admin::encode_create(request));
   if (!query_index_admin::can_retry_unquoted_keys(request)) {
-    return dispatcher_.unary<query_admin_v1::CreateIndexResponse>(
+    return dispatch_unary<query_admin_v1::CreateIndexResponse>(
+      "couchbase.admin.query.v1.QueryAdminService/CreateIndex",
+      request.parent_span,
       timeout,
-      [stub, proto, auth](grpc::ClientContext& ctx,
-                          query_admin_v1::CreateIndexResponse& resp,
-                          std::function<void(grpc::Status)> cb) {
-        if (!auth.empty()) {
-          ctx.AddMetadata("authorization", auth);
-        }
+      [stub, proto](grpc::ClientContext& ctx,
+                    query_admin_v1::CreateIndexResponse& resp,
+                    std::function<void(grpc::Status)> cb) {
         stub->async()->CreateIndex(&ctx, proto.get(), &resp, std::move(cb));
       },
       [handler = std::move(handler), proto, client_context_id, kind](
@@ -2145,24 +2237,28 @@ component::execute(
   auto unquoted_proto = std::make_shared<query_admin_v1::CreateIndexRequest>(
     query_index_admin::encode_create_unquoted(request));
   const auto deadline = std::chrono::steady_clock::now() + timeout;
+  const auto auth = current_authorization();
   auto stubs_ref = stubs_;
+  auto tracer_ref = tracer_;
+  auto parent_span = request.parent_span;
   auto* io = &dispatcher_.io_context();
   auto tracker = dispatcher_.tracker();
 
-  auto first_call = dispatcher_.unary<query_admin_v1::CreateIndexResponse>(
+  auto first_call = dispatch_unary<query_admin_v1::CreateIndexResponse>(
+    "couchbase.admin.query.v1.QueryAdminService/CreateIndex",
+    parent_span,
     timeout,
-    [stub, proto, auth](grpc::ClientContext& ctx,
-                        query_admin_v1::CreateIndexResponse& resp,
-                        std::function<void(grpc::Status)> cb) {
-      if (!auth.empty()) {
-        ctx.AddMetadata("authorization", auth);
-      }
+    [stub, proto](grpc::ClientContext& ctx,
+                  query_admin_v1::CreateIndexResponse& resp,
+                  std::function<void(grpc::Status)> cb) {
       stub->async()->CreateIndex(&ctx, proto.get(), &resp, std::move(cb));
     },
     [handler = std::move(handler),
      proto,
      unquoted_proto,
      stubs_ref,
+     tracer_ref,
+     parent_span,
      io,
      tracker,
      auth,
@@ -2181,16 +2277,19 @@ component::execute(
         }
         if (allow_retry) {
           auto* retry_stub = stubs_ref->query_admin.get();
-          auto second_call = dispatcher::unary_on<query_admin_v1::CreateIndexResponse>(
+          auto second_call = dispatch_unary_on<query_admin_v1::CreateIndexResponse>(
             *io,
             std::move(tracker),
+            tracer_ref,
+            "couchbase.admin.query.v1.QueryAdminService/CreateIndex",
+            parent_span,
             remaining,
-            [retry_stub, unquoted_proto, auth](grpc::ClientContext& ctx,
-                                               query_admin_v1::CreateIndexResponse& resp,
-                                               std::function<void(grpc::Status)> cb) {
-              if (!auth.empty()) {
-                ctx.AddMetadata("authorization", auth);
-              }
+            [&auth]() -> const std::string& {
+              return auth;
+            },
+            [retry_stub, unquoted_proto](grpc::ClientContext& ctx,
+                                         query_admin_v1::CreateIndexResponse& resp,
+                                         std::function<void(grpc::Status)> cb) {
               retry_stub->async()->CreateIndex(&ctx, unquoted_proto.get(), &resp, std::move(cb));
             },
             [handler = std::move(handler), unquoted_proto, stubs_ref, client_context_id, kind](
@@ -2238,21 +2337,19 @@ component::execute(
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired_ctx(dispatcher_, handler, stamped_management(request));
   }
-  const auto auth = current_authorization();
   const auto kind = operation_kind_for(request);
   auto* stub = stubs_->query_admin.get();
 
   if (request.is_primary) {
     auto proto = std::make_shared<query_admin_v1::DropPrimaryIndexRequest>(
       query_index_admin::encode_drop_primary(request));
-    return dispatcher_.unary<query_admin_v1::DropPrimaryIndexResponse>(
+    return dispatch_unary<query_admin_v1::DropPrimaryIndexResponse>(
+      "couchbase.admin.query.v1.QueryAdminService/DropPrimaryIndex",
+      request.parent_span,
       timeout,
-      [stub, proto, auth](grpc::ClientContext& ctx,
-                          query_admin_v1::DropPrimaryIndexResponse& resp,
-                          std::function<void(grpc::Status)> cb) {
-        if (!auth.empty()) {
-          ctx.AddMetadata("authorization", auth);
-        }
+      [stub, proto](grpc::ClientContext& ctx,
+                    query_admin_v1::DropPrimaryIndexResponse& resp,
+                    std::function<void(grpc::Status)> cb) {
         stub->async()->DropPrimaryIndex(&ctx, proto.get(), &resp, std::move(cb));
       },
       [handler = std::move(handler), proto, client_context_id, kind](
@@ -2267,14 +2364,13 @@ component::execute(
 
   auto proto =
     std::make_shared<query_admin_v1::DropIndexRequest>(query_index_admin::encode_drop(request));
-  return dispatcher_.unary<query_admin_v1::DropIndexResponse>(
+  return dispatch_unary<query_admin_v1::DropIndexResponse>(
+    "couchbase.admin.query.v1.QueryAdminService/DropIndex",
+    request.parent_span,
     timeout,
-    [stub, proto, auth](grpc::ClientContext& ctx,
-                        query_admin_v1::DropIndexResponse& resp,
-                        std::function<void(grpc::Status)> cb) {
-      if (!auth.empty()) {
-        ctx.AddMetadata("authorization", auth);
-      }
+    [stub, proto](grpc::ClientContext& ctx,
+                  query_admin_v1::DropIndexResponse& resp,
+                  std::function<void(grpc::Status)> cb) {
       stub->async()->DropIndex(&ctx, proto.get(), &resp, std::move(cb));
     },
     [handler = std::move(handler), proto, client_context_id, kind](
@@ -2300,17 +2396,15 @@ component::execute(
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired_ctx(dispatcher_, handler, stamped_management(request));
   }
-  const auto auth = current_authorization();
   const auto kind = operation_kind_for(request);
   auto* stub = stubs_->query_admin.get();
-  return dispatcher_.unary<query_admin_v1::BuildDeferredIndexesResponse>(
+  return dispatch_unary<query_admin_v1::BuildDeferredIndexesResponse>(
+    "couchbase.admin.query.v1.QueryAdminService/BuildDeferredIndexes",
+    request.parent_span,
     timeout,
-    [stub, proto, auth](grpc::ClientContext& ctx,
-                        query_admin_v1::BuildDeferredIndexesResponse& resp,
-                        std::function<void(grpc::Status)> cb) {
-      if (!auth.empty()) {
-        ctx.AddMetadata("authorization", auth);
-      }
+    [stub, proto](grpc::ClientContext& ctx,
+                  query_admin_v1::BuildDeferredIndexesResponse& resp,
+                  std::function<void(grpc::Status)> cb) {
       stub->async()->BuildDeferredIndexes(&ctx, proto.get(), &resp, std::move(cb));
     },
     [handler = std::move(handler), proto, client_context_id, kind](
@@ -2338,7 +2432,6 @@ component::execute(
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired_ctx(dispatcher_, handler, stamped_management(request));
   }
-  const auto auth = current_authorization();
   const auto kind = operation_kind_for(request);
   const auto name = request.index.name;
   auto* stub = stubs_->search_admin.get();
@@ -2390,14 +2483,13 @@ component::execute(
     };
 
   if (update_proto) {
-    return dispatcher_.unary<search_admin_v1::UpdateIndexResponse>(
+    return dispatch_unary<search_admin_v1::UpdateIndexResponse>(
+      "couchbase.admin.search.v1.SearchAdminService/UpdateIndex",
+      request.parent_span,
       timeout,
-      [stub, proto = update_proto, auth](grpc::ClientContext& ctx,
-                                         search_admin_v1::UpdateIndexResponse& resp,
-                                         std::function<void(grpc::Status)> cb) {
-        if (!auth.empty()) {
-          ctx.AddMetadata("authorization", auth);
-        }
+      [stub, proto = update_proto](grpc::ClientContext& ctx,
+                                   search_admin_v1::UpdateIndexResponse& resp,
+                                   std::function<void(grpc::Status)> cb) {
         stub->async()->UpdateIndex(&ctx, proto.get(), &resp, std::move(cb));
       },
       [invoke = std::move(invoke), proto = update_proto](
@@ -2405,14 +2497,13 @@ component::execute(
         invoke(std::move(status));
       });
   }
-  return dispatcher_.unary<search_admin_v1::CreateIndexResponse>(
+  return dispatch_unary<search_admin_v1::CreateIndexResponse>(
+    "couchbase.admin.search.v1.SearchAdminService/CreateIndex",
+    request.parent_span,
     timeout,
-    [stub, proto = create_proto, auth](grpc::ClientContext& ctx,
-                                       search_admin_v1::CreateIndexResponse& resp,
-                                       std::function<void(grpc::Status)> cb) {
-      if (!auth.empty()) {
-        ctx.AddMetadata("authorization", auth);
-      }
+    [stub, proto = create_proto](grpc::ClientContext& ctx,
+                                 search_admin_v1::CreateIndexResponse& resp,
+                                 std::function<void(grpc::Status)> cb) {
       stub->async()->CreateIndex(&ctx, proto.get(), &resp, std::move(cb));
     },
     [invoke = std::move(invoke), proto = create_proto](
@@ -2444,17 +2535,15 @@ component::execute(
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired_ctx(dispatcher_, handler, stamped_management(request));
   }
-  const auto auth = current_authorization();
   const auto kind = operation_kind_for(request);
   auto* stub = stubs_->search_admin.get();
-  return dispatcher_.unary<search_admin_v1::GetIndexResponse>(
+  return dispatch_unary<search_admin_v1::GetIndexResponse>(
+    "couchbase.admin.search.v1.SearchAdminService/GetIndex",
+    request.parent_span,
     timeout,
-    [stub, proto, auth](grpc::ClientContext& ctx,
-                        search_admin_v1::GetIndexResponse& resp,
-                        std::function<void(grpc::Status)> cb) {
-      if (!auth.empty()) {
-        ctx.AddMetadata("authorization", auth);
-      }
+    [stub, proto](grpc::ClientContext& ctx,
+                  search_admin_v1::GetIndexResponse& resp,
+                  std::function<void(grpc::Status)> cb) {
       stub->async()->GetIndex(&ctx, proto.get(), &resp, std::move(cb));
     },
     [handler = std::move(handler), proto, client_context_id, kind](
@@ -2498,17 +2587,15 @@ component::execute(
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired_ctx(dispatcher_, handler, stamped_management(request));
   }
-  const auto auth = current_authorization();
   const auto kind = operation_kind_for(request);
   auto* stub = stubs_->search_admin.get();
-  return dispatcher_.unary<search_admin_v1::ListIndexesResponse>(
+  return dispatch_unary<search_admin_v1::ListIndexesResponse>(
+    "couchbase.admin.search.v1.SearchAdminService/ListIndexes",
+    request.parent_span,
     timeout,
-    [stub, proto, auth](grpc::ClientContext& ctx,
-                        search_admin_v1::ListIndexesResponse& resp,
-                        std::function<void(grpc::Status)> cb) {
-      if (!auth.empty()) {
-        ctx.AddMetadata("authorization", auth);
-      }
+    [stub, proto](grpc::ClientContext& ctx,
+                  search_admin_v1::ListIndexesResponse& resp,
+                  std::function<void(grpc::Status)> cb) {
       stub->async()->ListIndexes(&ctx, proto.get(), &resp, std::move(cb));
     },
     [handler = std::move(handler), proto, client_context_id, kind](
@@ -2556,17 +2643,15 @@ component::execute(
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired_ctx(dispatcher_, handler, stamped_management(request));
   }
-  const auto auth = current_authorization();
   const auto kind = operation_kind_for(request);
   auto* stub = stubs_->search_admin.get();
-  return dispatcher_.unary<search_admin_v1::DeleteIndexResponse>(
+  return dispatch_unary<search_admin_v1::DeleteIndexResponse>(
+    "couchbase.admin.search.v1.SearchAdminService/DeleteIndex",
+    request.parent_span,
     timeout,
-    [stub, proto, auth](grpc::ClientContext& ctx,
-                        search_admin_v1::DeleteIndexResponse& resp,
-                        std::function<void(grpc::Status)> cb) {
-      if (!auth.empty()) {
-        ctx.AddMetadata("authorization", auth);
-      }
+    [stub, proto](grpc::ClientContext& ctx,
+                  search_admin_v1::DeleteIndexResponse& resp,
+                  std::function<void(grpc::Status)> cb) {
       stub->async()->DeleteIndex(&ctx, proto.get(), &resp, std::move(cb));
     },
     [handler = std::move(handler), proto, client_context_id, kind](
@@ -2604,17 +2689,15 @@ component::execute(
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired_ctx(dispatcher_, handler, stamped_management(request));
   }
-  const auto auth = current_authorization();
   const auto kind = operation_kind_for(request);
   auto* stub = stubs_->search_admin.get();
-  return dispatcher_.unary<search_admin_v1::AnalyzeDocumentResponse>(
+  return dispatch_unary<search_admin_v1::AnalyzeDocumentResponse>(
+    "couchbase.admin.search.v1.SearchAdminService/AnalyzeDocument",
+    request.parent_span,
     timeout,
-    [stub, proto, auth](grpc::ClientContext& ctx,
-                        search_admin_v1::AnalyzeDocumentResponse& resp,
-                        std::function<void(grpc::Status)> cb) {
-      if (!auth.empty()) {
-        ctx.AddMetadata("authorization", auth);
-      }
+    [stub, proto](grpc::ClientContext& ctx,
+                  search_admin_v1::AnalyzeDocumentResponse& resp,
+                  std::function<void(grpc::Status)> cb) {
       stub->async()->AnalyzeDocument(&ctx, proto.get(), &resp, std::move(cb));
     },
     [handler = std::move(handler), proto, client_context_id, kind](
@@ -2654,17 +2737,15 @@ component::execute(
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired_ctx(dispatcher_, handler, stamped_management(request));
   }
-  const auto auth = current_authorization();
   const auto kind = operation_kind_for(request);
   auto* stub = stubs_->search_admin.get();
-  return dispatcher_.unary<search_admin_v1::GetIndexedDocumentsCountResponse>(
+  return dispatch_unary<search_admin_v1::GetIndexedDocumentsCountResponse>(
+    "couchbase.admin.search.v1.SearchAdminService/GetIndexedDocumentsCount",
+    request.parent_span,
     timeout,
-    [stub, proto, auth](grpc::ClientContext& ctx,
-                        search_admin_v1::GetIndexedDocumentsCountResponse& resp,
-                        std::function<void(grpc::Status)> cb) {
-      if (!auth.empty()) {
-        ctx.AddMetadata("authorization", auth);
-      }
+    [stub, proto](grpc::ClientContext& ctx,
+                  search_admin_v1::GetIndexedDocumentsCountResponse& resp,
+                  std::function<void(grpc::Status)> cb) {
       stub->async()->GetIndexedDocumentsCount(&ctx, proto.get(), &resp, std::move(cb));
     },
     [handler = std::move(handler), proto, client_context_id, kind](
@@ -2694,7 +2775,6 @@ component::execute(
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired_ctx(dispatcher_, handler, stamped_management(request));
   }
-  const auto auth = current_authorization();
   const auto kind = operation_kind_for(request);
   const auto name = request.index_name;
   const auto bucket = request.bucket_name;
@@ -2717,14 +2797,13 @@ component::execute(
     if (scope.has_value()) {
       proto->set_scope_name(*scope);
     }
-    return dispatcher_.unary<search_admin_v1::PauseIndexIngestResponse>(
+    return dispatch_unary<search_admin_v1::PauseIndexIngestResponse>(
+      "couchbase.admin.search.v1.SearchAdminService/PauseIndexIngest",
+      request.parent_span,
       timeout,
-      [stub, proto, auth](grpc::ClientContext& ctx,
-                          search_admin_v1::PauseIndexIngestResponse& resp,
-                          std::function<void(grpc::Status)> cb) {
-        if (!auth.empty()) {
-          ctx.AddMetadata("authorization", auth);
-        }
+      [stub, proto](grpc::ClientContext& ctx,
+                    search_admin_v1::PauseIndexIngestResponse& resp,
+                    std::function<void(grpc::Status)> cb) {
         stub->async()->PauseIndexIngest(&ctx, proto.get(), &resp, std::move(cb));
       },
       [invoke = std::move(invoke),
@@ -2740,14 +2819,13 @@ component::execute(
   if (scope.has_value()) {
     proto->set_scope_name(*scope);
   }
-  return dispatcher_.unary<search_admin_v1::ResumeIndexIngestResponse>(
+  return dispatch_unary<search_admin_v1::ResumeIndexIngestResponse>(
+    "couchbase.admin.search.v1.SearchAdminService/ResumeIndexIngest",
+    request.parent_span,
     timeout,
-    [stub, proto, auth](grpc::ClientContext& ctx,
-                        search_admin_v1::ResumeIndexIngestResponse& resp,
-                        std::function<void(grpc::Status)> cb) {
-      if (!auth.empty()) {
-        ctx.AddMetadata("authorization", auth);
-      }
+    [stub, proto](grpc::ClientContext& ctx,
+                  search_admin_v1::ResumeIndexIngestResponse& resp,
+                  std::function<void(grpc::Status)> cb) {
       stub->async()->ResumeIndexIngest(&ctx, proto.get(), &resp, std::move(cb));
     },
     [invoke = std::move(invoke),
@@ -2771,7 +2849,6 @@ component::execute(
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired_ctx(dispatcher_, handler, stamped_management(request));
   }
-  const auto auth = current_authorization();
   const auto kind = operation_kind_for(request);
   const auto name = request.index_name;
   const auto bucket = request.bucket_name;
@@ -2794,14 +2871,13 @@ component::execute(
     if (scope.has_value()) {
       proto->set_scope_name(*scope);
     }
-    return dispatcher_.unary<search_admin_v1::AllowIndexQueryingResponse>(
+    return dispatch_unary<search_admin_v1::AllowIndexQueryingResponse>(
+      "couchbase.admin.search.v1.SearchAdminService/AllowIndexQuerying",
+      request.parent_span,
       timeout,
-      [stub, proto, auth](grpc::ClientContext& ctx,
-                          search_admin_v1::AllowIndexQueryingResponse& resp,
-                          std::function<void(grpc::Status)> cb) {
-        if (!auth.empty()) {
-          ctx.AddMetadata("authorization", auth);
-        }
+      [stub, proto](grpc::ClientContext& ctx,
+                    search_admin_v1::AllowIndexQueryingResponse& resp,
+                    std::function<void(grpc::Status)> cb) {
         stub->async()->AllowIndexQuerying(&ctx, proto.get(), &resp, std::move(cb));
       },
       [invoke = std::move(invoke),
@@ -2817,14 +2893,13 @@ component::execute(
   if (scope.has_value()) {
     proto->set_scope_name(*scope);
   }
-  return dispatcher_.unary<search_admin_v1::DisallowIndexQueryingResponse>(
+  return dispatch_unary<search_admin_v1::DisallowIndexQueryingResponse>(
+    "couchbase.admin.search.v1.SearchAdminService/DisallowIndexQuerying",
+    request.parent_span,
     timeout,
-    [stub, proto, auth](grpc::ClientContext& ctx,
-                        search_admin_v1::DisallowIndexQueryingResponse& resp,
-                        std::function<void(grpc::Status)> cb) {
-      if (!auth.empty()) {
-        ctx.AddMetadata("authorization", auth);
-      }
+    [stub, proto](grpc::ClientContext& ctx,
+                  search_admin_v1::DisallowIndexQueryingResponse& resp,
+                  std::function<void(grpc::Status)> cb) {
       stub->async()->DisallowIndexQuerying(&ctx, proto.get(), &resp, std::move(cb));
     },
     [invoke = std::move(invoke),
@@ -2848,7 +2923,6 @@ component::execute(
   if (timeout <= std::chrono::milliseconds::zero()) {
     return fail_expired_ctx(dispatcher_, handler, stamped_management(request));
   }
-  const auto auth = current_authorization();
   const auto kind = operation_kind_for(request);
   const auto name = request.index_name;
   const auto bucket = request.bucket_name;
@@ -2871,14 +2945,13 @@ component::execute(
     if (scope.has_value()) {
       proto->set_scope_name(*scope);
     }
-    return dispatcher_.unary<search_admin_v1::FreezeIndexPlanResponse>(
+    return dispatch_unary<search_admin_v1::FreezeIndexPlanResponse>(
+      "couchbase.admin.search.v1.SearchAdminService/FreezeIndexPlan",
+      request.parent_span,
       timeout,
-      [stub, proto, auth](grpc::ClientContext& ctx,
-                          search_admin_v1::FreezeIndexPlanResponse& resp,
-                          std::function<void(grpc::Status)> cb) {
-        if (!auth.empty()) {
-          ctx.AddMetadata("authorization", auth);
-        }
+      [stub, proto](grpc::ClientContext& ctx,
+                    search_admin_v1::FreezeIndexPlanResponse& resp,
+                    std::function<void(grpc::Status)> cb) {
         stub->async()->FreezeIndexPlan(&ctx, proto.get(), &resp, std::move(cb));
       },
       [invoke = std::move(invoke),
@@ -2894,14 +2967,13 @@ component::execute(
   if (scope.has_value()) {
     proto->set_scope_name(*scope);
   }
-  return dispatcher_.unary<search_admin_v1::UnfreezeIndexPlanResponse>(
+  return dispatch_unary<search_admin_v1::UnfreezeIndexPlanResponse>(
+    "couchbase.admin.search.v1.SearchAdminService/UnfreezeIndexPlan",
+    request.parent_span,
     timeout,
-    [stub, proto, auth](grpc::ClientContext& ctx,
-                        search_admin_v1::UnfreezeIndexPlanResponse& resp,
-                        std::function<void(grpc::Status)> cb) {
-      if (!auth.empty()) {
-        ctx.AddMetadata("authorization", auth);
-      }
+    [stub, proto](grpc::ClientContext& ctx,
+                  search_admin_v1::UnfreezeIndexPlanResponse& resp,
+                  std::function<void(grpc::Status)> cb) {
       stub->async()->UnfreezeIndexPlan(&ctx, proto.get(), &resp, std::move(cb));
     },
     [invoke = std::move(invoke),
