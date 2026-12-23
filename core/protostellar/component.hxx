@@ -265,6 +265,9 @@ public:
   // Out of line: `stubs` is incomplete here, so its deleter cannot be instantiated in this header.
   ~component();
 
+  // Cancels and drains in-flight calls and rejects subsequent dispatches. Idempotent.
+  void close();
+
   // The channel every call of this component is issued on.
   [[nodiscard]] auto channel() const -> const std::shared_ptr<grpc::Channel>&;
 
@@ -461,7 +464,6 @@ private:
 
   [[nodiscard]] auto current_authorization() const -> std::string;
 
-  asio::io_context& io_;
   std::unique_ptr<stubs> stubs_;
   mutable std::mutex authorization_mutex_;
   std::string authorization_;

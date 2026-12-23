@@ -25,6 +25,8 @@
 #include <couchbase/retry_strategy.hxx>
 
 #include <asio/steady_timer.hpp>
+
+#include <unordered_map>
 #endif
 
 #define COUCHBASE_CXX_CLIENT_IGNORE_CORE_DEPRECATIONS
@@ -486,6 +488,81 @@ make_component_timeouts(const cluster_options& options) -> protostellar::compone
   timeouts.view = options.view_timeout;
   timeouts.management = options.management_timeout;
   return timeouts;
+}
+
+enum class protostellar_retry_wait_outcome {
+  expired,
+  closed,
+  aborted,
+};
+
+// Tracks one couchbase2 retry-backoff timer so cluster_impl::finish_close() can cancel it and
+// deliver cluster_closed immediately. The single atomic claim guarantees at most one caller
+// touches `timer` or `on_complete` after async_wait() returns.
+struct protostellar_retry_wait {
+  std::optional<asio::steady_timer> timer;
+  std::atomic_bool completed{ false };
+  utils::movable_function<void(protostellar_retry_wait_outcome)> on_complete{};
+
+  protostellar_retry_wait(asio::io_context& ctx, std::chrono::steady_clock::time_point when)
+    : timer(std::in_place, ctx, when)
+  {
+  }
+
+  protostellar_retry_wait(const protostellar_retry_wait&) = delete;
+  protostellar_retry_wait(protostellar_retry_wait&&) = delete;
+  auto operator=(const protostellar_retry_wait&) -> protostellar_retry_wait& = delete;
+  auto operator=(protostellar_retry_wait&&) -> protostellar_retry_wait& = delete;
+  ~protostellar_retry_wait() = default;
+};
+
+[[nodiscard]] auto
+capped_retry_time(std::chrono::steady_clock::time_point now,
+                  std::chrono::milliseconds delay,
+                  std::chrono::steady_clock::time_point deadline)
+  -> std::chrono::steady_clock::time_point
+{
+  if (delay <= std::chrono::milliseconds::zero()) {
+    return std::min(now, deadline);
+  }
+  if (deadline <= now) {
+    return deadline;
+  }
+  const auto remaining = deadline - now;
+  const auto remaining_ms = std::chrono::duration_cast<std::chrono::milliseconds>(remaining);
+  if (delay > remaining_ms) {
+    return deadline;
+  }
+  return std::min(now + delay, deadline);
+}
+
+template<class Request>
+auto
+make_protostellar_kv_closed_response(const Request& request) -> typename Request::response_type
+{
+  return request.make_response(make_key_value_error_context(errc::network::cluster_closed,
+                                                            request.id,
+                                                            request.retries.retry_attempts(),
+                                                            request.retries.retry_reasons()),
+                               typename Request::encoded_response_type{});
+}
+
+template<class Request>
+auto
+make_protostellar_http_closed_response(Request& request, const io::retry_context<false>& retries) ->
+  typename Request::response_type
+{
+  using response_type = typename Request::response_type;
+  using error_context_type = decltype(response_type::ctx);
+  error_context_type ctx{};
+  ctx.ec = errc::network::cluster_closed;
+  ctx.retry_attempts = retries.retry_attempts();
+  ctx.retry_reasons = retries.retry_reasons();
+  if constexpr (has_client_context_id<Request>::value &&
+                has_client_context_id<error_context_type>::value) {
+    ctx.client_context_id = request.client_context_id.value_or(std::string{});
+  }
+  return request.make_response(std::move(ctx), typename Request::encoded_response_type{});
 }
 #endif
 [[nodiscard]] auto
@@ -1114,7 +1191,7 @@ public:
         make_key_value_error_context(errc::network::cluster_closed, request.id), response_type{}));
     }
 #ifdef COUCHBASE_CXX_CLIENT_BUILD_COUCHBASE2
-    if (auto component = protostellar_component(); component) {
+    if (is_protostellar()) {
       if constexpr (protostellar::component_supports_v<Request>) {
         execute_protostellar(std::move(request), std::forward<Handler>(handler));
         return;
@@ -1195,10 +1272,17 @@ public:
   {
     using response_type = typename Request::encoded_response_type;
     if (stopped_) {
-      return handler(request.make_response({ errc::network::cluster_closed }, response_type{}));
+      using full_response_type = typename Request::response_type;
+      using error_context_type = decltype(full_response_type::ctx);
+      error_context_type ctx{ errc::network::cluster_closed };
+      if constexpr (has_client_context_id<Request>::value &&
+                    has_client_context_id<error_context_type>::value) {
+        ctx.client_context_id = request.client_context_id.value_or(std::string{});
+      }
+      return handler(request.make_response(std::move(ctx), response_type{}));
     }
 #ifdef COUCHBASE_CXX_CLIENT_BUILD_COUCHBASE2
-    if (auto component = protostellar_component(); component) {
+    if (is_protostellar()) {
       if constexpr (component_routes<Request>::value) {
         // Query/analytics/search/view/management requests carry no retry_context on the request, so
         // execute_protostellar_http supplies the retry state and re-dispatches a retryable
@@ -1587,13 +1671,8 @@ public:
     // Re-read through the locked accessor on every attempt: a retry re-enters this
     // function from a timer, long after the caller checked.
     auto component = protostellar_component();
-    if (!component) {
-      return handler(
-        request->make_response(make_key_value_error_context(errc::network::cluster_closed,
-                                                            request->id,
-                                                            request->retries.retry_attempts(),
-                                                            request->retries.retry_reasons()),
-                               typename Request::encoded_response_type{}));
+    if (stopped_ || !component) {
+      return handler(make_protostellar_kv_closed_response(*request));
     }
     component->execute(
       *request,
@@ -1606,58 +1685,37 @@ public:
                             : self->origin_.options().default_retry_strategy_;
           if (strategy) {
             const auto action = strategy->retry_after(request->retries, reason.value());
-            // The wait is capped at the deadline rather than the retry being refused for landing
-            // past it. Refusing would end the operation early on the last attempt's transport
-            // error -- temporary_failure for an unreachable gateway -- while the caller's budget
-            // was still running, so the same condition that times out over the classic transport
-            // would report a different code here. Capping lets the operation use its whole budget
-            // and end on the deadline: the attempt scheduled at it gets a non-positive remainder
-            // above, which the component answers as a timeout carrying the accumulated attempts
-            // and reasons. That is terminal, so the loop cannot spin on it -- retry_reason_for
-            // does not classify a timeout as retryable. Both other implementations of this loop
-            // cap the same way (io/retry_orchestrator.hxx cap_duration, and Java's
-            // RetryOrchestratorProtostellar.capDuration).
+            // The wait is capped at the deadline so the operation uses its whole budget and ends
+            // on the deadline: the attempt scheduled at it gets a non-positive remainder above,
+            // which the component answers as a timeout carrying the accumulated attempts and
+            // reasons. That is terminal, so the loop cannot spin on it -- retry_reason_for does
+            // not classify a timeout as retryable.
             const auto when =
-              std::min(std::chrono::steady_clock::now() + action.duration(), deadline);
+              capped_retry_time(std::chrono::steady_clock::now(), action.duration(), deadline);
             if (action.need_to_retry()) {
-              if (self->stopped_) {
-                // A retry was due and will not happen: close() latches stopped_ before it clears
-                // the component, so this completion arrived after the close. The transport error
-                // the next attempt would have replaced is not the caller's answer -- reporting it
-                // says "try again" about a cluster that is gone -- so report the close, as the
-                // re-entry below does once the component is cleared. Gating on a due retry keeps a
-                // terminal response out of this: request_canceled in particular carries the
-                // CXXCBC-909 rule that the statement must not be replayed.
-                return handler(request->make_response(
-                  make_key_value_error_context(errc::network::cluster_closed,
-                                               request->id,
-                                               request->retries.retry_attempts(),
-                                               request->retries.retry_reasons()),
-                  typename Request::encoded_response_type{}));
-              }
-              // Recorded before the re-issue, so the next attempt carries the accumulated count
-              // and the error context it builds reports the retries that preceded it.
-              request->retries.record_retry_attempt(reason.value());
-              auto timer = std::make_shared<asio::steady_timer>(self->ctx_);
-              timer->expires_at(when);
-              timer->async_wait([self,
-                                 request,
-                                 handler = std::move(handler),
-                                 deadline,
-                                 response = std::move(response),
-                                 timer](const std::error_code& timer_ec) mutable {
-                if (timer_ec) {
-                  // Timer cancelled: deliver the last retryable response rather than dropping
-                  // the caller's completion, which would hang it.
-                  handler(std::move(response));
-                  return;
-                }
-                // A cluster closed during the backoff is answered by dispatch_protostellar,
-                // which re-reads the component under the lock and reports cluster_closed. The
-                // last retryable response would instead report a temporary failure, which reads
-                // as "retry later" for a cluster that is gone.
-                self->dispatch_protostellar(std::move(request), std::move(handler), deadline);
-              });
+              const auto reason_value = reason.value();
+              self->schedule_protostellar_retry(
+                when,
+                [request, reason_value]() {
+                  request->retries.record_retry_attempt(reason_value);
+                },
+                [self,
+                 request,
+                 handler = std::move(handler),
+                 deadline,
+                 response = std::move(response)](protostellar_retry_wait_outcome outcome) mutable {
+                  switch (outcome) {
+                    case protostellar_retry_wait_outcome::expired:
+                      self->dispatch_protostellar(std::move(request), std::move(handler), deadline);
+                      return;
+                    case protostellar_retry_wait_outcome::closed:
+                      handler(make_protostellar_kv_closed_response(*request));
+                      return;
+                    case protostellar_retry_wait_outcome::aborted:
+                      handler(std::move(response));
+                      return;
+                  }
+                });
               return;
             }
           }
@@ -1725,14 +1783,8 @@ public:
     // Re-read through the locked accessor on every attempt: a retry re-enters this
     // function from a timer, long after the caller checked.
     auto component = protostellar_component();
-    if (!component) {
-      auto response = request.make_response({ errc::network::cluster_closed },
-                                            typename Request::encoded_response_type{});
-      // A cluster closed mid-backoff reaches here with attempts already behind it, and dropping
-      // them would report the operation as never retried.
-      response.ctx.retry_attempts = retries->retry_attempts();
-      response.ctx.retry_reasons = retries->retry_reasons();
-      return handler(std::move(response));
+    if (stopped_ || !component) {
+      return handler(make_protostellar_http_closed_response(request, *retries));
     }
 
     auto request_ptr = std::make_shared<Request>(std::move(request));
@@ -1759,44 +1811,39 @@ public:
           if (retries->strategy()) {
             const auto action = retries->strategy()->retry_after(*retries, reason.value());
             const auto when =
-              std::min(std::chrono::steady_clock::now() + action.duration(), deadline);
+              capped_retry_time(std::chrono::steady_clock::now(), action.duration(), deadline);
             if (action.need_to_retry()) {
-              if (self->stopped_) {
-                // See dispatch_protostellar(): a retry the close will not let happen reports the
-                // close, not the error the next attempt would have replaced.
-                auto closed = request_ptr->make_response({ errc::network::cluster_closed },
-                                                         typename Request::encoded_response_type{});
-                closed.ctx.retry_attempts = retries->retry_attempts();
-                closed.ctx.retry_reasons = retries->retry_reasons();
-                return handler(std::move(closed));
-              }
-              retries->record_retry_attempt(reason.value());
-              auto timer = std::make_shared<asio::steady_timer>(self->ctx_);
-              timer->expires_at(when);
-              timer->async_wait([self,
-                                 request_ptr = std::move(request_ptr),
-                                 handler = std::move(handler),
-                                 retries,
-                                 deadline,
-                                 response = std::move(response),
-                                 timer](const std::error_code& timer_ec) mutable {
-                if (timer_ec) {
-                  // Timer cancelled: deliver the last response rather than dropping the caller's
-                  // completion, which would hang it.
-                  response.ctx.retry_attempts = retries->retry_attempts();
-                  response.ctx.retry_reasons = retries->retry_reasons();
-                  handler(std::move(response));
-                  return;
-                }
-                // A cluster closed during the backoff is answered by the re-entry below, which
-                // re-reads the component under the lock and reports cluster_closed -- the same
-                // answer a caller gets when the cluster is already closed on arrival.
-                auto next_request = *request_ptr;
-                next_request.timeout = std::chrono::duration_cast<std::chrono::milliseconds>(
-                  deadline - std::chrono::steady_clock::now());
-                self->execute_protostellar_http(
-                  std::move(next_request), std::move(handler), retries, deadline);
-              });
+              const auto reason_value = reason.value();
+              response.ctx.retry_attempts = retries->retry_attempts();
+              response.ctx.retry_reasons = retries->retry_reasons();
+              self->schedule_protostellar_retry(
+                when,
+                [retries, reason_value]() {
+                  retries->record_retry_attempt(reason_value);
+                },
+                [self,
+                 request_ptr = std::move(request_ptr),
+                 handler = std::move(handler),
+                 retries,
+                 deadline,
+                 response = std::move(response)](protostellar_retry_wait_outcome outcome) mutable {
+                  switch (outcome) {
+                    case protostellar_retry_wait_outcome::expired: {
+                      auto next_request = *request_ptr;
+                      next_request.timeout = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        deadline - std::chrono::steady_clock::now());
+                      self->execute_protostellar_http(
+                        std::move(next_request), std::move(handler), std::move(retries), deadline);
+                      return;
+                    }
+                    case protostellar_retry_wait_outcome::closed:
+                      handler(make_protostellar_http_closed_response(*request_ptr, *retries));
+                      return;
+                    case protostellar_retry_wait_outcome::aborted:
+                      handler(std::move(response));
+                      return;
+                  }
+                });
               return;
             }
           }
@@ -1807,6 +1854,68 @@ public:
         response.ctx.retry_reasons = retries->retry_reasons();
         handler(std::move(response));
       });
+  }
+
+  // Arms a retry-backoff timer tracked by protostellar_retry_waits_. Registration and async_wait()
+  // run under protostellar_retry_waits_mutex_ so finish_close() strictly observes and cancels
+  // every wait armed before teardown, while any call arriving after teardown completes immediately
+  // with closed without recording an unscheduled retry attempt.
+  template<typename RecordAttempt>
+  void schedule_protostellar_retry(
+    std::chrono::steady_clock::time_point when,
+    const RecordAttempt& record_attempt,
+    utils::movable_function<void(protostellar_retry_wait_outcome)> on_complete)
+  {
+    std::shared_ptr<protostellar_retry_wait> entry{};
+    utils::movable_function<void(protostellar_retry_wait_outcome)> immediate_close{};
+    {
+      const std::scoped_lock lock(protostellar_retry_waits_mutex_);
+      if (!stopped_ && !protostellar_retry_waits_closed_) {
+        entry = std::make_shared<protostellar_retry_wait>(ctx_, when);
+        try {
+          protostellar_retry_waits_.insert_or_assign(entry.get(), entry);
+          if (entry->timer.has_value()) {
+            entry->timer->async_wait(
+              [weak_self = weak_from_this(), entry](const std::error_code& timer_ec) mutable {
+                auto self = weak_self.lock();
+                if (self) {
+                  const std::scoped_lock inner_lock(self->protostellar_retry_waits_mutex_);
+                  self->protostellar_retry_waits_.erase(entry.get());
+                }
+                if (entry->completed.exchange(true, std::memory_order_acq_rel)) {
+                  return;
+                }
+                auto cb = std::move(entry->on_complete);
+                if (!cb) {
+                  return;
+                }
+                if (!self || self->stopped_) {
+                  cb(protostellar_retry_wait_outcome::closed);
+                } else if (!timer_ec) {
+                  cb(protostellar_retry_wait_outcome::expired);
+                } else {
+                  cb(protostellar_retry_wait_outcome::aborted);
+                }
+              });
+          }
+          record_attempt();
+          entry->on_complete = std::move(on_complete);
+        } catch (...) {
+          protostellar_retry_waits_.erase(entry.get());
+          entry->completed.store(true, std::memory_order_release);
+          if (entry->timer.has_value()) {
+            entry->timer->cancel();
+            entry->timer.reset();
+          }
+          throw;
+        }
+      } else {
+        immediate_close = std::move(on_complete);
+      }
+    }
+    if (immediate_close) {
+      immediate_close(protostellar_retry_wait_outcome::closed);
+    }
   }
 #endif
 
@@ -2786,10 +2895,9 @@ public:
   // remain that way — callers there get a clean errc::network::cluster_closed.
   void close(utils::movable_function<void()>&& handler)
   {
-    if (stopped_) {
+    if (stopped_.exchange(true, std::memory_order_acq_rel)) {
       return handler();
     }
-    stopped_ = true;
     asio::post(ctx_, [self = shared_from_this(), handler = std::move(handler)]() mutable {
       // Re-issued after stopped_ is set, so each deferred request completes with cluster_closed.
       self->run_deferred_until_open();
@@ -2873,18 +2981,72 @@ public:
   void finish_close(utils::movable_function<void()>&& handler)
   {
 #ifdef COUCHBASE_CXX_CLIENT_BUILD_COUCHBASE2
+    // Drop the reference under the lock, and destroy the component outside it: ~component
+    // drains in-flight gRPC calls, and holding protostellar_mutex_ across that would block
+    // concurrent execute() calls for the duration of the drain.
+    std::shared_ptr<protostellar::component> component;
     {
-      // Drop the reference under the lock, but destroy the component outside it: ~component
-      // drains in-flight gRPC calls, and holding protostellar_mutex_ across that would block
-      // every concurrent execute() on the io thread for the duration of the drain.
-      std::shared_ptr<protostellar::component> component;
-      {
-        const std::scoped_lock lock(protostellar_mutex_);
-        component = std::move(protostellar_);
-        protostellar_.reset();
+      const std::scoped_lock lock(protostellar_mutex_);
+      component = std::move(protostellar_);
+      protostellar_.reset();
+    }
+    const bool had_protostellar = component != nullptr;
+
+    // Drain and cancel all armed retry-backoff timers while protostellar_ is already detached.
+    // Claiming completed before cancel() guarantees exactly-once delivery across IO threads.
+    decltype(protostellar_retry_waits_) waits{};
+    {
+      const std::scoped_lock lock(protostellar_retry_waits_mutex_);
+      protostellar_retry_waits_closed_ = true;
+      waits.swap(protostellar_retry_waits_);
+    }
+    std::vector<utils::movable_function<void(protostellar_retry_wait_outcome)>> pending{};
+    pending.reserve(waits.size());
+    for (auto& [_, weak_entry] : waits) {
+      if (auto entry = weak_entry.lock(); entry != nullptr) {
+        if (!entry->completed.exchange(true, std::memory_order_acq_rel)) {
+          if (entry->timer.has_value()) {
+            entry->timer->cancel();
+            entry->timer.reset();
+          }
+          pending.push_back(std::move(entry->on_complete));
+        }
       }
     }
+    waits.clear();
+
+    // Cancel and drain in-flight gRPC calls directly so concurrent shared_ptr<component> holders on
+    // caller threads cannot defer cancel_and_drain() past close(). Each drained completion posts
+    // onto ctx_ before close() returns.
+    if (component) {
+      component->close();
+    }
+    component.reset();
+
+    const bool need_post = had_protostellar || !pending.empty();
+    for (auto& cb : pending) {
+      if (cb) {
+        asio::post(ctx_, [cb = std::move(cb)]() mutable {
+          cb(protostellar_retry_wait_outcome::closed);
+        });
+      }
+    }
+
+    if (need_post) {
+      // Post the tail onto ctx_ so on a single-threaded io_context every drained gRPC completion
+      // and cancelled backoff callback runs ahead of close_hooks_, work_.reset(), and close()'s
+      // handler (whose caller may stop ctx_ immediately).
+      asio::post(ctx_, [self = shared_from_this(), handler = std::move(handler)]() mutable {
+        self->complete_close(std::move(handler));
+      });
+      return;
+    }
 #endif
+    complete_close(std::move(handler));
+  }
+
+  void complete_close(utils::movable_function<void()>&& handler)
+  {
     // Hooks run before the handler: the caller may stop the io_context as soon as it runs, and an
     // operation waiting on a timer would then never complete.
     decltype(close_hooks_) hooks{};
@@ -3220,6 +3382,12 @@ private:
   // protostellar_component(). Mutable so the const observers can lock.
   mutable std::mutex protostellar_mutex_{};
   std::shared_ptr<protostellar::component> protostellar_{};
+  // Active couchbase2 retry-backoff waits, cancelled and completed by finish_close(). Guarded by
+  // protostellar_retry_waits_mutex_ so arming and drain are totally ordered.
+  std::mutex protostellar_retry_waits_mutex_{};
+  bool protostellar_retry_waits_closed_{ false };
+  std::unordered_map<protostellar_retry_wait*, std::weak_ptr<protostellar_retry_wait>>
+    protostellar_retry_waits_{};
 #endif
   std::shared_ptr<class cluster_label_listener> cluster_label_listener_{
     std::make_shared<class cluster_label_listener>()

@@ -52,8 +52,6 @@
 #include <couchbase/view/v1/view.grpc.pb.h>
 #include <grpc/health/v1/health.grpc.pb.h>
 
-#include <asio/post.hpp>
-
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -107,7 +105,7 @@ namespace
 // (no retries recorded) provably reached nobody.
 template<typename Request, typename Handler>
 auto
-fail_expired(asio::io_context& io,
+fail_expired(dispatcher& disp,
              const Request& request,
              Handler& handler,
              operation_kind kind = operation_kind::mutating) -> pending_call
@@ -121,10 +119,10 @@ fail_expired(asio::io_context& io,
     make_key_value_error_context(
       ec, request.id, request.retries.retry_attempts(), request.retries.retry_reasons()),
     typename Request::encoded_response_type{});
-  // Delivered through the io_context, not inline on the caller's thread: "completions arrive on the
-  // SDK's execution context" is the contract every other path here honours, and a synchronous
-  // callback out of execute() would also re-enter the caller before it has its pending_call back.
-  asio::post(io, [handler = std::move(handler), response = std::move(response)]() mutable {
+  // Delivered through the io_context while open so completions arrive on the SDK's execution
+  // context and never re-enter the caller before it has its pending_call; falls back inline once
+  // the dispatcher is closed.
+  disp.post_or_invoke([handler = std::move(handler), response = std::move(response)]() mutable {
     handler(std::move(response));
   });
   return {};
@@ -166,11 +164,10 @@ struct row_stream_state {
 // caller before it holds its pending_call.
 template<typename Response, typename Handler>
 auto
-fail_ctx(asio::io_context& io, Handler& handler, Response response, std::error_code ec)
-  -> pending_call
+fail_ctx(dispatcher& disp, Handler& handler, Response response, std::error_code ec) -> pending_call
 {
   response.ctx.ec = ec;
-  asio::post(io, [handler = std::move(handler), response = std::move(response)]() mutable {
+  disp.post_or_invoke([handler = std::move(handler), response = std::move(response)]() mutable {
     handler(std::move(response));
   });
   return {};
@@ -182,9 +179,9 @@ fail_ctx(asio::io_context& io, Handler& handler, Response response, std::error_c
 // attempt.
 template<typename Response, typename Handler>
 auto
-fail_expired_ctx(asio::io_context& io, Handler& handler, Response response) -> pending_call
+fail_expired_ctx(dispatcher& disp, Handler& handler, Response response) -> pending_call
 {
-  return fail_ctx(io, handler, std::move(response), errc::common::unambiguous_timeout);
+  return fail_ctx(disp, handler, std::move(response), errc::common::unambiguous_timeout);
 }
 
 // A management response carrying the caller's client_context_id, which is what correlates it with
@@ -232,8 +229,7 @@ set_management_status(error_context::http& ctx, const grpc::Status& status, oper
 } // namespace
 
 component::component(asio::io_context& io, component_config config)
-  : io_{ io }
-  , stubs_{ std::make_unique<stubs>(
+  : stubs_{ std::make_unique<stubs>(
       stubs{ v1::KvService::NewStub(config.channel),
              query_v1::QueryService::NewStub(config.channel),
              analytics_v1::AnalyticsService::NewStub(config.channel),
@@ -253,6 +249,12 @@ component::component(asio::io_context& io, component_config config)
 }
 
 component::~component() = default;
+
+void
+component::close()
+{
+  dispatcher_.close();
+}
 
 auto
 component::channel() const -> const std::shared_ptr<grpc::Channel>&
@@ -281,7 +283,7 @@ component::health_check(std::chrono::milliseconds timeout,
   -> pending_call
 {
   if (timeout <= std::chrono::milliseconds::zero()) {
-    asio::post(io_, [handler = std::move(handler)]() mutable {
+    dispatcher_.post_or_invoke([handler = std::move(handler)]() mutable {
       handler(health_check_result{ errc::common::unambiguous_timeout });
     });
     return {};
@@ -332,7 +334,7 @@ component::execute(const operations::get_request& request,
 {
   const auto timeout = request.timeout.value_or(timeouts_.key_value);
   if (timeout <= std::chrono::milliseconds::zero()) {
-    return fail_expired(io_, request, handler);
+    return fail_expired(dispatcher_, request, handler);
   }
   auto proto = std::make_shared<v1::GetRequest>(kv::encode(request, compression_));
   const auto id = request.id;
@@ -373,7 +375,7 @@ component::execute(const operations::get_projected_request& request,
   const auto retry_reasons = request.retries.retry_reasons();
   const auto timeout = request.timeout.value_or(timeouts_.key_value);
   if (timeout <= std::chrono::milliseconds::zero()) {
-    return fail_expired(io_, request, handler);
+    return fail_expired(dispatcher_, request, handler);
   }
   const auto auth = current_authorization();
   auto* stub = stubs_->kv.get();
@@ -402,7 +404,7 @@ component::execute(const operations::upsert_request& request,
 {
   const auto timeout = resolve_kv_timeout(request.timeout, request.durability_level, timeouts_);
   if (timeout <= std::chrono::milliseconds::zero()) {
-    return fail_expired(io_, request, handler);
+    return fail_expired(dispatcher_, request, handler);
   }
   auto proto = std::make_shared<v1::UpsertRequest>(kv::encode(request, compression_));
   const auto id = request.id;
@@ -435,7 +437,7 @@ component::execute(const operations::insert_request& request,
 {
   const auto timeout = resolve_kv_timeout(request.timeout, request.durability_level, timeouts_);
   if (timeout <= std::chrono::milliseconds::zero()) {
-    return fail_expired(io_, request, handler);
+    return fail_expired(dispatcher_, request, handler);
   }
   auto proto = std::make_shared<v1::InsertRequest>(kv::encode(request, compression_));
   const auto id = request.id;
@@ -468,7 +470,7 @@ component::execute(const operations::replace_request& request,
 {
   const auto timeout = resolve_kv_timeout(request.timeout, request.durability_level, timeouts_);
   if (timeout <= std::chrono::milliseconds::zero()) {
-    return fail_expired(io_, request, handler);
+    return fail_expired(dispatcher_, request, handler);
   }
   auto proto = std::make_shared<v1::ReplaceRequest>(kv::encode(request, compression_));
   const auto id = request.id;
@@ -501,7 +503,7 @@ component::execute(const operations::remove_request& request,
 {
   const auto timeout = resolve_kv_timeout(request.timeout, request.durability_level, timeouts_);
   if (timeout <= std::chrono::milliseconds::zero()) {
-    return fail_expired(io_, request, handler);
+    return fail_expired(dispatcher_, request, handler);
   }
   auto proto = std::make_shared<v1::RemoveRequest>(kv::encode(request));
   const auto id = request.id;
@@ -538,7 +540,7 @@ component::execute(const operations::touch_request& request,
   const auto retry_reasons = request.retries.retry_reasons();
   const auto timeout = request.timeout.value_or(timeouts_.key_value);
   if (timeout <= std::chrono::milliseconds::zero()) {
-    return fail_expired(io_, request, handler);
+    return fail_expired(dispatcher_, request, handler);
   }
   const auto auth = current_authorization();
   auto* stub = stubs_->kv.get();
@@ -571,7 +573,7 @@ component::execute(const operations::exists_request& request,
   const auto retry_reasons = request.retries.retry_reasons();
   const auto timeout = request.timeout.value_or(timeouts_.key_value);
   if (timeout <= std::chrono::milliseconds::zero()) {
-    return fail_expired(io_, request, handler, operation_kind::read_only);
+    return fail_expired(dispatcher_, request, handler, operation_kind::read_only);
   }
   const auto auth = current_authorization();
   auto* stub = stubs_->kv.get();
@@ -604,7 +606,7 @@ component::execute(const operations::get_and_lock_request& request,
   const auto retry_reasons = request.retries.retry_reasons();
   const auto timeout = request.timeout.value_or(timeouts_.key_value);
   if (timeout <= std::chrono::milliseconds::zero()) {
-    return fail_expired(io_, request, handler);
+    return fail_expired(dispatcher_, request, handler);
   }
   const auto auth = current_authorization();
   auto* stub = stubs_->kv.get();
@@ -638,7 +640,7 @@ component::execute(const operations::unlock_request& request,
   const auto retry_reasons = request.retries.retry_reasons();
   const auto timeout = request.timeout.value_or(timeouts_.key_value);
   if (timeout <= std::chrono::milliseconds::zero()) {
-    return fail_expired(io_, request, handler);
+    return fail_expired(dispatcher_, request, handler);
   }
   const auto auth = current_authorization();
   auto* stub = stubs_->kv.get();
@@ -671,7 +673,7 @@ component::execute(const operations::get_and_touch_request& request,
   const auto retry_reasons = request.retries.retry_reasons();
   const auto timeout = request.timeout.value_or(timeouts_.key_value);
   if (timeout <= std::chrono::milliseconds::zero()) {
-    return fail_expired(io_, request, handler);
+    return fail_expired(dispatcher_, request, handler);
   }
   const auto auth = current_authorization();
   auto* stub = stubs_->kv.get();
@@ -715,13 +717,12 @@ counter_initial_value_out_of_range(const Request& request) -> bool
 // io_context rather than inline on the caller's thread.
 template<typename Request, typename Handler>
 auto
-fail_invalid_argument(asio::io_context& io, const Request& request, Handler& handler)
-  -> pending_call
+fail_invalid_argument(dispatcher& disp, const Request& request, Handler& handler) -> pending_call
 {
   auto response =
     request.make_response(make_key_value_error_context(errc::common::invalid_argument, request.id),
                           typename Request::encoded_response_type{});
-  asio::post(io, [handler = std::move(handler), response = std::move(response)]() mutable {
+  disp.post_or_invoke([handler = std::move(handler), response = std::move(response)]() mutable {
     handler(std::move(response));
   });
   return {};
@@ -729,13 +730,13 @@ fail_invalid_argument(asio::io_context& io, const Request& request, Handler& han
 
 template<typename Request, typename Handler>
 auto
-fail_feature_not_available(asio::io_context& io, const Request& request, Handler& handler)
+fail_feature_not_available(dispatcher& disp, const Request& request, Handler& handler)
   -> pending_call
 {
   auto response = request.make_response(
     make_key_value_error_context(errc::common::feature_not_available, request.id),
     typename Request::encoded_response_type{});
-  asio::post(io, [handler = std::move(handler), response = std::move(response)]() mutable {
+  disp.post_or_invoke([handler = std::move(handler), response = std::move(response)]() mutable {
     handler(std::move(response));
   });
   return {};
@@ -748,7 +749,7 @@ component::execute(const operations::increment_request& request,
   -> pending_call
 {
   if (counter_initial_value_out_of_range(request)) {
-    return fail_invalid_argument(io_, request, handler);
+    return fail_invalid_argument(dispatcher_, request, handler);
   }
   auto proto = std::make_shared<v1::IncrementRequest>(kv::encode(request));
   const auto id = request.id;
@@ -756,7 +757,7 @@ component::execute(const operations::increment_request& request,
   const auto retry_reasons = request.retries.retry_reasons();
   const auto timeout = resolve_kv_timeout(request.timeout, request.durability_level, timeouts_);
   if (timeout <= std::chrono::milliseconds::zero()) {
-    return fail_expired(io_, request, handler);
+    return fail_expired(dispatcher_, request, handler);
   }
   const auto auth = current_authorization();
   auto* stub = stubs_->kv.get();
@@ -784,7 +785,7 @@ component::execute(const operations::decrement_request& request,
   -> pending_call
 {
   if (counter_initial_value_out_of_range(request)) {
-    return fail_invalid_argument(io_, request, handler);
+    return fail_invalid_argument(dispatcher_, request, handler);
   }
   auto proto = std::make_shared<v1::DecrementRequest>(kv::encode(request));
   const auto id = request.id;
@@ -792,7 +793,7 @@ component::execute(const operations::decrement_request& request,
   const auto retry_reasons = request.retries.retry_reasons();
   const auto timeout = resolve_kv_timeout(request.timeout, request.durability_level, timeouts_);
   if (timeout <= std::chrono::milliseconds::zero()) {
-    return fail_expired(io_, request, handler);
+    return fail_expired(dispatcher_, request, handler);
   }
   const auto auth = current_authorization();
   auto* stub = stubs_->kv.get();
@@ -825,7 +826,7 @@ component::execute(const operations::append_request& request,
   const auto retry_reasons = request.retries.retry_reasons();
   const auto timeout = resolve_kv_timeout(request.timeout, request.durability_level, timeouts_);
   if (timeout <= std::chrono::milliseconds::zero()) {
-    return fail_expired(io_, request, handler);
+    return fail_expired(dispatcher_, request, handler);
   }
   const auto auth = current_authorization();
   auto* stub = stubs_->kv.get();
@@ -964,7 +965,7 @@ component::execute(const operations::prepend_request& request,
   const auto retry_reasons = request.retries.retry_reasons();
   const auto timeout = resolve_kv_timeout(request.timeout, request.durability_level, timeouts_);
   if (timeout <= std::chrono::milliseconds::zero()) {
-    return fail_expired(io_, request, handler);
+    return fail_expired(dispatcher_, request, handler);
   }
   const auto auth = current_authorization();
   auto* stub = stubs_->kv.get();
@@ -992,14 +993,14 @@ component::execute(const operations::lookup_in_request& request,
   -> pending_call
 {
   if (has_unsupported_lookup_in_feature(request)) {
-    return fail_feature_not_available(io_, request, handler);
+    return fail_feature_not_available(dispatcher_, request, handler);
   }
   if (request.specs.empty() || !has_only_valid_lookup_in_specs(request)) {
-    return fail_invalid_argument(io_, request, handler);
+    return fail_invalid_argument(dispatcher_, request, handler);
   }
   const auto timeout = request.timeout.value_or(timeouts_.key_value);
   if (timeout <= std::chrono::milliseconds::zero()) {
-    return fail_expired(io_, request, handler, operation_kind::read_only);
+    return fail_expired(dispatcher_, request, handler, operation_kind::read_only);
   }
   auto proto = std::make_shared<v1::LookupInRequest>(kv::encode(request));
   const auto id = request.id;
@@ -1031,16 +1032,16 @@ component::execute(const operations::mutate_in_request& request,
   -> pending_call
 {
   if (has_unsupported_mutate_in_feature(request)) {
-    return fail_feature_not_available(io_, request, handler);
+    return fail_feature_not_available(dispatcher_, request, handler);
   }
   if (request.specs.empty() || !has_only_valid_mutate_in_specs(request) ||
       (request.store_semantics != couchbase::store_semantics::replace && !request.cas.empty()) ||
       (request.store_semantics == couchbase::store_semantics::insert && request.preserve_expiry)) {
-    return fail_invalid_argument(io_, request, handler);
+    return fail_invalid_argument(dispatcher_, request, handler);
   }
   const auto timeout = resolve_kv_timeout(request.timeout, request.durability_level, timeouts_);
   if (timeout <= std::chrono::milliseconds::zero()) {
-    return fail_expired(io_, request, handler);
+    return fail_expired(dispatcher_, request, handler);
   }
   auto proto = std::make_shared<v1::MutateInRequest>(kv::encode(request));
   const auto id = request.id;
@@ -1089,7 +1090,7 @@ component::execute(const operations::query_request& request,
 
   const auto timeout = request.timeout.value_or(timeouts_.query);
   if (timeout <= std::chrono::milliseconds::zero()) {
-    return fail_expired_ctx(io_, handler, stamped());
+    return fail_expired_ctx(dispatcher_, handler, stamped());
   }
 
   // Features with no couchbase2 equivalent (raw passthrough, use_replica, node targeting,
@@ -1101,9 +1102,10 @@ component::execute(const operations::query_request& request,
     // Posted rather than invoked here, for the reason fail_expired above gives: completions arrive
     // on the SDK's execution context, and calling back inline would re-enter the caller before it
     // has its pending_call.
-    asio::post(io_, [handler = std::move(handler), response = std::move(response)]() mutable {
-      handler(std::move(response));
-    });
+    dispatcher_.post_or_invoke(
+      [handler = std::move(handler), response = std::move(response)]() mutable {
+        handler(std::move(response));
+      });
     return {};
   }
 
@@ -1206,7 +1208,7 @@ component::execute(const operations::analytics_request& request,
 
   const auto timeout = request.timeout.value_or(timeouts_.analytics);
   if (timeout <= std::chrono::milliseconds::zero()) {
-    return fail_expired_ctx(io_, handler, stamped());
+    return fail_expired_ctx(dispatcher_, handler, stamped());
   }
 
   // Scoped analytics and raw passthrough have no couchbase2 mapping: fail cleanly rather than
@@ -1217,9 +1219,10 @@ component::execute(const operations::analytics_request& request,
     // Posted rather than invoked here, for the reason fail_expired above gives: completions arrive
     // on the SDK's execution context, and calling back inline would re-enter the caller before it
     // has its pending_call.
-    asio::post(io_, [handler = std::move(handler), response = std::move(response)]() mutable {
-      handler(std::move(response));
-    });
+    dispatcher_.post_or_invoke(
+      [handler = std::move(handler), response = std::move(response)]() mutable {
+        handler(std::move(response));
+      });
     return {};
   }
 
@@ -1322,7 +1325,7 @@ component::execute(const operations::search_request& request,
 
   const auto timeout = request.timeout.value_or(timeouts_.search);
   if (timeout <= std::chrono::milliseconds::zero()) {
-    return fail_expired_ctx(io_, handler, stamped());
+    return fail_expired_ctx(dispatcher_, handler, stamped());
   }
 
   // Unmappable query shape or gated feature (facets, sort specs, vector search, mutation tokens,
@@ -1336,9 +1339,10 @@ component::execute(const operations::search_request& request,
                                                           : errc::common::feature_not_available;
     // Posted rather than invoked here, for the reason fail_expired above gives: completions arrive
     // on the io context, never inline out of execute().
-    asio::post(io_, [handler = std::move(handler), response = std::move(response)]() mutable {
-      handler(std::move(response));
-    });
+    dispatcher_.post_or_invoke(
+      [handler = std::move(handler), response = std::move(response)]() mutable {
+        handler(std::move(response));
+      });
     return {};
   }
 
@@ -1392,7 +1396,7 @@ component::execute(const operations::document_view_request& request,
 
   const auto timeout = request.timeout.value_or(timeouts_.view);
   if (timeout <= std::chrono::milliseconds::zero()) {
-    return fail_expired_ctx(io_, handler, stamped());
+    return fail_expired_ctx(dispatcher_, handler, stamped());
   }
 
   // raw / query_string / full_set have no couchbase2 mapping: fail cleanly.
@@ -1401,9 +1405,10 @@ component::execute(const operations::document_view_request& request,
     response.ctx.ec = errc::common::feature_not_available;
     // Posted rather than invoked here, for the reason fail_expired above gives: completions arrive
     // on the io context, never inline out of execute().
-    asio::post(io_, [handler = std::move(handler), response = std::move(response)]() mutable {
-      handler(std::move(response));
-    });
+    dispatcher_.post_or_invoke(
+      [handler = std::move(handler), response = std::move(response)]() mutable {
+        handler(std::move(response));
+      });
     return {};
   }
 
@@ -1452,7 +1457,7 @@ component::execute(
   auto proto = std::make_shared<bucket_admin_v1::ListBucketsRequest>();
   const auto timeout = request.timeout.value_or(timeouts_.management);
   if (timeout <= std::chrono::milliseconds::zero()) {
-    return fail_expired_ctx(io_, handler, stamped_management(request));
+    return fail_expired_ctx(dispatcher_, handler, stamped_management(request));
   }
   const auto auth = current_authorization();
   const auto kind = operation_kind_for(request);
@@ -1491,7 +1496,7 @@ component::execute(
   auto proto = std::make_shared<bucket_admin_v1::ListBucketsRequest>();
   const auto timeout = request.timeout.value_or(timeouts_.management);
   if (timeout <= std::chrono::milliseconds::zero()) {
-    return fail_expired_ctx(io_, handler, stamped_management(request));
+    return fail_expired_ctx(dispatcher_, handler, stamped_management(request));
   }
   const auto auth = current_authorization();
   const auto kind = operation_kind_for(request);
@@ -1545,14 +1550,15 @@ component::execute(
     response.ctx.ec = errc::common::feature_not_available;
     // Posted rather than invoked here, for the reason fail_expired gives: completions arrive on the
     // io context, never inline out of execute().
-    asio::post(io_, [handler = std::move(handler), response = std::move(response)]() mutable {
-      handler(std::move(response));
-    });
+    dispatcher_.post_or_invoke(
+      [handler = std::move(handler), response = std::move(response)]() mutable {
+        handler(std::move(response));
+      });
     return {};
   }
   const auto timeout = request.timeout.value_or(timeouts_.management);
   if (timeout <= std::chrono::milliseconds::zero()) {
-    return fail_expired_ctx(io_, handler, stamped_management(request));
+    return fail_expired_ctx(dispatcher_, handler, stamped_management(request));
   }
   const auto auth = current_authorization();
   const auto kind = operation_kind_for(request);
@@ -1591,7 +1597,7 @@ component::execute(
   bucket_admin::apply_settings(request.bucket, *proto);
   const auto timeout = request.timeout.value_or(timeouts_.management);
   if (timeout <= std::chrono::milliseconds::zero()) {
-    return fail_expired_ctx(io_, handler, stamped_management(request));
+    return fail_expired_ctx(dispatcher_, handler, stamped_management(request));
   }
   const auto auth = current_authorization();
   const auto kind = operation_kind_for(request);
@@ -1630,7 +1636,7 @@ component::execute(
   proto->set_bucket_name(request.name);
   const auto timeout = request.timeout.value_or(timeouts_.management);
   if (timeout <= std::chrono::milliseconds::zero()) {
-    return fail_expired_ctx(io_, handler, stamped_management(request));
+    return fail_expired_ctx(dispatcher_, handler, stamped_management(request));
   }
   const auto auth = current_authorization();
   const auto kind = operation_kind_for(request);
@@ -1666,7 +1672,7 @@ component::execute(
   proto->set_bucket_name(request.name);
   const auto timeout = request.timeout.value_or(timeouts_.management);
   if (timeout <= std::chrono::milliseconds::zero()) {
-    return fail_expired_ctx(io_, handler, stamped_management(request));
+    return fail_expired_ctx(dispatcher_, handler, stamped_management(request));
   }
   const auto auth = current_authorization();
   const auto kind = operation_kind_for(request);
@@ -1702,7 +1708,7 @@ component::execute(
   proto->set_bucket_name(request.bucket_name);
   const auto timeout = request.timeout.value_or(timeouts_.management);
   if (timeout <= std::chrono::milliseconds::zero()) {
-    return fail_expired_ctx(io_, handler, stamped_management(request));
+    return fail_expired_ctx(dispatcher_, handler, stamped_management(request));
   }
   const auto auth = current_authorization();
   const auto kind = operation_kind_for(request);
@@ -1742,7 +1748,7 @@ component::execute(
   proto->set_scope_name(request.scope_name);
   const auto timeout = request.timeout.value_or(timeouts_.management);
   if (timeout <= std::chrono::milliseconds::zero()) {
-    return fail_expired_ctx(io_, handler, stamped_management(request));
+    return fail_expired_ctx(dispatcher_, handler, stamped_management(request));
   }
   const auto auth = current_authorization();
   const auto kind = operation_kind_for(request);
@@ -1780,7 +1786,7 @@ component::execute(
   proto->set_scope_name(request.scope_name);
   const auto timeout = request.timeout.value_or(timeouts_.management);
   if (timeout <= std::chrono::milliseconds::zero()) {
-    return fail_expired_ctx(io_, handler, stamped_management(request));
+    return fail_expired_ctx(dispatcher_, handler, stamped_management(request));
   }
   const auto auth = current_authorization();
   const auto kind = operation_kind_for(request);
@@ -1820,9 +1826,10 @@ component::execute(
   if (request.max_expiry.value_or(0) < -1) {
     auto response = stamped_management(request);
     response.ctx.ec = errc::common::invalid_argument;
-    asio::post(io_, [handler = std::move(handler), response = std::move(response)]() mutable {
-      handler(std::move(response));
-    });
+    dispatcher_.post_or_invoke(
+      [handler = std::move(handler), response = std::move(response)]() mutable {
+        handler(std::move(response));
+      });
     return {};
   }
 
@@ -1844,7 +1851,7 @@ component::execute(
   }
   const auto timeout = request.timeout.value_or(timeouts_.management);
   if (timeout <= std::chrono::milliseconds::zero()) {
-    return fail_expired_ctx(io_, handler, stamped_management(request));
+    return fail_expired_ctx(dispatcher_, handler, stamped_management(request));
   }
   const auto auth = current_authorization();
   const auto kind = operation_kind_for(request);
@@ -1896,9 +1903,10 @@ component::execute(
       response.ctx.ec = refusal;
       // Posted rather than invoked inline, so the completion arrives on the SDK's execution context
       // after the caller holds its pending_call.
-      asio::post(io_, [handler = std::move(handler), response = std::move(response)]() mutable {
-        handler(std::move(response));
-      });
+      dispatcher_.post_or_invoke(
+        [handler = std::move(handler), response = std::move(response)]() mutable {
+          handler(std::move(response));
+        });
       return {};
     }
   }
@@ -1920,7 +1928,7 @@ component::execute(
   }
   const auto timeout = request.timeout.value_or(timeouts_.management);
   if (timeout <= std::chrono::milliseconds::zero()) {
-    return fail_expired_ctx(io_, handler, stamped_management(request));
+    return fail_expired_ctx(dispatcher_, handler, stamped_management(request));
   }
   const auto auth = current_authorization();
   const auto kind = operation_kind_for(request);
@@ -1959,7 +1967,7 @@ component::execute(
   proto->set_collection_name(request.collection_name);
   const auto timeout = request.timeout.value_or(timeouts_.management);
   if (timeout <= std::chrono::milliseconds::zero()) {
-    return fail_expired_ctx(io_, handler, stamped_management(request));
+    return fail_expired_ctx(dispatcher_, handler, stamped_management(request));
   }
   const auto auth = current_authorization();
   const auto kind = operation_kind_for(request);
@@ -1996,7 +2004,7 @@ component::execute(
     query_index_admin::encode_get_all(request));
   const auto timeout = request.timeout.value_or(timeouts_.management);
   if (timeout <= std::chrono::milliseconds::zero()) {
-    return fail_expired_ctx(io_, handler, stamped_management(request));
+    return fail_expired_ctx(dispatcher_, handler, stamped_management(request));
   }
   const auto auth = current_authorization();
   const auto kind = operation_kind_for(request);
@@ -2036,14 +2044,15 @@ component::execute(
     response.ctx.ec = errc::common::feature_not_available;
     // Posted rather than invoked here, for the reason fail_expired above gives: completions arrive
     // on the io context, never inline out of execute().
-    asio::post(io_, [handler = std::move(handler), response = std::move(response)]() mutable {
-      handler(std::move(response));
-    });
+    dispatcher_.post_or_invoke(
+      [handler = std::move(handler), response = std::move(response)]() mutable {
+        handler(std::move(response));
+      });
     return {};
   }
   const auto timeout = request.timeout.value_or(timeouts_.management);
   if (timeout <= std::chrono::milliseconds::zero()) {
-    return fail_expired_ctx(io_, handler, stamped_management(request));
+    return fail_expired_ctx(dispatcher_, handler, stamped_management(request));
   }
   const auto auth = current_authorization();
   const auto kind = operation_kind_for(request);
@@ -2103,7 +2112,7 @@ component::execute(
   const auto client_context_id = request.client_context_id.value_or(std::string{});
   const auto timeout = request.timeout.value_or(timeouts_.management);
   if (timeout <= std::chrono::milliseconds::zero()) {
-    return fail_expired_ctx(io_, handler, stamped_management(request));
+    return fail_expired_ctx(dispatcher_, handler, stamped_management(request));
   }
   const auto auth = current_authorization();
   const auto kind = operation_kind_for(request);
@@ -2165,7 +2174,7 @@ component::execute(
     query_index_admin::encode_build_deferred(request));
   const auto timeout = request.timeout.value_or(timeouts_.management);
   if (timeout <= std::chrono::milliseconds::zero()) {
-    return fail_expired_ctx(io_, handler, stamped_management(request));
+    return fail_expired_ctx(dispatcher_, handler, stamped_management(request));
   }
   const auto auth = current_authorization();
   const auto kind = operation_kind_for(request);
@@ -2198,11 +2207,12 @@ component::execute(
 {
   const auto client_context_id = request.client_context_id.value_or(std::string{});
   if (request.index.name.empty()) {
-    return fail_ctx(io_, handler, stamped_management(request), errc::common::invalid_argument);
+    return fail_ctx(
+      dispatcher_, handler, stamped_management(request), errc::common::invalid_argument);
   }
   const auto timeout = request.timeout.value_or(timeouts_.management);
   if (timeout <= std::chrono::milliseconds::zero()) {
-    return fail_expired_ctx(io_, handler, stamped_management(request));
+    return fail_expired_ctx(dispatcher_, handler, stamped_management(request));
   }
   const auto auth = current_authorization();
   const auto kind = operation_kind_for(request);
@@ -2222,7 +2232,8 @@ component::execute(
   if (!request.index.uuid.empty()) {
     update_proto = std::make_shared<search_admin_v1::UpdateIndexRequest>();
     if (!search_index_admin::apply_index(request.index, *update_proto->mutable_index())) {
-      return fail_ctx(io_, handler, stamped_management(request), errc::common::invalid_argument);
+      return fail_ctx(
+        dispatcher_, handler, stamped_management(request), errc::common::invalid_argument);
     }
     if (request.bucket_name.has_value()) {
       update_proto->set_bucket_name(*request.bucket_name);
@@ -2233,7 +2244,8 @@ component::execute(
   } else {
     create_proto = std::make_shared<search_admin_v1::CreateIndexRequest>();
     if (!search_index_admin::apply_index(request.index, *create_proto)) {
-      return fail_ctx(io_, handler, stamped_management(request), errc::common::invalid_argument);
+      return fail_ctx(
+        dispatcher_, handler, stamped_management(request), errc::common::invalid_argument);
     }
     if (request.bucket_name.has_value()) {
       create_proto->set_bucket_name(*request.bucket_name);
@@ -2293,7 +2305,8 @@ component::execute(
 {
   const auto client_context_id = request.client_context_id.value_or(std::string{});
   if (request.index_name.empty()) {
-    return fail_ctx(io_, handler, stamped_management(request), errc::common::invalid_argument);
+    return fail_ctx(
+      dispatcher_, handler, stamped_management(request), errc::common::invalid_argument);
   }
   auto proto = std::make_shared<search_admin_v1::GetIndexRequest>();
   proto->set_name(request.index_name);
@@ -2305,7 +2318,7 @@ component::execute(
   }
   const auto timeout = request.timeout.value_or(timeouts_.management);
   if (timeout <= std::chrono::milliseconds::zero()) {
-    return fail_expired_ctx(io_, handler, stamped_management(request));
+    return fail_expired_ctx(dispatcher_, handler, stamped_management(request));
   }
   const auto auth = current_authorization();
   const auto kind = operation_kind_for(request);
@@ -2359,7 +2372,7 @@ component::execute(
   }
   const auto timeout = request.timeout.value_or(timeouts_.management);
   if (timeout <= std::chrono::milliseconds::zero()) {
-    return fail_expired_ctx(io_, handler, stamped_management(request));
+    return fail_expired_ctx(dispatcher_, handler, stamped_management(request));
   }
   const auto auth = current_authorization();
   const auto kind = operation_kind_for(request);
@@ -2404,7 +2417,8 @@ component::execute(
 {
   const auto client_context_id = request.client_context_id.value_or(std::string{});
   if (request.index_name.empty()) {
-    return fail_ctx(io_, handler, stamped_management(request), errc::common::invalid_argument);
+    return fail_ctx(
+      dispatcher_, handler, stamped_management(request), errc::common::invalid_argument);
   }
   auto proto = std::make_shared<search_admin_v1::DeleteIndexRequest>();
   proto->set_name(request.index_name);
@@ -2416,7 +2430,7 @@ component::execute(
   }
   const auto timeout = request.timeout.value_or(timeouts_.management);
   if (timeout <= std::chrono::milliseconds::zero()) {
-    return fail_expired_ctx(io_, handler, stamped_management(request));
+    return fail_expired_ctx(dispatcher_, handler, stamped_management(request));
   }
   const auto auth = current_authorization();
   const auto kind = operation_kind_for(request);
@@ -2450,7 +2464,8 @@ component::execute(
 {
   const auto client_context_id = request.client_context_id.value_or(std::string{});
   if (request.index_name.empty()) {
-    return fail_ctx(io_, handler, stamped_management(request), errc::common::invalid_argument);
+    return fail_ctx(
+      dispatcher_, handler, stamped_management(request), errc::common::invalid_argument);
   }
   auto proto = std::make_shared<search_admin_v1::AnalyzeDocumentRequest>();
   proto->set_name(request.index_name);
@@ -2463,7 +2478,7 @@ component::execute(
   }
   const auto timeout = request.timeout.value_or(timeouts_.management);
   if (timeout <= std::chrono::milliseconds::zero()) {
-    return fail_expired_ctx(io_, handler, stamped_management(request));
+    return fail_expired_ctx(dispatcher_, handler, stamped_management(request));
   }
   const auto auth = current_authorization();
   const auto kind = operation_kind_for(request);
@@ -2513,7 +2528,7 @@ component::execute(
   }
   const auto timeout = request.timeout.value_or(timeouts_.management);
   if (timeout <= std::chrono::milliseconds::zero()) {
-    return fail_expired_ctx(io_, handler, stamped_management(request));
+    return fail_expired_ctx(dispatcher_, handler, stamped_management(request));
   }
   const auto auth = current_authorization();
   const auto kind = operation_kind_for(request);
@@ -2548,11 +2563,12 @@ component::execute(
 {
   const auto client_context_id = request.client_context_id.value_or(std::string{});
   if (request.index_name.empty()) {
-    return fail_ctx(io_, handler, stamped_management(request), errc::common::invalid_argument);
+    return fail_ctx(
+      dispatcher_, handler, stamped_management(request), errc::common::invalid_argument);
   }
   const auto timeout = request.timeout.value_or(timeouts_.management);
   if (timeout <= std::chrono::milliseconds::zero()) {
-    return fail_expired_ctx(io_, handler, stamped_management(request));
+    return fail_expired_ctx(dispatcher_, handler, stamped_management(request));
   }
   const auto auth = current_authorization();
   const auto kind = operation_kind_for(request);
@@ -2624,11 +2640,12 @@ component::execute(
 {
   const auto client_context_id = request.client_context_id.value_or(std::string{});
   if (request.index_name.empty()) {
-    return fail_ctx(io_, handler, stamped_management(request), errc::common::invalid_argument);
+    return fail_ctx(
+      dispatcher_, handler, stamped_management(request), errc::common::invalid_argument);
   }
   const auto timeout = request.timeout.value_or(timeouts_.management);
   if (timeout <= std::chrono::milliseconds::zero()) {
-    return fail_expired_ctx(io_, handler, stamped_management(request));
+    return fail_expired_ctx(dispatcher_, handler, stamped_management(request));
   }
   const auto auth = current_authorization();
   const auto kind = operation_kind_for(request);
@@ -2700,11 +2717,12 @@ component::execute(
 {
   const auto client_context_id = request.client_context_id.value_or(std::string{});
   if (request.index_name.empty()) {
-    return fail_ctx(io_, handler, stamped_management(request), errc::common::invalid_argument);
+    return fail_ctx(
+      dispatcher_, handler, stamped_management(request), errc::common::invalid_argument);
   }
   const auto timeout = request.timeout.value_or(timeouts_.management);
   if (timeout <= std::chrono::milliseconds::zero()) {
-    return fail_expired_ctx(io_, handler, stamped_management(request));
+    return fail_expired_ctx(dispatcher_, handler, stamped_management(request));
   }
   const auto auth = current_authorization();
   const auto kind = operation_kind_for(request);

@@ -59,32 +59,70 @@ class call_tracker
 {
 public:
   // The tracker OWNS a shared_ptr to each context so a snapshot can keep it alive while cancelling
-  // even if a concurrent completion removes and releases the caller's own reference.
-  void add(std::shared_ptr<grpc::ClientContext> context)
+  // even if a concurrent completion removes and releases the caller's own reference. Returns false
+  // once cancel_and_drain() has closed the tracker so callers do not launch RPCs after teardown.
+  [[nodiscard]] auto add(std::shared_ptr<grpc::ClientContext> context) -> bool
   {
     auto* key = context.get();
     const std::scoped_lock lock{ mutex_ };
+    if (closed_) {
+      return false;
+    }
     outstanding_.emplace(key, entry{ std::move(context), {}, {} });
+    return true;
   }
 
   // As above, for a call that cancellation alone does not drive to completion. `on_cancel` runs
   // straight after TryCancel; `owner` keeps the call's own object alive for as long as it stays
   // registered, so that hook cannot run against freed storage.
-  void add(std::shared_ptr<grpc::ClientContext> context,
-           std::function<void()> on_cancel,
-           std::shared_ptr<void> owner)
+  [[nodiscard]] auto add(std::shared_ptr<grpc::ClientContext> context,
+                         std::function<void()> on_cancel,
+                         std::shared_ptr<void> owner) -> bool
   {
     auto* key = context.get();
     const std::scoped_lock lock{ mutex_ };
+    if (closed_) {
+      return false;
+    }
     outstanding_.emplace(key, entry{ std::move(context), std::move(on_cancel), std::move(owner) });
+    return true;
+  }
+
+  // Posts `fn` onto `io` while the tracker is open, ordering the post ahead of cancel_and_drain().
+  // Returns false without moving from `fn` or touching `io` once closed.
+  template<typename Fn>
+  [[nodiscard]] auto try_post(asio::io_context& io, Fn& fn) -> bool
+  {
+    const std::scoped_lock lock{ mutex_ };
+    if (closed_) {
+      return false;
+    }
+    asio::post(io, std::move(fn));
+    return true;
   }
 
   void remove(grpc::ClientContext* context)
   {
-    const std::scoped_lock lock{ mutex_ };
-    outstanding_.erase(context);
-    if (outstanding_.empty()) {
-      idle_.notify_all();
+    entry removed{};
+    {
+      const std::scoped_lock lock{ mutex_ };
+      if (auto it = outstanding_.find(context); it != outstanding_.end()) {
+        removed = std::move(it->second);
+        outstanding_.erase(it);
+        ++removing_;
+      } else {
+        return;
+      }
+    }
+    // Destroy `removed` outside mutex_ while holding removing_ > 0 so cancel_and_drain() cannot
+    // return before the last tracker-owned reference (such as entry.owner) has been released.
+    removed = {};
+    {
+      const std::scoped_lock lock{ mutex_ };
+      --removing_;
+      if (outstanding_.empty() && removing_ == 0) {
+        idle_.notify_all();
+      }
     }
   }
 
@@ -105,6 +143,7 @@ public:
     std::vector<entry> pending;
     {
       const std::scoped_lock lock{ mutex_ };
+      closed_ = true;
       pending.reserve(outstanding_.size());
       for (const auto& [ptr, item] : outstanding_) {
         pending.push_back(item);
@@ -116,9 +155,10 @@ public:
         item.on_cancel();
       }
     }
+    pending.clear();
     std::unique_lock lock{ mutex_ };
     idle_.wait(lock, [this] {
-      return outstanding_.empty();
+      return outstanding_.empty() && removing_ == 0;
     });
   }
 
@@ -137,6 +177,8 @@ private:
 
   std::mutex mutex_{};
   std::condition_variable idle_{};
+  bool closed_{ false };
+  std::size_t removing_{ 0 };
   std::unordered_map<grpc::ClientContext*, entry> outstanding_{};
 };
 
@@ -217,6 +259,11 @@ public:
     , on_row_{ std::move(on_row) }
     , on_done_{ std::move(on_done) }
   {
+  }
+
+  void fail_closed()
+  {
+    on_done_(grpc::Status{ grpc::StatusCode::CANCELLED, "cluster closed" });
   }
 
   void begin()
@@ -326,9 +373,13 @@ public:
     // unique_ptr this held before backpressure, because the cancel hook needs a weak reference to
     // the same object.
     asio::post(io_, [self = this->shared_from_this(), status_copy = status]() mutable {
-      // Moved rather than copied: the task owns this status and does not touch it again, and
-      // grpc::Status carries two std::strings.
-      self->on_done_(std::move(status_copy));
+      // Move caller callbacks out so their captures (such as cluster_impl) drop on io_ rather than
+      // on a gRPC thread when call_tracker::remove() releases the reactor.
+      auto on_done = std::move(self->on_done_);
+      self->on_row_ = {};
+      if (on_done) {
+        on_done(std::move(status_copy));
+      }
     });
     tracker->remove(context);
   }
@@ -360,11 +411,29 @@ public:
   auto operator=(const dispatcher&) -> dispatcher& = delete;
   auto operator=(dispatcher&&) -> dispatcher& = delete;
 
+  // Cancels and drains every in-flight call and refuses subsequent dispatches so teardown does not
+  // depend on dropping every concurrent shared_ptr to the owning component. Idempotent.
+  void close()
+  {
+    tracker_->cancel_and_drain();
+  }
+
   // Cancels and drains every in-flight call before the io_context/channel go away, so no gRPC
   // callback can fire against freed state after the owning component is destroyed.
   ~dispatcher()
   {
-    tracker_->cancel_and_drain();
+    close();
+  }
+
+  // Delivers a pre-dispatch completion on io_ while the dispatcher is open, or invokes it inline
+  // after close() so late caller threads never post onto a stopped or destroyed io_context.
+  template<typename Fn>
+  void post_or_invoke(Fn&& fn)
+  {
+    auto task = std::forward<Fn>(fn);
+    if (!tracker_->try_post(io_, task)) {
+      task();
+    }
   }
 
   [[nodiscard]] auto channel() const -> const std::shared_ptr<grpc::Channel>&;
@@ -390,20 +459,22 @@ public:
     // `state` (captured by the callback below) and by the tracker's own reference, so the raw
     // pointer the tracker keys on is valid for the TryCancel in cancel_and_drain().
     auto* context = state->context.get();
-    tracker_->add(state->context);
+    if (!tracker_->add(state->context)) {
+      std::forward<Handler>(handler)(grpc::Status{ grpc::StatusCode::CANCELLED, "cluster closed" },
+                                     Response{});
+      return {};
+    }
 
-    // Hold the handler in a shared_ptr so the gRPC-thread callback can hand it to the posted
-    // task. Capture the io_context by pointer (never a reference to a local) so nothing dangles
-    // once unary() returns; the dispatcher (and its io_context) must outlive the call. Capture the
-    // tracker (shared) so deregistration is safe even as the dispatcher is being destroyed.
-    auto handler_holder = std::make_shared<std::decay_t<Handler>>(std::forward<Handler>(handler));
-    auto* io = &io_;
-    auto tracker = tracker_;
-
-    // If the invoker throws before it launches the async call, the completion callback below never
-    // runs, so deregister here to keep cancel_and_drain() from waiting on a call that will never
-    // complete.
+    // If handler allocation or the invoker throws before launching the async call, the completion
+    // callback never runs, so deregister here to keep cancel_and_drain() from blocking forever.
     try {
+      // Hold the handler in a shared_ptr so the gRPC-thread callback can hand it to the posted
+      // task. Capture the io_context by pointer (never a reference to a local) so nothing dangles
+      // once unary() returns; the dispatcher (and its io_context) must outlive the call. Capture
+      // the tracker (shared) so deregistration is safe even as the dispatcher is being destroyed.
+      auto handler_holder = std::make_shared<std::decay_t<Handler>>(std::forward<Handler>(handler));
+      auto* io = &io_;
+      auto tracker = tracker_;
       std::forward<Invoker>(invoker)(
         *state->context,
         state->response,
@@ -448,14 +519,17 @@ public:
     // releases the reactor's read hold, without which a cancelled-but-parked stream never reaches
     // OnDone and the drain blocks forever; the reactor doubles as the owner so the hook always has
     // a live object to call.
-    tracker_->add(
-      context,
-      [weak = std::weak_ptr<streaming_reactor<Response>>{ reactor }]() {
-        if (const auto locked = weak.lock()) {
-          locked->release_hold();
-        }
-      },
-      reactor);
+    if (!tracker_->add(
+          context,
+          [weak = std::weak_ptr<streaming_reactor<Response>>{ reactor }]() {
+            if (const auto locked = weak.lock()) {
+              locked->release_hold();
+            }
+          },
+          reactor)) {
+      reactor->fail_closed();
+      return {};
+    }
     // If the invoker fails to bind the reactor to a call, OnDone never fires, so deregister here
     // rather than block cancel_and_drain() forever at shutdown. Dropping the tracker's reference
     // leaves this scope holding the last one, so the reactor is destroyed as the exception unwinds.
