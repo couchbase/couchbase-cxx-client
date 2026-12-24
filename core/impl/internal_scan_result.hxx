@@ -20,29 +20,37 @@
 
 #include "core/range_scan_orchestrator.hxx"
 #include "core/scan_result.hxx"
+#include "stream_gate.hxx"
 
+#include <atomic>
 #include <memory>
 
 namespace couchbase
 {
-class internal_scan_result
+class internal_scan_result : public std::enable_shared_from_this<internal_scan_result>
 {
-
 public:
   internal_scan_result(core::scan_result core_result,
                        std::shared_ptr<crypto::manager> crypto_manager,
                        std::shared_ptr<core::range_scan_span_tracker> span_tracker);
   internal_scan_result(const internal_scan_result&) = delete;
-  internal_scan_result(internal_scan_result&&) noexcept = default;
+  internal_scan_result(internal_scan_result&&) = delete;
   auto operator=(const internal_scan_result&) -> internal_scan_result& = delete;
-  auto operator=(internal_scan_result&&) noexcept -> internal_scan_result& = default;
+  auto operator=(internal_scan_result&&) -> internal_scan_result& = delete;
 
   ~internal_scan_result();
+  /** Ends the scan with cluster_closed when `cluster` closes. */
+  void close_with(const core::cluster& cluster);
   void next(scan_item_handler&& handler);
   void cancel();
 
 private:
-  core::scan_result core_result_;
+  // Shared with the close hook of the cluster, which releases the scan before the io_context
+  // goes.
+  std::shared_ptr<core::impl::stream_gate<core::scan_result, core::range_scan_item>> scan_;
+  // Set once the scan has reported its end or an error, or is cancelled. Every later next() reports
+  // the end.
+  std::atomic_bool finished_{ false };
   std::shared_ptr<crypto::manager> crypto_manager_;
   // Given the result by whichever comes first: the end of the stream, an error, or cancel().
   std::shared_ptr<core::range_scan_span_tracker> span_tracker_;

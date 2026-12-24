@@ -163,7 +163,7 @@ dispatch_analytics_stream(const core::cluster& core,
 {
   core.analytics_query_stream(
     std::move(request),
-    [obs_rec = std::move(obs_rec), handler = std::move(handler)](
+    [core, obs_rec = std::move(obs_rec), handler = std::move(handler)](
       core::analytics_stream stream, core::error_context::analytics ctx) mutable {
       if (ctx.ec) {
         obs_rec->finish(ctx.ec);
@@ -174,6 +174,7 @@ dispatch_analytics_stream(const core::cluster& core,
       // detail as a failure to start, plus whatever the trailer said.
       auto internal = std::make_shared<internal_analytics_stream_result>(
         std::move(stream), std::move(obs_rec), std::move(ctx));
+      internal->close_with(core);
       handler({}, analytics_stream_result{ std::move(internal) });
     });
 }

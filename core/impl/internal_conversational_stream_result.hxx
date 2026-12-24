@@ -21,11 +21,14 @@
 #include <couchbase/conversational_stream_result.hxx>
 
 #include "core/conversational_query/stream.hxx"
+#include "stream_gate.hxx"
 
 #include <atomic>
 #include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <string>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -57,6 +60,8 @@ public:
 
   ~internal_conversational_stream_result();
 
+  /** Ends the stream with cluster_closed when `cluster` closes. */
+  void close_with(const core::cluster& cluster);
   void next(conversational_row_handler&& handler);
   void cancel();
   [[nodiscard]] auto fields() const -> core::conversational_query::response_fields;
@@ -65,12 +70,19 @@ public:
 private:
   void resolve(std::error_code ec);
 
-  core::conversational_query::stream stream_;
+  using gate =
+    core::impl::stream_gate<core::conversational_query::stream, std::optional<std::string>>;
+
+  // Shared with the close hook of the cluster, which releases the stream before the io_context
+  // goes.
+  std::shared_ptr<gate> stream_;
   std::unique_ptr<core::impl::observability_recorder> recorder_;
   std::atomic_bool pull_in_flight_{ false };
-  std::mutex mutex_{};
+  mutable std::mutex mutex_{};
   bool terminal_reached_{ false };
   std::pair<error, conversational_meta_data> terminal_value_{};
+  // The fields at the terminal, readable after the stream is gone.
+  core::conversational_query::response_fields terminal_fields_{};
   std::vector<std::promise<std::pair<error, conversational_meta_data>>> pending_{};
 };
 } // namespace couchbase

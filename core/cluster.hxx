@@ -441,12 +441,17 @@ public:
   // connect. After a successful resolution, the channel reaches that state only once its
   // subchannels are built. False for any other cluster and once the cluster is closed.
   [[nodiscard]] auto protostellar_channel_failed() const -> bool;
-  // Calls `hook` on the io_context during close(), before close()'s handler, if `owner` is still
-  // alive then. Returns false, without registering, once the cluster is stopped. open() also stops
-  // it without calling hooks when the origin has no nodes, the build has no couchbase2 support, or
-  // the couchbase2 channel cannot be built.
+  // Calls `hook` on the io_context during close(), before close()'s handler, or on the thread that
+  // calls finish_teardown() if that teardown never ran. `owner` must still be alive then. Returns
+  // false, without registering, once the cluster is stopped. open() also stops it when the origin
+  // has no nodes, the build has no couchbase2 support, or the couchbase2 channel cannot be built;
+  // the hooks then wait for finish_teardown().
   [[nodiscard]] auto add_close_hook(std::weak_ptr<void> owner,
                                     utils::movable_function<void()>&& hook) const -> bool;
+  // Calls the close hooks and stops the observability timers, unless close() has already done so.
+  // For an owner that has stopped the io_context for good: the teardown close() posted may never
+  // have run.
+  void finish_teardown() const;
 
 private:
   std::shared_ptr<cluster_impl> impl_;

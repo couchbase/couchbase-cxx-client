@@ -21,6 +21,7 @@ add_subdirectory(unit/utils)
 
 add_subdirectory(integration/kv)
 add_subdirectory(integration/query)
+add_subdirectory(integration/streaming)
 
 # Registered here rather than in cmake/TestFramework.cmake beside the framework's own self-tests:
 # only a call from this file reaches build_unit_tests. They are pure computation over the tools

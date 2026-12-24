@@ -31,7 +31,7 @@ namespace couchbase
 internal_conversational_stream_result::internal_conversational_stream_result(
   core::conversational_query::stream stream,
   std::unique_ptr<core::impl::observability_recorder> recorder)
-  : stream_{ std::move(stream) }
+  : stream_{ std::make_shared<gate>(std::move(stream)) }
   , recorder_{ std::move(recorder) }
 {
 }
@@ -39,33 +39,63 @@ internal_conversational_stream_result::internal_conversational_stream_result(
 internal_conversational_stream_result::~internal_conversational_stream_result()
 {
   cancel();
+  stream_->close(errc::common::request_canceled);
+}
+
+void
+internal_conversational_stream_result::close_with(const core::cluster& cluster)
+{
+  stream_->close_with(cluster, [weak = weak_from_this()]() {
+    if (auto self = weak.lock()) {
+      // Reads the stream, so it has to come before the stream is released.
+      self->resolve(errc::network::cluster_closed);
+    }
+  });
 }
 
 void
 internal_conversational_stream_result::cancel()
 {
   resolve(errc::common::request_canceled);
-  stream_.cancel();
+  stream_->cancel();
 }
 
 auto
 internal_conversational_stream_result::fields() const -> core::conversational_query::response_fields
 {
-  return stream_.fields();
+  if (auto fields = stream_->read([](auto& s) {
+        return s.fields();
+      });
+      fields) {
+    return fields.value();
+  }
+  const std::scoped_lock lock{ mutex_ };
+  return terminal_fields_;
 }
 
 void
 internal_conversational_stream_result::resolve(std::error_code ec)
 {
+  struct snapshot {
+    core::error_context::conversational_query ctx{};
+    core::operations::query_response::query_meta_data meta{};
+    core::conversational_query::response_fields fields{};
+  };
+  const auto state = stream_
+                       ->read([](auto& s) {
+                         return snapshot{ s.context(),
+                                          s.meta_data().value_or(
+                                            core::operations::query_response::query_meta_data{}),
+                                          s.fields() };
+                       })
+                       .value_or(snapshot{});
   std::pair<error, conversational_meta_data> value{};
   if (ec) {
-    auto ctx = stream_.context();
+    auto ctx = state.ctx;
     ctx.base.ec = ec;
     value.first = core::impl::make_error(ctx);
   }
-  value.second = core::impl::build_meta_data(
-    stream_.meta_data().value_or(core::operations::query_response::query_meta_data{}),
-    stream_.fields());
+  value.second = core::impl::build_meta_data(state.meta, state.fields);
 
   std::vector<std::promise<std::pair<error, conversational_meta_data>>> to_satisfy{};
   {
@@ -75,6 +105,7 @@ internal_conversational_stream_result::resolve(std::error_code ec)
     }
     terminal_reached_ = true;
     terminal_value_ = value;
+    terminal_fields_ = state.fields;
     to_satisfy = std::move(pending_);
     pending_.clear();
   }
@@ -122,8 +153,8 @@ internal_conversational_stream_result::next(conversational_row_handler&& handler
       error{ errc::common::invalid_argument, "a previous next() call is still in flight" },
       std::nullopt);
   }
-  stream_.next_row([handler = std::move(handler), self = shared_from_this()](
-                     std::optional<std::string> row, std::error_code ec) mutable {
+  stream_->pull([handler = std::move(handler), self = shared_from_this()](
+                  std::optional<std::string> row, std::error_code ec) mutable {
     if (row.has_value()) {
       self->pull_in_flight_.store(false);
       return handler({}, conversational_row{ core::utils::to_binary(row.value()) });

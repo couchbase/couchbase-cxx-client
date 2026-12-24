@@ -99,7 +99,15 @@ internal_query_stream_result::internal_query_stream_result(
   core::query_stream stream,
   std::unique_ptr<core::impl::observability_recorder> obs_rec,
   core::error_context::query ctx)
-  : stream_{ std::move(stream) }
+  : stream_{
+    std::make_shared<core::impl::stream_gate<core::query_stream, std::optional<std::string>>>(
+      std::move(stream))
+  }
+  , signature_{ stream_
+                  ->read([](auto& s) {
+                    return s.signature();
+                  })
+                  .value_or(std::nullopt) }
   , ctx_{ std::move(ctx) }
   , obs_rec_{ std::move(obs_rec) }
 {
@@ -108,6 +116,18 @@ internal_query_stream_result::internal_query_stream_result(
 internal_query_stream_result::~internal_query_stream_result()
 {
   cancel();
+  stream_->close(errc::common::request_canceled);
+}
+
+void
+internal_query_stream_result::close_with(const core::cluster& cluster)
+{
+  stream_->close_with(cluster, [weak = weak_from_this()]() {
+    if (auto self = weak.lock()) {
+      // Reads the stream, so it has to come before the stream is released.
+      self->resolve_meta_data(errc::network::cluster_closed);
+    }
+  });
 }
 
 void
@@ -117,17 +137,16 @@ internal_query_stream_result::cancel()
   // broken_promise when the stream is torn down before reaching a natural terminal. Idempotent
   // via terminal_reached_, so a real terminal that already ran is preserved.
   resolve_meta_data(errc::common::request_canceled);
-  stream_.cancel();
+  stream_->cancel();
 }
 
 auto
 internal_query_stream_result::signature() const -> std::optional<codec::binary>
 {
-  auto raw = stream_.signature();
-  if (!raw) {
+  if (!signature_) {
     return {};
   }
-  return to_binary(*raw);
+  return to_binary(*signature_);
 }
 
 void
@@ -143,12 +162,19 @@ internal_query_stream_result::resolve_meta_data(std::error_code ec)
     // whatever body it received.
     auto ctx = ctx_;
     ctx.ec = ec;
-    core::apply_error_details(ctx, stream_.error_details());
+    if (const auto details = stream_->read([](auto& s) {
+          return s.error_details();
+        });
+        details) {
+      core::apply_error_details(ctx, details.value());
+    }
     value.first = core::impl::make_error(ctx);
   }
-  auto core_meta = stream_.meta_data();
-  if (core_meta) {
-    value.second = build_query_meta_data(std::move(*core_meta));
+  auto core_meta = stream_->read([](auto& s) {
+    return s.meta_data();
+  });
+  if (core_meta && core_meta.value()) {
+    value.second = build_query_meta_data(std::move(core_meta->value()));
   }
 
   std::vector<std::promise<std::pair<error, query_meta_data>>> to_satisfy;
@@ -193,9 +219,12 @@ internal_query_stream_result::next(query_row_handler&& handler)
   {
     // Idempotent terminal: once the stream has ended, re-deliver the terminal (clean end or the
     // terminal error) instead of issuing a pull that would block forever on the drained channel.
-    const std::scoped_lock lk{ meta_mutex_ };
+    // The handler runs outside the lock, because it may call back into this result.
+    std::unique_lock lk{ meta_mutex_ };
     if (terminal_reached_) {
-      return handler(terminal_value_.first, std::nullopt);
+      auto terminal_error = terminal_value_.first;
+      lk.unlock();
+      return handler(std::move(terminal_error), std::nullopt);
     }
   }
   bool expected = false;
@@ -208,8 +237,8 @@ internal_query_stream_result::next(query_row_handler&& handler)
   // Capture a strong self so the object outlives an in-flight pull; dropping the public handle
   // mid-pull would otherwise destroy this object before the channel completion runs (use-after-
   // free). The stream is always owned via shared_ptr (make_shared in dispatch_query_stream).
-  stream_.next_row([handler = std::move(handler), self = shared_from_this()](
-                     std::optional<std::string> row, std::error_code ec) mutable {
+  stream_->pull([handler = std::move(handler), self = shared_from_this()](
+                  std::optional<std::string> row, std::error_code ec) mutable {
     if (row.has_value()) {
       // Real row (ec is falsy). Release the pull gate before invoking the handler so it may
       // immediately issue the next pull.

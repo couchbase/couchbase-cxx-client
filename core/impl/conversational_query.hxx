@@ -172,7 +172,8 @@ run_buffered(std::unique_ptr<observability_recorder> recorder,
 
 /** Dispatches, then hands the stream to the handler. `recorder` finishes at the stream's end. */
 void
-run_streamed(std::unique_ptr<observability_recorder> recorder,
+run_streamed(const core::cluster& core,
+             std::unique_ptr<observability_recorder> recorder,
              stream_dispatch&& dispatch,
              conversational_stream_handler&& handler);
 } // namespace couchbase::core::impl

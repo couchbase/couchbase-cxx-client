@@ -192,6 +192,7 @@ conversational_query_chat::ask_stream(std::string prompt,
                                            built,
                                            recorder->operation_span());
   core::impl::run_streamed(
+    impl_->core(),
     std::move(recorder),
     [core = impl_->core(), request = std::move(request)](cq::stream_handler&& h) mutable {
       core.conversational_query_ask(std::move(request), std::move(h));
