@@ -96,6 +96,7 @@ public:
     // Idle sessions to nodes that have left the cluster, collected under the lock
     // and stopped afterwards (stop() re-enters sessions_mutex_ via on_stop).
     std::vector<std::shared_ptr<http_session>> evicted;
+    std::string reason;
     {
       std::scoped_lock config_lock(config_mutex_, sessions_mutex_, next_index_mutex_);
       if (!config.has_address_for(options_.network)) {
@@ -127,13 +128,16 @@ public:
           return false;
         });
       }
+      if (!evicted.empty()) {
+        reason = fmt::format("node removed in revision {}", config_.rev_str());
+      }
     }
     // Tear the evicted connections down now instead of leaving them open until
     // the idle timer fires; the node is gone, so the socket is dead weight (and,
     // against a proxy that has already dropped the far side, a stale handle).
     for (const auto& session : evicted) {
-      asio::post(session->get_executor(), [session]() {
-        session->stop();
+      asio::post(session->get_executor(), [session, reason]() {
+        session->stop(reason);
       });
     }
   }
@@ -428,7 +432,7 @@ public:
                    session->log_prefix());
       return;
     }
-    bool should_stop = false;
+    std::string stop_reason;
     {
       // config_mutex_ guards config_, which set_configuration() writes without sessions_mutex_.
       // sessions_mutex_ in the same section keeps update_config()'s eviction, which holds both,
@@ -447,14 +451,18 @@ public:
       if (session->is_stopped() || session->is_stopping()) {
         return;
       }
-      if (session->pool_generation() != generation_ || session->tls_epoch() != tls_epoch_ ||
-          !session->keep_alive() ||
-          !config_.has_node(options_.network,
-                            session->type(),
-                            options_.enable_tls,
-                            session->hostname(),
-                            session->port())) {
-        should_stop = true;
+      if (session->pool_generation() != generation_) {
+        stop_reason = "cluster closed";
+      } else if (session->tls_epoch() != tls_epoch_) {
+        stop_reason = "client certificate replaced";
+      } else if (!session->keep_alive()) {
+        stop_reason = "not kept alive after the response";
+      } else if (!config_.has_node(options_.network,
+                                   session->type(),
+                                   options_.enable_tls,
+                                   session->hostname(),
+                                   session->port())) {
+        stop_reason = fmt::format("node not in revision {}", config_.rev_str());
       } else {
         // Under sessions_mutex_, as check_out's reset_idle() is. set_idle() binds the timer
         // completion to the strand and never calls stop() inline, so on_stop cannot re-enter
@@ -473,9 +481,9 @@ public:
         }
       }
     }
-    if (should_stop) {
-      return asio::post(session->get_executor(), [session]() {
-        session->stop();
+    if (!stop_reason.empty()) {
+      return asio::post(session->get_executor(), [session, stop_reason]() {
+        session->stop(stop_reason);
       });
     }
     CB_LOG_DEBUG("{} put HTTP session back to idle connections", session->log_prefix());
@@ -504,7 +512,7 @@ public:
     // Stopped on its own strand, as close() does.
     for (auto& s : retired) {
       asio::post(s->get_executor(), [s]() {
-        s->stop();
+        s->stop("client certificate replaced");
       });
     }
   }
@@ -560,7 +568,7 @@ public:
         // A stop() that throws has still torn the session down, so its reads still drain.
         std::exception_ptr error{};
         try {
-          s->stop();
+          s->stop("cluster closed");
         } catch (...) {
           error = std::current_exception();
         }
@@ -639,7 +647,7 @@ public:
       // A session from before a close() gets no replacement and no reconnect: close() may not
       // reach it, so it is stopped here.
       if (self->is_retired(*session)) {
-        session->stop();
+        session->stop("cluster closed");
         return cb(errc::common::request_canceled, {});
       }
       if (!session->is_connected()) {
@@ -668,7 +676,7 @@ public:
         }
         if (new_session->is_connected()) {
           if (!self->publish_busy(new_session, /* leaving_pending */ true)) {
-            new_session->stop();
+            new_session->stop("cluster closed");
             return cb(errc::common::request_canceled, {});
           }
           cb({}, new_session);
@@ -678,12 +686,12 @@ public:
         }
       } else {
         if (deadline < std::chrono::steady_clock::now()) {
-          session->stop();
+          session->stop("request deadline expired");
           cb(errc::common::unambiguous_timeout, {});
           return;
         }
         if (!self->publish_busy(session, /* leaving_pending */ true)) {
-          session->stop();
+          session->stop("cluster closed");
           return cb(errc::common::request_canceled, {});
         }
         cb({}, session);
@@ -713,7 +721,7 @@ private:
       // A session from before a close() gets no replacement and no reconnect: close() may not reach
       // it, so it is stopped here.
       if (self->is_retired(*session)) {
-        session->stop();
+        session->stop("cluster closed");
         return cmd->invoke_handler(errc::common::request_canceled, {});
       }
       if (!session->is_connected()) {
@@ -743,7 +751,7 @@ private:
         cmd->set_command_session(new_session);
         if (new_session->is_connected()) {
           if (!self->publish_busy(new_session, /* leaving_pending */ true)) {
-            new_session->stop();
+            new_session->stop("cluster closed");
             return cmd->invoke_handler(errc::common::request_canceled, {});
           }
           cmd->send_to();
@@ -752,7 +760,7 @@ private:
         }
       } else {
         if (!self->publish_busy(session, /* leaving_pending */ true)) {
-          session->stop();
+          session->stop("cluster closed");
           return cmd->invoke_handler(errc::common::request_canceled, {});
         }
         // Outside sessions_mutex_: send_to() can complete the command inline (an encode_to
@@ -813,6 +821,7 @@ private:
     -> std::shared_ptr<http_session>
   {
     auto session = create_session(type, node, failed.pool_generation());
+    session->continue_attempts_of(failed);
     const std::scoped_lock lock(sessions_mutex_);
     if (session->pool_generation() != generation_) {
       return nullptr;
@@ -893,6 +902,17 @@ private:
         }
       }
     });
+    session->on_node_left_check(
+      [type, host = node.hostname, port = std::to_string(node.port), weak = weak_from_this()]() {
+        const auto self = weak.lock();
+        if (!self) {
+          return false;
+        }
+        const std::scoped_lock config_lock(self->config_mutex_);
+        return !self->config_.nodes.empty() &&
+               !self->config_.has_node(
+                 self->options_.network, type, self->options_.enable_tls, host, port);
+      });
     session->set_tls_epoch(tls_epoch);
     return session;
   }

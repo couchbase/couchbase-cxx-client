@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include "core/logger/logger.hxx"
 #include "core/tls_context_provider.hxx"
 #include "core/utils/movable_function.hxx"
 #include "ip_protocol.hxx"
@@ -36,10 +37,52 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <vector>
 
 namespace couchbase::core::io
 {
+// How far a connection has come. The names of the stages from tcp to select_bucket are those of
+// RFC 0087.
+enum class connection_stage : std::uint8_t {
+  none, // no attempt is running, or its outcome is logged
+  tcp,
+  tls,
+  hello, // includes fetching the error map
+  auth,
+  select_bucket,
+  ready,
+};
+
+// The connection failure categories of RFC 0087.
+enum class connect_failure : std::uint8_t {
+  connect_timeout,
+  connection_refused,
+  tls_failure,
+  authentication_failure,
+  bucket_not_accessible,
+  bucket_not_on_node,
+  other,
+};
+
+auto
+to_string(connection_stage stage) -> std::string_view;
+
+auto
+to_string(connect_failure failure) -> std::string_view;
+
+auto
+classify_connect_failure(std::error_code ec, connection_stage stage) -> connect_failure;
+
+// The stage and the category of an attempt that failed before TLS was complete.
+auto
+describe_connect_failure(std::error_code ec, bool reached_tls) -> std::string;
+
+// An exception from the application's log callback ends here, because RFC 0087 requires that
+// logging an event of the connection does not affect the connection.
+void
+log_connection_event(logger::level level, const std::string& line);
 
 template<typename Resolver, typename Handler>
 static void
@@ -208,6 +251,12 @@ public:
 
   [[nodiscard]] virtual auto is_open() const -> bool = 0;
 
+  // Whether the last async_connect() got past TCP, to the TLS handshake. Used on the strand.
+  [[nodiscard]] virtual auto reached_tls() const -> bool
+  {
+    return false;
+  }
+
   // Protocol version and cipher suite, once the TLS handshake has completed.
   [[nodiscard]] virtual auto tls_session() const -> std::string
   {
@@ -289,6 +338,7 @@ class tls_stream_impl : public stream_impl
 private:
   struct slot {
     std::shared_ptr<asio::ssl::stream<asio::ip::tcp::socket>> stream;
+    bool reached_tls{ false };
     std::weak_ptr<staggered_tcp_connect_handle> active_connect;
     std::atomic<bool> open{ false };
     std::atomic<std::uint64_t> generation{ 1 };
@@ -301,6 +351,11 @@ public:
   tls_stream_impl(asio::io_context& ctx, tls_context_provider& tls);
 
   [[nodiscard]] auto local_endpoint() const -> asio::ip::tcp::endpoint override;
+
+  [[nodiscard]] auto reached_tls() const -> bool override
+  {
+    return slot_->reached_tls;
+  }
 
   [[nodiscard]] auto tls_session() const -> std::string override;
 
