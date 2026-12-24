@@ -1,0 +1,714 @@
+{
+  "sha": "295ab1cc4cb0d01607c01d114203a79b219c41ba",
+  "date": "2026-12-24T08:43:51-08:00",
+  "cpu_model": "AMD EPYC 7763 64-Core Processor",
+  "rows": {
+    "json_generate_binary/escaped": {
+      "median": 10084.3984375,
+      "lower": 9989.1328125,
+      "upper": 10238.1953125,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 10220.246550324675,
+      "max_rss_bytes": 35938304
+    },
+    "json_generate_binary/large": {
+      "median": 32782.203125,
+      "lower": 32615.828125,
+      "upper": 33582.0,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 32923.63291470434,
+      "max_rss_bytes": 35938304
+    },
+    "json_generate_binary/small": {
+      "median": 290.768310546875,
+      "lower": 287.1993408203125,
+      "upper": 295.280517578125,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 292.8512655131932,
+      "max_rss_bytes": 35938304
+    },
+    "json_streaming_lexer/metadata_no_header": {
+      "median": 4344.263671875,
+      "lower": 4247.44140625,
+      "upper": 4365.19140625,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 4350.789027931416,
+      "max_rss_bytes": 35938304
+    },
+    "json_streaming_lexer/rows_10": {
+      "median": 3559.416015625,
+      "lower": 3548.55078125,
+      "upper": 3637.080078125,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 3576.821142711172,
+      "max_rss_bytes": 35938304
+    },
+    "json_streaming_lexer/rows_1000": {
+      "median": 208281.9375,
+      "lower": 206848.5,
+      "upper": 211942.25,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 209104.02823920266,
+      "max_rss_bytes": 35938304
+    },
+    "kv_error_context_success/t1": {
+      "median": 221.18145751953125,
+      "lower": 219.6085205078125,
+      "upper": 223.2991943359375,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 221.60183764954158,
+      "max_rss_bytes": 36069376
+    },
+    "kv_get/cluster/bare/q64": {
+      "median": 8187.6328125,
+      "lower": 8008.75,
+      "upper": 8306.650390625,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 12214.379811217008,
+      "max_rss_bytes": 35647488,
+      "server_version": "8.0.4"
+    },
+    "kv_get/cluster/bare/t1": {
+      "median": 80128.0,
+      "lower": 78080.0,
+      "upper": 80640.0,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 50114.97485724026,
+      "max_rss_bytes": 35647488,
+      "ops_per_second": 11715.264208028979,
+      "server_version": "8.0.4"
+    },
+    "kv_get/cluster/q64": {
+      "median": 10589.51171875,
+      "lower": 10329.78125,
+      "upper": 11131.23828125,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 15460.90267763503,
+      "max_rss_bytes": 35647488,
+      "server_version": "8.0.4"
+    },
+    "kv_get/cluster/t1": {
+      "median": 90880.0,
+      "lower": 83712.0,
+      "upper": 111872.0,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 61284.58895996209,
+      "max_rss_bytes": 35647488,
+      "ops_per_second": 8426.26277879694,
+      "server_version": "8.0.4"
+    },
+    "kv_get/cluster/t8": {
+      "median": 143872.0,
+      "lower": 141824.0,
+      "upper": 187904.0,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 29600.407339728947,
+      "max_rss_bytes": 35647488,
+      "ops_per_second": 52402.7451118578,
+      "server_version": "8.0.4"
+    },
+    "kv_get/fake/bare/q64": {
+      "median": 5493.390625,
+      "lower": 5361.390625,
+      "upper": 7016.1171875,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 11422.202561716302,
+      "max_rss_bytes": 36069376
+    },
+    "kv_get/fake/bare/t1": {
+      "median": 81152.0,
+      "lower": 75520.0,
+      "upper": 96000.0,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 93663.51560590009,
+      "max_rss_bytes": 36069376,
+      "ops_per_second": 11677.680480226725
+    },
+    "kv_get/fake/q64": {
+      "median": 8017.64453125,
+      "lower": 6654.541015625,
+      "upper": 8313.4296875,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 14385.266079466759,
+      "max_rss_bytes": 36069376
+    },
+    "kv_get/fake/t1": {
+      "median": 83712.0,
+      "lower": 79616.0,
+      "upper": 90368.0,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 96125.6998133831,
+      "max_rss_bytes": 36069376,
+      "ops_per_second": 11213.892080698448
+    },
+    "kv_get/fake/t8": {
+      "median": 166400.0,
+      "lower": 165376.0,
+      "upper": 168448.0,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 38695.6498813604,
+      "max_rss_bytes": 36069376,
+      "ops_per_second": 47283.47766905141
+    },
+    "kv_get_core/fake/io4/t8": {
+      "median": 170496.0,
+      "lower": 169472.0,
+      "upper": 171520.0,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 46281.00700592809,
+      "max_rss_bytes": 125042688,
+      "ops_per_second": 45375.17997473268
+    },
+    "kv_get_core_stats/fake/io4/t8": {
+      "median": 171520.0,
+      "lower": 170496.0,
+      "upper": 172544.0,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 46297.849700731545,
+      "max_rss_bytes": 125042688,
+      "ops_per_second": 45247.1803344418
+    },
+    "kv_get_node_down/t1/idle": {
+      "median": 83200.0,
+      "lower": 79104.0,
+      "upper": 86272.0,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 95791.63374593978,
+      "max_rss_bytes": 87552000,
+      "ops_per_second": 11382.653265408948
+    },
+    "kv_get_node_down/t1/retrying": {
+      "median": 80128.0,
+      "lower": 77568.0,
+      "upper": 87808.0,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 91057.61892648181,
+      "max_rss_bytes": 87552000,
+      "ops_per_second": 11758.007335351474
+    },
+    "kv_get_node_down/t1/retrying/short_bootstrap": {
+      "median": 82688.0,
+      "lower": 80640.0,
+      "upper": 90880.0,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 105642.2374841858,
+      "max_rss_bytes": 120418304,
+      "ops_per_second": 10224.102420634319
+    },
+    "kv_get_node_down/t8/idle": {
+      "median": 166400.0,
+      "lower": 164352.0,
+      "upper": 168448.0,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 38378.183037070405,
+      "max_rss_bytes": 87552000,
+      "ops_per_second": 47577.83712458147
+    },
+    "kv_get_node_down/t8/retrying": {
+      "median": 163328.0,
+      "lower": 162304.0,
+      "upper": 166400.0,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 38236.09492089925,
+      "max_rss_bytes": 87552000,
+      "ops_per_second": 47575.236410086865
+    },
+    "kv_get_node_down/t8/retrying/short_bootstrap": {
+      "median": 164352.0,
+      "lower": 163328.0,
+      "upper": 166400.0,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 41076.306061240146,
+      "max_rss_bytes": 125034496,
+      "ops_per_second": 42346.112278832785
+    },
+    "kv_upsert/cluster/bare/q64": {
+      "median": 33948.8359375,
+      "lower": 31189.3359375,
+      "upper": 36485.71875,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 16780.883321360154,
+      "max_rss_bytes": 35647488,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert/cluster/bare/t1": {
+      "median": 213504.0,
+      "lower": 197120.0,
+      "upper": 242176.0,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 96863.53118712273,
+      "max_rss_bytes": 35647488,
+      "ops_per_second": 3659.8381258953386,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert/cluster/q64": {
+      "median": 35903.46484375,
+      "lower": 34269.69140625,
+      "upper": 42579.140625,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 19551.49826720841,
+      "max_rss_bytes": 35647488,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert/cluster/t1": {
+      "median": 236032.0,
+      "lower": 227840.0,
+      "upper": 243200.0,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 107220.57866398439,
+      "max_rss_bytes": 35647488,
+      "ops_per_second": 3510.507179481013,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert/cluster/t8": {
+      "median": 641024.0,
+      "lower": 526336.0,
+      "upper": 948224.0,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 53631.11296528068,
+      "max_rss_bytes": 35647488,
+      "ops_per_second": 10487.930658224019,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert/fake/bare/q64": {
+      "median": 5991.43359375,
+      "lower": 5887.9375,
+      "upper": 6029.35546875,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 13524.975227184841,
+      "max_rss_bytes": 36069376
+    },
+    "kv_upsert/fake/bare/t1": {
+      "median": 83200.0,
+      "lower": 81152.0,
+      "upper": 90880.0,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 96061.27070106113,
+      "max_rss_bytes": 36069376,
+      "ops_per_second": 11213.252329884273
+    },
+    "kv_upsert/fake/q64": {
+      "median": 7117.736328125,
+      "lower": 6932.87890625,
+      "upper": 7443.828125,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 15559.219037488501,
+      "max_rss_bytes": 36069376
+    },
+    "kv_upsert/fake/t1": {
+      "median": 86784.0,
+      "lower": 84224.0,
+      "upper": 98560.0,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 99993.30512808592,
+      "max_rss_bytes": 36069376,
+      "ops_per_second": 10745.74309515551
+    },
+    "kv_upsert/fake/t8": {
+      "median": 163328.0,
+      "lower": 162304.0,
+      "upper": 165376.0,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 43500.72340953247,
+      "max_rss_bytes": 36069376,
+      "ops_per_second": 48107.74640848846
+    },
+    "kv_upsert_get/cluster/c20": {
+      "median": 2514944.0,
+      "lower": 2138112.0,
+      "upper": 3039232.0,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 161721.96620583718,
+      "max_rss_bytes": 68591616,
+      "ops_per_second": 7033.591893464133,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert_get/cluster/c20/mixed": {
+      "median": 2498560.0,
+      "lower": 2138112.0,
+      "upper": 2908160.0,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 156733.206481001,
+      "max_rss_bytes": 69210112,
+      "ops_per_second": 7371.248411610832,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert_get/cluster/t20": {
+      "median": 1568768.0,
+      "lower": 1421312.0,
+      "upper": 1986560.0,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 79936.37444410198,
+      "max_rss_bytes": 35647488,
+      "ops_per_second": 11141.136807025032,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert_get/cluster/t20/mixed": {
+      "median": 1609728.0,
+      "lower": 1413120.0,
+      "upper": 1830912.0,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 75934.19825320104,
+      "max_rss_bytes": 35647488,
+      "ops_per_second": 11581.610891856775,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert_get/cluster/t20/mixed/bare": {
+      "median": 1527808.0,
+      "lower": 1462272.0,
+      "upper": 1667072.0,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 70733.3132633752,
+      "max_rss_bytes": 35647488,
+      "ops_per_second": 11099.677281953274,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert_get/cluster/t20/mixed/trace": {
+      "median": 1871872.0,
+      "lower": 1699840.0,
+      "upper": 2203648.0,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 108138.45984719398,
+      "max_rss_bytes": 69210112,
+      "ops_per_second": 9454.078122584291,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert_get/cluster/t20/raw": {
+      "median": 1486848.0,
+      "lower": 1339392.0,
+      "upper": 1781760.0,
+      "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_ns_per_op": 70953.99546795503,
+      "max_rss_bytes": 35647488,
+      "ops_per_second": 11471.925763141218,
+      "server_version": "8.0.4"
+    },
+    "kv_upsert_get/fake/c20": {
+      "median": 1118208.0,
+      "lower": 1101824.0,
+      "upper": 1282048.0,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 193685.36828608063,
+      "max_rss_bytes": 87011328,
+      "ops_per_second": 17363.79122772104
+    },
+    "kv_upsert_get/fake/c20/mixed": {
+      "median": 1077248.0,
+      "lower": 1069056.0,
+      "upper": 1093632.0,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 189616.0355227882,
+      "max_rss_bytes": 87248896,
+      "ops_per_second": 17883.654462047212
+    },
+    "kv_upsert_get/fake/t20": {
+      "median": 632832.0,
+      "lower": 628736.0,
+      "upper": 641024.0,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 73726.66772806877,
+      "max_rss_bytes": 62754816,
+      "ops_per_second": 31000.08403417169
+    },
+    "kv_upsert_get/fake/t20/mixed": {
+      "median": 636928.0,
+      "lower": 628736.0,
+      "upper": 641024.0,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 70558.02286504478,
+      "max_rss_bytes": 62861312,
+      "ops_per_second": 30977.421939964042
+    },
+    "kv_upsert_get/fake/t20/mixed/bare": {
+      "median": 575488.0,
+      "lower": 563200.0,
+      "upper": 579584.0,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 65156.39306021286,
+      "max_rss_bytes": 63311872,
+      "ops_per_second": 34219.682200504656
+    },
+    "kv_upsert_get/fake/t20/mixed/trace": {
+      "median": 894976.0,
+      "lower": 882688.0,
+      "upper": 903168.0,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 121131.7594834544,
+      "max_rss_bytes": 87248896,
+      "ops_per_second": 22078.501817059958
+    },
+    "kv_upsert_get/fake/t20/raw": {
+      "median": 624640.0,
+      "lower": 620544.0,
+      "upper": 632832.0,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 65929.339742285,
+      "max_rss_bytes": 62783488,
+      "ops_per_second": 31693.65781830412
+    },
+    "mcbp_command_upsert/kib_1": {
+      "median": 139.1148681640625,
+      "lower": 136.7490234375,
+      "upper": 139.1956787109375,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 139.46630304509944,
+      "max_rss_bytes": 36069376
+    },
+    "mcbp_command_upsert/kib_64": {
+      "median": 139.11627197265625,
+      "lower": 136.4337158203125,
+      "upper": 139.1907958984375,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 139.62267635896615,
+      "max_rss_bytes": 36069376
+    },
+    "mcbp_get_make_response/kib_1": {
+      "median": 137.6226806640625,
+      "lower": 137.52685546875,
+      "upper": 153.2967529296875,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 138.49107080050646,
+      "max_rss_bytes": 36069376
+    },
+    "mcbp_get_make_response/kib_64": {
+      "median": 1485.4716796875,
+      "lower": 1478.20068359375,
+      "upper": 1523.78125,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 1487.1221799642049,
+      "max_rss_bytes": 36069376
+    },
+    "mcbp_parser_next/plain": {
+      "median": 43.91455078125,
+      "lower": 42.88673400878906,
+      "upper": 44.977874755859375,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 43.980189732142854,
+      "max_rss_bytes": 36069376
+    },
+    "mcbp_parser_next/small": {
+      "median": 9.710197448730469,
+      "lower": 9.692718505859375,
+      "upper": 9.764984130859375,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 9.767521463320387,
+      "max_rss_bytes": 36069376
+    },
+    "mcbp_parser_next/snappy": {
+      "median": 176.3868408203125,
+      "lower": 175.72674560546875,
+      "upper": 177.39208984375,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 177.3581597378235,
+      "max_rss_bytes": 36069376
+    },
+    "mcbp_protocol_key/default_collection": {
+      "median": 74.30450439453125,
+      "lower": 72.99435424804688,
+      "upper": 80.116455078125,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 74.61874627807396,
+      "max_rss_bytes": 36069376
+    },
+    "mcbp_protocol_key/named_collection": {
+      "median": 78.54583740234375,
+      "lower": 76.89111328125,
+      "upper": 80.9639892578125,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 78.84939608472979,
+      "max_rss_bytes": 36069376
+    },
+    "mcbp_session_dispatch_lookups/t1": {
+      "median": 11.525894165039062,
+      "lower": 11.52322769165039,
+      "upper": 11.531173706054688,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 11.558966397704165,
+      "max_rss_bytes": 36069376
+    },
+    "mcbp_session_dispatch_lookups/t8": {
+      "median": 14.795902252197266,
+      "lower": 14.790603637695312,
+      "upper": 14.802444458007812,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 14.797992565216013,
+      "max_rss_bytes": 36069376
+    },
+    "meter_wrapper_logging/t1": {
+      "median": 92.17425537109375,
+      "lower": 91.658447265625,
+      "upper": 92.63848876953125,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 92.5681249413916,
+      "max_rss_bytes": 36069376
+    },
+    "meter_wrapper_logging/t8": {
+      "median": 251.552490234375,
+      "lower": 251.27716064453125,
+      "upper": 258.7611083984375,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 251.65164761130245,
+      "max_rss_bytes": 36069376
+    },
+    "meter_wrapper_noop/t1": {
+      "median": 41.592010498046875,
+      "lower": 41.487152099609375,
+      "upper": 41.7802734375,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 41.923778130332764,
+      "max_rss_bytes": 36069376
+    },
+    "query_stream_sync_wrapper/batch_16": {
+      "median": 1861218.0,
+      "lower": 1791938.5,
+      "upper": 2207406.5,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 1978897.1153846155,
+      "max_rss_bytes": 36069376
+    },
+    "query_stream_sync_wrapper/batch_64": {
+      "median": 1011437.0,
+      "lower": 958816.5,
+      "upper": 1123779.5,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 1214948.730964467,
+      "max_rss_bytes": 36069376
+    },
+    "query_stream_sync_wrapper/next_row": {
+      "median": 18659894.0,
+      "lower": 18461979.0,
+      "upper": 21962785.0,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 18637267.379679143,
+      "max_rss_bytes": 36069376
+    },
+    "row_streamer_drain/batch_16": {
+      "median": 566284.5,
+      "lower": 563719.0,
+      "upper": 592066.5,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 572064.7359454855,
+      "max_rss_bytes": 36069376
+    },
+    "row_streamer_drain/batch_64": {
+      "median": 565137.0,
+      "lower": 563388.0,
+      "upper": 595843.0,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 571283.6456558773,
+      "max_rss_bytes": 36069376
+    },
+    "row_streamer_drain/next_row": {
+      "median": 1067030.0,
+      "lower": 1053770.0,
+      "upper": 1096479.0,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 1075624.5989304814,
+      "max_rss_bytes": 36069376
+    },
+    "stats_recorder/t1": {
+      "median": 8.700355529785156,
+      "lower": 8.695068359375,
+      "upper": 8.707145690917969,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 8.74818857244015,
+      "max_rss_bytes": 36069376
+    },
+    "stats_recorder/t8": {
+      "median": 91.31036376953125,
+      "lower": 90.84844970703125,
+      "upper": 91.76849365234375,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 90.95796914033586,
+      "max_rss_bytes": 36069376
+    },
+    "tracer_wrapper_threshold/t1": {
+      "median": 139.289794921875,
+      "lower": 138.8812255859375,
+      "upper": 139.4207763671875,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 139.97659694077078,
+      "max_rss_bytes": 36069376
+    },
+    "tracer_wrapper_threshold/t8": {
+      "median": 268.9476318359375,
+      "lower": 233.459228515625,
+      "upper": 269.671142578125,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 267.5943703487002,
+      "max_rss_bytes": 36069376
+    },
+    "vbucket_hash/crc32_64b_t1": {
+      "median": 29.555397033691406,
+      "lower": 29.425575256347656,
+      "upper": 29.720916748046875,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 29.7295160605958,
+      "max_rss_bytes": 35938304
+    },
+    "vbucket_hash/crc32_t1": {
+      "median": 7.219303131103516,
+      "lower": 7.213386535644531,
+      "upper": 7.236433029174805,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 7.251933835587412,
+      "max_rss_bytes": 35938304
+    },
+    "vbucket_hash/map_key_64b_t1": {
+      "median": 44.6141357421875,
+      "lower": 44.40673828125,
+      "upper": 44.935150146484375,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 44.78391427100354,
+      "max_rss_bytes": 35938304
+    },
+    "vbucket_hash/map_key_64b_t8": {
+      "median": 58.728790283203125,
+      "lower": 58.603668212890625,
+      "upper": 59.635986328125,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 58.65733914038422,
+      "max_rss_bytes": 35938304
+    },
+    "vbucket_hash/map_key_t1": {
+      "median": 19.122787475585938,
+      "lower": 19.0452880859375,
+      "upper": 19.47638702392578,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 19.277608439382234,
+      "max_rss_bytes": 35938304
+    },
+    "vbucket_hash/map_key_t8": {
+      "median": 31.2996826171875,
+      "lower": 31.270294189453125,
+      "upper": 31.6883544921875,
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "cpu_ns_per_op": 31.355110499157874,
+      "max_rss_bytes": 35938304
+    }
+  },
+  "descriptions": {
+    "json_generate_binary": "Serialises a small JSON document and an 80-item nested document with core::utils::json::generate_binary.",
+    "json_streaming_lexer": "Parses a query response of 10 or 1,000 rows with core::utils::json::streaming_lexer, fed in 4 KiB chunks.",
+    "kv_error_context_success": "Builds key_value_error_context for a successful KV response.",
+    "kv_get": "Gets one of 1,000 small JSON documents per operation, blocking on 1 or 8 threads, or 64 in flight.",
+    "kv_get_core": "Gets one of 1,000 small JSON documents per operation through one core cluster whose io_context runs on 4 threads, blocking on 8 threads.",
+    "kv_get_core_stats": "The same as kv_get_core, with periodic statistics collected.",
+    "kv_get_node_down": "Gets one of 1,000 small JSON documents on a live node, blocking on 1 or 8 threads, while a second node refuses connections: idle, or with 1,024 gets to that node retrying in the background; short_bootstrap keeps 16,384 such gets with a 500 ms bootstrap_timeout.",
+    "kv_upsert": "Upserts one of 1,000 small JSON documents per operation, blocking on 1 or 8 threads, or 64 in flight.",
+    "kv_upsert_get": "Upserts, then gets, one of 100,000 512-byte JSON documents per operation on 20 threads, sharing one cluster or with one each, with and without trace logging.",
+    "mcbp_command_upsert": "Constructs an mcbp_command for an upsert_request carrying a 1 KiB or 64 KiB value.",
+    "mcbp_get_make_response": "Decodes a 1 KiB or 64 KiB GET response frame and builds get_response with get_request::make_response.",
+    "mcbp_parser_next": "Decodes one GET response frame per iteration with mcbp_parser::next, plain and Snappy-compressed.",
+    "mcbp_protocol_key": "Constructs a document_id and encodes its MCBP protocol key for the default and a named collection.",
+    "mcbp_session_dispatch_lookups": "Performs the four session lookups of one KV dispatch per iteration on 1 and 8 threads.",
+    "meter_wrapper_logging": "Records a cached KV metric through meter_wrapper and logging_meter on 1 and 8 threads.",
+    "meter_wrapper_noop": "Records a KV metric through meter_wrapper when metrics use noop_meter.",
+    "query_stream_sync_wrapper": "Drains a 1,000-row query response through core::query_stream from a synchronous caller thread waiting on a background io_context thread with next_row() vs next_rows(16/64).",
+    "row_streamer_drain": "Drains a 1,000-row query response through core::row_streamer on one io_context thread with next_row() vs next_rows(16/64).",
+    "stats_recorder": "Records the app and server latency of a KV attempt in one stats_recorder on 1 and 8 threads.",
+    "tracer_wrapper_threshold": "Creates and ends a KV span through tracer_wrapper and threshold_logging_tracer on 1 and 8 threads.",
+    "vbucket_hash": "Hashes a key with CRC32, and maps it to its vBucket and node in a 1,024-vBucket map."
+  },
+  "run": "2026-12-24T17:43:58Z"
+}
