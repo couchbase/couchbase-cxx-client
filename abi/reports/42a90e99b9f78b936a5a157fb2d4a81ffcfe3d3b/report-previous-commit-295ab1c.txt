@@ -1,0 +1,18 @@
+libcouchbase_cxx_client.so.1.6 against previous commit 295ab1c: no ABI change
+
+Leaf changes summary: 0 artifact changed
+Changed leaf types summary: 0 leaf type changed
+Removed/Changed/Added functions summary: 0 Removed, 0 Changed, 0 Added function
+Removed/Changed/Added variables summary: 0 Removed, 0 Changed, 0 Added variable
+Unreachable types summary: 2 removed, 0 changed, 2 added types
+
+2 removed types unreachable from any public interface:
+
+  [D] 'enum connect_failure' at mcbp_session.cxx:254:1
+  [D] 'enum connection_stage' at mcbp_session.cxx:224:1
+
+2 added types unreachable from any public interface:
+
+  [A] 'class fmt::v11::dynamic_format_arg_store<fmt::v11::context>'
+  [A] 'class std::codecvt<char32_t,char,__mbstate_t>'
+
