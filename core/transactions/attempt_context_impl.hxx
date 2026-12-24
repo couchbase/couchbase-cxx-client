@@ -651,5 +651,12 @@ private:
   void supports_replace_body_with_xattr(const std::string& bucket_name, Handler&& handler) const;
 };
 
+[[nodiscard]] auto
+classify_query_transport_error(std::error_code ec) -> transaction_operation_failed;
+
+[[nodiscard]] auto
+classify_commit_query_exception(const std::exception_ptr& err, std::error_code resp_ec = {})
+  -> std::exception_ptr;
+
 } // namespace transactions
 } // namespace couchbase::core

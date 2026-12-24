@@ -2087,6 +2087,51 @@ choose_error(std::vector<tao::json::value>& errors) -> tao::json::value
 }
 
 auto
+classify_query_transport_error(std::error_code ec) -> transaction_operation_failed
+{
+  if (ec == couchbase::errc::common::request_canceled) {
+    return transaction_operation_failed(FAIL_AMBIGUOUS, ec.message())
+      .cause(REQUEST_CANCELED_EXCEPTION);
+  }
+  const external_exception cause =
+    (ec == couchbase::errc::common::service_not_available ? SERVICE_NOT_AVAILABLE_EXCEPTION
+                                                          : COUCHBASE_EXCEPTION);
+  return transaction_operation_failed(FAIL_OTHER, ec.message()).cause(cause);
+}
+
+auto
+classify_commit_query_exception(const std::exception_ptr& err, std::error_code resp_ec)
+  -> std::exception_ptr
+{
+  try {
+    std::rethrow_exception(err);
+  } catch (const transaction_operation_failed& e) {
+    if ((e.ec() == FAIL_AMBIGUOUS || resp_ec == couchbase::errc::common::request_canceled) &&
+        e.to_raise() != AMBIGUOUS) {
+      return std::make_exception_ptr(transaction_operation_failed(e).no_rollback().ambiguous());
+    }
+    return err;
+  } catch (const query_attempt_expired& e) {
+    return std::make_exception_ptr(
+      transaction_operation_failed(FAIL_EXPIRY, e.what()).ambiguous().no_rollback());
+  } catch (const document_not_found& e) {
+    return std::make_exception_ptr(
+      transaction_operation_failed(FAIL_DOC_NOT_FOUND, e.what()).no_rollback());
+  } catch (const document_exists& e) {
+    return std::make_exception_ptr(
+      transaction_operation_failed(FAIL_DOC_ALREADY_EXISTS, e.what()).no_rollback());
+  } catch (const query_cas_mismatch& e) {
+    return std::make_exception_ptr(
+      transaction_operation_failed(FAIL_CAS_MISMATCH, e.what()).no_rollback());
+  } catch (const std::exception& e) {
+    return std::make_exception_ptr(
+      transaction_operation_failed(FAIL_OTHER, e.what()).no_rollback());
+  } catch (...) {
+    return err;
+  }
+}
+
+auto
 attempt_context_impl::handle_query_error(const core::operations::query_response& resp) const
   -> std::exception_ptr
 {
@@ -2094,7 +2139,6 @@ attempt_context_impl::handle_query_error(const core::operations::query_response&
     return {};
   }
   auto [tx_err, query_result] = couchbase::core::impl::build_transaction_query_result(resp);
-  // TODO(SA): look at ambiguous and unambiguous timeout errors vs the codes, etc...
   CB_ATTEMPT_CTX_LOG_TRACE(this,
                            "handling query error {}, {} errors in meta_data",
                            resp.ctx.ec.message(),
@@ -2111,12 +2155,7 @@ attempt_context_impl::handle_query_error(const core::operations::query_response&
       transaction_operation_failed(FAIL_HARD, resp.ctx.ec.message()).no_rollback());
   }
   if (!resp.meta.errors) {
-    // can't choose an error, map using the ec...
-    const external_exception cause = (resp.ctx.ec == couchbase::errc::common::service_not_available
-                                        ? SERVICE_NOT_AVAILABLE_EXCEPTION
-                                        : COUCHBASE_EXCEPTION);
-    return std::make_exception_ptr(
-      transaction_operation_failed(FAIL_OTHER, resp.ctx.ec.message()).cause(cause));
+    return std::make_exception_ptr(classify_query_transport_error(resp.ctx.ec));
   }
   // TODO(SA): we should have all the fields in these transactional query errors in
   // the errors object. For now, lets
@@ -2762,48 +2801,23 @@ attempt_context_impl::commit_with_query(VoidCallback&& cb)
   const core::operations::query_request req;
   CB_ATTEMPT_CTX_LOG_TRACE(this, "commit_with_query called");
   const couchbase::transactions::transaction_query_options opts;
-  wrap_query(
-    COMMIT,
-    opts,
-    {},
-    make_kv_txdata(std::nullopt),
-    STAGE_QUERY_COMMIT,
-    true,
-    {},
-    [self = shared_from_this(), cb = std::move(cb)](
-      const std::exception_ptr& err, const core::operations::query_response& resp) mutable {
-      self->is_done_ = true;
-      if (err) {
-        try {
-          std::rethrow_exception(err);
-        } catch (const transaction_operation_failed& e) {
-          if (resp.ctx.ec == couchbase::errc::common::request_canceled) {
-            auto out = e;
-            return cb(std::make_exception_ptr(out.no_rollback().ambiguous()));
-          }
-          return cb(std::current_exception());
-        } catch (const query_attempt_expired& e) {
-          return cb(std::make_exception_ptr(
-            transaction_operation_failed(FAIL_EXPIRY, e.what()).ambiguous().no_rollback()));
-        } catch (const document_not_found& e) {
-          return cb(std::make_exception_ptr(
-            transaction_operation_failed(FAIL_DOC_NOT_FOUND, e.what()).no_rollback()));
-        } catch (const document_exists& e) {
-          return cb(std::make_exception_ptr(
-            transaction_operation_failed(FAIL_DOC_ALREADY_EXISTS, e.what()).no_rollback()));
-        } catch (const query_cas_mismatch& e) {
-          return cb(std::make_exception_ptr(
-            transaction_operation_failed(FAIL_CAS_MISMATCH, e.what()).no_rollback()));
-        } catch (const std::exception& e) {
-          return cb(std::make_exception_ptr(
-            transaction_operation_failed(FAIL_OTHER, e.what()).no_rollback()));
-        } catch (...) {
-          return cb(std::current_exception());
-        }
-      }
-      self->state(attempt_state::COMPLETED);
-      return cb({});
-    });
+  wrap_query(COMMIT,
+             opts,
+             {},
+             make_kv_txdata(std::nullopt),
+             STAGE_QUERY_COMMIT,
+             true,
+             {},
+             [self = shared_from_this(),
+              cb = std::move(cb)](const std::exception_ptr& err,
+                                  const core::operations::query_response& resp) mutable {
+               self->is_done_ = true;
+               if (err) {
+                 return cb(classify_commit_query_exception(err, resp.ctx.ec));
+               }
+               self->state(attempt_state::COMPLETED);
+               return cb({});
+             });
 }
 void
 attempt_context_impl::rollback_with_query(VoidCallback&& cb)
