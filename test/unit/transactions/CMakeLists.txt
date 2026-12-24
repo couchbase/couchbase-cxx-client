@@ -12,5 +12,6 @@ couchbase_add_test(unit/transactions/get_multi_transaction_id LABEL unit LINK_CL
 couchbase_add_test(unit/transactions/get_replica_missing_from_active LABEL unit LINK_CLIENT LIBS benchmark_fake_server)
 couchbase_add_test(unit/transactions/get_result LABEL unit LINK_CLIENT)
 couchbase_add_test(unit/transactions/logging LABEL unit LINK_CLIENT)
+couchbase_add_test(unit/transactions/query_error_classification LABEL unit LINK_CLIENT)
 couchbase_add_test(unit/transactions/staged_mutation LABEL unit LINK_CLIENT)
 couchbase_add_test(unit/transactions/utils LABEL unit LINK_CLIENT)
