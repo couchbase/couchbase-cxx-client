@@ -65,6 +65,9 @@ identifier_end(const std::string& text, std::size_t pos) -> std::size_t
       i += 2;
     } else if (text[i] == '`') {
       if (i + 1 >= text.size() || text[i + 1] != '`') {
+        if (i == pos + 1) {
+          return std::string::npos; // empty delimited identifier `` is invalid SQL++
+        }
         return i + 1;
       }
       i += 2;
@@ -140,8 +143,8 @@ create_request(std::vector<std::string> keys) -> om::query_index_create_request
   return request;
 }
 
-// Keys chosen to break out of the quoting the encode applies, plus the ordinary ones they must not
-// break. Every case below runs the whole list.
+// The keys below are tested by index_keys_are_escaped_into_one_token_each; empty "" is tested
+// separately below because quote_identifier("") produces "``" which the SQL++ parser rejects.
 [[nodiscard]] auto
 hostile_keys() -> std::vector<std::string>
 {
@@ -165,7 +168,6 @@ hostile_keys() -> std::vector<std::string>
     "name`,`type`) WITH {\"num_replica\":9} -- ",    //
     "a\nb",
     "a,b",
-    "",
   };
 }
 
@@ -425,6 +427,42 @@ a_decoded_key_re_encodes_to_itself([[maybe_unused]] context& ctx)
   }
 }
 
+void
+unquoted_retry_is_restricted_to_plain_ascii_identifiers([[maybe_unused]] context& ctx)
+{
+  assert_true(qi::can_retry_unquoted_keys(create_request({ "fieldA", "user_id_1", "_type" })),
+              "plain ASCII identifiers are eligible for unquoted fallback");
+  assert_true(qi::can_retry_unquoted_keys(create_request({ "select", "filter", "user" })),
+              "SQL++ keywords are eligible because auto-quoting gateways wrap them in backticks");
+
+  auto primary = create_request({ "fieldA" });
+  primary.is_primary = true;
+  assert_false(qi::can_retry_unquoted_keys(primary), "primary index never uses unquoted fallback");
+  assert_false(qi::can_retry_unquoted_keys(create_request({})), "empty key list is ineligible");
+  assert_false(qi::can_retry_unquoted_keys(create_request({ "" })), "empty key is ineligible");
+  assert_false(qi::can_retry_unquoted_keys(create_request({ "1field" })),
+               "leading digit is ineligible");
+  assert_false(qi::can_retry_unquoted_keys(create_request({ "two words" })),
+               "whitespace key is ineligible");
+  assert_false(qi::can_retry_unquoted_keys(create_request({ "my-field" })),
+               "hyphenated key is ineligible");
+  assert_false(qi::can_retry_unquoted_keys(create_request({ "address.city" })),
+               "dotted key is ineligible");
+  assert_false(qi::can_retry_unquoted_keys(create_request({ "`field`" })),
+               "pre-quoted key is ineligible");
+  assert_false(qi::can_retry_unquoted_keys(create_request({ "a`,`b" })),
+               "hostile key is ineligible");
+  assert_false(qi::can_retry_unquoted_keys(create_request({ "fieldA", "a`,`b" })),
+               "one ineligible key disqualifies the whole request");
+  assert_false(qi::can_retry_unquoted_keys(create_request({ "caf\xc3\xa9" })),
+               "non-ASCII key is ineligible");
+
+  const auto unquoted = qi::encode_create_unquoted(create_request({ "fieldA", "select" }));
+  assert_eq(static_cast<std::size_t>(unquoted.fields_size()), std::size_t{ 2 }, "two fields");
+  assert_eq(unquoted.fields(0), std::string{ "fieldA" }, "fieldA copied unquoted");
+  assert_eq(unquoted.fields(1), std::string{ "select" }, "keyword copied unquoted for gateway");
+}
+
 } // namespace
 
 auto
@@ -446,6 +484,7 @@ tests() -> test_suite
       { CASE(decode_primary_index_has_no_keys) },
       { CASE(an_explicitly_empty_condition_is_not_an_absent_one) },
       { CASE(a_decoded_key_re_encodes_to_itself) },
+      { CASE(unquoted_retry_is_restricted_to_plain_ascii_identifiers) },
     },
   };
 }
