@@ -42,6 +42,7 @@
 #include <cstdlib>
 #include <ctime>
 #include <future>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -701,7 +702,7 @@ concurrent_use_loses_and_repeats_nothing(context& /* ctx */)
   std::atomic<std::int64_t> elapsed{ 0 };
   const auto steady_start = std::chrono::steady_clock::now();
   std::uint64_t reported_attempts = 0;
-  std::uint64_t reported_errors = 0;
+  std::map<service_type, std::uint64_t> reported_errors{};
   std::uint64_t reported_retries = 0;
   std::atomic<int> reports{ 0 };
   const auto collector = std::make_shared<periodic_stats_collector>(
@@ -717,9 +718,9 @@ concurrent_use_loses_and_repeats_nothing(context& /* ctx */)
                      [&](const interval_stats& stats) {
                        ++reports;
                        reported_attempts += attempts(stats);
-                       for (const auto& [_, service] : stats.total.services) {
+                       for (const auto& [type, service] : stats.total.services) {
                          for (const auto& [name, count] : service.errors) {
-                           reported_errors += count;
+                           reported_errors[type] += count;
                          }
                        }
                        for (const auto& [name, count] : stats.total.retries) {
@@ -732,16 +733,42 @@ concurrent_use_loses_and_repeats_nothing(context& /* ctx */)
   constexpr int rounds = 200;
   constexpr int attempts_per_round = 10;
   std::atomic_bool done{ false };
-  // Both loops yield. Under Valgrind, which runs one thread at a time, a loop that does not yield
-  // keeps the writers and stop() off the CPU, and the ticker retakes the tick mutex before a
+  std::atomic<int> ticks{ 0 };
+  // The busy loops yield. Under Valgrind, which runs one thread at a time, a loop that does not
+  // yield keeps the writers and stop() off the CPU, and the ticker retakes the tick mutex before a
   // blocked stop() acquires it.
   std::thread ticker{ [&] {
     while (!done) {
       elapsed += 2000;
       collector->tick();
+      ++ticks;
       std::this_thread::yield();
     }
   } };
+  std::atomic<std::uint64_t> query_errors{ 0 };
+  std::atomic_bool stopping{ false };
+  std::thread counter{ [&] {
+    for (int recorders = 0; !done;) {
+      // Made against stop() and limited, because an endless loop makes recorders faster than a tick
+      // can harvest them.
+      if (stopping && recorders++ < 1000) {
+        static_cast<void>(collector->make_recorder(service_type::query));
+      }
+      // An error counted against stop() would offset a tick's loss in the lower bound.
+      if (!stopping) {
+        collector->count_error(service_type::query, errc::common::unambiguous_timeout);
+        ++query_errors;
+      }
+      std::this_thread::yield();
+    }
+  } };
+  // The ticks harvest while the counter counts, so a tick that loses an error leaves fewer reported
+  // than were counted before stop(). The error count ensures the counter ran between the ticks
+  // under Valgrind, which runs one thread at a time.
+  const int ticks_before_counter = ticks;
+  while (query_errors < 2000 || ticks < ticks_before_counter + 100) {
+    std::this_thread::yield();
+  }
   std::vector<std::thread> threads{};
   threads.reserve(writers);
   for (int writer = 0; writer < writers; ++writer) {
@@ -762,16 +789,8 @@ concurrent_use_loses_and_repeats_nothing(context& /* ctx */)
   }
 
   // stop() runs against the ticks, against itself and against the counters.
-  std::thread counter{ [&] {
-    for (int i = 0; !done; ++i) {
-      // Limited, because an endless loop makes recorders faster than a tick can harvest them.
-      if (i < 1000) {
-        static_cast<void>(collector->make_recorder(service_type::query));
-      }
-      collector->count_error(service_type::query, {});
-      std::this_thread::yield();
-    }
-  } };
+  stopping = true;
+  const auto query_errors_before_stop = query_errors.load();
   std::thread other_stop{ [&] {
     collector->stop();
   } };
@@ -787,7 +806,11 @@ concurrent_use_loses_and_repeats_nothing(context& /* ctx */)
   assert_eq(reports.load(), reports_at_stop, "nothing is reported after stop() returns");
   constexpr std::uint64_t total = writers * rounds;
   assert_eq(reported_attempts, total * attempts_per_round, "each attempt is reported once");
-  assert_eq(reported_errors, total, "each error is reported once");
+  assert_eq(reported_errors[service_type::key_value], total, "each error is reported once");
+  assert_true(reported_errors[service_type::query] >= query_errors_before_stop,
+              "an error counted before stop() is reported");
+  assert_true(reported_errors[service_type::query] <= query_errors.load(),
+              "an error is reported at most once");
   assert_eq(reported_retries, total, "each retry is reported once");
 }
 
