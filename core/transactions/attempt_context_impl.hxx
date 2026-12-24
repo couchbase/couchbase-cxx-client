@@ -324,7 +324,9 @@ private:
       return false;
     }
     if (auto prev = errors_.merge_error(PREVIOUS_OPERATION_FAILED); prev) {
-      op_completed_with_error(std::move(cb), std::move(*prev));
+      // Reject without appending to errors_ so informational PREVIOUS_OPERATION_FAILED
+      // rejections leave the attempt's recorded error state untouched.
+      complete_op_with_error_ptr(std::move(cb), std::make_exception_ptr(std::move(*prev)));
       return false;
     }
     return true;
@@ -508,6 +510,7 @@ public:
   void rollback(VoidCallback&& cb) override;
 
   void existing_error(bool prev_op_failed = true);
+  void existing_error_with_cause(std::optional<external_exception> cause);
 
   [[nodiscard]] auto is_done() const -> bool;
 

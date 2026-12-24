@@ -86,12 +86,17 @@ is_cluster_closed_error(std::error_code ec, bool cluster_closed) -> bool
 external_exception
 external_exception_from_error_class(error_class ec);
 
+// Ordered monotonically by FinalErrorToRaise precedence.
 enum final_error {
   FAILED,
   EXPIRED,
+  AMBIGUOUS,
   FAILED_POST_COMMIT,
-  AMBIGUOUS
 };
+
+static_assert(FAILED < EXPIRED);
+static_assert(EXPIRED < AMBIGUOUS);
+static_assert(AMBIGUOUS < FAILED_POST_COMMIT);
 
 error_class
 error_class_from_result(const result& res, bool cluster_closed = false);
@@ -142,14 +147,7 @@ enum class merge_precedence : std::uint8_t {
   non_retryable_with_rollback,
   retryable_no_rollback,
   non_retryable_no_rollback,
-  hard_failure,
 };
-
-constexpr auto
-operator>(merge_precedence lhs, merge_precedence rhs) -> bool
-{
-  return static_cast<std::uint8_t>(lhs) > static_cast<std::uint8_t>(rhs);
-}
 
 /**
  * All exceptions within a transaction are, or are converted to, an exception
@@ -195,18 +193,13 @@ public:
     std::optional<external_exception> cause = {},
     bool do_throw = true)
   {
-    // default would be to set retry false, rollback true.  If
-    // _all_ errors set retry to true, we set retry to true.  If _any_ errors
-    // set rollback to false, we set rollback to false.
-    // For now lets retain the ec, to_raise, and cause for the first of the
-    // retries (if they all are true), or the first of the rollbacks, if it
-    // is false.  Not rolling back takes precedence over retry.  Otherwise, we
-    // just retain the first.
+    // Merge behavioural flags conservatively: retry stays true only if every
+    // error is retryable, rollback becomes false if any error disables it, and
+    // to_raise advances monotonically (FAILED < EXPIRED < AMBIGUOUS <
+    // FAILED_POST_COMMIT). Retain the first error at the highest behavioural
+    // precedence tier for ec, message, and default cause.
     assert(errors.size() > 0);
     auto classify = [](const transaction_operation_failed& ex) -> merge_precedence {
-      if (ex.ec_ == FAIL_HARD) {
-        return merge_precedence::hard_failure;
-      }
       if (!ex.rollback_ && !ex.retry_) {
         return merge_precedence::non_retryable_no_rollback;
       }
@@ -223,21 +216,19 @@ public:
     merge_precedence best_precedence = classify(error_to_throw);
     bool has_no_rollback{ false };
     bool has_non_retryable{ false };
-    std::optional<final_error> commit_outcome{};
+    final_error highest_to_raise = error_to_throw.to_raise_;
     for (const auto& ex : errors) {
-      if (!commit_outcome && (ex.to_raise_ == AMBIGUOUS || ex.to_raise_ == FAILED_POST_COMMIT)) {
-        commit_outcome = ex.to_raise_;
+      if (ex.to_raise_ > highest_to_raise) {
+        highest_to_raise = ex.to_raise_;
       }
-      has_no_rollback |= !ex.rollback_ || ex.ec_ == FAIL_HARD;
-      has_non_retryable |= !ex.retry_ || ex.ec_ == FAIL_HARD;
+      has_no_rollback |= !ex.rollback_;
+      has_non_retryable |= !ex.retry_;
       if (const merge_precedence precedence = classify(ex); precedence > best_precedence) {
         error_to_throw = ex;
         best_precedence = precedence;
       }
     }
-    if (commit_outcome) {
-      error_to_throw.to_raise_ = *commit_outcome;
-    }
+    error_to_throw.to_raise_ = highest_to_raise;
     if (has_no_rollback) {
       error_to_throw.no_rollback();
     }

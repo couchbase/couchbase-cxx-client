@@ -524,12 +524,16 @@ merge_errors_prioritizes_fail_hard_and_preserves_commit_outcomes([[maybe_unused]
   assert_true(merged.has_value(), "error_list::merge_error returns merged failure");
   assert_fail_hard(*merged, "FAIL_HARD overrides retryable error");
 
-  txns::error_list hard_default_flags;
-  hard_default_flags.push_back(
-    txns::transaction_operation_failed(txns::FAIL_HARD, "hard default").retry());
-  const auto normalized = hard_default_flags.merge_error();
-  assert_true(normalized.has_value(), "FAIL_HARD entry merges");
-  assert_fail_hard(*normalized, "FAIL_HARD clears retry and rollback");
+  // merge_errors() preserves rollback and retry flags regardless of ec_.
+  txns::error_list hard_with_rollback;
+  hard_with_rollback.push_back(
+    txns::transaction_operation_failed(txns::FAIL_HARD, "staged-insert exists fail_hard"));
+  const auto preserved_flags = hard_with_rollback.merge_error();
+  assert_true(preserved_flags.has_value(), "FAIL_HARD rollback entry merges");
+  assert_eq(preserved_flags->ec(), txns::FAIL_HARD, "FAIL_HARD error_class is preserved");
+  assert_true(preserved_flags->should_rollback(),
+              "merge_errors respects rollback=true on FAIL_HARD");
+  assert_false(preserved_flags->should_retry(), "merge_errors keeps retry=false");
 
   // Combining [!rollback && retry] with [rollback && !retry] must disable both rollback and retry.
   txns::error_list mixed_flags;
@@ -552,12 +556,51 @@ merge_errors_prioritizes_fail_hard_and_preserves_commit_outcomes([[maybe_unused]
   assert_true(first_kept->to_raise() == txns::final_error::EXPIRED,
               "first error final_error::EXPIRED is preserved");
 
-  // Promoting FAIL_HARD preserves AMBIGUOUS and FAILED_POST_COMMIT outcomes in either order.
+  // Monotonic FinalErrorToRaise: EXPIRED is never downgraded to FAILED by a later rollback error,
+  // and first-wins retains the earlier specific cause at the same behavioural tier.
+  txns::error_list expired_then_other;
+  expired_then_other.push_back(txns::transaction_operation_failed(txns::FAIL_EXPIRY, "expired")
+                                 .expired()
+                                 .cause(txns::CONCURRENT_OPERATIONS_DETECTED_ON_SAME_DOCUMENT));
+  expired_then_other.push_back(txns::transaction_operation_failed(txns::FAIL_OTHER, "later"));
+  const auto expired_merged = expired_then_other.merge_error();
+  assert_true(expired_merged.has_value(), "expired_then_other merges");
+  assert_true(expired_merged->to_raise() == txns::final_error::EXPIRED,
+              "EXPIRED is not downgraded to FAILED by a later rollback error");
+  assert_eq(expired_merged->cause(),
+            txns::CONCURRENT_OPERATIONS_DETECTED_ON_SAME_DOCUMENT,
+            "first error cause is preserved at equal tier");
+
+  // Explicit cause override applies on top of the merged behavioural state.
+  const auto overridden_cause = expired_then_other.merge_error(txns::PREVIOUS_OPERATION_FAILED);
+  assert_true(overridden_cause.has_value(), "explicit cause merge returns value");
+  assert_true(overridden_cause->to_raise() == txns::final_error::EXPIRED,
+              "explicit cause override preserves EXPIRED");
+  assert_eq(overridden_cause->cause(),
+            txns::PREVIOUS_OPERATION_FAILED,
+            "explicit cause override sets requested cause");
+
+  // Monotonic ordering across commit outcomes: FAILED < EXPIRED < AMBIGUOUS < FAILED_POST_COMMIT.
   const auto ambiguous_err =
     txns::transaction_operation_failed(txns::FAIL_OTHER, "ambiguous").no_rollback().ambiguous();
   const auto post_commit_err = txns::transaction_operation_failed(txns::FAIL_OTHER, "post-commit")
                                  .no_rollback()
                                  .failed_post_commit();
+
+  for (const bool post_first : { false, true }) {
+    txns::error_list commit_pair;
+    if (post_first) {
+      commit_pair.push_back(post_commit_err);
+      commit_pair.push_back(ambiguous_err);
+    } else {
+      commit_pair.push_back(ambiguous_err);
+      commit_pair.push_back(post_commit_err);
+    }
+    const auto out = commit_pair.merge_error();
+    assert_true(out.has_value(), "AMBIGUOUS + FAILED_POST_COMMIT merges");
+    assert_true(out->to_raise() == txns::final_error::FAILED_POST_COMMIT,
+                "FAILED_POST_COMMIT outranks AMBIGUOUS in either order");
+  }
 
   for (const auto& [outcome_err, expected_raise] :
        std::initializer_list<std::pair<txns::transaction_operation_failed, txns::final_error>>{
@@ -575,7 +618,10 @@ merge_errors_prioritizes_fail_hard_and_preserves_commit_outcomes([[maybe_unused]
       }
       const auto out = pair_list.merge_error();
       assert_true(out.has_value(), "commit outcome + FAIL_HARD merges");
-      assert_fail_hard(*out, "commit outcome + FAIL_HARD", expected_raise);
+      assert_false(out->should_rollback(), "commit outcome + FAIL_HARD skips rollback");
+      assert_false(out->should_retry(), "commit outcome + FAIL_HARD disables retry");
+      assert_true(out->to_raise() == expected_raise,
+                  "commit outcome + FAIL_HARD preserves commit outcome");
     }
   }
 }
@@ -1754,6 +1800,173 @@ releasing_transactions_after_async_completion_tears_down_off_io_thread(
   wait_ready(probe_f, "I/O thread remains responsive after releasing transactions");
 }
 
+void
+staged_insert_exists_fail_hard_rolls_back_when_open_and_skips_when_closed(
+  [[maybe_unused]] context& ctx)
+{
+  // Open cluster: FAIL_HARD from before_get_doc_in_exists_during_staged_insert rolls back and
+  // preserves FAIL_HARD as the operation's error_class.
+  {
+    auto hooks = std::make_shared<txns::attempt_context_testing_hooks>();
+    auto abort_calls = std::make_shared<std::atomic<int>>(0);
+    auto op_ec = std::make_shared<std::atomic<int>>(-1);
+
+    hooks->before_atr_pending = fail_hook(txns::FAIL_PATH_ALREADY_EXISTS);
+    hooks->before_staged_insert = fail_doc_hook(txns::FAIL_DOC_ALREADY_EXISTS);
+    hooks->before_get_doc_in_exists_during_staged_insert = fail_doc_hook(txns::FAIL_HARD);
+    hooks->before_atr_aborted = [abort_calls](std::shared_ptr<txns::attempt_context>,
+                                              hook_cb&& cb) {
+      ++(*abort_calls);
+      cb(std::nullopt);
+    };
+
+    close_io_stop_fixture env(hooks,
+                              bench::fake_server::nodes::one,
+                              /*accept_subdoc_mutations=*/true);
+    const auto id = make_doc_id("doc-staged-insert-exists-open-fail-hard");
+    auto done_f = start_async_txn(*env.transactions, [id, op_ec](auto actx) {
+      actx->insert(id, make_encoded_json(), [op_ec](std::exception_ptr err, auto) {
+        if (err) {
+          try {
+            std::rethrow_exception(err);
+          } catch (const txns::transaction_operation_failed& tof) {
+            op_ec->store(static_cast<int>(tof.ec()), std::memory_order_release);
+          } catch (...) {
+          }
+        }
+      });
+    });
+
+    assert_eq(wait_ready(done_f, "open staged-insert exists FAIL_HARD completes"),
+              std::optional{ txns::failure_type::FAIL },
+              "open staged-insert exists FAIL_HARD reports FAIL");
+    assert_eq(op_ec->load(std::memory_order_acquire),
+              static_cast<int>(txns::FAIL_HARD),
+              "open staged-insert exists FAIL_HARD preserves FAIL_HARD error_class");
+    assert_eq(abort_calls->load(std::memory_order_acquire),
+              1,
+              "open staged-insert exists FAIL_HARD triggers atr_abort rollback");
+  }
+
+  // Closed cluster: get_doc failure during staged-insert exists resolution skips rollback.
+  {
+    const auto odd_id = make_doc_id(key_for_vbucket_parity(/*odd=*/true));
+    auto hooks = std::make_shared<txns::attempt_context_testing_hooks>();
+    auto in_flight_p = std::make_shared<std::promise<void>>();
+    auto in_flight_f = in_flight_p->get_future();
+    auto abort_calls = std::make_shared<std::atomic<int>>(0);
+
+    hooks->before_atr_pending = fail_hook(txns::FAIL_PATH_ALREADY_EXISTS);
+    hooks->before_staged_insert = fail_doc_hook(txns::FAIL_DOC_ALREADY_EXISTS);
+    hooks->before_get_doc_in_exists_during_staged_insert = dispatch_doc_and_signal(in_flight_p);
+    hooks->before_atr_aborted = [abort_calls](std::shared_ptr<txns::attempt_context>,
+                                              hook_cb&& cb) {
+      ++(*abort_calls);
+      cb(txns::FAIL_HARD);
+    };
+
+    close_io_stop_fixture env(hooks,
+                              bench::fake_server::nodes::with_refusing_node,
+                              /*accept_subdoc_mutations=*/true);
+    auto done_f = start_async_txn(*env.transactions, [odd_id](auto actx) {
+      actx->insert(odd_id, make_encoded_json(), [](std::exception_ptr, auto) {
+      });
+    });
+
+    wait_ready(in_flight_f, "staged-insert exists get_doc is dispatched to refusing node");
+    env.close_like_public_cluster();
+
+    assert_eq(wait_ready(done_f, "closed staged-insert exists get_doc completes promptly"),
+              std::optional{ txns::failure_type::FAIL },
+              "closed staged-insert exists get_doc reports FAIL");
+    assert_eq(abort_calls->load(std::memory_order_acquire),
+              0,
+              "closed staged-insert exists get_doc skips atr_abort");
+  }
+
+  // Public API: propagating a follow-up op's error after a caught failure preserves
+  // previous_operation_failed across rollback and no-rollback tiers, while swallowing both keeps
+  // the original error cause because begin_op() does not append to errors_.
+  for (const auto first_ec : { txns::FAIL_OTHER, txns::FAIL_HARD }) {
+    for (const bool propagate_second : { true, false }) {
+      auto hooks = std::make_shared<txns::attempt_context_testing_hooks>();
+      auto abort_calls = std::make_shared<std::atomic<int>>(0);
+      hooks->before_atr_pending = fail_hook(txns::FAIL_PATH_ALREADY_EXISTS);
+      hooks->before_staged_insert = fail_doc_hook(first_ec);
+      hooks->before_atr_aborted = [abort_calls](std::shared_ptr<txns::attempt_context>,
+                                                hook_cb&& cb) {
+        ++(*abort_calls);
+        cb(std::nullopt);
+      };
+
+      close_io_stop_fixture env(hooks,
+                                bench::fake_server::nodes::one,
+                                /*accept_subdoc_mutations=*/true);
+      auto pub_cluster = connect_public_cluster(env.server);
+      const auto coll = pub_cluster.bucket("default").default_collection();
+      couchbase::transactions::transactions pub_txns{ env.transactions };
+
+      auto [txn_err, res] = pub_txns.run(
+        [&coll, propagate_second](
+          std::shared_ptr<couchbase::transactions::attempt_context> actx) -> couchbase::error {
+          auto [err1, r1] = actx->insert(coll, "doc-caught-first", tao::json::empty_object);
+          assert_error(err1, errc::transaction_op::transaction_op_failed, "first insert fails");
+          auto [err2, r2] = actx->insert(coll, "doc-caught-second", tao::json::empty_object);
+          assert_error(err2, errc::transaction_op::transaction_op_failed, "second insert fails");
+          assert_true(err2.cause().has_value(), "second insert reports cause");
+          assert_error(*err2.cause(),
+                       errc::transaction_op::previous_operation_failed,
+                       "begin_op rejects follow-up op with previous_operation_failed");
+          return propagate_second ? err2 : couchbase::error{};
+        });
+
+      pub_cluster.close().get();
+
+      assert_error(txn_err, errc::transaction::failed, "transaction reports failed");
+      assert_true(txn_err.cause().has_value(), "transaction failure carries cause");
+      const auto expected_cause = propagate_second ? errc::transaction_op::previous_operation_failed
+                                                   : errc::transaction_op::generic;
+      assert_error(*txn_err.cause(), expected_cause, "transaction cause matches propagation");
+      assert_eq(abort_calls->load(std::memory_order_acquire),
+                first_ec == txns::FAIL_HARD ? 0 : 1,
+                "rollback behaviour follows the initial failure tier");
+    }
+  }
+
+  // Public API: propagating any specific transaction_op cause preserves that exact cause.
+  {
+    auto hooks = std::make_shared<txns::attempt_context_testing_hooks>();
+    hooks->before_atr_pending = fail_hook(txns::FAIL_PATH_ALREADY_EXISTS);
+    hooks->before_staged_insert = fail_doc_hook(txns::FAIL_OTHER);
+
+    close_io_stop_fixture env(hooks,
+                              bench::fake_server::nodes::one,
+                              /*accept_subdoc_mutations=*/true);
+    auto pub_cluster = connect_public_cluster(env.server);
+    const auto coll = pub_cluster.bucket("default").default_collection();
+    couchbase::transactions::transactions pub_txns{ env.transactions };
+
+    auto [txn_err, res] = pub_txns.run(
+      [&coll](std::shared_ptr<couchbase::transactions::attempt_context> actx) -> couchbase::error {
+        auto [err1, r1] = actx->insert(coll, "doc-caught-specific", tao::json::empty_object);
+        assert_error(err1, errc::transaction_op::transaction_op_failed, "first insert fails");
+        return { errc::transaction_op::transaction_op_failed,
+                 "concurrent op",
+                 {},
+                 couchbase::error(
+                   errc::transaction_op::concurrent_operations_detected_on_same_document) };
+      });
+
+    pub_cluster.close().get();
+
+    assert_error(txn_err, errc::transaction::failed, "transaction reports failed");
+    assert_true(txn_err.cause().has_value(), "transaction failure carries cause");
+    assert_error(*txn_err.cause(),
+                 errc::transaction_op::concurrent_operations_detected_on_same_document,
+                 "specific propagated transaction_op cause is preserved verbatim");
+  }
+}
+
 } // namespace
 
 auto
@@ -1786,6 +1999,9 @@ tests() -> test_suite
       { CASE(lookup_in_any_replica_reports_cluster_closed_on_cancel), {}, timeout::fast },
       { CASE(transactions_close_on_open_cluster_lets_txn_commit), {}, timeout::fast },
       { CASE(releasing_transactions_after_async_completion_tears_down_off_io_thread),
+        {},
+        timeout::fast },
+      { CASE(staged_insert_exists_fail_hard_rolls_back_when_open_and_skips_when_closed),
         {},
         timeout::fast },
     },

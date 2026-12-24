@@ -417,7 +417,7 @@ transaction_context::handle_error(const std::exception_ptr& err, txn_complete_ca
       return cb(final, res);
     };
 
-    if (er.should_rollback()) {
+    if (er.should_rollback() && !self->is_closed()) {
       CB_ATTEMPT_CTX_LOG_TRACE(current_attempt_context_,
                                "got rollback-able exception, rolling back");
       return auto_rollback([self,
