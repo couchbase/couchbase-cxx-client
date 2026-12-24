@@ -1341,12 +1341,21 @@ public:
 
       self->reauth_deadline_.expires_after(self->origin_.options().key_value_timeout);
       self->reauth_deadline_.async_wait([self, opaque = req.opaque()](std::error_code ec) {
-        if (ec == asio::error::operation_aborted || self->stopped_) {
+        // A completion queued before reauthenticate() re-armed the timer belongs to an earlier
+        // attempt.
+        if (ec == asio::error::operation_aborted || self->stopped_ || !self->reauth_in_progress_ ||
+            self->reauth_deadline_.expiry() > std::chrono::steady_clock::now()) {
           return;
         }
         CB_LOG_DEBUG("{} Reauthentication timed out (opaque={}).", self->log_prefix_, opaque);
-        static_cast<void>(
-          self->cancel(opaque, errc::common::ambiguous_timeout, retry_reason::do_not_retry));
+        if (self->cancel(opaque, errc::common::ambiguous_timeout, retry_reason::do_not_retry)) {
+          return;
+        }
+        // No attempt is in flight: the request waits in retry_backoff_ and would be resent with no
+        // deadline.
+        self->retry_backoff_.cancel();
+        self->reauth_in_progress_ = false;
+        self->stop(retry_reason::do_not_retry);
       });
       self->initiate_reauthenticate(std::move(req));
     });
@@ -1377,7 +1386,8 @@ public:
           error_code = self->decode_error_code(msg.header.status());
         }
 
-        if (status == key_value_status_code::success) {
+        // A timeout completes the request with an empty message, whose status reads as success.
+        if (!ec && status == key_value_status_code::success) {
           self->reauth_deadline_.cancel();
           self->reauth_in_progress_ = false;
           CB_LOG_DEBUG(

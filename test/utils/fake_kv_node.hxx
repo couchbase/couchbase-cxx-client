@@ -119,6 +119,11 @@ public:
     return "127.0.0.1:" + std::to_string(port_);
   }
 
+  [[nodiscard]] auto port() const -> std::uint16_t
+  {
+    return port_;
+  }
+
   [[nodiscard]] auto connection_string() const -> std::string
   {
     return "couchbase://" + address();
@@ -140,6 +145,20 @@ public:
   {
     const std::scoped_lock lock(mutex_);
     stalled_ = false;
+  }
+
+  // Answers every later request with this opcode with the status and JSON value.
+  void answer(std::uint8_t opcode, std::uint16_t status, std::string json = {})
+  {
+    const std::scoped_lock lock(mutex_);
+    answers_[opcode] = { status, std::move(json) };
+  }
+
+  // Leaves every later request with this opcode without an answer.
+  void ignore(std::uint8_t opcode)
+  {
+    const std::scoped_lock lock(mutex_);
+    ignored_.insert(opcode);
   }
 
   // While enabled, a connection that selected the bucket is closed once it has been sent the bucket
@@ -361,8 +380,12 @@ private:
           }
           node_.hellos_.push_back({ client_id, connection_id, clock::now() });
         }
-        if (node_.stalled_) {
+        if (node_.stalled_ || node_.ignored_.count(req.opcode) > 0) {
           return;
+        }
+        if (const auto it = node_.answers_.find(req.opcode); it != node_.answers_.end()) {
+          const auto& [status, json] = it->second;
+          return respond(req, status, json, json.empty() ? 0x00 : 0x01);
         }
         if (req.opcode == 0xb5 && authenticated_) {
           ++node_.bootstrapped_;
@@ -475,6 +498,8 @@ private:
   mutable std::mutex mutex_{};
   std::chrono::milliseconds login_delay_{ 0 };
   bool stalled_{ false };
+  std::map<std::uint8_t, std::pair<std::uint16_t, std::string>> answers_{};
+  std::set<std::uint8_t> ignored_{};
   bool close_bucket_sessions_after_bootstrap_{ false };
   std::size_t accepted_{ 0 };
   std::size_t bootstrapped_{ 0 };
