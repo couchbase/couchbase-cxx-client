@@ -1,0 +1,76 @@
+libcouchbase_cxx_client.so.1.6 against previous commit 42a90e9: no ABI change
+
+Leaf changes summary: 0 artifact changed
+Changed leaf types summary: 0 leaf type changed
+Removed/Changed/Added functions summary: 0 Removed, 0 Changed, 0 Added function
+Removed/Changed/Added variables summary: 0 Removed, 0 Changed, 0 Added variable
+Unreachable types summary: 6 removed, 0 changed, 56 added types
+
+6 removed types unreachable from any public interface:
+
+  [D] 'class std::_Function_base::_Base_manager<couchbase::analytics_stream_result::next()const::<lambda(constauto:31&,constauto:32&)>>' at std_function.h:123:1
+  [D] 'class std::_Function_base::_Base_manager<couchbase::query_stream_result::next()const::<lambda(constauto:31&,constauto:32&)>>' at std_function.h:123:1
+  [D] 'class std::_Function_handler<void(couchbase::error,std::optional<couchbase::analytics_row>),couchbase::analytics_stream_result::next()const::<lambda(constauto:31&,constauto:32&)>>' at std_function.h:262:1
+  [D] 'class std::_Function_handler<void(couchbase::error,std::optional<couchbase::query_row>),couchbase::query_stream_result::next()const::<lambda(constauto:31&,constauto:32&)>>' at std_function.h:262:1
+  [D] 'struct std::remove_reference<constcouchbase::analytics_stream_result::next()const::<lambda(constauto:31&,constauto:32&)>&>' at type_traits:1772:1
+  [D] 'struct std::remove_reference<constcouchbase::query_stream_result::next()const::<lambda(constauto:31&,constauto:32&)>&>' at type_traits:1772:1
+
+56 added types unreachable from any public interface:
+
+  [A] 'class couchbase::core::impl::stream_gate<couchbase::core::analytics_stream,std::optional<std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>>>'
+  [A] 'class couchbase::core::impl::stream_gate<couchbase::core::conversational_query::stream,std::optional<std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>>>'
+  [A] 'class couchbase::core::impl::stream_gate<couchbase::core::scan_result,couchbase::core::range_scan_item>'
+  [A] 'class std::_Function_base::_Base_manager<couchbase::analytics_stream_result::next()const::<lambda(constauto:34&,constauto:35&)>>' at std_function.h:123:1
+  [A] 'class std::_Function_base::_Base_manager<couchbase::query_stream_result::next()const::<lambda(constauto:34&,constauto:35&)>>' at std_function.h:123:1
+  [A] 'class std::_Function_handler<void(couchbase::error,std::optional<couchbase::analytics_row>),couchbase::analytics_stream_result::next()const::<lambda(constauto:34&,constauto:35&)>>' at std_function.h:262:1
+  [A] 'class std::_Function_handler<void(couchbase::error,std::optional<couchbase::query_row>),couchbase::query_stream_result::next()const::<lambda(constauto:34&,constauto:35&)>>' at std_function.h:262:1
+  [A] 'class std::optional<couchbase::internal_conversational_stream_result::resolve(std::error_code)::snapshot>' at optional:778:1
+  [A] 'class std::reverse_iterator<std::_Rb_tree_const_iterator<std::pair<longunsignedintconst,couchbase::core::utils::movable_function<void(couchbase::core::range_scan_item,std::error_code)>>>>'
+  [A] 'class std::reverse_iterator<std::_Rb_tree_iterator<std::pair<longunsignedintconst,couchbase::core::utils::movable_function<void(couchbase::core::range_scan_item,std::error_code)>>>>'
+  [A] 'struct couchbase::internal_conversational_stream_result::snapshot' at public_conversational_stream_result.cxx:79:1
+  [A] 'struct std::_Enable_copy_move<true,true,true,true,std::optional<couchbase::core::analytics_stream>>' at enable_special_members.h:89:1
+  [A] 'struct std::_Enable_copy_move<true,true,true,true,std::optional<couchbase::core::conversational_query::response_fields>>' at enable_special_members.h:89:1
+  [A] 'struct std::_Enable_copy_move<true,true,true,true,std::optional<couchbase::core::conversational_query::stream>>' at enable_special_members.h:89:1
+  [A] 'struct std::_Enable_copy_move<true,true,true,true,std::optional<couchbase::core::query_stream>>' at enable_special_members.h:89:1
+  [A] 'struct std::_Enable_copy_move<true,true,true,true,std::optional<couchbase::core::query_stream_error_details>>' at enable_special_members.h:89:1
+  [A] 'struct std::_Enable_copy_move<true,true,true,true,std::optional<couchbase::core::scan_result>>' at enable_special_members.h:89:1
+  [A] 'struct std::_Enable_copy_move<true,true,true,true,std::optional<couchbase::core::stream_error_details>>' at enable_special_members.h:89:1
+  [A] 'struct std::_Enable_copy_move<true,true,true,true,std::optional<couchbase::internal_conversational_stream_result::resolve(std::error_code)::snapshot>>' at enable_special_members.h:89:1
+  [A] 'struct std::_Enable_copy_move<true,true,true,true,std::optional<std::optional<couchbase::core::operations::analytics_response::analytics_meta_data>>>' at enable_special_members.h:89:1
+  [A] 'struct std::_Enable_copy_move<true,true,true,true,std::optional<std::optional<couchbase::core::operations::query_response::query_meta_data>>>' at enable_special_members.h:89:1
+  [A] 'struct std::_Enable_copy_move<true,true,true,true,std::optional<std::optional<std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>>>>' at enable_special_members.h:89:1
+  [A] 'struct std::_Enable_copy_move<true,true,true,true,std::optional<std::pair<couchbase::core::range_scan_item,std::error_code>>>' at enable_special_members.h:89:1
+  [A] 'struct std::_Enable_copy_move<true,true,true,true,std::optional<std::pair<std::optional<std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>>,std::error_code>>>' at enable_special_members.h:89:1
+  [A] 'struct std::_Node_insert_return<std::_Rb_tree_iterator<std::pair<longunsignedintconst,couchbase::core::utils::movable_function<void(couchbase::core::range_scan_item,std::error_code)>>>,std::_Node_handle<longunsignedint,std::pair<longunsignedintconst,couchbase::core::utils::movable_function<void(couchbase::core::range_scan_item,std::error_code)>>,std::allocator<std::_Rb_tree_node<std::pair<longunsignedintconst,couchbase::core::utils::movable_function<void(couchbase::core::range_scan_item,std::error_code)>>>>>>'
+  [A] 'struct std::_Optional_base<couchbase::internal_conversational_stream_result::resolve(std::error_code)::snapshot,false,false>' at optional:485:1
+  [A] 'struct std::_Optional_payload<couchbase::internal_conversational_stream_result::resolve(std::error_code)::snapshot,false,false,false>' at optional:449:1
+  [A] 'struct std::_Optional_payload<couchbase::internal_conversational_stream_result::resolve(std::error_code)::snapshot,true,false,false>' at optional:416:1
+  [A] 'struct std::_Optional_payload_base<couchbase::core::analytics_stream>::_Empty_byte' at optional:203:1
+  [A] 'struct std::_Optional_payload_base<couchbase::core::conversational_query::response_fields>::_Empty_byte' at optional:203:1
+  [A] 'struct std::_Optional_payload_base<couchbase::core::conversational_query::stream>::_Empty_byte' at optional:203:1
+  [A] 'struct std::_Optional_payload_base<couchbase::core::query_stream>::_Empty_byte' at optional:203:1
+  [A] 'struct std::_Optional_payload_base<couchbase::core::query_stream_error_details>::_Empty_byte' at optional:203:1
+  [A] 'struct std::_Optional_payload_base<couchbase::core::scan_result>::_Empty_byte' at optional:203:1
+  [A] 'struct std::_Optional_payload_base<couchbase::core::stream_error_details>::_Empty_byte' at optional:203:1
+  [A] 'struct std::_Optional_payload_base<couchbase::internal_conversational_stream_result::resolve(std::error_code)::snapshot>' at optional:115:1
+  [A] 'struct std::_Optional_payload_base<couchbase::internal_conversational_stream_result::resolve(std::error_code)::snapshot>::_Empty_byte' at optional:203:1
+  [A] 'struct std::_Optional_payload_base<std::optional<couchbase::core::operations::analytics_response::analytics_meta_data>>::_Empty_byte' at optional:203:1
+  [A] 'struct std::_Optional_payload_base<std::optional<couchbase::core::operations::query_response::query_meta_data>>::_Empty_byte' at optional:203:1
+  [A] 'struct std::_Optional_payload_base<std::optional<std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>>>::_Empty_byte' at optional:203:1
+  [A] 'struct std::_Optional_payload_base<std::pair<couchbase::core::range_scan_item,std::error_code>>::_Empty_byte' at optional:203:1
+  [A] 'struct std::_Optional_payload_base<std::pair<std::optional<std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>>,std::error_code>>::_Empty_byte' at optional:203:1
+  [A] 'struct std::__allocator_traits_base::__rebind<std::allocator<void>,std::_Sp_counted_ptr_inplace<couchbase::core::impl::stream_gate<couchbase::core::analytics_stream,std::optional<std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>>>,std::allocator<void>,(__gnu_cxx::_Lock_policy)2>,void>' at alloc_traits.h:77:1
+  [A] 'struct std::__allocator_traits_base::__rebind<std::allocator<void>,std::_Sp_counted_ptr_inplace<couchbase::core::impl::stream_gate<couchbase::core::conversational_query::stream,std::optional<std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>>>,std::allocator<void>,(__gnu_cxx::_Lock_policy)2>,void>' at alloc_traits.h:77:1
+  [A] 'struct std::__allocator_traits_base::__rebind<std::allocator<void>,std::_Sp_counted_ptr_inplace<couchbase::core::impl::stream_gate<couchbase::core::query_stream,std::optional<std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>>>,std::allocator<void>,(__gnu_cxx::_Lock_policy)2>,void>' at alloc_traits.h:77:1
+  [A] 'struct std::__allocator_traits_base::__rebind<std::allocator<void>,std::_Sp_counted_ptr_inplace<couchbase::core::impl::stream_gate<couchbase::core::scan_result,couchbase::core::range_scan_item>,std::allocator<void>,(__gnu_cxx::_Lock_policy)2>,void>' at alloc_traits.h:77:1
+  [A] 'struct std::allocator<std::_Rb_tree_node<std::pair<longunsignedintconst,couchbase::core::utils::movable_function<void(couchbase::core::range_scan_item,std::error_code)>>>>::rebind<std::pair<longunsignedintconst,couchbase::core::utils::movable_function<void(couchbase::core::range_scan_item,std::error_code)>>>' at allocator.h:148:1
+  [A] 'struct std::allocator<void>::rebind<std::_Sp_counted_ptr_inplace<couchbase::core::impl::stream_gate<couchbase::core::analytics_stream,std::optional<std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>>>,std::allocator<void>,(__gnu_cxx::_Lock_policy)2>>' at allocator.h:89:1
+  [A] 'struct std::allocator<void>::rebind<std::_Sp_counted_ptr_inplace<couchbase::core::impl::stream_gate<couchbase::core::conversational_query::stream,std::optional<std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>>>,std::allocator<void>,(__gnu_cxx::_Lock_policy)2>>' at allocator.h:89:1
+  [A] 'struct std::allocator<void>::rebind<std::_Sp_counted_ptr_inplace<couchbase::core::impl::stream_gate<couchbase::core::query_stream,std::optional<std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>>>,std::allocator<void>,(__gnu_cxx::_Lock_policy)2>>' at allocator.h:89:1
+  [A] 'struct std::allocator<void>::rebind<std::_Sp_counted_ptr_inplace<couchbase::core::impl::stream_gate<couchbase::core::scan_result,couchbase::core::range_scan_item>,std::allocator<void>,(__gnu_cxx::_Lock_policy)2>>' at allocator.h:89:1
+  [A] 'struct std::remove_reference<constcouchbase::analytics_stream_result::next()const::<lambda(constauto:34&,constauto:35&)>&>' at type_traits:1772:1
+  [A] 'struct std::remove_reference<constcouchbase::query_stream_result::next()const::<lambda(constauto:34&,constauto:35&)>&>' at type_traits:1772:1
+  [A] 'struct std::unary_function<std::pair<longunsignedintconst,couchbase::core::utils::movable_function<void(couchbase::core::range_scan_item,std::error_code)>>,longunsignedintconst>' at stl_function.h:120:1
+  [A] 'struct std::unary_function<std::pair<longunsignedintconst,couchbase::core::utils::movable_function<void(std::optional<std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>>,std::error_code)>>,longunsignedintconst>' at stl_function.h:120:1
+  [A] 'union std::_Optional_payload_base<couchbase::internal_conversational_stream_result::resolve(std::error_code)::snapshot>::_Storage<couchbase::internal_conversational_stream_result::resolve(std::error_code)::snapshot,false>' at optional:251:1
+
