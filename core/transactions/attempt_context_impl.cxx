@@ -4252,7 +4252,7 @@ attempt_context_impl::create_staged_insert_error_handler(const core::document_id
                                                          const std::string& message)
 {
   CB_ATTEMPT_CTX_LOG_TRACE(this, "create_staged_insert got error class {}: {}", ec, message);
-  if (ec == FAIL_HARD) {
+  if (ec == FAIL_HARD && overall()->is_closed()) {
     return op_completed_with_error(
       std::forward<Handler>(cb),
       transaction_operation_failed(ec, "error in create_staged_insert").no_rollback());
@@ -4279,6 +4279,10 @@ attempt_context_impl::create_staged_insert_error_handler(const core::document_id
       return op_completed_with_error(
         std::forward<Handler>(cb),
         transaction_operation_failed(ec, "error in create_staged_insert").cause(cause));
+    case FAIL_HARD:
+      return op_completed_with_error(
+        std::forward<Handler>(cb),
+        transaction_operation_failed(ec, "error in create_staged_insert").no_rollback());
     case FAIL_DOC_ALREADY_EXISTS:
     case FAIL_CAS_MISMATCH: {
       // special handling for doc already existing
@@ -4290,13 +4294,6 @@ attempt_context_impl::create_staged_insert_error_handler(const core::document_id
                                    "after a CAS_MISMATCH or DOC_ALREADY_EXISTS, "
                                    "then got error {} in create_staged_insert",
                                    ec2);
-          if (ec2 == FAIL_HARD) {
-            return self->op_completed_with_error(
-              std::move(cb),
-              transaction_operation_failed(
-                ec2, fmt::format("failed getting doc in create_staged_insert with {}", err_message))
-                .no_rollback());
-          }
           if (self->expiry_overtime_mode_.load()) {
             return self->op_completed_with_error(
               std::move(cb),
@@ -4892,9 +4889,15 @@ attempt_context_impl::query(std::string statement,
 void
 attempt_context_impl::existing_error(bool prev_op_failed)
 {
+  existing_error_with_cause(prev_op_failed ? std::make_optional(PREVIOUS_OPERATION_FAILED)
+                                           : std::nullopt);
+}
+
+void
+attempt_context_impl::existing_error_with_cause(std::optional<external_exception> cause)
+{
   if (!errors_.empty()) {
-    errors_.do_throw(
-      (prev_op_failed ? std::make_optional(PREVIOUS_OPERATION_FAILED) : std::nullopt));
+    errors_.do_throw(cause);
   }
 }
 

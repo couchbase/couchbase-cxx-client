@@ -30,17 +30,28 @@
 namespace couchbase::transactions
 {
 void
-maybe_throw(error err)
+maybe_throw(const std::shared_ptr<core::transactions::attempt_context_impl>& ctx, error err)
 {
-  if (err && err.ec() != errc::transaction_op::transaction_op_failed) {
-    // We intentionally don't handle transaction_op_failed here, as we must have cached the
-    // transaction error internally already, which has the full context with the right error class
-    // etc.
-    if (err.ec().category() == core::impl::transaction_op_category()) {
-      throw core::transactions::op_exception(std::move(err));
-    }
-    throw std::system_error(err.ec(), fmt::format("{}", err));
+  if (!err) {
+    return;
   }
+  if (err.ec() == errc::transaction_op::transaction_op_failed) {
+    // Internal error state drives rollback, retry, and final error class, while a specific
+    // propagated cause (such as previous_operation_failed) overrides the final exception's cause.
+    if (const auto& inner = err.cause();
+        inner && inner->ec().category() == core::impl::transaction_op_category()) {
+      const auto ext = core::transactions::external_exception_from_transaction_op_errc(
+        static_cast<errc::transaction_op>(inner->ec().value()));
+      if (ext != core::transactions::UNKNOWN) {
+        ctx->existing_error_with_cause(ext);
+      }
+    }
+    return;
+  }
+  if (err.ec().category() == core::impl::transaction_op_category()) {
+    throw core::transactions::op_exception(std::move(err));
+  }
+  throw std::system_error(err.ec(), fmt::format("{}", err));
 }
 
 class transactions_impl
@@ -59,9 +70,9 @@ public:
     }
     try {
       auto res = core_txns_->run(options, [logic = std::move(logic)](auto ctx) mutable {
-        const auto err =
-          logic(std::static_pointer_cast<core::transactions::attempt_context_impl>(ctx));
-        maybe_throw(std::move(err));
+        auto attempt = std::static_pointer_cast<core::transactions::attempt_context_impl>(ctx);
+        auto err = logic(attempt);
+        maybe_throw(attempt, std::move(err));
       });
       return { {}, res };
     } catch (const core::transactions::transaction_exception& e) {
@@ -80,8 +91,9 @@ public:
     core_txns_->run(
       options,
       [logic = std::move(logic)](auto ctx) mutable {
-        auto err = logic(std::static_pointer_cast<core::transactions::attempt_context_impl>(ctx));
-        maybe_throw(std::move(err));
+        auto attempt = std::static_pointer_cast<core::transactions::attempt_context_impl>(ctx);
+        auto err = logic(attempt);
+        maybe_throw(attempt, std::move(err));
       },
       [callback = std::move(callback)](auto exc, auto res) mutable {
         if (exc.has_value()) {
