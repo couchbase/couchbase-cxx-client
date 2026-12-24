@@ -777,6 +777,16 @@ tls_stream_impl::local_endpoint() const -> asio::ip::tcp::endpoint
 }
 
 auto
+tls_stream_impl::tls_session() const -> std::string
+{
+  if (!slot_->stream) {
+    return {};
+  }
+  const auto* ssl = slot_->stream->native_handle();
+  return std::string{ SSL_get_version(ssl) } + ", " + SSL_get_cipher_name(ssl);
+}
+
+auto
 tls_stream_impl::is_open() const -> bool
 {
   return slot_->open.load(std::memory_order_acquire);

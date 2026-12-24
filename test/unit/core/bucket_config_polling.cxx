@@ -1793,7 +1793,7 @@ bootstrap_error_lists_the_available_networks([[maybe_unused]] context& ctx)
           flag->store(true);
         }
       });
-      couchbase::logger::set_level(couchbase::logger::log_level::error);
+      couchbase::logger::set_level(couchbase::logger::log_level::warn);
     }
 
     ~scoped_log_check()
