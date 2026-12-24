@@ -732,10 +732,14 @@ concurrent_use_loses_and_repeats_nothing(context& /* ctx */)
   constexpr int rounds = 200;
   constexpr int attempts_per_round = 10;
   std::atomic_bool done{ false };
+  // Both loops yield. Under Valgrind, which runs one thread at a time, a loop that does not yield
+  // keeps the writers and stop() off the CPU, and the ticker retakes the tick mutex before a
+  // blocked stop() acquires it.
   std::thread ticker{ [&] {
     while (!done) {
       elapsed += 2000;
       collector->tick();
+      std::this_thread::yield();
     }
   } };
   std::vector<std::thread> threads{};
@@ -765,6 +769,7 @@ concurrent_use_loses_and_repeats_nothing(context& /* ctx */)
         static_cast<void>(collector->make_recorder(service_type::query));
       }
       collector->count_error(service_type::query, {});
+      std::this_thread::yield();
     }
   } };
   std::thread other_stop{ [&] {
