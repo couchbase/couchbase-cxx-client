@@ -414,20 +414,21 @@ http_session::cancel_current_response(std::error_code ec)
   }
 }
 
-void
-http_session::remember_request(bool uses_certificate)
-{
-  // Only a session with certificate credentials resends, so no other session keeps a copy.
-  const std::scoped_lock lock(output_buffer_mutex_);
-  if (fresh_connection_ && uses_certificate) {
-    unanswered_request_ = output_buffer_;
-  } else {
-    unanswered_request_.clear();
-  }
-}
-
 namespace
 {
+auto
+is_idempotent_http_method(std::string_view method) -> bool
+{
+  return method == "GET" || method == "HEAD" || method == "OPTIONS";
+}
+
+auto
+is_peer_reset_error(std::error_code ec) -> bool
+{
+  return ec == asio::error::connection_reset || ec == asio::error::connection_aborted ||
+         ec == asio::error::broken_pipe;
+}
+
 // The alerts a server sends when it refuses the client certificate. OpenSSL and BoringSSL report a
 // received alert as the reason SSL_AD_REASON_OFFSET plus the alert's code.
 auto
@@ -464,6 +465,20 @@ is_refused_certificate(std::error_code ec) -> bool
 }
 } // namespace
 
+void
+http_session::remember_request(bool uses_certificate, std::string_view method)
+{
+  // Only a session with certificate credentials resends, so no other session keeps a copy.
+  const std::scoped_lock lock(output_buffer_mutex_);
+  if (fresh_connection_ && uses_certificate) {
+    unanswered_request_ = output_buffer_;
+    unanswered_request_idempotent_ = is_idempotent_http_method(method);
+  } else {
+    unanswered_request_.clear();
+    unanswered_request_idempotent_ = false;
+  }
+}
+
 // Under TLS 1.3 the server checks the client certificate after the client's handshake has
 // completed. A refusal therefore arrives as an alert when the response to the first request on a
 // new connection is read. The server has processed nothing on that connection, so the request
@@ -471,22 +486,42 @@ is_refused_certificate(std::error_code ec) -> bool
 // answered or its command's deadline stops this session. Only a session with certificate
 // credentials resends: other credentials present no client certificate, and a rotation cannot
 // change that.
+//
+// When the peer closes immediately after refusal with request bytes in flight, TCP sends RST and
+// Winsock discards the unread alert. Idempotent requests retry on that fresh-connection reset;
+// non-idempotent requests require a confirmed certificate-refusal alert.
 auto
-http_session::resend_after_rejected_handshake(std::error_code ec) -> bool
+http_session::resend_after_rejected_handshake(std::error_code ec, bool allow_idempotent_reset)
+  -> bool
 {
-  if (stopped_ || !fresh_connection_ || !is_refused_certificate(ec) ||
-      !credentials().uses_certificate()) {
+  if (stopped_ || !fresh_connection_ || !credentials().uses_certificate()) {
     return false;
   }
-  {
+  const bool refused_alert = is_refused_certificate(ec);
+  const auto idempotent_request = [this]() -> std::optional<bool> {
     const std::scoped_lock lock(output_buffer_mutex_);
     if (unanswered_request_.empty()) {
-      return false;
+      return std::nullopt;
     }
+    return unanswered_request_idempotent_;
+  }();
+  if (!idempotent_request) {
+    return false;
   }
-  log_connection_end(
-    refusal_logged_.exchange(true) ? connection_end::repeated_refusal : connection_end::unexpected,
-    fmt::format("client certificate refused by the server ({}), reconnecting", ec.message()));
+  const bool idempotent_fresh_reset =
+    allow_idempotent_reset && *idempotent_request && stream_->is_tls() && is_peer_reset_error(ec);
+  if (!refused_alert && !idempotent_fresh_reset) {
+    return false;
+  }
+  const auto reason =
+    refused_alert
+      ? fmt::format("client certificate refused by the server ({}), reconnecting", ec.message())
+      : fmt::format("fresh TLS connection reset before response ({}), reconnecting to resend "
+                    "idempotent request",
+                    ec.message());
+  log_connection_end(refusal_logged_.exchange(true) ? connection_end::repeated_refusal
+                                                    : connection_end::unexpected,
+                     reason);
   connected_ = false;
   reading_ = false;
   {
@@ -510,6 +545,24 @@ http_session::resend_after_rejected_handshake(std::error_code ec) -> bool
       self->reconnect_to_resend();
     });
   });
+  return true;
+}
+
+// Drain any buffered TLS 1.3 certificate-refusal alert after a mid-write reset or broken_pipe.
+auto
+http_session::await_refusal_alert_after_write_error(std::error_code ec) -> bool
+{
+  if (stopped_ || !fresh_connection_ || !stream_->is_tls() || !is_peer_reset_error(ec) ||
+      !credentials().uses_certificate() || reading_ || body_pulled_ || !stream_->is_open()) {
+    return false;
+  }
+  {
+    const std::scoped_lock lock(output_buffer_mutex_);
+    if (unanswered_request_.empty()) {
+      return false;
+    }
+  }
+  do_read();
   return true;
 }
 
@@ -788,7 +841,7 @@ http_session::write_and_stream(
   }
   write("\r\n");
   write(request.body);
-  remember_request(creds.uses_certificate());
+  remember_request(creds.uses_certificate(), request.method);
   flush();
 }
 
@@ -1222,7 +1275,7 @@ http_session::do_read()
           // quietly so it is removed from the pool rather than reused dead.
           self->log_connection_end(connection_end::idle_lost, describe_loss(ec));
         } else {
-          if (self->resend_after_rejected_handshake(ec)) {
+          if (self->resend_after_rejected_handshake(ec, /* allow_idempotent_reset */ true)) {
             return;
           }
           self->log_connection_end(connection_end::unexpected, describe_loss(ec));
@@ -1239,6 +1292,7 @@ http_session::do_read()
       if (self->fresh_connection_.exchange(false)) {
         const std::scoped_lock lock(self->output_buffer_mutex_);
         self->unanswered_request_.clear();
+        self->unanswered_request_idempotent_ = false;
       }
 
       if (self->streaming_response_) {
@@ -1370,46 +1424,48 @@ http_session::do_write()
     batch->buffers.emplace_back(asio::buffer(buf));
   }
   const const_buffer_span span{ batch->buffers.data(), batch->buffers.size() };
-  stream_->async_write(span,
-                       [self = shared_from_this(), batch = std::move(batch), write_gen](
-                         std::error_code ec, std::size_t bytes_transferred) mutable {
-                         CB_LOG_PROTOCOL("[HTTP, OUT] type={}, host=\"{}\", rc={}, bytes_sent={}",
-                                         self->type_,
-                                         self->info_.remote_address(),
-                                         ec ? ec.message() : "ok",
-                                         bytes_transferred);
-                         if (ec == asio::error::operation_aborted || self->stopped_) {
-                           batch.reset();
-                           return;
-                         }
-                         {
-                           const std::scoped_lock inner_lock(self->writing_buffer_mutex_);
-                           if (write_gen != self->write_generation_) {
-                             batch.reset();
-                             return;
-                           }
-                           self->writing_in_flight_ = false;
-                           batch->payloads.clear();
-                           batch->buffers.clear();
-                           self->cached_write_batch_ = std::move(batch);
-                         }
-                         self->last_active_ = std::chrono::steady_clock::now();
-                         if (ec) {
-                           if (self->resend_after_rejected_handshake(ec)) {
-                             return;
-                           }
-                           self->log_connection_end(connection_end::unexpected, describe_loss(ec));
-                           return self->stop();
-                         }
-                         bool want_write = false;
-                         {
-                           const std::scoped_lock inner_lock(self->output_buffer_mutex_);
-                           want_write = !self->output_buffer_.empty();
-                         }
-                         if (want_write) {
-                           return self->do_write();
-                         }
-                         self->do_read();
-                       });
+  stream_->async_write(
+    span,
+    [self = shared_from_this(), batch = std::move(batch), write_gen](
+      std::error_code ec, std::size_t bytes_transferred) mutable {
+      CB_LOG_PROTOCOL("[HTTP, OUT] type={}, host=\"{}\", rc={}, bytes_sent={}",
+                      self->type_,
+                      self->info_.remote_address(),
+                      ec ? ec.message() : "ok",
+                      bytes_transferred);
+      if (ec == asio::error::operation_aborted || self->stopped_) {
+        batch.reset();
+        return;
+      }
+      {
+        const std::scoped_lock inner_lock(self->writing_buffer_mutex_);
+        if (write_gen != self->write_generation_) {
+          batch.reset();
+          return;
+        }
+        self->writing_in_flight_ = false;
+        batch->payloads.clear();
+        batch->buffers.clear();
+        self->cached_write_batch_ = std::move(batch);
+      }
+      self->last_active_ = std::chrono::steady_clock::now();
+      if (ec) {
+        if (self->resend_after_rejected_handshake(ec, /* allow_idempotent_reset */ false) ||
+            self->await_refusal_alert_after_write_error(ec)) {
+          return;
+        }
+        self->log_connection_end(connection_end::unexpected, describe_loss(ec));
+        return self->stop();
+      }
+      bool want_write = false;
+      {
+        const std::scoped_lock inner_lock(self->output_buffer_mutex_);
+        want_write = !self->output_buffer_.empty();
+      }
+      if (want_write) {
+        return self->do_write();
+      }
+      self->do_read();
+    });
 }
 } // namespace couchbase::core::io

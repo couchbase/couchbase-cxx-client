@@ -296,6 +296,7 @@ public:
   int rejected{ 0 };
   std::function<void()> on_reject{};
   bool close_on_reject{ false };
+  bool reset_on_request{ false };
   bool hold{ false };
   std::function<void()> on_request{};
 
@@ -383,6 +384,15 @@ private:
 
         auto finish = [this, s](std::string body) {
           last_body = std::move(body);
+          if (reset_on_request) {
+            std::error_code ignored;
+            s->lowest_layer().set_option(asio::socket_base::linger{ true, 0 }, ignored);
+            s->lowest_layer().close(ignored);
+            if (on_request) {
+              on_request();
+            }
+            return;
+          }
           auto respond = [this, s]() {
             static const std::string ok{ "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n" };
             std::error_code ignored;
@@ -747,8 +757,11 @@ struct cluster_fixture {
     couchbase::core::cluster_options options{};
     options.enable_tls = true;
     options.tls_verify = couchbase::core::tls_verify_mode::none;
+    options.disable_mozilla_ca_certificates = true;
     options.network = "default";
-    options.idle_http_connection_timeout = 30s;
+    options.bootstrap_timeout = scaled_budget(10s);
+    options.connect_timeout = scaled_budget(10s);
+    options.idle_http_connection_timeout = scaled_budget(30s);
     options.enable_dns_srv = false;
     cluster.open({ client_a, "127.0.0.1", silent_kv.local_endpoint().port(), options },
                  [](std::error_code) {
@@ -1026,9 +1039,10 @@ a_refused_free_form_request_succeeds_once_the_certificate_is_rotated([[maybe_unu
 }
 
 void
-a_refused_large_request_succeeds_once_the_certificate_is_rotated([[maybe_unused]] context& ctx)
+run_refused_large_request(bool close_on_reject, std::size_t body_size)
 {
   cluster_fixture f;
+  f.endpoint.close_on_reject = close_on_reject;
   assert_success(f.cluster.update_credentials(f.client_expired).ec,
                  "the credentials are updated to the expired certificate");
   std::error_code rotated{};
@@ -1041,9 +1055,7 @@ a_refused_large_request_succeeds_once_the_certificate_is_rotated([[maybe_unused]
   request.service = couchbase::core::service_type::query;
   request.method = "POST";
   request.path = "/";
-  // Multi-record payload (4 x 16 KiB TLS records) so the write spans multiple records while
-  // staying within loopback socket buffers on all platforms before the refusal alert is read.
-  request.body.assign(64 * 1024, 'x');
+  request.body.assign(body_size, 'x');
   request.timeout = scaled_budget(2s);
   std::optional<std::error_code> result{};
   auto op = component.do_http_request_buffered(
@@ -1066,6 +1078,76 @@ a_refused_large_request_succeeds_once_the_certificate_is_rotated([[maybe_unused]
   assert_eq(f.endpoint.last_body,
             request.body,
             "the resent large request body arrives intact at the server");
+}
+
+void
+a_refused_large_request_succeeds_once_the_certificate_is_rotated([[maybe_unused]] context& ctx)
+{
+  run_refused_large_request(/* close_on_reject */ false, 64 * 1024);
+}
+
+#if !defined(_WIN32)
+// A multi-record write that fails in do_write() recovers the buffered refusal alert via do_read().
+void
+a_refused_large_request_with_close_on_reject_succeeds_after_rotation([[maybe_unused]] context& ctx)
+{
+  run_refused_large_request(/* close_on_reject */ true, 512 * 1024);
+}
+#endif
+
+// A reset after the server accepted the certificate cancels a non-idempotent POST without
+// resending.
+void
+a_non_idempotent_request_on_accepted_reset_connection_is_not_resent([[maybe_unused]] context& ctx)
+{
+  cluster_fixture f;
+  f.endpoint.reset_on_request = true;
+  couchbase::core::http_component component{ f.io, couchbase::core::core_sdk_shim{ f.cluster } };
+  couchbase::core::http_request request{};
+  request.service = couchbase::core::service_type::query;
+  request.method = "POST";
+  request.path = "/";
+  request.body = "payload";
+  request.timeout = scaled_budget(2s);
+  std::optional<std::error_code> result{};
+  auto op = component.do_http_request_buffered(
+    request, [&result](couchbase::core::buffered_http_response, std::error_code ec) {
+      result = ec;
+    });
+  assert_true(op.has_value(), "the POST request is dispatched");
+  run_until(
+    f.io,
+    [&result]() {
+      return result.has_value();
+    },
+    3s);
+  assert_true(result.has_value(), "the POST request completes");
+  assert_eq(*result,
+            std::error_code{ couchbase::errc::common::request_canceled },
+            "accepted connection reset cancels a non-idempotent POST");
+  assert_eq(f.endpoint.presented.size(),
+            std::size_t{ 1 },
+            "the non-idempotent POST was sent on only one connection");
+}
+
+// A reset on a reused connection cancels even an idempotent GET without resending.
+void
+a_reset_on_established_connection_is_not_resent([[maybe_unused]] context& ctx)
+{
+  rotation_fixture f;
+  const auto first = f.request();
+  assert_true(first.has_value(), "the first request completes");
+  assert_success(*first, "the first request establishes the pooled connection");
+
+  f.endpoint.reset_on_request = true;
+  const auto second = f.request(scaled_budget(2s));
+  assert_true(second.has_value(), "the second request completes");
+  assert_eq(*second,
+            std::error_code{ couchbase::errc::common::request_canceled },
+            "reset on an established connection cancels the request");
+  assert_eq(f.endpoint.presented.size(),
+            std::size_t{ 1 },
+            "the pooled connection was not re-established to resend the request");
 }
 } // namespace
 
@@ -1099,6 +1181,15 @@ tests() -> test_suite
       { CASE(a_refused_large_request_succeeds_once_the_certificate_is_rotated),
         {},
         timeout::network },
+#if !defined(_WIN32)
+      { CASE(a_refused_large_request_with_close_on_reject_succeeds_after_rotation),
+        {},
+        timeout::network },
+#endif
+      { CASE(a_non_idempotent_request_on_accepted_reset_connection_is_not_resent),
+        {},
+        timeout::network },
+      { CASE(a_reset_on_established_connection_is_not_resent), {}, timeout::network },
 #if defined(TLS1_3_VERSION)
       { CASE(a_refused_session_without_a_certificate_is_not_resent), {}, timeout::network },
 #endif

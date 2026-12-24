@@ -232,7 +232,7 @@ public:
     }
     write("\r\n");
     write(request.body);
-    remember_request(creds.uses_certificate());
+    remember_request(creds.uses_certificate(), request.method);
     flush();
   }
 
@@ -292,9 +292,11 @@ private:
   void write(const std::string_view& buf);
   void flush();
   void cancel_current_response(std::error_code ec);
-  void remember_request(bool uses_certificate);
+  void remember_request(bool uses_certificate, std::string_view method);
   void record_dispatch();
-  auto resend_after_rejected_handshake(std::error_code ec) -> bool;
+  auto resend_after_rejected_handshake(std::error_code ec, bool allow_idempotent_reset = false)
+    -> bool;
+  auto await_refusal_alert_after_write_error(std::error_code ec) -> bool;
   void reconnect_to_resend();
   void invoke_connect_callback();
   // repeated_refusal is unexpected too, but not the first one of this session.
@@ -384,6 +386,7 @@ private:
   // The first request written on a new connection, kept until the first byte of its response
   // arrives. Guarded by output_buffer_mutex_.
   std::vector<std::vector<std::uint8_t>> unanswered_request_{};
+  bool unanswered_request_idempotent_{ false };
   // Set by a connect, cleared by the first byte of a response.
   std::atomic_bool fresh_connection_{ false };
   struct write_batch {
