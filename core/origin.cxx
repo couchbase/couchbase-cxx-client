@@ -114,6 +114,30 @@ struct traits<couchbase::core::orphan_reporter_options> {
 };
 
 template<>
+struct traits<couchbase::periodic_stats_options::built> {
+  template<template<typename...> class Traits>
+  static void assign(tao::json::basic_value<Traits>& v,
+                     const couchbase::periodic_stats_options::built& o)
+  {
+    v = {
+      { "interval", o.interval },
+      { "sub_windows", o.sub_windows },
+    };
+    switch (o.mode) {
+      case couchbase::periodic_stats_mode::log:
+        v["mode"] = "log";
+        break;
+      case couchbase::periodic_stats_mode::collect_only:
+        v["mode"] = "collect_only";
+        break;
+      case couchbase::periodic_stats_mode::disabled:
+        v["mode"] = "disabled";
+        break;
+    }
+  }
+};
+
+template<>
 struct traits<couchbase::core::tracing::threshold_logging_options> {
   template<template<typename...> class Traits>
   static void assign(tao::json::basic_value<Traits>& v,
@@ -274,6 +298,7 @@ origin::to_json() const -> std::string
         { "metrics_options", options_.metrics_options },
         { "tracing_options", options_.tracing_options },
         { "orphan_reporter_options", options_.orphan_options },
+        { "periodic_stats_options", options_.periodic_stats },
         { "transactions_options", options_.transactions },
         { "server_group", options_.server_group },
       },
