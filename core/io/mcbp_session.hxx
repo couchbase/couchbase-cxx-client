@@ -62,6 +62,12 @@ class bootstrap_state_listener;
 class app_telemetry_meter;
 class app_telemetry_value_recorder;
 
+namespace stats
+{
+class periodic_stats_collector;
+class stats_recorder;
+} // namespace stats
+
 namespace io
 {
 class applied_revision;
@@ -87,7 +93,8 @@ public:
                couchbase::core::origin origin,
                std::shared_ptr<impl::bootstrap_state_listener> state_listener,
                std::optional<std::string> bucket_name = {},
-               std::vector<protocol::hello_feature> known_features = {});
+               std::vector<protocol::hello_feature> known_features = {},
+               std::shared_ptr<stats::periodic_stats_collector> stats_collector = nullptr);
 
   mcbp_session(const std::string& client_id,
                const std::string& node_uuid,
@@ -96,7 +103,8 @@ public:
                couchbase::core::origin origin,
                std::shared_ptr<impl::bootstrap_state_listener> state_listener,
                std::optional<std::string> bucket_name = {},
-               std::vector<protocol::hello_feature> known_features = {});
+               std::vector<protocol::hello_feature> known_features = {},
+               std::shared_ptr<stats::periodic_stats_collector> stats_collector = nullptr);
 
   /**
    * Constructs a session handle from an existing implementation pointer.
@@ -129,6 +137,10 @@ public:
   [[nodiscard]] auto app_telemetry_recorder(app_telemetry_meter& meter,
                                             const std::string& bucket_name) const
     -> std::shared_ptr<app_telemetry_value_recorder>;
+  // Records the attempts answered by this session. Null when periodic statistics are disabled.
+  // Valid while the session exists.
+  [[nodiscard]] auto stats_recorder() const -> stats::stats_recorder*;
+  [[nodiscard]] auto shared_stats_recorder() const -> std::shared_ptr<stats::stats_recorder>;
   [[nodiscard]] auto remote_address() const -> std::string;
   [[nodiscard]] auto remote_hostname() const -> std::string;
   [[nodiscard]] auto remote_port() const -> std::uint16_t;

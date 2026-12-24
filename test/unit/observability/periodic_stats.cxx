@@ -651,7 +651,8 @@ expected_key_value_outcomes_are_not_errors(context& /* ctx */)
                                     make_error_code(errc::key_value::document_locked),
                                     make_error_code(errc::key_value::path_not_found),
                                     make_error_code(errc::key_value::path_exists),
-                                    make_error_code(errc::key_value::path_mismatch) }) {
+                                    make_error_code(errc::key_value::path_mismatch),
+                                    make_error_code(errc::key_value::range_scan_completed) }) {
     f.collector->count_error(service_type::key_value, ec);
   }
   f.collector->count_error(service_type::key_value, errc::key_value::value_too_large);
@@ -758,8 +759,11 @@ concurrent_use_loses_and_repeats_nothing(context& /* ctx */)
 
   // stop() runs against the ticks, against itself and against the counters.
   std::thread counter{ [&] {
-    while (!done) {
-      static_cast<void>(collector->make_recorder(service_type::query));
+    for (int i = 0; !done; ++i) {
+      // Limited, because an endless loop makes recorders faster than a tick can harvest them.
+      if (i < 1000) {
+        static_cast<void>(collector->make_recorder(service_type::query));
+      }
       collector->count_error(service_type::query, {});
     }
   } };
@@ -970,13 +974,16 @@ a_cluster_that_fails_to_open_leaves_no_timer(context& /* ctx */)
     asio::io_context io{};
     const core::cluster cluster{ io };
     std::error_code ec{};
+    int calls = 0;
     cluster.open(core::origin{ {},
                                core::utils::parse_connection_string(
                                  std::string{ "couchbase://127.0.0.1:1" } + parameters, {}) },
-                 [&ec](std::error_code result) {
+                 [&ec, &calls](std::error_code result) {
+                   ++calls;
                    ec = result;
                  });
     io.run_for(scaled_budget(10s));
+    assert_eq(calls, 1, "open() answers once");
     assert_true(static_cast<bool>(ec), "open() fails");
     assert_true(io.stopped(), "nothing is pending");
   }

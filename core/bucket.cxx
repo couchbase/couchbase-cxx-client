@@ -39,6 +39,7 @@
 #include "core/protocol/hello_feature.hxx"
 #include "core/response_handler.hxx"
 #include "core/service_type.hxx"
+#include "core/stats/periodic_stats_collector.hxx"
 #include "core/tracing/constants.hxx"
 #include "core/tracing/tracer_wrapper.hxx"
 #include "core/utils/crc32.hxx"
@@ -101,7 +102,8 @@ public:
               std::vector<protocol::hello_feature> known_features,
               std::shared_ptr<impl::bootstrap_state_listener> state_listener,
               asio::io_context& ctx,
-              tls_context_provider& tls)
+              tls_context_provider& tls,
+              std::shared_ptr<stats::periodic_stats_collector> stats_collector)
     : client_id_{ std::move(client_id) }
     , name_{ std::move(name) }
     , log_prefix_{ fmt::format("[{}/{}]", client_id_, logger::metadata(name_)) }
@@ -115,6 +117,7 @@ public:
     , codec_{ { known_features_.begin(), known_features_.end() } }
     , ctx_{ ctx }
     , tls_{ tls }
+    , stats_collector_{ std::move(stats_collector) }
     , heartbeat_timer_(ctx_)
     , heartbeat_interval_{ origin_.options().config_poll_floor >
                                origin_.options().config_poll_interval
@@ -286,10 +289,11 @@ public:
       error = errc::network::protocol_error;
       return nullptr;
     }
-    req->record_dispatch_response(packet.server_duration_frame_.has_value()
-                                    ? packet.server_duration_frame_->server_duration
-                                    : std::chrono::microseconds::zero(),
-                                  packet.status_code_ != key_value_status_code::success);
+    req->record_dispatch_response(
+      packet.server_duration_frame_.has_value()
+        ? std::make_optional(packet.server_duration_frame_->server_duration)
+        : std::nullopt,
+      packet.status_code_ != key_value_status_code::success);
     return std::make_shared<mcbp::queue_response>(std::move(packet));
   }
 
@@ -427,6 +431,9 @@ public:
       return data.error();
     }
     start_dispatch_span(req, session.value());
+    if (req->stats_collector_) {
+      req->begin_attempt(session->shared_stats_recorder());
+    }
     session->write_and_subscribe(req->opaque_,
                                  std::move(data.value()),
                                  [self = shared_from_this(), req, session](
@@ -673,12 +680,23 @@ public:
       return false;
     }
     const couchbase::core::origin origin(origin_.credentials(), hostname, port, origin_.options());
-    io::mcbp_session session =
-      origin_.options().enable_tls
-        ? io::mcbp_session(
-            client_id_, node.node_uuid, ctx_, tls_, origin, state_listener_, name_, known_features_)
-        : io::mcbp_session(
-            client_id_, node.node_uuid, ctx_, origin, state_listener_, name_, known_features_);
+    io::mcbp_session session = origin_.options().enable_tls ? io::mcbp_session(client_id_,
+                                                                               node.node_uuid,
+                                                                               ctx_,
+                                                                               tls_,
+                                                                               origin,
+                                                                               state_listener_,
+                                                                               name_,
+                                                                               known_features_,
+                                                                               stats_collector_)
+                                                            : io::mcbp_session(client_id_,
+                                                                               node.node_uuid,
+                                                                               ctx_,
+                                                                               origin,
+                                                                               state_listener_,
+                                                                               name_,
+                                                                               known_features_,
+                                                                               stats_collector_);
     CB_LOG_DEBUG(R"({} rev={}, connect idx={}, session="{}", address="{}")",
                  log_prefix_,
                  config_->rev_str(),
@@ -807,18 +825,23 @@ public:
       }
       const couchbase::core::origin origin(
         origin_.credentials(), hostname, port, origin_.options());
-      io::mcbp_session session =
-        origin_.options().enable_tls
-          ? io::mcbp_session(client_id_,
-                             node.node_uuid,
-                             ctx_,
-                             tls_,
-                             origin,
-                             state_listener_,
-                             name_,
-                             known_features_)
-          : io::mcbp_session(
-              client_id_, node.node_uuid, ctx_, origin, state_listener_, name_, known_features_);
+      io::mcbp_session session = origin_.options().enable_tls ? io::mcbp_session(client_id_,
+                                                                                 node.node_uuid,
+                                                                                 ctx_,
+                                                                                 tls_,
+                                                                                 origin,
+                                                                                 state_listener_,
+                                                                                 name_,
+                                                                                 known_features_,
+                                                                                 stats_collector_)
+                                                              : io::mcbp_session(client_id_,
+                                                                                 node.node_uuid,
+                                                                                 ctx_,
+                                                                                 origin,
+                                                                                 state_listener_,
+                                                                                 name_,
+                                                                                 known_features_,
+                                                                                 stats_collector_);
       CB_LOG_DEBUG(R"({} rev={}, restart idx={}, session="{}", address="{}")",
                    log_prefix_,
                    config_->rev_str(),
@@ -892,11 +915,24 @@ public:
     if (state_listener_) {
       state_listener_->register_config_listener(shared_from_this());
     }
-    io::mcbp_session new_session =
-      origin_.options().enable_tls
-        ? io::mcbp_session(
-            client_id_, {}, ctx_, tls_, origin_, state_listener_, name_, known_features_)
-        : io::mcbp_session(client_id_, {}, ctx_, origin_, state_listener_, name_, known_features_);
+    io::mcbp_session new_session = origin_.options().enable_tls
+                                     ? io::mcbp_session(client_id_,
+                                                        {},
+                                                        ctx_,
+                                                        tls_,
+                                                        origin_,
+                                                        state_listener_,
+                                                        name_,
+                                                        known_features_,
+                                                        stats_collector_)
+                                     : io::mcbp_session(client_id_,
+                                                        {},
+                                                        ctx_,
+                                                        origin_,
+                                                        state_listener_,
+                                                        name_,
+                                                        known_features_,
+                                                        stats_collector_);
     {
       // Publish the in-flight session so close() can stop it if the cluster is torn down before
       // this bootstrap completes; otherwise the continuation below (which captures new_session)
@@ -1032,12 +1068,23 @@ public:
       }
       origin seed_origin = origin_;
       seed_origin.set_nodes(seeds);
-      session_opt.emplace(
-        seed_origin.options().enable_tls
-          ? io::mcbp_session(
-              client_id_, {}, ctx_, tls_, seed_origin, state_listener_, name_, known_features_)
-          : io::mcbp_session(
-              client_id_, {}, ctx_, seed_origin, state_listener_, name_, known_features_));
+      session_opt.emplace(seed_origin.options().enable_tls ? io::mcbp_session(client_id_,
+                                                                              {},
+                                                                              ctx_,
+                                                                              tls_,
+                                                                              seed_origin,
+                                                                              state_listener_,
+                                                                              name_,
+                                                                              known_features_,
+                                                                              stats_collector_)
+                                                           : io::mcbp_session(client_id_,
+                                                                              {},
+                                                                              ctx_,
+                                                                              seed_origin,
+                                                                              state_listener_,
+                                                                              name_,
+                                                                              known_features_,
+                                                                              stats_collector_));
       generation = ++rebootstrap_generation_;
       previous = std::exchange(rebootstrap_session_, *session_opt);
     }
@@ -1747,14 +1794,16 @@ public:
                                                               origin,
                                                               state_listener_,
                                                               name_,
-                                                              known_features_)
+                                                              known_features_,
+                                                              stats_collector_)
                                            : io::mcbp_session(client_id_,
                                                               node.node_uuid,
                                                               ctx_,
                                                               origin,
                                                               state_listener_,
                                                               name_,
-                                                              known_features_);
+                                                              known_features_,
+                                                              stats_collector_);
               CB_LOG_DEBUG(R"({} rev={}, add session="{}", address="{}", index={})",
                            log_prefix_,
                            config.rev_str(),
@@ -2103,6 +2152,8 @@ private:
 
   asio::io_context& ctx_;
   tls_context_provider& tls_;
+  // Null when periodic statistics are disabled.
+  const std::shared_ptr<stats::periodic_stats_collector> stats_collector_;
 
   asio::steady_timer heartbeat_timer_;
   std::chrono::milliseconds heartbeat_interval_;
@@ -2164,9 +2215,11 @@ bucket::bucket(std::string client_id,
                std::string name,
                couchbase::core::origin origin,
                std::vector<protocol::hello_feature> known_features,
-               std::shared_ptr<impl::bootstrap_state_listener> state_listener)
+               std::shared_ptr<impl::bootstrap_state_listener> state_listener,
+               std::shared_ptr<stats::periodic_stats_collector> stats_collector)
 
   : ctx_(ctx)
+  , stats_collector_{ std::move(stats_collector) }
   , impl_{ std::make_shared<bucket_impl>(std::move(client_id),
                                          std::move(name),
                                          std::move(origin),
@@ -2177,7 +2230,8 @@ bucket::bucket(std::string client_id,
                                          std::move(known_features),
                                          std::move(state_listener),
                                          ctx,
-                                         tls) }
+                                         tls,
+                                         stats_collector_) }
   , deadlines_{ std::make_shared<io::deadline_queue>(ctx) }
 {
 }

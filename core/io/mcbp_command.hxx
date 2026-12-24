@@ -27,6 +27,9 @@
 #include "core/protocol/client_request.hxx"
 #include "core/protocol/client_response.hxx"
 #include "core/protocol/cmd_get_collection_id.hxx"
+#include "core/stats/periodic_stats_collector.hxx"
+#include "core/stats/record_response.hxx"
+#include "core/stats/stats_recorder.hxx"
 #include "core/tracing/constants.hxx"
 #include "core/utils/movable_function.hxx"
 #include "couchbase/metrics/meter.hxx"
@@ -331,7 +334,8 @@ struct mcbp_command
     if constexpr (is_cancellable_operation_v<Request>) {
       request.cancel_token->setup([weak_self = this->weak_from_this()] {
         if (auto self = weak_self.lock()) {
-          self->cancel(retry_reason::do_not_retry, false);
+          // The token is cancelled only when another read has given the answer.
+          self->cancel(retry_reason::do_not_retry, false, false);
         }
       });
     }
@@ -354,16 +358,19 @@ struct mcbp_command
     return (state_.load(std::memory_order_acquire) & state_completed) != 0;
   }
 
-  void cancel(retry_reason reason, bool is_timeout = true)
+  // is_error is false when the SDK no longer needs the answer. The statistics then count no error.
+  // RFC 0087 does not cover this case.
+  void cancel(retry_reason reason, bool is_timeout = true, bool is_error = true)
   {
     if constexpr (is_cancellable_operation_v<Request>) {
       // Confine cancellation to the command strand so it cannot race the
       // dispatch path (map_and_send/send_to/send) of a replica sibling that is
       // still being set up on another thread.
       if (!strand_.running_in_this_thread()) {
-        return asio::dispatch(strand_, [self = this->shared_from_this(), reason, is_timeout]() {
-          self->cancel(reason, is_timeout);
-        });
+        return asio::dispatch(strand_,
+                              [self = this->shared_from_this(), reason, is_timeout, is_error]() {
+                                self->cancel(reason, is_timeout, is_error);
+                              });
       }
     }
     const auto observed = claim_completion();
@@ -387,7 +394,7 @@ struct mcbp_command
         {},
         published);
     } else {
-      complete(errc::common::request_canceled, {}, published);
+      complete(errc::common::request_canceled, {}, published, nullptr, is_error);
     }
   }
 
@@ -395,15 +402,27 @@ struct mcbp_command
   // cancellable operations, so the response/timeout path (which mcbp_session
   // invokes on its own IO thread) cannot run concurrently with a strand-confined
   // cancel(). A no-op passthrough for non-cancellable operations.
-  template<typename Handler>
+  //
+  // With is_document_request, the wrapper records the attempt, so that its latency does not include
+  // the wait for the command strand.
+  template<bool is_document_request = false, typename Handler>
   auto on_strand(Handler&& handler)
   {
     if constexpr (is_cancellable_operation_v<Request>) {
-      return [self = this->shared_from_this(), handler = std::forward<Handler>(handler)](
+      std::chrono::steady_clock::time_point sent{};
+      if constexpr (is_document_request) {
+        if (attempt_recorder() != nullptr) {
+          sent = std::chrono::steady_clock::now();
+        }
+      }
+      return [self = this->shared_from_this(), handler = std::forward<Handler>(handler), sent](
                std::error_code ec,
                retry_reason reason,
                io::mcbp_message&& msg,
                std::optional<key_value_error_map_info> error_info) mutable {
+        if (sent != std::chrono::steady_clock::time_point{}) {
+          self->record_attempt(msg, sent, std::chrono::steady_clock::now());
+        }
         if (self->strand_.running_in_this_thread()) {
           return handler(ec, reason, std::move(msg), std::move(error_info));
         }
@@ -552,6 +571,9 @@ struct mcbp_command
                  std::chrono::duration_cast<std::chrono::milliseconds>(time_left).count(),
                  id());
     request.retries.add_reason(retry_reason::key_value_collection_outdated);
+    if (auto* collector = manager_->stats_collector(); collector != nullptr) {
+      collector->count_retry(retry_reason::key_value_collection_outdated);
+    }
     retry_backoff.schedule(backoff, [self = this->shared_from_this()](std::error_code ec) mutable {
       if (ec == asio::error::operation_aborted) {
         return;
@@ -613,16 +635,21 @@ struct mcbp_command
     session_->write_and_subscribe(
       request.opaque,
       std::move(data),
-      on_strand([self = this->shared_from_this(), start = std::chrono::steady_clock::now()](
-                  std::error_code ec,
-                  retry_reason reason,
-                  io::mcbp_message&& msg,
-                  std::optional<key_value_error_map_info> /* error_info */) mutable {
+      on_strand<true>([self = this->shared_from_this(), start = std::chrono::steady_clock::now()](
+                        std::error_code ec,
+                        retry_reason reason,
+                        io::mcbp_message&& msg,
+                        std::optional<key_value_error_map_info> /* error_info */) mutable {
         // A response delivered after the claim leaves spans, durations, telemetry, and retry
         // state untouched; a response already past this check when the claim lands finishes its
         // attempt span and latency, then skips retry and completion updates. operation_aborted
         // comes only from cancel(), which runs this handler on the claiming thread.
         if (ec != asio::error::operation_aborted && self->is_completed()) {
+          if constexpr (!is_cancellable_operation_v<Request>) {
+            if (self->attempt_recorder() != nullptr) {
+              self->record_attempt(msg, start, std::chrono::steady_clock::now());
+            }
+          }
           // Only an answer read from the wire makes an orphan. The session's own cancellations, on
           // stop or on a write to a stopped session, deliver an empty message, whose magic is zero;
           // the code cannot tell them apart, since statuses such as not_my_vbucket also map to
@@ -644,6 +671,8 @@ struct mcbp_command
         // Marks this thread as handling a frame from the wire for this command, until the handler
         // returns, including through a retry decision that ends in invoke_handler().
         const wire_response_scope wire_scope{ msg.header.magic != 0 ? self.get() : nullptr };
+        // Read before the dispatch span ends: the latency excludes the time spent in the tracer.
+        const auto completed = std::chrono::steady_clock::now();
         {
           const auto server_duration_us =
             static_cast<std::uint64_t>(protocol::parse_server_duration_us(msg));
@@ -657,8 +686,11 @@ struct mcbp_command
         auto telemetry_recorder = self->session_->app_telemetry_recorder(
           *self->manager_->app_telemetry_meter(), self->manager_->name());
         {
-          auto latency = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - start);
+          if constexpr (!is_cancellable_operation_v<Request>) {
+            self->record_attempt(msg, start, completed);
+          }
+          const auto latency =
+            std::chrono::duration_cast<std::chrono::milliseconds>(completed - start);
           auto category = app_telemetry_latency::kv_retrieval;
           switch (encoded_request_type::body_type::opcode) {
             case protocol::client_opcode::upsert:
@@ -878,6 +910,10 @@ struct mcbp_command
       return;
     }
     if (session_ && opaque_ && session_->discard(*opaque_) && *opaque_ == request.opaque) {
+      // The discarded handler would have recorded the attempt.
+      if (auto* recorder = attempt_recorder(); recorder != nullptr) {
+        recorder->record_untimed_attempt();
+      }
       if (auto reporter = manager_->orphan_reporter(); reporter) {
         reporter->add_orphan(create_orphan_attributes());
       }
@@ -1029,15 +1065,42 @@ private:
     return true;
   }
 
+  // The recorder of the session of the current attempt. Null when statistics are disabled.
+  [[nodiscard]] auto attempt_recorder() const -> stats::stats_recorder*
+  {
+    if (manager_->stats_collector() == nullptr || !session_) {
+      return nullptr;
+    }
+    return session_->stats_recorder();
+  }
+
+  // RFC 0087, "Output": an attempt is one send of a request, so each retry is another attempt.
+  //
+  // An attempt is recorded by whoever takes its subscription from the session: the response
+  // handler, which also runs for a cancellation, or withdraw_if_completed(). Each subscription is
+  // taken once.
+  void record_attempt(const io::mcbp_message& msg,
+                      std::chrono::steady_clock::time_point sent,
+                      std::chrono::steady_clock::time_point completed) const
+  {
+    if (auto* recorder = attempt_recorder(); recorder != nullptr) {
+      stats::record_response(*recorder, msg, sent, completed);
+    }
+  }
+
   // Runs once, after claim_completion() succeeds. Reads session_ only when session_readable is
   // true, and passes that on to the handler as attempt_readable_; when telemetry_recorder is null,
   // resolves counters from app_telemetry_meter.
   void complete(std::error_code ec,
                 std::optional<io::mcbp_message>&& msg,
                 bool session_readable,
-                std::shared_ptr<app_telemetry_value_recorder> telemetry_recorder = nullptr)
+                std::shared_ptr<app_telemetry_value_recorder> telemetry_recorder = nullptr,
+                bool is_error = true)
   {
     attempt_readable_ = session_readable;
+    if (auto* collector = manager_->stats_collector(); collector != nullptr && is_error) {
+      collector->count_error(service_type::key_value, ec);
+    }
     // Destroyed last, also when the handler throws: the queue's reference may be the last one to
     // this command, and a linked entry keeps it alive until its deadline.
     struct remove_on_exit {

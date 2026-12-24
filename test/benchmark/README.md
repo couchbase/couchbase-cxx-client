@@ -115,7 +115,7 @@ A batched key fails when no batch reached 1 ms before `--max-time`. It has no sa
 | `benchmark_mcbp_session` | `mcbp_session_dispatch_lookups`, `mcbp_protocol_key`, `mcbp_command_upsert`, `mcbp_get_make_response` | Session lookups of one KV dispatch on 1 and 8 threads, protocol key encoding, `mcbp_command` construction, and `get_request::make_response`. |
 | `benchmark_observability` | `meter_wrapper_logging`, `meter_wrapper_noop`, `tracer_wrapper_threshold`, `stats_recorder`, `kv_error_context_success` | Metric recording, span creation, attempt statistics, and KV error context construction on 1 and 8 threads. |
 | `benchmark_streaming` | `row_streamer_drain`, `query_stream_sync_wrapper` | Draining a 1,000-row query response via `next_row()` vs `next_rows(16/64)`, on one `io_context` thread and across a synchronous binding thread boundary. |
-| `benchmark_kv_fake` | `kv_get`, `kv_upsert`, `kv_upsert_get`, `kv_get_core` | The KV round trip against an in-process fake server. |
+| `benchmark_kv_fake` | `kv_get`, `kv_upsert`, `kv_upsert_get`, `kv_get_core`, `kv_get_core_stats` | The KV round trip against an in-process fake server. |
 | `benchmark_kv_cluster` | `kv_get`, `kv_upsert`, `kv_upsert_get` | The same KV round trip against a real cluster. |
 
 The first five are component cases. They need no server, and every key is batched.
@@ -156,6 +156,9 @@ Read together, they split the cost of one operation:
 When `t20/mixed/trace` is selected, any prerequisite, setup, operation, drain, or write failure marks that key `failed` without measurements. When `t20/mixed/trace` is filtered out, a trace setup or teardown failure fails the case. In every other variant, a failed GET or UPSERT fails the active key and stops later variants.
 
 `kv_get_core` runs in `benchmark_kv_fake` only. Its one variant, `fake/io4/t8`, has eight threads share a `core::cluster` whose `io_context` runs on four threads, each with one GET in flight. The public `cluster` object of the other KV cases runs one I/O thread, so only this key shows contention between the I/O threads of one cluster. The fake server has one node, so every GET uses the same session; the key does not cover several sessions working at once.
+
+`kv_get_core_stats` is `kv_get_core` with periodic statistics collected. `kv_get_core` leaves them
+disabled, so the difference between the two is the cost of the statistics.
 
 The target is the second segment of the key. `fake` is `test/benchmark/fake_server.cxx`, an MCBP server in the same process. It answers from memory, so the SDK's own cost dominates. `cluster` is the server from `TEST_CONNECTION_STRING`, so network and server time are included.
 

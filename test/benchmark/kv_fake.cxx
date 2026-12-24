@@ -46,6 +46,8 @@ constexpr const char* node_down_description =
 constexpr const char* core_description =
   "Gets one of 1,000 small JSON documents per operation through one core cluster whose io_context "
   "runs on 4 threads, blocking on 8 threads.";
+constexpr const char* core_stats_description =
+  "The same as kv_get_core, with periodic statistics collected.";
 
 // Gets kept in flight on keys owned by the refusing node. Each one retries until its timeout and is
 // then replaced by the next.
@@ -255,13 +257,14 @@ public:
     }
   }
 
-  void open(const fake_server& server)
+  void open(const fake_server& server, periodic_stats_mode stats)
   {
     core::cluster_credentials credentials{};
     credentials.username = server.username();
     credentials.password = server.password();
-    const core::origin origin{ credentials,
-                               core::utils::parse_connection_string(server.connection_string()) };
+    auto connection_string = core::utils::parse_connection_string(server.connection_string());
+    connection_string.options.periodic_stats.mode = stats;
+    const core::origin origin{ credentials, connection_string };
     require_success("connect", [&](auto&& handler) {
       core_.open(origin, std::forward<decltype(handler)>(handler));
     });
@@ -307,11 +310,11 @@ private:
 // Variant fake/io4/t8: 8 threads share one core cluster, each with one get in flight. Thread t uses
 // the keys of t8 in kv::measure().
 void
-kv_get_core(state& st)
+measure_core(state& st, periodic_stats_mode stats)
 {
   const fake_server server{};
   core_connection connection{};
-  connection.open(server);
+  connection.open(server, stats);
   const auto document = [](std::size_t i) {
     return core::document_id{ "default", "_default", "_default", kv::document_key(i) };
   };
@@ -330,6 +333,18 @@ kv_get_core(state& st)
                 document(((t * kv::thread_stride) + counters[t][0]++) % kv::document_count) });
               return true;
             });
+}
+
+void
+kv_get_core(state& st)
+{
+  measure_core(st, periodic_stats_mode::disabled);
+}
+
+void
+kv_get_core_stats(state& st)
+{
+  measure_core(st, periodic_stats_mode::collect_only);
 }
 
 void
@@ -377,6 +392,7 @@ benchmarks() -> bench_suite
              { CASE(kv_upsert), {}, kv::upsert_description },
              { CASE(kv_upsert_get), {}, kv::upsert_get_description },
              { CASE(kv_get_node_down), {}, node_down_description },
-             { CASE(kv_get_core), {}, core_description } } };
+             { CASE(kv_get_core), {}, core_description },
+             { CASE(kv_get_core_stats), {}, core_stats_description } } };
 }
 } // namespace couchbase::test::bench

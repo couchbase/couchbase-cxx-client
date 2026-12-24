@@ -28,11 +28,13 @@
 #include "core/utils/byteswap.hxx"
 #include "datatype.hxx"
 #include "enhanced_error_info.hxx"
+
 #include "frame_info_id.hxx"
 #include "magic.hxx"
 #include "magic_fmt.hxx"
 #include "status.hxx"
 #include <couchbase/cas.hxx>
+#include <optional>
 
 #include <gsl/assert>
 #include <spdlog/fmt/bundled/core.h>
@@ -46,6 +48,10 @@ namespace couchbase::core::protocol
 
 auto
 parse_server_duration_us(const io::mcbp_message& msg) -> double;
+
+// Empty when the response has no server duration frame.
+auto
+parse_server_duration(const io::mcbp_message& msg) -> std::optional<double>;
 
 auto
 parse_enhanced_error(std::string_view str, key_value_extended_error_info& info) -> bool;

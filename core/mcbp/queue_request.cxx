@@ -18,6 +18,9 @@
 #include "queue_request.hxx"
 
 #include "../operation_map.hxx"
+#include "core/service_type.hxx"
+#include "core/stats/periodic_stats_collector.hxx"
+#include "core/stats/stats_recorder.hxx"
 #include "core/tracing/constants.hxx"
 #include "operation_queue.hxx"
 #include "queue_response.hxx"
@@ -30,6 +33,7 @@
 #include <couchbase/fmt/retry_reason.hxx>
 
 #include <atomic>
+#include <utility>
 
 namespace couchbase::core::mcbp
 {
@@ -70,6 +74,9 @@ queue_request::retry_reasons() const -> std::set<retry_reason>
 void
 queue_request::record_retry_attempt(retry_reason reason)
 {
+  if (stats_collector_) {
+    stats_collector_->count_retry(reason);
+  }
   const std::scoped_lock lock(retry_mutex_);
   ++retry_count_;
   retry_reasons_.insert(reason);
@@ -107,7 +114,7 @@ cancel_timer(std::shared_ptr<asio::steady_timer> timer)
 } // namespace
 
 auto
-queue_request::internal_cancel() -> bool
+queue_request::internal_cancel(std::error_code reason) -> bool
 {
   {
     const std::scoped_lock lock(processing_mutex_);
@@ -130,13 +137,14 @@ queue_request::internal_cancel() -> bool
   }
 
   end_dispatch_span();
+  count_failure(reason);
   return true;
 }
 
 void
 queue_request::cancel(std::error_code error)
 {
-  if (internal_cancel()) {
+  if (internal_cancel(error)) {
     // Move callback_ before invoking to release any captured state (e.g. shared_ptr cycles)
     // as soon as the callback returns rather than retaining it for the lifetime of the request.
     auto cb = std::move(callback_);
@@ -179,8 +187,12 @@ queue_request::set_dispatch_span(std::shared_ptr<couchbase::tracing::request_spa
 }
 
 void
-queue_request::record_dispatch_response(std::chrono::microseconds server_duration, bool final_frame)
+queue_request::record_dispatch_response(std::optional<std::chrono::microseconds> server_duration,
+                                        bool final_frame)
 {
+  if (stats_collector_) {
+    record_answer(server_duration, !persistent_ || final_frame);
+  }
   dispatch_attempt attempt{};
   {
     const std::scoped_lock lock(dispatch_mutex_);
@@ -189,7 +201,7 @@ queue_request::record_dispatch_response(std::chrono::microseconds server_duratio
     }
     dispatch_attempt_.server_duration =
       dispatch_attempt_.server_duration.value_or(std::chrono::microseconds::zero()) +
-      server_duration;
+      server_duration.value_or(std::chrono::microseconds::zero());
     if (!persistent_ || final_frame) {
       std::swap(attempt, dispatch_attempt_);
     }
@@ -206,6 +218,64 @@ queue_request::end_dispatch_span()
     std::swap(attempt, dispatch_attempt_);
   }
   end_dispatch_span(std::move(attempt));
+}
+
+void
+queue_request::begin_attempt(std::shared_ptr<stats::stats_recorder> recorder)
+{
+  record_unanswered_attempt();
+  if (is_completed_) {
+    // The caller writes the request all the same.
+    return recorder->record_untimed_attempt();
+  }
+  attempt_recorder_ = std::move(recorder);
+  attempt_server_duration_.reset();
+  attempt_start_ = std::chrono::steady_clock::now().time_since_epoch().count();
+  if (is_completed_.load()) {
+    record_unanswered_attempt();
+  }
+}
+
+void
+queue_request::record_answer(std::optional<std::chrono::microseconds> server_duration,
+                             bool final_frame)
+{
+  if (server_duration) {
+    attempt_server_duration_ =
+      attempt_server_duration_.value_or(std::chrono::microseconds::zero()) + *server_duration;
+  }
+  if (!final_frame) {
+    return;
+  }
+  if (const auto start = attempt_start_.exchange(0); start != 0) {
+    const auto completed = std::chrono::steady_clock::now();
+    const auto sent = std::chrono::steady_clock::duration{ start };
+    std::exchange(attempt_recorder_, {})
+      ->record_attempt(
+        std::chrono::duration_cast<std::chrono::microseconds>(completed.time_since_epoch() - sent),
+        attempt_server_duration_,
+        completed);
+  }
+}
+
+void
+queue_request::record_unanswered_attempt()
+{
+  if (attempt_start_.exchange(0) != 0) {
+    std::exchange(attempt_recorder_, {})->record_untimed_attempt();
+  }
+}
+
+void
+queue_request::count_failure(std::error_code ec)
+{
+  if (!stats_collector_) {
+    return;
+  }
+  record_unanswered_attempt();
+  if (ec && !error_counted_.exchange(true)) {
+    stats_collector_->count_error(service_type::key_value, ec);
+  }
 }
 
 void
@@ -241,7 +311,7 @@ queue_request::try_callback(std::shared_ptr<queue_response> response, std::error
 
   if (persistent_) {
     if (error) {
-      if (internal_cancel()) {
+      if (internal_cancel(error)) {
         // Move callback_ before invoking to release any captured state (e.g. shared_ptr cycles).
         auto cb = std::move(callback_);
         return cb(std::move(response), shared_from_this(), error);
@@ -253,6 +323,7 @@ queue_request::try_callback(std::shared_ptr<queue_response> response, std::error
   }
   if (bool expected_state{ false }; is_completed_.compare_exchange_strong(expected_state, true)) {
     end_dispatch_span();
+    count_failure(error);
     // Move callback_ before invoking to release any captured state (e.g. shared_ptr cycles)
     // as soon as the callback returns.
     auto cb = std::move(callback_);
