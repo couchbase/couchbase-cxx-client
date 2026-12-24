@@ -39,6 +39,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <future>
 #include <limits>
 #include <map>
@@ -659,6 +660,7 @@ public:
         options_.span_tracker);
       streams_[vbucket] = stream;
     }
+    open_streams_ = streams_.size();
     start_streams(concurrency_);
     // Transferring ownership of the range_scan_orchestrator impl to the scan_result
     return cb({}, scan_result(shared_from_this()));
@@ -667,6 +669,7 @@ public:
   void cancel() override
   {
     cancelled_ = true;
+    const std::scoped_lock<std::mutex> lock{ stream_map_mutex_ };
     for (const auto& [vbucket_id, stream] : streams_) {
       stream->should_cancel();
     }
@@ -704,7 +707,7 @@ public:
   template<typename Handler>
   void next_item(Handler&& handler)
   {
-    if (streams_.empty() || cancelled_) {
+    if (open_streams_ == 0 || cancelled_) {
       items_.cancel();
       items_.close();
       return handler({}, errc::key_value::range_scan_completed);
@@ -728,6 +731,7 @@ public:
           {
             const std::scoped_lock<std::mutex> lock{ self->stream_map_mutex_ };
             self->streams_.erase(signal.vbucket_id);
+            self->open_streams_ = self->streams_.size();
           }
           return asio::post(self->io_, [self, handler = std::forward<Handler>(handler)]() mutable {
             self->next_item(std::forward<Handler>(handler));
@@ -840,7 +844,10 @@ private:
   std::map<std::size_t, std::optional<range_snapshot_requirements>>
     vbucket_to_snapshot_requirements_;
   std::map<std::uint16_t, std::shared_ptr<range_scan_stream>> streams_{};
+  // Guards streams_ from the moment the first stream starts.
   std::mutex stream_map_mutex_{};
+  // The size of streams_, so that next() does not take stream_map_mutex_ for each item.
+  std::atomic<std::size_t> open_streams_{ 0 };
   std::atomic_uint16_t active_stream_count_{ 0 };
   std::uint16_t concurrency_{ 1 };
   std::size_t item_limit_{ std::numeric_limits<std::size_t>::max() };
