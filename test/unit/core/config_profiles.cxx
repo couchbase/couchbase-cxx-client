@@ -108,6 +108,10 @@ wan_development_leaves_every_other_option_alone([[maybe_unused]] context& ctx)
   assert_eq(opts.show_queries, defaults.show_queries, "show queries");
   assert_true(opts.tcp_keep_alive_interval == defaults.tcp_keep_alive_interval,
               "TCP keep-alive interval");
+  assert_true(opts.tcp_keep_alive_probe_interval == defaults.tcp_keep_alive_probe_interval,
+              "TCP keep-alive probe interval");
+  assert_eq(opts.tcp_keep_alive_count, defaults.tcp_keep_alive_count, "TCP keep-alive probe count");
+  assert_true(opts.tcp_user_timeout == defaults.tcp_user_timeout, "TCP user timeout");
   assert_true(opts.tls_verify == defaults.tls_verify, "TLS verify mode");
   assert_eq(opts.trust_certificate, defaults.trust_certificate, "trust certificate");
   assert_true(opts.use_ip_protocol == defaults.use_ip_protocol, "IP protocol");

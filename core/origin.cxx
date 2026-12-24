@@ -17,6 +17,7 @@
 
 #include "origin.hxx"
 
+#include "core/io/streams.hxx"
 #include "core/utils/connection_string.hxx"
 #include "topology/configuration.hxx"
 
@@ -292,6 +293,10 @@ origin::to_json() const -> std::string
         { "enable_metrics", options_.enable_metrics },
         { "enable_orphan_reporting", options_.enable_orphan_reporting },
         { "tcp_keep_alive_interval", options_.tcp_keep_alive_interval },
+        { "tcp_keep_alive_probe_interval", options_.tcp_keep_alive_probe_interval },
+        { "tcp_keep_alive_count", options_.tcp_keep_alive_count },
+        { "tcp_user_timeout",
+          io::effective_tcp_user_timeout(io::make_tcp_socket_options(options_)) },
         { "config_idle_redial_timeout", options_.config_idle_redial_timeout },
         { "max_http_connections", options_.max_http_connections },
         { "idle_http_connection_timeout", options_.idle_http_connection_timeout },

@@ -24,6 +24,11 @@
 #include <tao/pegtl.hpp>
 #include <tao/pegtl/contrib/uri.hpp>
 
+#include <charconv>
+#include <cstdint>
+#include <limits>
+#include <optional>
+
 namespace couchbase::core::utils
 {
 namespace priv
@@ -349,6 +354,105 @@ parse_option(std::chrono::milliseconds& receiver,
 }
 
 void
+parse_non_negative_duration_option(std::chrono::milliseconds& receiver,
+                                   const std::string& name,
+                                   const std::string& value,
+                                   std::vector<std::string>& warnings)
+{
+  try {
+    receiver = std::chrono::duration_cast<std::chrono::milliseconds>(parse_duration(value));
+  } catch (const duration_parse_error&) {
+    if (value.empty() || value.front() == '-') {
+      warnings.push_back(fmt::format(
+        R"(unable to parse "{}" parameter in connection string (value "{}" is not a non-negative duration))",
+        name,
+        value));
+      return;
+    }
+    try {
+      std::size_t pos = 0;
+      const auto parsed = std::stoull(value, &pos, 10);
+      if (pos != value.size()) {
+        warnings.push_back(fmt::format(
+          R"(unable to parse "{}" parameter in connection string (value "{}" has trailing characters))",
+          name,
+          value));
+        return;
+      }
+      if (parsed > static_cast<unsigned long long>(
+                     std::numeric_limits<std::chrono::milliseconds::rep>::max())) {
+        warnings.push_back(fmt::format(
+          R"(unable to parse "{}" parameter in connection string (value "{}" is out of range))",
+          name,
+          value));
+        return;
+      }
+      receiver = std::chrono::milliseconds(static_cast<std::chrono::milliseconds::rep>(parsed));
+    } catch (const std::invalid_argument& ex1) {
+      warnings.push_back(fmt::format(
+        R"(unable to parse "{}" parameter in connection string (value "{}" is not a number): {})",
+        name,
+        value,
+        ex1.what()));
+    } catch (const std::out_of_range& ex2) {
+      warnings.push_back(fmt::format(
+        R"(unable to parse "{}" parameter in connection string (value "{}" is out of range): {})",
+        name,
+        value,
+        ex2.what()));
+    }
+  }
+}
+
+void
+parse_non_negative_duration_option(std::optional<std::chrono::milliseconds>& receiver,
+                                   const std::string& name,
+                                   const std::string& value,
+                                   std::vector<std::string>& warnings)
+{
+  std::chrono::milliseconds parsed{};
+  const auto warnings_before = warnings.size();
+  parse_non_negative_duration_option(parsed, name, value, warnings);
+  if (warnings.size() == warnings_before) {
+    receiver = parsed;
+  }
+}
+
+void
+parse_option(std::uint32_t& receiver,
+             const std::string& name,
+             const std::string& value,
+             std::vector<std::string>& warnings)
+{
+  if (value.empty() || value.front() == '-') {
+    warnings.push_back(fmt::format(
+      R"(unable to parse "{}" parameter in connection string (value "{}" is not an unsigned integer))",
+      name,
+      value));
+    return;
+  }
+  std::uint32_t parsed = 0;
+  const auto* begin = value.data();
+  const auto* end = value.data() + value.size();
+  const auto [ptr, ec] = std::from_chars(begin, end, parsed, 10);
+  if (ec == std::errc::result_out_of_range) {
+    warnings.push_back(fmt::format(
+      R"(unable to parse "{}" parameter in connection string (value "{}" is out of range))",
+      name,
+      value));
+    return;
+  }
+  if (ec != std::errc{} || ptr != end) {
+    warnings.push_back(fmt::format(
+      R"(unable to parse "{}" parameter in connection string (value "{}" is not an unsigned integer))",
+      name,
+      value));
+    return;
+  }
+  receiver = parsed;
+}
+
+void
 extract_options(connection_string& connstr)
 {
   connstr.options.enable_tls = connstr.tls;
@@ -368,6 +472,11 @@ extract_options(connection_string& connstr)
   // wins, same as the single-node rule it sits next to.
   if (connstr.protocol == connection_string::protocol_type::protostellar) {
     connstr.options.enable_dns_srv = false;
+  }
+  if (connstr.params.find("tcp_keep_alive_idle") != connstr.params.end() &&
+      connstr.params.find("tcp_keep_alive_interval") != connstr.params.end()) {
+    connstr.warnings.emplace_back(
+      R"(both "tcp_keep_alive_idle" and "tcp_keep_alive_interval" are set in connection string; "tcp_keep_alive_interval" takes precedence)");
   }
   for (const auto& [name, value] : connstr.params) {
     if (name == "kv_connect_timeout") {
@@ -425,13 +534,34 @@ extract_options(connection_string& connstr)
        * Gets or sets a value indicating whether enable TCP keep-alive.
        */
       parse_option(connstr.options.enable_tcp_keep_alive, name, value, connstr.warnings);
-    } else if (name == "tcp_keep_alive_interval") {
+    } else if (name == "tcp_keep_alive_interval" || name == "tcp_keep_alive_idle") {
       /**
-       * Specifies the timeout, in milliseconds, with no activity until the first keep-alive packet
-       * is sent. This applies to all services, but is advisory: if the underlying platform does not
-       * support this on all connections, it will be applied only on those it can be.
+       * Specifies the idle timeout before the first TCP keep-alive probe is sent (TCP_KEEPIDLE /
+       * macOS TCP_KEEPALIVE). Setting to 0 leaves the OS kernel default in place.
        */
-      parse_option(connstr.options.tcp_keep_alive_interval, name, value, connstr.warnings);
+      parse_non_negative_duration_option(
+        connstr.options.tcp_keep_alive_interval, name, value, connstr.warnings);
+    } else if (name == "tcp_keep_alive_probe_interval") {
+      /**
+       * Specifies the interval between unanswered TCP keep-alive probes (TCP_KEEPINTVL). Setting
+       * to 0 leaves the OS kernel default in place.
+       */
+      parse_non_negative_duration_option(
+        connstr.options.tcp_keep_alive_probe_interval, name, value, connstr.warnings);
+    } else if (name == "tcp_keep_alive_count") {
+      /**
+       * Specifies the number of unanswered TCP keep-alive probes before the connection is dropped
+       * (TCP_KEEPCNT). Setting to 0 leaves the OS kernel default in place.
+       */
+      parse_option(connstr.options.tcp_keep_alive_count, name, value, connstr.warnings);
+    } else if (name == "tcp_user_timeout") {
+      /**
+       * Specifies the maximum duration transmitted data may stay unacknowledged before the socket
+       * is aborted (TCP_USER_TIMEOUT on Linux, TCP_RXT_CONNDROPTIME on macOS, TCP_MAXRTMS/TCP_MAXRT
+       * on Windows). Setting to 0 leaves the OS kernel default in place.
+       */
+      parse_non_negative_duration_option(
+        connstr.options.tcp_user_timeout, name, value, connstr.warnings);
     } else if (name == "force_ipv4") {
       /**
        * Sets the SDK configuration to do IPv4 Name Resolution

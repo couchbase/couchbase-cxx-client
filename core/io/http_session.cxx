@@ -165,16 +165,17 @@ http_session::http_session(couchbase::core::service_type type,
                            std::string service,
                            couchbase::core::http_context http_ctx,
                            std::uint64_t pool_generation)
-  : http_session(type,
-                 std::move(client_id),
-                 std::move(node_uuid),
-                 ctx,
-                 std::make_unique<plain_stream_impl>(ctx),
-                 origin,
-                 std::move(hostname),
-                 std::move(service),
-                 std::move(http_ctx),
-                 pool_generation)
+  : http_session(
+      type,
+      std::move(client_id),
+      std::move(node_uuid),
+      ctx,
+      std::make_unique<plain_stream_impl>(ctx, make_tcp_socket_options(origin.options())),
+      origin,
+      std::move(hostname),
+      std::move(service),
+      std::move(http_ctx),
+      pool_generation)
 {
 }
 
@@ -188,16 +189,17 @@ http_session::http_session(couchbase::core::service_type type,
                            std::string service,
                            couchbase::core::http_context http_ctx,
                            std::uint64_t pool_generation)
-  : http_session(type,
-                 std::move(client_id),
-                 std::move(node_uuid),
-                 ctx,
-                 std::make_unique<tls_stream_impl>(ctx, tls),
-                 origin,
-                 std::move(hostname),
-                 std::move(service),
-                 std::move(http_ctx),
-                 pool_generation)
+  : http_session(
+      type,
+      std::move(client_id),
+      std::move(node_uuid),
+      ctx,
+      std::make_unique<tls_stream_impl>(ctx, tls, make_tcp_socket_options(origin.options())),
+      origin,
+      std::move(hostname),
+      std::move(service),
+      std::move(http_ctx),
+      pool_generation)
 {
 }
 

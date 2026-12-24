@@ -162,6 +162,9 @@ options_to_origin(const std::string& connection_string, couchbase::cluster_optio
   user_options.server_group = opts.network.server_group;
   user_options.enable_tcp_keep_alive = opts.network.enable_tcp_keep_alive;
   user_options.tcp_keep_alive_interval = opts.network.tcp_keep_alive_interval;
+  user_options.tcp_keep_alive_probe_interval = opts.network.tcp_keep_alive_probe_interval;
+  user_options.tcp_keep_alive_count = opts.network.tcp_keep_alive_count;
+  user_options.tcp_user_timeout = opts.network.tcp_user_timeout;
   user_options.config_poll_interval = opts.network.config_poll_interval;
   user_options.idle_http_connection_timeout = opts.network.idle_http_connection_timeout;
   user_options.enable_lazy_connections = opts.network.enable_lazy_connections;

@@ -812,6 +812,8 @@ public:
     if (const auto& warning = origin_.options().logging_disabled_warning; !warning.empty()) {
       logger::warn_if_logging_disabled(warning);
     }
+    io::warn_if_tcp_user_timeout_mismatches_keep_alive(
+      io::make_tcp_socket_options(origin_.options()));
     CB_LOG_DEBUG(R"(open cluster, id: "{}", core version: "{}", connection string: {}, {})",
                  id_,
                  couchbase::core::meta::sdk_semver(),

@@ -1119,45 +1119,50 @@ public:
       "[{}/{}/{}/{}]", client_id_, id_, stream_->log_prefix(), log_prefix_bucket_name());
   }
 
-  mcbp_session_impl(std::string_view client_id,
-                    std::string_view node_uuid,
-                    asio::io_context& ctx,
-                    couchbase::core::origin origin,
-                    std::shared_ptr<impl::bootstrap_state_listener> state_listener,
-                    std::optional<std::string> bucket_name = {},
-                    std::vector<protocol::hello_feature> known_features = {},
-                    std::shared_ptr<stats::periodic_stats_collector> stats_collector = nullptr)
-    : mcbp_session_impl(client_id,
-                        node_uuid,
-                        ctx,
-                        std::make_unique<plain_stream_impl>(ctx),
-                        std::move(origin),
-                        std::move(state_listener),
-                        std::move(bucket_name),
-                        std::move(known_features),
-                        std::move(stats_collector))
+  static auto create_plain(std::string_view client_id,
+                           std::string_view node_uuid,
+                           asio::io_context& ctx,
+                           couchbase::core::origin origin,
+                           std::shared_ptr<impl::bootstrap_state_listener> state_listener,
+                           std::optional<std::string> bucket_name,
+                           std::vector<protocol::hello_feature> known_features,
+                           std::shared_ptr<stats::periodic_stats_collector> stats_collector)
+    -> std::shared_ptr<mcbp_session_impl>
   {
+    const auto sock_opts = make_tcp_socket_options(origin.options());
+    return std::make_shared<mcbp_session_impl>(client_id,
+                                               node_uuid,
+                                               ctx,
+                                               std::make_unique<plain_stream_impl>(ctx, sock_opts),
+                                               std::move(origin),
+                                               std::move(state_listener),
+                                               std::move(bucket_name),
+                                               std::move(known_features),
+                                               std::move(stats_collector));
   }
 
-  mcbp_session_impl(std::string_view client_id,
-                    std::string_view node_uuid,
-                    asio::io_context& ctx,
-                    tls_context_provider& tls,
-                    couchbase::core::origin origin,
-                    std::shared_ptr<impl::bootstrap_state_listener> state_listener,
-                    std::optional<std::string> bucket_name = {},
-                    std::vector<protocol::hello_feature> known_features = {},
-                    std::shared_ptr<stats::periodic_stats_collector> stats_collector = nullptr)
-    : mcbp_session_impl(client_id,
-                        node_uuid,
-                        ctx,
-                        std::make_unique<tls_stream_impl>(ctx, tls),
-                        std::move(origin),
-                        std::move(state_listener),
-                        std::move(bucket_name),
-                        std::move(known_features),
-                        std::move(stats_collector))
+  static auto create_tls(std::string_view client_id,
+                         std::string_view node_uuid,
+                         asio::io_context& ctx,
+                         tls_context_provider& tls,
+                         couchbase::core::origin origin,
+                         std::shared_ptr<impl::bootstrap_state_listener> state_listener,
+                         std::optional<std::string> bucket_name,
+                         std::vector<protocol::hello_feature> known_features,
+                         std::shared_ptr<stats::periodic_stats_collector> stats_collector)
+    -> std::shared_ptr<mcbp_session_impl>
   {
+    const auto sock_opts = make_tcp_socket_options(origin.options());
+    return std::make_shared<mcbp_session_impl>(
+      client_id,
+      node_uuid,
+      ctx,
+      std::make_unique<tls_stream_impl>(ctx, tls, sock_opts),
+      std::move(origin),
+      std::move(state_listener),
+      std::move(bucket_name),
+      std::move(known_features),
+      std::move(stats_collector));
   }
 
   void init_bootstrap_address()
@@ -2879,7 +2884,6 @@ private:
         do_connect(++it);
       }
     } else {
-      stream_->set_options();
       connection_endpoints_ = { it->endpoint(), stream_->local_endpoint() };
       CB_LOG_DEBUG("{} connected to {}",
                    log_prefix_,
@@ -3220,14 +3224,14 @@ mcbp_session::mcbp_session(const std::string& client_id,
                            std::optional<std::string> bucket_name,
                            std::vector<protocol::hello_feature> known_features,
                            std::shared_ptr<stats::periodic_stats_collector> stats_collector)
-  : impl_{ std::make_shared<mcbp_session_impl>(client_id,
-                                               node_uuid,
-                                               ctx,
-                                               std::move(origin),
-                                               std::move(state_listener),
-                                               std::move(bucket_name),
-                                               std::move(known_features),
-                                               std::move(stats_collector)) }
+  : impl_{ mcbp_session_impl::create_plain(client_id,
+                                           node_uuid,
+                                           ctx,
+                                           std::move(origin),
+                                           std::move(state_listener),
+                                           std::move(bucket_name),
+                                           std::move(known_features),
+                                           std::move(stats_collector)) }
 {
 }
 
@@ -3240,15 +3244,15 @@ mcbp_session::mcbp_session(const std::string& client_id,
                            std::optional<std::string> bucket_name,
                            std::vector<protocol::hello_feature> known_features,
                            std::shared_ptr<stats::periodic_stats_collector> stats_collector)
-  : impl_{ std::make_shared<mcbp_session_impl>(client_id,
-                                               node_uuid,
-                                               ctx,
-                                               tls,
-                                               std::move(origin),
-                                               std::move(state_listener),
-                                               std::move(bucket_name),
-                                               std::move(known_features),
-                                               std::move(stats_collector)) }
+  : impl_{ mcbp_session_impl::create_tls(client_id,
+                                         node_uuid,
+                                         ctx,
+                                         tls,
+                                         std::move(origin),
+                                         std::move(state_listener),
+                                         std::move(bucket_name),
+                                         std::move(known_features),
+                                         std::move(stats_collector)) }
 {
 }
 
