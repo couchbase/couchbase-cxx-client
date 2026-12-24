@@ -18,6 +18,7 @@
 #pragma once
 
 #include <chrono>
+#include <cstdint>
 
 namespace couchbase::core::timeout_defaults
 {
@@ -36,7 +37,9 @@ constexpr std::chrono::milliseconds management_timeout{ 75'000 };
 constexpr std::chrono::milliseconds eventing_timeout{ 75'000 };
 
 constexpr std::chrono::milliseconds dns_srv_timeout{ 500 };
-constexpr std::chrono::milliseconds tcp_keep_alive_interval{ 60'000 };
+constexpr std::chrono::milliseconds tcp_keep_alive_interval{ 15'000 };
+constexpr std::chrono::milliseconds tcp_keep_alive_probe_interval{ 5'000 };
+constexpr std::uint32_t tcp_keep_alive_count{ 3 };
 constexpr std::chrono::milliseconds config_poll_interval{ 2'500 };
 constexpr std::chrono::milliseconds config_poll_floor{ 50 };
 constexpr std::chrono::milliseconds config_idle_redial_timeout{ 5 * 60'000 };

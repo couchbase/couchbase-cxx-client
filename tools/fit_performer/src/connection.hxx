@@ -552,14 +552,12 @@ public:
     if (config.has_enable_mutation_tokens()) {
       options.behavior().enable_mutation_tokens(config.enable_mutation_tokens());
     }
-    // The SDK enables TCP keep-alive on every socket and does not apply its keep-alive options.
-    if (config.has_enable_tcp_keep_alives() && !config.enable_tcp_keep_alives()) {
-      throw performer_exception::unimplemented(
-        "enable_tcp_keep_alives=false: the SDK always enables TCP keep-alive");
+    if (config.has_enable_tcp_keep_alives()) {
+      options.network().enable_tcp_keep_alive(config.enable_tcp_keep_alives());
     }
     if (config.has_tcp_keep_alive_time_millis()) {
-      throw performer_exception::unimplemented(
-        "tcp_keep_alive_time_millis: the SDK does not apply it");
+      options.network().tcp_keep_alive_interval(
+        std::chrono::milliseconds(config.tcp_keep_alive_time_millis()));
     }
     if (config.has_force_i_p_v4() && config.force_i_p_v4()) {
       options.network().force_ip_protocol(couchbase::ip_protocol::force_ipv4);

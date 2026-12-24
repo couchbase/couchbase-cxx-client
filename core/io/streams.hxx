@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include "core/cluster_options_fwd.hxx"
 #include "core/logger/logger.hxx"
 #include "core/tls_context_provider.hxx"
 #include "core/utils/movable_function.hxx"
@@ -36,6 +37,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -213,6 +215,44 @@ start_staggered_tcp_connect(
   utils::movable_function<void(std::error_code, std::shared_ptr<asio::ip::tcp::socket>)>&& handler,
   tcp_connect_dialer dialer = {}) -> std::shared_ptr<staggered_tcp_connect_handle>;
 
+struct tcp_socket_options {
+  bool no_delay{ true };
+  bool enable_tcp_keep_alive{ true };
+  std::chrono::milliseconds tcp_keep_alive_idle{ std::chrono::seconds{ 15 } };
+  std::chrono::milliseconds tcp_keep_alive_probe_interval{ std::chrono::seconds{ 5 } };
+  std::uint32_t tcp_keep_alive_count{ 3 };
+  std::optional<std::chrono::milliseconds> tcp_user_timeout{};
+};
+
+struct applied_tcp_socket_options {
+  std::optional<bool> no_delay{};
+  std::optional<bool> keep_alive{};
+  std::optional<int> keep_alive_idle_seconds{};
+  std::optional<int> keep_alive_probe_interval_seconds{};
+  std::optional<int> keep_alive_count{};
+  std::optional<int> tcp_user_timeout_ms{};
+  std::optional<int> tcp_rxt_conndroptime_seconds{};
+  std::optional<int> tcp_persist_timeout_seconds{};
+};
+
+[[nodiscard]] auto
+make_tcp_socket_options(const cluster_options& options) noexcept -> tcp_socket_options;
+
+[[nodiscard]] auto
+effective_tcp_user_timeout(const tcp_socket_options& options) noexcept -> std::chrono::milliseconds;
+
+void
+warn_if_tcp_user_timeout_mismatches_keep_alive(const tcp_socket_options& options);
+
+void
+apply_tcp_socket_options(asio::basic_socket<asio::ip::tcp>& socket,
+                         const tcp_socket_options& options,
+                         std::string_view log_prefix);
+
+[[nodiscard]] auto
+inspect_tcp_socket_options(const asio::basic_socket<asio::ip::tcp>& socket)
+  -> std::optional<applied_tcp_socket_options>;
+
 class stream_impl
 {
 protected:
@@ -227,9 +267,10 @@ protected:
   // be shut down: shutdown(2) acts on the open file description, which fork(2)
   // shares, so it would tear down a connection the parent is still using.
   std::int64_t owner_pid_;
+  tcp_socket_options socket_options_{};
 
 public:
-  stream_impl(asio::io_context& ctx, bool is_tls);
+  stream_impl(asio::io_context& ctx, bool is_tls, tcp_socket_options socket_options = {});
 
   virtual ~stream_impl() = default;
 
@@ -241,6 +282,11 @@ public:
   }
 
   [[nodiscard]] auto id() const -> const std::string&;
+
+  [[nodiscard]] auto socket_options() const noexcept -> const tcp_socket_options&
+  {
+    return socket_options_;
+  }
 
   [[nodiscard]] auto get_executor() const noexcept
   {
@@ -264,8 +310,6 @@ public:
   }
 
   virtual void close(utils::movable_function<void(std::error_code)>&& handler) = 0;
-
-  virtual void set_options() = 0;
 
   // `hostname` is the canonical name the caller intends to reach; TLS streams use
   // it to verify the server certificate's identity (SAN/CN) and to set SNI.
@@ -306,15 +350,16 @@ private:
   std::shared_ptr<slot> slot_;
 
 public:
-  explicit plain_stream_impl(asio::io_context& ctx);
+  explicit plain_stream_impl(asio::io_context& ctx, tcp_socket_options socket_options = {});
 
   [[nodiscard]] auto local_endpoint() const -> asio::ip::tcp::endpoint override;
 
   [[nodiscard]] auto is_open() const -> bool override;
 
-  void close(utils::movable_function<void(std::error_code)>&& handler) override;
+  [[nodiscard]] auto inspect_tcp_socket_options() const
+    -> std::optional<applied_tcp_socket_options>;
 
-  void set_options() override;
+  void close(utils::movable_function<void(std::error_code)>&& handler) override;
 
   void async_connect(const asio::ip::tcp::resolver::results_type::endpoint_type& endpoint,
                      const std::string& hostname,
@@ -348,7 +393,9 @@ private:
   std::shared_ptr<slot> slot_;
 
 public:
-  tls_stream_impl(asio::io_context& ctx, tls_context_provider& tls);
+  tls_stream_impl(asio::io_context& ctx,
+                  tls_context_provider& tls,
+                  tcp_socket_options socket_options = {});
 
   [[nodiscard]] auto local_endpoint() const -> asio::ip::tcp::endpoint override;
 
@@ -361,9 +408,10 @@ public:
 
   [[nodiscard]] auto is_open() const -> bool override;
 
-  void close(utils::movable_function<void(std::error_code)>&& handler) override;
+  [[nodiscard]] auto inspect_tcp_socket_options() const
+    -> std::optional<applied_tcp_socket_options>;
 
-  void set_options() override;
+  void close(utils::movable_function<void(std::error_code)>&& handler) override;
 
   void async_connect(const asio::ip::tcp::resolver::results_type::endpoint_type& endpoint,
                      const std::string& hostname,

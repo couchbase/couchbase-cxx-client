@@ -17,6 +17,7 @@
 
 #include "streams.hxx"
 
+#include "core/cluster_options.hxx"
 #include "core/logger/logger.hxx"
 #include "core/utils/instance_id.hxx"
 #include "core/utils/process_id.hxx"
@@ -39,10 +40,16 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <limits>
 #include <memory>
 #include <mutex>
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#include <mstcpip.h>
+#else
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
 #include <unistd.h>
 #endif
 
@@ -184,7 +191,461 @@ detach_inherited_socket(asio::basic_socket<Protocol>& socket, asio::error_code& 
   }
 #endif
 }
+
+template<int Level, int Name, typename ValueType = int>
+class typed_socket_option
+{
+public:
+  typed_socket_option() noexcept = default;
+
+  explicit typed_socket_option(ValueType value) noexcept
+    : value_(value)
+  {
+  }
+
+  [[nodiscard]] auto value() const noexcept -> ValueType
+  {
+    return value_;
+  }
+
+  template<typename Protocol>
+  [[nodiscard]] auto level(const Protocol& /* protocol */) const noexcept -> int
+  {
+    return Level;
+  }
+
+  template<typename Protocol>
+  [[nodiscard]] auto name(const Protocol& /* protocol */) const noexcept -> int
+  {
+    return Name;
+  }
+
+  template<typename Protocol>
+  [[nodiscard]] auto data(const Protocol& /* protocol */) noexcept -> ValueType*
+  {
+    return &value_;
+  }
+
+  template<typename Protocol>
+  [[nodiscard]] auto data(const Protocol& /* protocol */) const noexcept -> const ValueType*
+  {
+    return &value_;
+  }
+
+  template<typename Protocol>
+  [[nodiscard]] auto size(const Protocol& /* protocol */) const noexcept -> std::size_t
+  {
+    return sizeof(value_);
+  }
+
+  template<typename Protocol>
+  void resize(const Protocol& /* protocol */, std::size_t new_size) noexcept
+  {
+    (void)new_size;
+  }
+
+private:
+  ValueType value_{};
+};
+
+template<typename TargetType>
+[[nodiscard]] constexpr auto
+to_clamped_seconds(std::chrono::milliseconds ms) noexcept -> TargetType
+{
+  const auto raw = ms.count();
+  const auto secs = (raw / 1'000) + ((raw % 1'000) != 0 ? 1 : 0);
+  constexpr auto max_val = static_cast<std::int64_t>(std::numeric_limits<TargetType>::max());
+  return static_cast<TargetType>(std::min<std::int64_t>(secs, max_val));
+}
+
+template<typename TargetType>
+[[nodiscard]] constexpr auto
+to_clamped_milliseconds(std::chrono::milliseconds ms) noexcept -> TargetType
+{
+  constexpr auto max_val = static_cast<std::int64_t>(std::numeric_limits<TargetType>::max());
+  return static_cast<TargetType>(std::min<std::int64_t>(ms.count(), max_val));
+}
+
+template<typename TargetType>
+[[nodiscard]] constexpr auto
+to_clamped_count(std::uint32_t count) noexcept -> TargetType
+{
+  constexpr auto max_val = static_cast<std::uint64_t>(std::numeric_limits<TargetType>::max());
+  return static_cast<TargetType>(std::min<std::uint64_t>(count, max_val));
+}
+
+template<int Level, int Name, typename ValueType = int>
+auto
+set_typed_option(asio::basic_socket<asio::ip::tcp>& socket,
+                 ValueType value,
+                 std::string_view opt_name,
+                 std::string_view log_prefix) -> std::error_code
+{
+  std::error_code ec{};
+  socket.set_option(typed_socket_option<Level, Name, ValueType>{ value }, ec);
+  if (ec) {
+    CB_LOG_DEBUG(
+      "[{}] failed to set {}={}: {} ({})", log_prefix, opt_name, value, ec.value(), ec.message());
+  } else {
+    CB_LOG_TRACE("[{}] set {}={}", log_prefix, opt_name, value);
+  }
+  return ec;
+}
+
+template<int Level, int Name, typename ValueType = int>
+auto
+get_typed_option(const asio::basic_socket<asio::ip::tcp>& socket) -> std::optional<int>
+{
+  typed_socket_option<Level, Name, ValueType> opt{};
+  std::error_code ec{};
+  socket.get_option(opt, ec);
+  if (ec) {
+    return std::nullopt;
+  }
+  return static_cast<int>(opt.value());
+}
+
+#if defined(_WIN32)
+void
+apply_windows_keep_alive_ioctl(asio::basic_socket<asio::ip::tcp>& socket,
+                               const tcp_socket_options& options,
+                               std::string_view log_prefix)
+{
+  // Windows default keep-alive timings when a field is configured to 0 (OS default).
+  constexpr u_long default_win_keep_alive_idle_ms = 7'200'000;
+  constexpr u_long default_win_keep_alive_interval_ms = 1'000;
+
+  tcp_keepalive vals{};
+  vals.onoff = 1;
+  vals.keepalivetime = options.tcp_keep_alive_idle > std::chrono::milliseconds::zero()
+                         ? to_clamped_milliseconds<u_long>(options.tcp_keep_alive_idle)
+                         : default_win_keep_alive_idle_ms;
+  vals.keepaliveinterval =
+    options.tcp_keep_alive_probe_interval > std::chrono::milliseconds::zero()
+      ? to_clamped_milliseconds<u_long>(options.tcp_keep_alive_probe_interval)
+      : default_win_keep_alive_interval_ms;
+
+  DWORD bytes_returned = 0;
+  const int rc = ::WSAIoctl(socket.native_handle(),
+                            SIO_KEEPALIVE_VALS,
+                            &vals,
+                            static_cast<DWORD>(sizeof(vals)),
+                            nullptr,
+                            0,
+                            &bytes_returned,
+                            nullptr,
+                            nullptr);
+  if (rc != 0) {
+    const std::error_code ec{ ::WSAGetLastError(), std::system_category() };
+    CB_LOG_DEBUG("[{}] failed to apply SIO_KEEPALIVE_VALS (idle={}ms, interval={}ms): {} ({})",
+                 log_prefix,
+                 vals.keepalivetime,
+                 vals.keepaliveinterval,
+                 ec.value(),
+                 ec.message());
+  } else {
+    CB_LOG_TRACE("[{}] set SIO_KEEPALIVE_VALS (idle={}ms, interval={}ms)",
+                 log_prefix,
+                 vals.keepalivetime,
+                 vals.keepaliveinterval);
+  }
+}
+#endif
 } // namespace
+
+auto
+make_tcp_socket_options(const cluster_options& options) noexcept -> tcp_socket_options
+{
+  return {
+    true,
+    options.enable_tcp_keep_alive,
+    options.tcp_keep_alive_interval,
+    options.tcp_keep_alive_probe_interval,
+    options.tcp_keep_alive_count,
+    options.tcp_user_timeout,
+  };
+}
+
+auto
+effective_tcp_user_timeout(const tcp_socket_options& options) noexcept -> std::chrono::milliseconds
+{
+  if (options.tcp_user_timeout.has_value()) {
+    return *options.tcp_user_timeout;
+  }
+  if (!options.enable_tcp_keep_alive ||
+      options.tcp_keep_alive_idle <= std::chrono::milliseconds::zero() ||
+      options.tcp_keep_alive_probe_interval <= std::chrono::milliseconds::zero() ||
+      options.tcp_keep_alive_count == 0) {
+    return std::chrono::milliseconds::zero();
+  }
+  const auto idle_ms = options.tcp_keep_alive_idle.count();
+  const auto probe_ms = options.tcp_keep_alive_probe_interval.count();
+  const auto count = static_cast<std::int64_t>(options.tcp_keep_alive_count);
+  constexpr auto max_ms = std::numeric_limits<std::chrono::milliseconds::rep>::max();
+  if (probe_ms > (max_ms - idle_ms) / count) {
+    return std::chrono::milliseconds{ max_ms };
+  }
+  return std::chrono::milliseconds{ idle_ms + (probe_ms * count) };
+}
+
+void
+warn_if_tcp_user_timeout_mismatches_keep_alive(const tcp_socket_options& options)
+{
+  if (!options.tcp_user_timeout.has_value()) {
+    return;
+  }
+  const auto user_timeout = *options.tcp_user_timeout;
+  if (user_timeout < std::chrono::milliseconds::zero()) {
+    CB_LOG_WARNING("tcp_user_timeout is negative ({}ms); leaving OS kernel default in place",
+                   user_timeout.count());
+    return;
+  }
+  if (user_timeout == std::chrono::milliseconds::zero() || !options.enable_tcp_keep_alive ||
+      options.tcp_keep_alive_idle <= std::chrono::milliseconds::zero()) {
+    return;
+  }
+  if (user_timeout < options.tcp_keep_alive_idle) {
+    CB_LOG_WARNING(
+      "tcp_user_timeout ({}ms) is shorter than tcp_keep_alive_interval ({}ms); on Linux, an idle "
+      "connection will abort after a single unanswered keep-alive probe regardless of "
+      "tcp_keep_alive_count",
+      user_timeout.count(),
+      options.tcp_keep_alive_idle.count());
+    return;
+  }
+  if (options.tcp_keep_alive_probe_interval > std::chrono::milliseconds::zero() &&
+      options.tcp_keep_alive_count > 0) {
+    auto derived_opts = options;
+    derived_opts.tcp_user_timeout.reset();
+    const auto keep_alive_budget = effective_tcp_user_timeout(derived_opts);
+    if (user_timeout != keep_alive_budget) {
+      CB_LOG_DEBUG("tcp_user_timeout ({}ms) differs from idle + probe_interval * count ({}ms); on "
+                   "Linux, TCP_USER_TIMEOUT overrides TCP_KEEPCNT on idle connections",
+                   user_timeout.count(),
+                   keep_alive_budget.count());
+    }
+  }
+}
+
+void
+apply_tcp_socket_options(asio::basic_socket<asio::ip::tcp>& socket,
+                         const tcp_socket_options& options,
+                         std::string_view log_prefix)
+{
+  if (!socket.is_open()) {
+    return;
+  }
+
+  {
+    std::error_code ec{};
+    socket.set_option(asio::ip::tcp::no_delay{ options.no_delay }, ec);
+    if (ec) {
+      CB_LOG_DEBUG("[{}] failed to set TCP_NODELAY={}: {} ({})",
+                   log_prefix,
+                   options.no_delay,
+                   ec.value(),
+                   ec.message());
+    }
+  }
+  {
+    std::error_code ec{};
+    socket.set_option(asio::socket_base::keep_alive{ options.enable_tcp_keep_alive }, ec);
+    if (ec) {
+      CB_LOG_DEBUG("[{}] failed to set SO_KEEPALIVE={}: {} ({})",
+                   log_prefix,
+                   options.enable_tcp_keep_alive,
+                   ec.value(),
+                   ec.message());
+    }
+  }
+
+  if (options.enable_tcp_keep_alive) {
+    if (options.tcp_keep_alive_idle < std::chrono::milliseconds::zero()) {
+      CB_LOG_WARNING("[{}] ignoring negative tcp_keep_alive_interval ({}ms)",
+                     log_prefix,
+                     options.tcp_keep_alive_idle.count());
+    }
+    if (options.tcp_keep_alive_probe_interval < std::chrono::milliseconds::zero()) {
+      CB_LOG_WARNING("[{}] ignoring negative tcp_keep_alive_probe_interval ({}ms)",
+                     log_prefix,
+                     options.tcp_keep_alive_probe_interval.count());
+    }
+
+#if defined(_WIN32)
+    bool need_ioctl_fallback = false;
+    const bool want_idle = options.tcp_keep_alive_idle > std::chrono::milliseconds::zero();
+    const bool want_intvl =
+      options.tcp_keep_alive_probe_interval > std::chrono::milliseconds::zero();
+
+    if (want_idle) {
+#if defined(TCP_KEEPIDLE)
+      const auto ec = set_typed_option<IPPROTO_TCP, TCP_KEEPIDLE, DWORD>(
+        socket, to_clamped_seconds<DWORD>(options.tcp_keep_alive_idle), "TCP_KEEPIDLE", log_prefix);
+      if (ec.value() == WSAENOPROTOOPT || ec.value() == WSAEINVAL) {
+        need_ioctl_fallback = true;
+      }
+#else
+      need_ioctl_fallback = true;
+#endif
+    }
+    if (want_intvl) {
+#if defined(TCP_KEEPINTVL)
+      const auto ec = set_typed_option<IPPROTO_TCP, TCP_KEEPINTVL, DWORD>(
+        socket,
+        to_clamped_seconds<DWORD>(options.tcp_keep_alive_probe_interval),
+        "TCP_KEEPINTVL",
+        log_prefix);
+      if (ec.value() == WSAENOPROTOOPT || ec.value() == WSAEINVAL) {
+        need_ioctl_fallback = true;
+      }
+#else
+      need_ioctl_fallback = true;
+#endif
+    }
+    if (need_ioctl_fallback) {
+      apply_windows_keep_alive_ioctl(socket, options, log_prefix);
+    }
+    if (options.tcp_keep_alive_count > 0) {
+#if defined(TCP_KEEPCNT)
+      (void)set_typed_option<IPPROTO_TCP, TCP_KEEPCNT, DWORD>(
+        socket, to_clamped_count<DWORD>(options.tcp_keep_alive_count), "TCP_KEEPCNT", log_prefix);
+#endif
+    }
+#else
+    if (options.tcp_keep_alive_idle > std::chrono::milliseconds::zero()) {
+#if defined(TCP_KEEPIDLE)
+      (void)set_typed_option<IPPROTO_TCP, TCP_KEEPIDLE>(
+        socket, to_clamped_seconds<int>(options.tcp_keep_alive_idle), "TCP_KEEPIDLE", log_prefix);
+#elif defined(TCP_KEEPALIVE) && defined(__APPLE__)
+      (void)set_typed_option<IPPROTO_TCP, TCP_KEEPALIVE>(
+        socket, to_clamped_seconds<int>(options.tcp_keep_alive_idle), "TCP_KEEPALIVE", log_prefix);
+#endif
+    }
+    if (options.tcp_keep_alive_probe_interval > std::chrono::milliseconds::zero()) {
+#if defined(TCP_KEEPINTVL)
+      (void)set_typed_option<IPPROTO_TCP, TCP_KEEPINTVL>(
+        socket,
+        to_clamped_seconds<int>(options.tcp_keep_alive_probe_interval),
+        "TCP_KEEPINTVL",
+        log_prefix);
+#endif
+    }
+    if (options.tcp_keep_alive_count > 0) {
+#if defined(TCP_KEEPCNT)
+      (void)set_typed_option<IPPROTO_TCP, TCP_KEEPCNT>(
+        socket, to_clamped_count<int>(options.tcp_keep_alive_count), "TCP_KEEPCNT", log_prefix);
+#endif
+    }
+#endif
+  }
+
+  const auto user_timeout = effective_tcp_user_timeout(options);
+  if (user_timeout < std::chrono::milliseconds::zero()) {
+    CB_LOG_WARNING(
+      "[{}] ignoring negative tcp_user_timeout ({}ms)", log_prefix, user_timeout.count());
+  } else if (user_timeout > std::chrono::milliseconds::zero()) {
+#if defined(TCP_USER_TIMEOUT)
+    (void)set_typed_option<IPPROTO_TCP, TCP_USER_TIMEOUT>(
+      socket, to_clamped_milliseconds<int>(user_timeout), "TCP_USER_TIMEOUT", log_prefix);
+#elif defined(__APPLE__)
+#if defined(TCP_RXT_CONNDROPTIME)
+    (void)set_typed_option<IPPROTO_TCP, TCP_RXT_CONNDROPTIME>(
+      socket, to_clamped_seconds<int>(user_timeout), "TCP_RXT_CONNDROPTIME", log_prefix);
+#endif
+#if defined(PERSIST_TIMEOUT)
+    (void)set_typed_option<IPPROTO_TCP, PERSIST_TIMEOUT>(
+      socket, to_clamped_seconds<int>(user_timeout), "PERSIST_TIMEOUT", log_prefix);
+#endif
+#elif defined(_WIN32)
+#if defined(TCP_MAXRTMS)
+    const auto ec = set_typed_option<IPPROTO_TCP, TCP_MAXRTMS, DWORD>(
+      socket, to_clamped_milliseconds<DWORD>(user_timeout), "TCP_MAXRTMS", log_prefix);
+#if defined(TCP_MAXRT)
+    if (ec.value() == WSAENOPROTOOPT) {
+      (void)set_typed_option<IPPROTO_TCP, TCP_MAXRT, DWORD>(
+        socket, to_clamped_seconds<DWORD>(user_timeout), "TCP_MAXRT", log_prefix);
+    }
+#else
+    (void)ec;
+#endif
+#elif defined(TCP_MAXRT)
+    (void)set_typed_option<IPPROTO_TCP, TCP_MAXRT, DWORD>(
+      socket, to_clamped_seconds<DWORD>(user_timeout), "TCP_MAXRT", log_prefix);
+#endif
+#else
+    CB_LOG_DEBUG("[{}] tcp_user_timeout ({}ms) is not supported on this platform",
+                 log_prefix,
+                 user_timeout.count());
+#endif
+  }
+}
+
+auto
+inspect_tcp_socket_options(const asio::basic_socket<asio::ip::tcp>& socket)
+  -> std::optional<applied_tcp_socket_options>
+{
+  if (!socket.is_open()) {
+    return std::nullopt;
+  }
+  applied_tcp_socket_options out{};
+  {
+    asio::ip::tcp::no_delay opt{};
+    std::error_code ec{};
+    socket.get_option(opt, ec);
+    if (!ec) {
+      out.no_delay = opt.value();
+    }
+  }
+  {
+    asio::socket_base::keep_alive opt{};
+    std::error_code ec{};
+    socket.get_option(opt, ec);
+    if (!ec) {
+      out.keep_alive = opt.value();
+    }
+  }
+#if defined(_WIN32)
+#if defined(TCP_KEEPIDLE)
+  out.keep_alive_idle_seconds = get_typed_option<IPPROTO_TCP, TCP_KEEPIDLE, DWORD>(socket);
+#endif
+#if defined(TCP_KEEPINTVL)
+  out.keep_alive_probe_interval_seconds =
+    get_typed_option<IPPROTO_TCP, TCP_KEEPINTVL, DWORD>(socket);
+#endif
+#if defined(TCP_KEEPCNT)
+  out.keep_alive_count = get_typed_option<IPPROTO_TCP, TCP_KEEPCNT, DWORD>(socket);
+#endif
+#if defined(TCP_MAXRTMS)
+  out.tcp_user_timeout_ms = get_typed_option<IPPROTO_TCP, TCP_MAXRTMS, DWORD>(socket);
+#endif
+#if defined(TCP_MAXRT)
+  out.tcp_rxt_conndroptime_seconds = get_typed_option<IPPROTO_TCP, TCP_MAXRT, DWORD>(socket);
+#endif
+#else
+#if defined(TCP_KEEPIDLE)
+  out.keep_alive_idle_seconds = get_typed_option<IPPROTO_TCP, TCP_KEEPIDLE>(socket);
+#elif defined(TCP_KEEPALIVE) && defined(__APPLE__)
+  out.keep_alive_idle_seconds = get_typed_option<IPPROTO_TCP, TCP_KEEPALIVE>(socket);
+#endif
+#if defined(TCP_KEEPINTVL)
+  out.keep_alive_probe_interval_seconds = get_typed_option<IPPROTO_TCP, TCP_KEEPINTVL>(socket);
+#endif
+#if defined(TCP_KEEPCNT)
+  out.keep_alive_count = get_typed_option<IPPROTO_TCP, TCP_KEEPCNT>(socket);
+#endif
+#if defined(TCP_USER_TIMEOUT)
+  out.tcp_user_timeout_ms = get_typed_option<IPPROTO_TCP, TCP_USER_TIMEOUT>(socket);
+#elif defined(__APPLE__)
+#if defined(TCP_RXT_CONNDROPTIME)
+  out.tcp_rxt_conndroptime_seconds = get_typed_option<IPPROTO_TCP, TCP_RXT_CONNDROPTIME>(socket);
+#endif
+#if defined(PERSIST_TIMEOUT)
+  out.tcp_persist_timeout_seconds = get_typed_option<IPPROTO_TCP, PERSIST_TIMEOUT>(socket);
+#endif
+#endif
+#endif
+  return out;
+}
 
 auto
 configure_tls_handshake(asio::ssl::stream<asio::ip::tcp::socket>& stream,
@@ -604,7 +1065,7 @@ start_staggered_tcp_connect(
   return op;
 }
 
-stream_impl::stream_impl(asio::io_context& ctx, bool is_tls)
+stream_impl::stream_impl(asio::io_context& ctx, bool is_tls, tcp_socket_options socket_options)
   : ctx_(ctx)
   , inherited_(
       asio::use_service<inherited_stream_registry>(static_cast<asio::execution_context&>(ctx)))
@@ -612,6 +1073,7 @@ stream_impl::stream_impl(asio::io_context& ctx, bool is_tls)
   , tls_(is_tls)
   , id_(utils::random_hex_id())
   , owner_pid_(utils::current_process_id())
+  , socket_options_(socket_options)
 {
 }
 
@@ -627,8 +1089,8 @@ stream_impl::id() const -> const std::string&
   return id_;
 }
 
-plain_stream_impl::plain_stream_impl(asio::io_context& ctx)
-  : stream_impl(ctx, false)
+plain_stream_impl::plain_stream_impl(asio::io_context& ctx, tcp_socket_options socket_options)
+  : stream_impl(ctx, false, socket_options)
   , slot_(std::make_shared<slot>())
 {
   slot_->stream = std::make_shared<asio::ip::tcp::socket>(strand_);
@@ -693,15 +1155,13 @@ plain_stream_impl::close(utils::movable_function<void(std::error_code)>&& handle
     });
 }
 
-void
-plain_stream_impl::set_options()
+auto
+plain_stream_impl::inspect_tcp_socket_options() const -> std::optional<applied_tcp_socket_options>
 {
-  if (!slot_->stream || !slot_->stream->is_open()) {
-    return;
+  if (!slot_->stream) {
+    return std::nullopt;
   }
-  std::error_code ec{};
-  slot_->stream->set_option(asio::ip::tcp::no_delay{ true }, ec);
-  slot_->stream->set_option(asio::socket_base::keep_alive{ true }, ec);
+  return couchbase::core::io::inspect_tcp_socket_options(*slot_->stream);
 }
 
 void
@@ -725,15 +1185,23 @@ plain_stream_impl::async_connect(
   if (slot->closed_generation.load(std::memory_order_acquire) != gen) {
     slot->open.store(stream->is_open(), std::memory_order_release);
   }
-  stream->async_connect(
-    endpoint, [slot = std::move(slot), stream, gen, handler = std::move(handler)](auto ec) mutable {
-      if (slot->closed_generation.load(std::memory_order_acquire) == gen ||
-          slot->stream != stream) {
-        return handler(asio::error::operation_aborted);
-      }
-      slot->open.store(stream->is_open(), std::memory_order_release);
-      return handler(ec);
-    });
+  stream->async_connect(endpoint,
+                        [slot = std::move(slot),
+                         stream,
+                         gen,
+                         socket_options = socket_options_,
+                         prefix = log_prefix(),
+                         handler = std::move(handler)](auto ec) mutable {
+                          if (slot->closed_generation.load(std::memory_order_acquire) == gen ||
+                              slot->stream != stream) {
+                            return handler(asio::error::operation_aborted);
+                          }
+                          slot->open.store(stream->is_open(), std::memory_order_release);
+                          if (!ec) {
+                            apply_tcp_socket_options(*stream, socket_options, prefix);
+                          }
+                          return handler(ec);
+                        });
 }
 
 void
@@ -752,58 +1220,63 @@ plain_stream_impl::async_connect_staggered(
   auto& inherited = inherited_;
   auto strand = strand_;
   const auto owner_pid = owner_pid_;
-  asio::dispatch(strand,
-                 [&ctx,
-                  &inherited,
-                  strand,
-                  owner_pid,
-                  slot = std::move(slot),
-                  gen,
-                  endpoint,
-                  options,
-                  handler = std::move(handler)]() mutable {
-                   if (slot->closed_generation.load(std::memory_order_acquire) == gen ||
-                       slot->generation.load(std::memory_order_acquire) != gen) {
-                     slot->open.store(false, std::memory_order_release);
-                     return handler(asio::error::operation_aborted);
-                   }
-                   if (auto prev = slot->active_connect.lock(); prev) {
-                     slot->active_connect.reset();
-                     prev->cancel();
-                   }
-                   slot->stream.reset();
+  const auto socket_options = socket_options_;
+  const auto prefix = log_prefix();
+  asio::dispatch(
+    strand,
+    [&ctx,
+     &inherited,
+     strand,
+     owner_pid,
+     socket_options,
+     prefix,
+     slot = std::move(slot),
+     gen,
+     endpoint,
+     options,
+     handler = std::move(handler)]() mutable {
+      if (slot->closed_generation.load(std::memory_order_acquire) == gen ||
+          slot->generation.load(std::memory_order_acquire) != gen) {
+        slot->open.store(false, std::memory_order_release);
+        return handler(asio::error::operation_aborted);
+      }
+      if (auto prev = slot->active_connect.lock(); prev) {
+        slot->active_connect.reset();
+        prev->cancel();
+      }
+      slot->stream.reset();
 
-                   slot->active_connect = start_staggered_tcp_connect(
-                     ctx,
-                     strand,
-                     endpoint,
-                     options,
-                     [&inherited, owner_pid, slot, gen, handler = std::move(handler)](
-                       std::error_code ec, std::shared_ptr<asio::ip::tcp::socket> winner) mutable {
-                       if (slot->closed_generation.load(std::memory_order_acquire) == gen ||
-                           slot->generation.load(std::memory_order_acquire) != gen) {
-                         if (winner && winner->is_open()) {
-                           asio::error_code close_ec{};
-                           if (owner_pid != utils::current_process_id()) {
-                             detach_inherited_socket(*winner, close_ec);
-                           } else {
-                             winner->close(close_ec);
-                           }
-                         }
-                         return handler(asio::error::operation_aborted);
-                       }
-                       slot->active_connect.reset();
-                       if (ec || !winner) {
-                         slot->open.store(false, std::memory_order_release);
-                         return handler(ec ? ec : asio::error::operation_aborted);
-                       }
-                       slot->stream = std::move(winner);
-                       inherited.add(slot->stream,
-                                     std::shared_ptr<std::atomic<bool>>(slot, &slot->open));
-                       slot->open.store(slot->stream->is_open(), std::memory_order_release);
-                       return handler({});
-                     });
-                 });
+      slot->active_connect = start_staggered_tcp_connect(
+        ctx,
+        strand,
+        endpoint,
+        options,
+        [&inherited, owner_pid, socket_options, prefix, slot, gen, handler = std::move(handler)](
+          std::error_code ec, std::shared_ptr<asio::ip::tcp::socket> winner) mutable {
+          if (slot->closed_generation.load(std::memory_order_acquire) == gen ||
+              slot->generation.load(std::memory_order_acquire) != gen) {
+            if (winner && winner->is_open()) {
+              asio::error_code close_ec{};
+              if (owner_pid != utils::current_process_id()) {
+                detach_inherited_socket(*winner, close_ec);
+              } else {
+                winner->close(close_ec);
+              }
+            }
+            return handler(asio::error::operation_aborted);
+          }
+          slot->active_connect.reset();
+          if (ec || !winner) {
+            slot->open.store(false, std::memory_order_release);
+            return handler(ec ? ec : asio::error::operation_aborted);
+          }
+          apply_tcp_socket_options(*winner, socket_options, prefix);
+          slot->stream = std::move(winner);
+          inherited.add(slot->stream, std::shared_ptr<std::atomic<bool>>(slot, &slot->open));
+          slot->open.store(slot->stream->is_open(), std::memory_order_release);
+          return handler({});
+        });
+    });
 }
 
 void
@@ -838,8 +1311,10 @@ plain_stream_impl::async_read_some(
     });
 }
 
-tls_stream_impl::tls_stream_impl(asio::io_context& ctx, tls_context_provider& tls)
-  : stream_impl(ctx, true)
+tls_stream_impl::tls_stream_impl(asio::io_context& ctx,
+                                 tls_context_provider& tls,
+                                 tcp_socket_options socket_options)
+  : stream_impl(ctx, true, socket_options)
   , tls_(tls)
   , slot_(std::make_shared<slot>())
 {
@@ -915,15 +1390,13 @@ tls_stream_impl::close(utils::movable_function<void(std::error_code)>&& handler)
     });
 }
 
-void
-tls_stream_impl::set_options()
+auto
+tls_stream_impl::inspect_tcp_socket_options() const -> std::optional<applied_tcp_socket_options>
 {
-  if (!slot_->stream || !slot_->stream->lowest_layer().is_open()) {
-    return;
+  if (!slot_->stream) {
+    return std::nullopt;
   }
-  std::error_code ec{};
-  slot_->stream->lowest_layer().set_option(asio::ip::tcp::no_delay{ true }, ec);
-  slot_->stream->lowest_layer().set_option(asio::socket_base::keep_alive{ true }, ec);
+  return couchbase::core::io::inspect_tcp_socket_options(slot_->stream->lowest_layer());
 }
 
 void
@@ -952,8 +1425,13 @@ tls_stream_impl::async_connect(const asio::ip::tcp::resolver::results_type::endp
     endpoint,
     // hostname is copied into the closure (owning std::string) so the async
     // handler does not depend on the caller's argument lifetime.
-    [slot = std::move(slot), stream, gen, hostname = hostname, handler = std::move(handler)](
-      std::error_code ec_connect) mutable {
+    [slot = std::move(slot),
+     stream,
+     gen,
+     socket_options = socket_options_,
+     prefix = log_prefix(),
+     hostname = hostname,
+     handler = std::move(handler)](std::error_code ec_connect) mutable {
       if (slot->closed_generation.load(std::memory_order_acquire) == gen ||
           slot->stream != stream) {
         return handler(asio::error::operation_aborted);
@@ -962,6 +1440,7 @@ tls_stream_impl::async_connect(const asio::ip::tcp::resolver::results_type::endp
       if (ec_connect) {
         return handler(ec_connect);
       }
+      apply_tcp_socket_options(stream->lowest_layer(), socket_options, prefix);
       slot->reached_tls = true;
       // Verify the server's identity against `hostname` (SAN/CN) and set SNI
       // before the handshake.
@@ -998,6 +1477,8 @@ tls_stream_impl::async_connect_staggered(
   auto ssl_ctx = tls_.get_ctx();
   auto strand = strand_;
   const auto owner_pid = owner_pid_;
+  const auto socket_options = socket_options_;
+  const auto prefix = log_prefix();
   asio::dispatch(
     strand,
     [&ctx,
@@ -1005,6 +1486,8 @@ tls_stream_impl::async_connect_staggered(
      ssl_ctx = std::move(ssl_ctx),
      strand,
      owner_pid,
+     socket_options,
+     prefix,
      slot = std::move(slot),
      gen,
      endpoint,
@@ -1030,6 +1513,8 @@ tls_stream_impl::async_connect_staggered(
         [&inherited,
          ssl_ctx = std::move(ssl_ctx),
          owner_pid,
+         socket_options,
+         prefix,
          slot,
          gen,
          hostname = std::move(hostname),
@@ -1057,6 +1542,7 @@ tls_stream_impl::async_connect_staggered(
           slot->stream = ssl_stream;
           inherited.add(ssl_stream, std::shared_ptr<std::atomic<bool>>(slot, &slot->open));
           slot->open.store(ssl_stream->lowest_layer().is_open(), std::memory_order_release);
+          apply_tcp_socket_options(ssl_stream->lowest_layer(), socket_options, prefix);
           if (auto ec_identity = configure_tls_handshake(*ssl_stream, hostname); ec_identity) {
             return handler(ec_identity);
           }

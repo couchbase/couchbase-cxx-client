@@ -543,6 +543,86 @@ enable_orphan_reporting_is_parsed_from_the_connection_string([[maybe_unused]] co
   assert_true(invalid.options.enable_orphan_reporting, "invalid value keeps default");
   assert_eq(invalid.warnings.size(), std::size_t{ 1 }, "invalid value warns");
 }
+
+void
+tcp_keep_alive_and_user_timeout_options_are_parsed_from_connection_string(
+  [[maybe_unused]] context& ctx)
+{
+  const auto defaults = parse_connection_string("couchbase://127.0.0.1");
+  assert_true(defaults.options.enable_tcp_keep_alive, "keep-alive enabled by default");
+  assert_eq(defaults.options.tcp_keep_alive_interval.count(), 15'000, "default idle is 15s");
+  assert_eq(
+    defaults.options.tcp_keep_alive_probe_interval.count(), 5'000, "default probe interval is 5s");
+  assert_eq(defaults.options.tcp_keep_alive_count, std::uint32_t{ 3 }, "default probe count is 3");
+  assert_false(defaults.options.tcp_user_timeout.has_value(),
+               "tcp_user_timeout unset by default for auto-derivation");
+  assert_true(defaults.warnings.empty(), "no warnings on default");
+
+  const auto custom =
+    parse_connection_string("couchbase://127.0.0.1?enable_tcp_keep_alive=false"
+                            "&tcp_keep_alive_interval=20s&tcp_keep_alive_probe_interval=3s"
+                            "&tcp_keep_alive_count=4&tcp_user_timeout=25000");
+  assert_false(custom.options.enable_tcp_keep_alive, "enable_tcp_keep_alive=false");
+  assert_eq(custom.options.tcp_keep_alive_interval.count(), 20'000, "idle 20s");
+  assert_eq(custom.options.tcp_keep_alive_probe_interval.count(), 3'000, "probe interval 3s");
+  assert_eq(custom.options.tcp_keep_alive_count, std::uint32_t{ 4 }, "probe count 4");
+  assert_true(custom.options.tcp_user_timeout.has_value(), "tcp_user_timeout set");
+  assert_eq(custom.options.tcp_user_timeout->count(), 25'000, "tcp_user_timeout 25000ms");
+  assert_true(custom.warnings.empty(), "no warnings for valid custom options");
+
+  const auto alias_only = parse_connection_string("couchbase://127.0.0.1?tcp_keep_alive_idle=12s");
+  assert_eq(alias_only.options.tcp_keep_alive_interval.count(),
+            12'000,
+            "tcp_keep_alive_idle alias sets idle time");
+  assert_true(alias_only.warnings.empty(), "alias alone produces no warning");
+
+  const auto both_aliases = parse_connection_string(
+    "couchbase://127.0.0.1?tcp_keep_alive_idle=12s&tcp_keep_alive_interval=18s");
+  assert_eq(both_aliases.options.tcp_keep_alive_interval.count(),
+            18'000,
+            "tcp_keep_alive_interval takes precedence when both are set");
+  assert_eq(both_aliases.warnings.size(), std::size_t{ 1 }, "both aliases emit conflict warning");
+
+  const auto explicit_zero = parse_connection_string(
+    "couchbase://127.0.0.1?tcp_keep_alive_interval=0&tcp_keep_alive_probe_interval=0"
+    "&tcp_keep_alive_count=0&tcp_user_timeout=0");
+  assert_eq(explicit_zero.options.tcp_keep_alive_interval.count(), 0, "idle 0ms");
+  assert_eq(explicit_zero.options.tcp_keep_alive_probe_interval.count(), 0, "probe 0ms");
+  assert_eq(explicit_zero.options.tcp_keep_alive_count, std::uint32_t{ 0 }, "count 0");
+  assert_true(explicit_zero.options.tcp_user_timeout.has_value(), "tcp_user_timeout=0 is explicit");
+  assert_eq(explicit_zero.options.tcp_user_timeout->count(), 0, "tcp_user_timeout 0ms");
+  assert_true(explicit_zero.warnings.empty(), "zeros parse cleanly without warnings");
+
+  couchbase::core::cluster_options configured{};
+  configured.tcp_keep_alive_interval = std::chrono::seconds{ 45 };
+  configured.tcp_keep_alive_probe_interval = std::chrono::seconds{ 7 };
+  configured.tcp_keep_alive_count = 6;
+  configured.tcp_user_timeout = std::chrono::seconds{ 60 };
+  const auto preserved = parse_connection_string("couchbase://127.0.0.1", configured);
+  assert_eq(preserved.options.tcp_keep_alive_interval.count(), 45'000, "configured idle survives");
+  assert_eq(
+    preserved.options.tcp_keep_alive_probe_interval.count(), 7'000, "configured probe survives");
+  assert_eq(
+    preserved.options.tcp_keep_alive_count, std::uint32_t{ 6 }, "configured count survives");
+  assert_true(preserved.options.tcp_user_timeout.has_value() &&
+                preserved.options.tcp_user_timeout->count() == 60'000,
+              "configured tcp_user_timeout survives");
+
+  const auto invalid_values = parse_connection_string(
+    "couchbase://127.0.0.1?tcp_keep_alive_interval=-5&tcp_keep_alive_probe_interval=10abc"
+    "&tcp_keep_alive_count=-1&tcp_user_timeout=-100");
+  assert_eq(
+    invalid_values.options.tcp_keep_alive_interval.count(), 15'000, "negative idle keeps default");
+  assert_eq(invalid_values.options.tcp_keep_alive_probe_interval.count(),
+            5'000,
+            "trailing-junk probe keeps default");
+  assert_eq(invalid_values.options.tcp_keep_alive_count,
+            std::uint32_t{ 3 },
+            "negative count keeps default");
+  assert_false(invalid_values.options.tcp_user_timeout.has_value(),
+               "negative tcp_user_timeout keeps unset default");
+  assert_eq(invalid_values.warnings.size(), std::size_t{ 4 }, "all four invalid values warn");
+}
 } // namespace
 
 auto
@@ -573,6 +653,7 @@ tests() -> test_suite
       { CASE(an_unparsable_log_redaction_value_warns_and_keeps_the_default) },
       { CASE(a_connection_string_silent_on_log_redaction_keeps_the_configured_value) },
       { CASE(enable_orphan_reporting_is_parsed_from_the_connection_string) },
+      { CASE(tcp_keep_alive_and_user_timeout_options_are_parsed_from_connection_string) },
     },
   };
 }

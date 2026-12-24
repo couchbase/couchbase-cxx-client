@@ -1080,10 +1080,6 @@ public:
     });
   }
 
-  void set_options() override
-  {
-  }
-
   void async_connect(
     const asio::ip::tcp::resolver::results_type::endpoint_type& /* endpoint */,
     const std::string& /* hostname */,

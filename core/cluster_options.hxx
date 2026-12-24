@@ -36,6 +36,8 @@
 #include <couchbase/transactions/transactions_config.hxx>
 
 #include <chrono>
+#include <cstdint>
+#include <optional>
 #include <string>
 
 namespace couchbase::core
@@ -89,6 +91,10 @@ public:
   std::shared_ptr<retry_strategy> default_retry_strategy_;
 
   std::chrono::milliseconds tcp_keep_alive_interval = timeout_defaults::tcp_keep_alive_interval;
+  std::chrono::milliseconds tcp_keep_alive_probe_interval =
+    timeout_defaults::tcp_keep_alive_probe_interval;
+  std::uint32_t tcp_keep_alive_count = timeout_defaults::tcp_keep_alive_count;
+  std::optional<std::chrono::milliseconds> tcp_user_timeout{};
   std::chrono::milliseconds config_poll_interval = timeout_defaults::config_poll_interval;
   std::chrono::milliseconds config_poll_floor = timeout_defaults::config_poll_floor;
   std::chrono::milliseconds config_idle_redial_timeout =

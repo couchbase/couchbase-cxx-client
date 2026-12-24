@@ -192,10 +192,11 @@ private:
       return self->reconnect_socket(ec, "connect deadline");
     });
 
+    const auto sock_opts = io::make_tcp_socket_options(options_);
     if (options_.enable_tls) {
-      stream_ = std::make_unique<io::tls_stream_impl>(ctx_, tls_);
+      stream_ = std::make_unique<io::tls_stream_impl>(ctx_, tls_, sock_opts);
     } else {
-      stream_ = std::make_unique<io::plain_stream_impl>(ctx_);
+      stream_ = std::make_unique<io::plain_stream_impl>(ctx_, sock_opts);
     }
     stream_->async_connect(
       endpoint->endpoint(), address_.hostname, [self = shared_from_this(), step](auto ec) {
