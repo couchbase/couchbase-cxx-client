@@ -29,7 +29,7 @@ if(NOT TARGET spdlog::spdlog)
     NAME
     spdlog
     VERSION
-    1.15.0
+    1.17.0
     GITHUB_REPOSITORY
     "gabime/spdlog"
     EXCLUDE_FROM_ALL ON

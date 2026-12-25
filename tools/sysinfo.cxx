@@ -19,6 +19,7 @@
 
 #include "system_metrics_reporter.hxx"
 
+#include <spdlog/details/os.h>
 #include <spdlog/fmt/chrono.h>
 #include <spdlog/fmt/fmt.h>
 #include <tao/json.hpp>
@@ -188,7 +189,8 @@ struct system_info {
     auto start_time_s = std::chrono::duration_cast<std::chrono::seconds>(start_time_ms);
     fmt::format_to(std::back_inserter(buffer),
                    "  Start:  {:%FT%T} ({} ago, {})\n",
-                   fmt::localtime(start_time_s.count()),
+                   spdlog::details::os::localtime(std::chrono::system_clock::to_time_t(
+                     std::chrono::system_clock::time_point{ start_time_s })),
                    human_readable_duration(now_ms - start_time_ms),
                    start_time_ms);
     fmt::format_to(
@@ -217,7 +219,9 @@ struct system_info {
   [[nodiscard]] auto now_string() const -> std::string
   {
     auto now_time = std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch());
-    return fmt::format("{:%FT%T} ({})", fmt::localtime(now_time.count()), now_time);
+    return fmt::format("{:%FT%T} ({})",
+                       spdlog::details::os::localtime(std::chrono::system_clock::to_time_t(now)),
+                       now_time);
   }
 
   [[nodiscard]] auto system_boot_time_string() const -> std::string
@@ -228,7 +232,8 @@ struct system_info {
     };
     return fmt::format(
       "{:%FT%T} ({}, {} ago)",
-      fmt::localtime(boot_time_s.count()),
+      spdlog::details::os::localtime(
+        std::chrono::system_clock::to_time_t(std::chrono::system_clock::time_point{ boot_time_s })),
       boot_time_s,
       human_readable_duration(
         std::chrono::duration_cast<std::chrono::microseconds>(now - boot_time_tp)));
