@@ -182,8 +182,12 @@ common_name_of(const X509* cert) -> std::string
     return {};
   }
   const auto* data = X509_NAME_ENTRY_get_data(X509_NAME_get_entry(subject, index));
-  return { reinterpret_cast<const char*>(ASN1_STRING_get0_data(data)),
-           static_cast<std::size_t>(ASN1_STRING_length(data)) };
+#if defined(OPENSSL_IS_BORINGSSL) || OPENSSL_VERSION_NUMBER < 0x40100000L
+  const auto length = static_cast<std::size_t>(ASN1_STRING_length(data));
+#else
+  const auto length = ASN1_STRING_get_length(data);
+#endif
+  return { reinterpret_cast<const char*>(ASN1_STRING_get0_data(data)), length };
 }
 
 // Writes the certificate and key of client to PEM files in dir, which a certificate authenticator
