@@ -152,6 +152,55 @@ public:
     hang_on_poll_ = hang;
   }
 
+  void set_poll_delay(std::chrono::milliseconds delay)
+  {
+    const std::scoped_lock lock(mutex_);
+    poll_delay_ = delay;
+  }
+
+  void push_config(std::int64_t epoch, std::int64_t rev, std::string bucket_name, std::string json)
+  {
+    asio::post(io_,
+               [this, epoch, rev, bname = std::move(bucket_name), payload = std::move(json)]() {
+                 if (stopped_.load(std::memory_order_acquire)) {
+                   return;
+                 }
+                 const auto extlen = std::uint8_t{ 16 };
+                 const auto keylen = static_cast<std::uint16_t>(bname.size());
+                 const auto bodylen = static_cast<std::uint32_t>(extlen + keylen + payload.size());
+                 std::vector<std::uint8_t> pkt(24 + bodylen, 0);
+                 pkt[0] = 0x82; // server_request
+                 pkt[1] = 0x01; // cluster_map_change_notification
+                 pkt[2] = static_cast<std::uint8_t>((keylen >> 8U) & 0xffU);
+                 pkt[3] = static_cast<std::uint8_t>(keylen & 0xffU);
+                 pkt[4] = extlen;
+                 pkt[5] = 0x01; // JSON
+                 pkt[8] = static_cast<std::uint8_t>((bodylen >> 24U) & 0xffU);
+                 pkt[9] = static_cast<std::uint8_t>((bodylen >> 16U) & 0xffU);
+                 pkt[10] = static_cast<std::uint8_t>((bodylen >> 8U) & 0xffU);
+                 pkt[11] = static_cast<std::uint8_t>(bodylen & 0xffU);
+                 const auto write_u64 = [&](std::size_t off, std::uint64_t v) {
+                   for (std::size_t i = 0; i < 8; ++i) {
+                     pkt[off + i] = static_cast<std::uint8_t>((v >> (56U - i * 8U)) & 0xffU);
+                   }
+                 };
+                 write_u64(24, static_cast<std::uint64_t>(epoch));
+                 write_u64(32, static_cast<std::uint64_t>(rev));
+                 for (std::size_t i = 0; i < bname.size(); ++i) {
+                   pkt[40 + i] = static_cast<std::uint8_t>(bname[i]);
+                 }
+                 for (std::size_t i = 0; i < payload.size(); ++i) {
+                   pkt[40 + bname.size() + i] = static_cast<std::uint8_t>(payload[i]);
+                 }
+                 for (const auto& s : sockets_) {
+                   if (s != nullptr && s->is_open()) {
+                     std::error_code ec;
+                     asio::write(*s, asio::buffer(pkt), ec);
+                   }
+                 }
+               });
+  }
+
   void set_on_poll(std::function<void()> cb)
   {
     const std::scoped_lock lock(mutex_);
@@ -375,6 +424,7 @@ private:
         polls_.fetch_add(1, std::memory_order_acq_rel);
         std::string json;
         bool hang{ false };
+        std::chrono::milliseconds delay{ 0 };
         std::function<void()> cb;
         {
           const std::scoped_lock lock(mutex_);
@@ -386,13 +436,25 @@ private:
             json = poll_json_.empty() ? bootstrap_json_ : poll_json_;
           }
           hang = hang_on_poll_;
+          delay = poll_delay_;
           cb = on_poll_;
         }
         if (cb) {
           cb();
         }
         if (!hang) {
-          send_mcbp_resp(*sock, opcode, 0, opaque, json, 0x01);
+          if (delay > 0ms) {
+            auto timer = std::make_shared<asio::steady_timer>(io_);
+            timer->expires_after(delay);
+            timer->async_wait(
+              [this, timer, sock, opcode, opaque, json = std::move(json)](std::error_code ec) {
+                if (!ec && !stopped_.load(std::memory_order_acquire) && sock->is_open()) {
+                  send_mcbp_resp(*sock, opcode, 0, opaque, json, 0x01);
+                }
+              });
+          } else {
+            send_mcbp_resp(*sock, opcode, 0, opaque, json, 0x01);
+          }
         }
       }
     }
@@ -414,6 +476,7 @@ private:
   std::string bucket_json_{};
   std::string bucket_poll_json_{};
   bool hang_on_poll_{ false };
+  std::chrono::milliseconds poll_delay_{ 0 };
   bool hold_bootstrap_{ false };
   std::vector<pending_bootstrap> held_bootstraps_{};
   std::function<void()> on_poll_{};
@@ -1929,6 +1992,180 @@ auto_network_picks_external_by_seed_port_on_shared_host_and_rejects_empty_extern
   ext_node.stop();
   internal_node.stop();
 }
+
+void
+gcccp_fetch_timeout_floors_at_one_second([[maybe_unused]] context& ctx)
+{
+  gcccp_loopback_node node0{};
+  gcccp_loopback_node node1{};
+  const std::vector<std::uint16_t> ports{ node0.port(), node1.port() };
+  node0.set_bootstrap_config(make_gcccp_config_json(1, ports, 0, 8093, "c1", false));
+  node0.set_poll_delay(250ms);
+  node0.set_poll_config(make_gcccp_config_json(2, ports, 0, 18093, "c2", true));
+  node1.set_bootstrap_config(make_gcccp_config_json(3, ports, 1, 28093, "c3", true));
+  node0.start();
+  node1.start();
+
+  asio::io_context io{};
+  couchbase::core::cluster cluster{ io };
+  std::thread io_thread([&io]() {
+    io.run();
+  });
+  cluster_io_guard io_guard{ cluster, io_thread };
+
+  couchbase::core::cluster_options options{};
+  options.enable_tls = false;
+  options.enable_dns_srv = false;
+  options.config_poll_interval = 50ms;
+  options.config_poll_floor = 50ms;
+  options.key_value_timeout = 5s;
+  options.connect_timeout = 5s;
+
+  std::promise<std::error_code> open_promise;
+  cluster.open(couchbase::core::origin{ make_credentials(), "127.0.0.1", node0.port(), options },
+               [&](std::error_code ec) {
+                 open_promise.set_value(ec);
+               });
+  assert_success(open_promise.get_future().get(), "cluster opens on node0");
+
+  const auto mgr_result = cluster.http_session_manager();
+  assert_success(mgr_result.first, "http_session_manager is available");
+  const auto mgr = mgr_result.second;
+
+  const bool updated = wait_until(
+    [&]() {
+      const auto nodes = mgr->configuration().config.nodes;
+      return !nodes.empty() && nodes.at(0).services_plain.query.value_or(0) == 18093 &&
+             mgr->configuration_capabilities().supports_read_from_replica();
+    },
+    3s);
+
+  io_guard.close_now();
+  node0.stop();
+  node1.stop();
+
+  assert_true(updated, "250 ms delayed GCCCP poll succeeded under the 1 s fetch timeout floor");
+  assert_eq(node1.accepted_count(),
+            std::size_t{ 0 },
+            "250 ms GCCCP reply stayed on node0 without failover to node1");
+}
+
+void
+zero_config_poll_interval_disables_gcccp_polling_preserves_pushes_and_seed_pruning(
+  [[maybe_unused]] context& ctx)
+{
+  auto check_case = [](std::chrono::milliseconds interval,
+                       std::chrono::milliseconds floor,
+                       std::string_view label) {
+    gcccp_loopback_node node0{};
+    const std::vector<std::uint16_t> ports{ node0.port() };
+    node0.set_bootstrap_config(make_gcccp_config_json(1, ports, 0, 8093, "c1", false));
+    node0.set_poll_config(make_gcccp_config_json(2, ports, 0, 18093, "c2", true));
+    node0.start();
+
+    asio::io_context io{};
+    couchbase::core::cluster cluster{ io };
+    std::thread io_thread([&io]() {
+      io.run();
+    });
+    cluster_io_guard io_guard{ cluster, io_thread };
+
+    couchbase::core::cluster_options options{};
+    options.enable_tls = false;
+    options.enable_dns_srv = false;
+    options.config_poll_interval = interval;
+    options.config_poll_floor = floor;
+    options.key_value_timeout = 5s;
+    options.connect_timeout = 5s;
+
+    std::promise<std::error_code> open_promise;
+    cluster.open(couchbase::core::origin{ make_credentials(), "127.0.0.1", node0.port(), options },
+                 [&](std::error_code ec) {
+                   open_promise.set_value(ec);
+                 });
+    assert_success(open_promise.get_future().get(),
+                   fmt::format("cluster opens with polling disabled ({})", label));
+
+    const auto mgr_result = cluster.http_session_manager();
+    assert_success(mgr_result.first, "http_session_manager is available");
+    const auto mgr = mgr_result.second;
+
+    std::this_thread::sleep_for(300ms);
+    const auto polls_after_wait = node0.poll_count();
+
+    // Server push rev 2 applies while periodic polling stays disabled.
+    node0.push_config(1, 2, "", make_gcccp_config_json(2, ports, 0, 18093, "c2", true));
+    const bool pushed_applied = wait_until(
+      [&]() {
+        const auto nodes = mgr->configuration().config.nodes;
+        return !nodes.empty() && nodes.at(0).services_plain.query.value_or(0) == 18093 &&
+               mgr->configuration_capabilities().supports_read_from_replica();
+      },
+      3s);
+
+    io_guard.close_now();
+    node0.stop();
+
+    assert_eq(polls_after_wait,
+              std::size_t{ 0 },
+              fmt::format("zero GCCCP periodic polls over 300ms ({})", label));
+    assert_true(pushed_applied,
+                fmt::format("cluster server push applied while polling disabled ({})", label));
+    assert_eq(node0.poll_count(),
+              std::size_t{ 0 },
+              fmt::format("server push did not trigger GCCCP periodic polling ({})", label));
+  };
+
+  check_case(0ms, 50ms, "interval=0ms, floor=50ms");
+  check_case(0ms, 0ms, "interval=0ms, floor=0ms");
+
+  // Non-config seed replacement runs while periodic polling is disabled.
+  {
+    gcccp_loopback_node seed_node{};
+    gcccp_loopback_node config_node{};
+    const std::vector<std::uint16_t> config_ports{ config_node.port() };
+    seed_node.set_bootstrap_config(make_gcccp_config_json(1, config_ports, 0, 8093, "c1", false));
+    config_node.set_bootstrap_config(make_gcccp_config_json(1, config_ports, 0, 8093, "c1", false));
+    seed_node.start();
+    config_node.start();
+
+    asio::io_context io{};
+    couchbase::core::cluster cluster{ io };
+    std::thread io_thread([&io]() {
+      io.run();
+    });
+    cluster_io_guard io_guard{ cluster, io_thread };
+
+    couchbase::core::cluster_options options{};
+    options.enable_tls = false;
+    options.enable_dns_srv = false;
+    options.network = "default";
+    options.config_poll_interval = 0ms;
+    options.config_poll_floor = 0ms;
+
+    std::promise<std::error_code> open_promise;
+    cluster.open(
+      couchbase::core::origin{ make_credentials(), "127.0.0.1", seed_node.port(), options },
+      [&](std::error_code ec) {
+        open_promise.set_value(ec);
+      });
+    assert_success(open_promise.get_future().get(), "cluster opens via non-config seed");
+
+    assert_true(wait_until(
+                  [&]() {
+                    return seed_node.closed_count() >= 1 && config_node.accepted_count() >= 1;
+                  },
+                  3s),
+                "non-config seed replaced by config_node with polling disabled");
+    std::this_thread::sleep_for(200ms);
+    assert_eq(seed_node.poll_count(), std::size_t{ 0 }, "seed received zero polls");
+    assert_eq(config_node.poll_count(), std::size_t{ 0 }, "config_node received zero polls");
+
+    io_guard.close_now();
+    seed_node.stop();
+    config_node.stop();
+  }
+}
 } // namespace
 
 auto
@@ -1970,6 +2207,10 @@ tests() -> test_suite
       { CASE(non_config_seed_is_closed_before_first_poll), {}, timeout::network },
       { CASE(
           auto_network_picks_external_by_seed_port_on_shared_host_and_rejects_empty_external_poll),
+        {},
+        timeout::network },
+      { CASE(gcccp_fetch_timeout_floors_at_one_second), {}, timeout::network },
+      { CASE(zero_config_poll_interval_disables_gcccp_polling_preserves_pushes_and_seed_pruning),
         {},
         timeout::network },
     },

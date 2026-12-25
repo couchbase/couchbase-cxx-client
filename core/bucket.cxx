@@ -23,6 +23,7 @@
 #include "core/app_telemetry_meter.hxx"
 #include "core/cluster_options.hxx"
 #include "core/config_listener.hxx"
+#include "core/config_poll_policy.hxx"
 #include "core/document_id.hxx"
 #include "core/error_context/key_value_error_map_info.hxx"
 #include "core/error_context/key_value_status_code.hxx"
@@ -119,10 +120,6 @@ public:
     , tls_{ tls }
     , stats_collector_{ std::move(stats_collector) }
     , heartbeat_timer_(ctx_)
-    , heartbeat_interval_{ origin_.options().config_poll_floor >
-                               origin_.options().config_poll_interval
-                             ? origin_.options().config_poll_floor
-                             : origin_.options().config_poll_interval }
     , restart_timer_(ctx_)
   {
   }
@@ -1045,7 +1042,7 @@ public:
         if (established) {
           self->update_config(cfg);
           self->drain_deferred_queue({});
-          self->poll_config({});
+          self->start_config_polling();
         }
       }
       asio::post(self->ctx_, [h = std::move(h), ec, cfg = std::move(cfg)]() mutable {
@@ -1123,7 +1120,7 @@ public:
         return;
       }
       self->drain_deferred_queue({});
-      self->poll_config({});
+      self->start_config_polling();
     });
   }
 
@@ -1188,6 +1185,63 @@ public:
     }
   }
 
+  [[nodiscard]] auto current_poll_interval_locked() const
+    -> std::optional<std::chrono::milliseconds>
+  {
+    return effective_config_poll_interval(
+      origin_.options().config_poll_interval, origin_.options().config_poll_floor, rebalancing_);
+  }
+
+  void arm_heartbeat_timer_locked(std::chrono::steady_clock::time_point target, bool is_followup)
+  {
+    heartbeat_timer_armed_ = true;
+    heartbeat_is_followup_ = is_followup;
+    heartbeat_timer_.expires_at(target);
+    heartbeat_timer_.async_wait([self = shared_from_this()](std::error_code e) {
+      if (e == asio::error::operation_aborted) {
+        return;
+      }
+      self->poll_config(e);
+    });
+  }
+
+  void start_config_polling()
+  {
+    const std::scoped_lock lock(poll_mutex_);
+    if (closed_ || heartbeat_timer_armed_) {
+      return;
+    }
+    const auto interval = current_poll_interval_locked();
+    if (!interval.has_value()) {
+      return;
+    }
+    arm_heartbeat_timer_locked(std::chrono::steady_clock::now() + *interval, /*is_followup=*/false);
+  }
+
+  void update_poll_interval(bool rebalancing, std::uint64_t seq)
+  {
+    const std::scoped_lock lock(poll_mutex_);
+    if (closed_ || seq < poll_config_generation_) {
+      return;
+    }
+    poll_config_generation_ = seq;
+    const bool was_rebalancing = rebalancing_;
+    const auto previous_interval = current_poll_interval_locked();
+    rebalancing_ = rebalancing;
+    const auto interval = current_poll_interval_locked();
+    if (!interval.has_value() || !heartbeat_timer_armed_) {
+      return;
+    }
+    const auto target = std::chrono::steady_clock::now() + *interval;
+    if (rebalancing) {
+      if (heartbeat_timer_.expiry() > target) {
+        arm_heartbeat_timer_locked(target, /*is_followup=*/false);
+      }
+    } else if (was_rebalancing && previous_interval != interval && !heartbeat_is_followup_) {
+      arm_heartbeat_timer_locked(target, /*is_followup=*/false);
+    }
+  }
+
   struct config_poll_state {
     asio::steady_timer timer;
     std::vector<io::mcbp_session> candidates{};
@@ -1233,21 +1287,21 @@ public:
             schedule_followup = !closed_;
           }
         }
-        CB_LOG_DEBUG(R"({} config poll exhausted all candidate sessions, retry in {})",
-                     log_prefix_,
-                     heartbeat_interval_);
+        const auto next_interval = current_poll_interval_locked();
+        if (next_interval.has_value()) {
+          CB_LOG_DEBUG(R"({} config poll exhausted all candidate sessions, retry in {})",
+                       log_prefix_,
+                       *next_interval);
+        } else {
+          CB_LOG_DEBUG(
+            R"({} config poll exhausted all candidate sessions, periodic polling disabled)",
+            log_prefix_);
+        }
         if (schedule_followup) {
-          const auto target =
-            std::chrono::steady_clock::now() + origin_.options().config_poll_floor;
+          const auto target = std::chrono::steady_clock::now() +
+                              followup_config_poll_delay(origin_.options().config_poll_floor);
           if (!heartbeat_timer_armed_ || heartbeat_timer_.expiry() > target) {
-            heartbeat_timer_armed_ = true;
-            heartbeat_timer_.expires_at(target);
-            heartbeat_timer_.async_wait([self = shared_from_this()](std::error_code e) {
-              if (e == asio::error::operation_aborted) {
-                return;
-              }
-              self->poll_config(e);
-            });
+            arm_heartbeat_timer_locked(target, /*is_followup=*/true);
           }
         }
         return;
@@ -1261,7 +1315,7 @@ public:
     auto attempt_done = std::make_shared<std::atomic_bool>(false);
     // Subscribe before arming the fetch timer so timeout or close() cannot call discard()
     // before the opaque is registered on the session.
-    session->write_and_subscribe(
+    session->write_priority_and_subscribe(
       opaque,
       req.data(),
       [self = shared_from_this(), state, opaque, attempt_done](
@@ -1289,16 +1343,10 @@ public:
             }
             if (schedule_followup) {
               const auto target =
-                std::chrono::steady_clock::now() + self->origin_.options().config_poll_floor;
+                std::chrono::steady_clock::now() +
+                followup_config_poll_delay(self->origin_.options().config_poll_floor);
               if (!self->heartbeat_timer_armed_ || self->heartbeat_timer_.expiry() > target) {
-                self->heartbeat_timer_armed_ = true;
-                self->heartbeat_timer_.expires_at(target);
-                self->heartbeat_timer_.async_wait([self](std::error_code e) {
-                  if (e == asio::error::operation_aborted) {
-                    return;
-                  }
-                  self->poll_config(e);
-                });
+                self->arm_heartbeat_timer_locked(target, /*is_followup=*/true);
               }
             }
             return;
@@ -1328,8 +1376,7 @@ public:
       } else {
         state->active_session = session;
         state->active_opaque = opaque;
-        const auto fetch_timeout =
-          std::min(heartbeat_interval_, origin_.options().key_value_timeout);
+        const auto fetch_timeout = config_fetch_timeout(current_poll_interval_locked());
         state->timer.expires_after(fetch_timeout);
         state->timer.async_wait(
           [self = shared_from_this(), state, session = *session, opaque, attempt_done](
@@ -1396,9 +1443,20 @@ public:
       return;
     }
     if (candidates.empty()) {
-      CB_LOG_DEBUG(R"({} unable to find bootstrapped session for config poll, retry in {})",
-                   log_prefix_,
-                   heartbeat_interval_);
+      std::optional<std::chrono::milliseconds> next_interval{};
+      {
+        const std::scoped_lock lock(poll_mutex_);
+        next_interval = current_poll_interval_locked();
+      }
+      if (next_interval.has_value()) {
+        CB_LOG_DEBUG(R"({} unable to find bootstrapped session for config poll, retry in {})",
+                     log_prefix_,
+                     *next_interval);
+      } else {
+        CB_LOG_DEBUG(
+          R"({} unable to find bootstrapped session for config poll, periodic polling disabled)",
+          log_prefix_);
+      }
       return;
     }
 
@@ -1434,14 +1492,7 @@ public:
     if (heartbeat_timer_armed_ && heartbeat_timer_.expiry() <= target) {
       return;
     }
-    heartbeat_timer_armed_ = true;
-    heartbeat_timer_.expires_at(target);
-    heartbeat_timer_.async_wait([self = shared_from_this()](std::error_code e) {
-      if (e == asio::error::operation_aborted) {
-        return;
-      }
-      self->poll_config(e);
-    });
+    arm_heartbeat_timer_locked(target, /*is_followup=*/true);
   }
 
   void poll_config(std::error_code ec)
@@ -1457,14 +1508,13 @@ public:
       if (heartbeat_timer_armed_ && heartbeat_timer_.expiry() > std::chrono::steady_clock::now()) {
         return;
       }
-      heartbeat_timer_armed_ = true;
-      heartbeat_timer_.expires_after(heartbeat_interval_);
-      heartbeat_timer_.async_wait([self = shared_from_this()](std::error_code e) {
-        if (e == asio::error::operation_aborted) {
-          return;
-        }
-        self->poll_config(e);
-      });
+      if (const auto interval = current_poll_interval_locked(); interval.has_value()) {
+        arm_heartbeat_timer_locked(std::chrono::steady_clock::now() + *interval,
+                                   /*is_followup=*/false);
+      } else {
+        heartbeat_timer_armed_ = false;
+        heartbeat_is_followup_ = false;
+      }
     }
 
     fetch_config(/*request_followup=*/false);
@@ -1480,6 +1530,7 @@ public:
     {
       const std::scoped_lock lock(poll_mutex_);
       heartbeat_timer_armed_ = false;
+      heartbeat_is_followup_ = false;
       heartbeat_timer_.cancel();
       if (active_poll_ != nullptr) {
         active_poll_->completed = true;
@@ -1588,6 +1639,7 @@ public:
     bool superseded = false;
     bool bucket_closed = false;
     std::shared_ptr<topology::configuration> published_config{};
+    std::uint64_t published_config_seq{ 0 };
     std::vector<io::mcbp_session> dropped_sessions{};
     {
       const std::scoped_lock lock(config_mutex_, sessions_mutex_);
@@ -1710,6 +1762,7 @@ public:
           if (config_generation_ == 0) {
             config_generation_ = 1;
           }
+          published_config_seq = ++applied_config_seq_;
           published_config = config_;
           configured_ = true;
 
@@ -1890,10 +1943,13 @@ public:
       return false;
     }
     if (missing_vbmap) {
-      schedule_config_poll(origin_.options().config_poll_floor);
+      schedule_config_poll(followup_config_poll_delay(origin_.options().config_poll_floor));
       return false;
     }
     if (published_config) {
+      const bool has_forward_map =
+        published_config->vbmap_forward.has_value() && !published_config->vbmap_forward->empty();
+      update_poll_interval(has_forward_map, published_config_seq);
       std::vector<std::shared_ptr<config_listener>> listeners{};
       {
         const std::scoped_lock listeners_lock(config_listeners_mutex_);
@@ -2175,9 +2231,11 @@ private:
   const std::shared_ptr<stats::periodic_stats_collector> stats_collector_;
 
   asio::steady_timer heartbeat_timer_;
-  std::chrono::milliseconds heartbeat_interval_;
   std::atomic_size_t heartbeat_next_index_{ 0 };
   bool heartbeat_timer_armed_{ false };
+  bool heartbeat_is_followup_{ false };
+  bool rebalancing_{ false };
+  std::uint64_t poll_config_generation_{ 0 };
   bool pending_followup_poll_{ false };
   std::shared_ptr<config_poll_state> active_poll_{};
   std::mutex poll_mutex_{};
@@ -2192,6 +2250,7 @@ private:
 
   std::shared_ptr<topology::configuration> config_{};
   std::uint32_t config_generation_{ 0 };
+  std::uint64_t applied_config_seq_{ 0 };
   mutable std::shared_mutex config_mutex_{};
 
   std::vector<std::shared_ptr<config_listener>> config_listeners_{};

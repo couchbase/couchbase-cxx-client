@@ -25,6 +25,7 @@
 #include "core/cluster_credentials.hxx"
 #include "core/cluster_options.hxx"
 #include "core/config_listener.hxx"
+#include "core/config_poll_policy.hxx"
 #include "core/document_id.hxx"
 #include "core/io/mcbp_session.hxx"
 #include "core/metrics/meter_wrapper.hxx"
@@ -43,10 +44,13 @@
 
 #include <couchbase/error_codes.hxx>
 #include <couchbase/logger.hxx>
+#include <couchbase/network_options.hxx>
 
 #include <asio/io_context.hpp>
 #include <asio/ip/tcp.hpp>
+#include <asio/post.hpp>
 #include <asio/read.hpp>
+#include <asio/socket_base.hpp>
 #include <asio/steady_timer.hpp>
 #include <asio/write.hpp>
 #include <spdlog/fmt/bundled/core.h>
@@ -63,6 +67,7 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -76,7 +81,8 @@ using couchbase::core::topology::configuration;
 auto
 make_bucket_config_json(std::int64_t rev,
                         const std::vector<std::uint16_t>& ports,
-                        std::size_t this_index) -> std::string
+                        std::size_t this_index,
+                        bool with_forward_map = false) -> std::string
 {
   std::string nodes_json;
   for (std::size_t i = 0; i < ports.size(); ++i) {
@@ -87,10 +93,12 @@ make_bucket_config_json(std::int64_t rev,
                               ports[i],
                               i == this_index ? R"(,"thisNode":true)" : "");
   }
+  const std::string forward_json = with_forward_map ? R"(,"vBucketMapForward":[[0]])" : "";
   return fmt::format(
-    R"({{"revEpoch":1,"rev":{},"name":"default","nodeLocator":"vbucket","nodesExt":[{}],"vBucketServerMap":{{"numReplicas":0,"vBucketMap":[[0]]}}}})",
+    R"({{"revEpoch":1,"rev":{},"name":"default","nodeLocator":"vbucket","nodesExt":[{}],"vBucketServerMap":{{"numReplicas":0,"vBucketMap":[[0]]{}}}}})",
     rev,
-    nodes_json);
+    nodes_json,
+    forward_json);
 }
 
 enum class poll_behavior : std::uint8_t {
@@ -137,6 +145,91 @@ public:
     const std::scoped_lock lock(mutex_);
     poll_behavior_ = behavior;
     poll_config_json_ = std::move(json);
+  }
+
+  void set_poll_delay(std::chrono::milliseconds delay)
+  {
+    const std::scoped_lock lock(mutex_);
+    poll_delay_ = delay;
+  }
+
+  void set_small_recv_buffer(bool enabled)
+  {
+    const std::scoped_lock lock(mutex_);
+    small_recv_buffer_ = enabled;
+  }
+
+  void pause_reads_after_bootstrap(bool enabled)
+  {
+    const std::scoped_lock lock(mutex_);
+    pause_after_bootstrap_ = enabled;
+  }
+
+  void resume_reads()
+  {
+    asio::post(io_, [this]() {
+      std::vector<std::shared_ptr<conn_state>> paused;
+      {
+        const std::scoped_lock lock(mutex_);
+        pause_after_bootstrap_ = false;
+        paused.swap(paused_conns_);
+      }
+      for (auto& st : paused) {
+        if (!stopped_.load(std::memory_order_acquire) && st->sock->is_open()) {
+          read_header(std::move(st));
+        }
+      }
+    });
+  }
+
+  void push_config(std::int64_t epoch, std::int64_t rev, std::string bucket_name, std::string json)
+  {
+    asio::post(io_,
+               [this, epoch, rev, bname = std::move(bucket_name), payload = std::move(json)]() {
+                 if (stopped_.load(std::memory_order_acquire)) {
+                   return;
+                 }
+                 const auto extlen = std::uint8_t{ 16 };
+                 const auto keylen = static_cast<std::uint16_t>(bname.size());
+                 const auto bodylen = static_cast<std::uint32_t>(extlen + keylen + payload.size());
+                 std::vector<std::uint8_t> pkt(24 + bodylen, 0);
+                 pkt[0] = 0x82; // server_request
+                 pkt[1] = 0x01; // cluster_map_change_notification
+                 pkt[2] = static_cast<std::uint8_t>((keylen >> 8U) & 0xffU);
+                 pkt[3] = static_cast<std::uint8_t>(keylen & 0xffU);
+                 pkt[4] = extlen;
+                 pkt[5] = 0x01; // JSON
+                 pkt[8] = static_cast<std::uint8_t>((bodylen >> 24U) & 0xffU);
+                 pkt[9] = static_cast<std::uint8_t>((bodylen >> 16U) & 0xffU);
+                 pkt[10] = static_cast<std::uint8_t>((bodylen >> 8U) & 0xffU);
+                 pkt[11] = static_cast<std::uint8_t>(bodylen & 0xffU);
+                 const auto write_u64 = [&](std::size_t off, std::uint64_t v) {
+                   for (std::size_t i = 0; i < 8; ++i) {
+                     pkt[off + i] = static_cast<std::uint8_t>((v >> (56U - i * 8U)) & 0xffU);
+                   }
+                 };
+                 write_u64(24, static_cast<std::uint64_t>(epoch));
+                 write_u64(32, static_cast<std::uint64_t>(rev));
+                 for (std::size_t i = 0; i < bname.size(); ++i) {
+                   pkt[40 + i] = static_cast<std::uint8_t>(bname[i]);
+                 }
+                 for (std::size_t i = 0; i < payload.size(); ++i) {
+                   pkt[40 + bname.size() + i] = static_cast<std::uint8_t>(payload[i]);
+                 }
+                 for (const auto& s : sockets_) {
+                   if (s != nullptr && s->is_open()) {
+                     std::error_code ec;
+                     asio::write(*s, asio::buffer(pkt), ec);
+                   }
+                 }
+               });
+  }
+
+  [[nodiscard]] auto received_frames() const
+    -> std::vector<std::tuple<std::uint8_t, std::uint32_t, std::uint32_t>>
+  {
+    const std::scoped_lock lock(mutex_);
+    return received_frames_;
   }
 
   void set_on_poll_received(std::function<void()> cb)
@@ -236,6 +329,18 @@ private:
         return;
       }
       connection_count_.fetch_add(1, std::memory_order_acq_rel);
+      bool small_buf{ false };
+      {
+        const std::scoped_lock lock(mutex_);
+        small_buf = small_recv_buffer_;
+      }
+      if (small_buf) {
+        std::error_code opt_ec;
+        // Keep SO_RCVBUF >= 2 * loopback MTU (64 KiB on Linux) so TCP does not stall in
+        // silly-window persist backoff while draining 64 KiB test frames.
+        constexpr int loopback_mtu_bytes = 0x10000;
+        sock->set_option(asio::socket_base::receive_buffer_size(2 * loopback_mtu_bytes), opt_ec);
+      }
       sockets_.push_back(sock);
       auto state = std::make_shared<conn_state>();
       state->sock = sock;
@@ -281,6 +386,7 @@ private:
                              handle_packet(std::move(state), opcode, opaque);
                            });
         } else {
+          state->body.clear();
           handle_packet(std::move(state), opcode, opaque);
         }
       });
@@ -289,6 +395,11 @@ private:
   void handle_packet(std::shared_ptr<conn_state> state, std::uint8_t opcode, std::uint32_t opaque)
   {
     auto& sock = *state->sock;
+    const auto bodylen = static_cast<std::uint32_t>(state->body.size());
+    if (state->bootstrap_config_sent) {
+      const std::scoped_lock lock(mutex_);
+      received_frames_.emplace_back(opcode, opaque, bodylen);
+    }
     if (opcode == 0x1f) { // hello
       send_resp(sock, opcode, 0, opaque);
     } else if (opcode == 0x20) { // sasl_list_mechs
@@ -301,35 +412,61 @@ private:
       get_count_.fetch_add(1, std::memory_order_acq_rel);
       const std::string payload = std::string("\x00\x00\x00\x00", 4) + R"("ok")";
       send_resp(sock, opcode, 0, opaque, payload, 0x01, 4);
+    } else if (opcode == 0x01) { // upsert (set)
+      send_resp(sock, opcode, 0, opaque);
     } else if (opcode == 0xb5) { // get_cluster_config
       if (!state->bootstrap_config_sent) {
         state->bootstrap_config_sent = true;
         std::string json;
+        bool pause_now{ false };
         {
           const std::scoped_lock lock(mutex_);
           json = bootstrap_config_json_;
+          pause_now = pause_after_bootstrap_;
         }
         send_resp(sock, opcode, 0, opaque, json, 0x01);
+        if (pause_now) {
+          const std::scoped_lock lock(mutex_);
+          paused_conns_.push_back(std::move(state));
+          return;
+        }
       } else {
         poll_count_.fetch_add(1, std::memory_order_acq_rel);
         poll_behavior behavior{};
         std::string json;
         std::function<void()> cb;
+        std::chrono::milliseconds delay{ 0 };
         {
           const std::scoped_lock lock(mutex_);
           behavior = poll_behavior_;
           json = poll_config_json_;
           cb = on_poll_received_;
+          delay = poll_delay_;
         }
         if (cb) {
           cb();
         }
-        if (behavior == poll_behavior::respond_ok) {
-          send_resp(sock, opcode, 0, opaque, json, 0x01);
-        } else if (behavior == poll_behavior::respond_error) {
-          send_resp(sock, opcode, 0x0081, opaque); // unknown_command
+        auto reply = [sock_ptr = state->sock, opcode, opaque, behavior, json = std::move(json)]() {
+          if (!sock_ptr->is_open()) {
+            return;
+          }
+          if (behavior == poll_behavior::respond_ok) {
+            send_resp(*sock_ptr, opcode, 0, opaque, json, 0x01);
+          } else if (behavior == poll_behavior::respond_error) {
+            send_resp(*sock_ptr, opcode, 0x0081, opaque); // unknown_command
+          }
+        };
+        if (delay > 0ms && behavior != poll_behavior::hang) {
+          auto timer = std::make_shared<asio::steady_timer>(io_);
+          timer->expires_after(delay);
+          timer->async_wait([this, timer, reply = std::move(reply)](std::error_code ec) {
+            if (!ec && !stopped_.load(std::memory_order_acquire)) {
+              reply();
+            }
+          });
+        } else {
+          reply();
         }
-        // poll_behavior::hang sends no reply.
       }
     }
     read_header(std::move(state));
@@ -346,6 +483,11 @@ private:
   std::string bootstrap_config_json_{};
   poll_behavior poll_behavior_{ poll_behavior::respond_ok };
   std::string poll_config_json_{};
+  std::chrono::milliseconds poll_delay_{ 0 };
+  bool small_recv_buffer_{ false };
+  bool pause_after_bootstrap_{ false };
+  std::vector<std::shared_ptr<conn_state>> paused_conns_{};
+  std::vector<std::tuple<std::uint8_t, std::uint32_t, std::uint32_t>> received_frames_{};
   std::function<void()> on_poll_received_{};
   std::vector<std::shared_ptr<asio::ip::tcp::socket>> sockets_{};
   std::thread thread_{};
@@ -1835,6 +1977,678 @@ bootstrap_error_lists_the_available_networks([[maybe_unused]] context& ctx)
   assert_true(bool(bootstrap_ec), "a misspelled network does not bootstrap");
   assert_true(networks_listed, "the error lists the networks the cluster publishes");
 }
+
+void
+rebalance_forward_map_accelerates_poll_to_one_second_and_reverts([[maybe_unused]] context& ctx)
+{
+  loopback_kv_node node{};
+  const std::vector<std::uint16_t> ports{ node.port() };
+  const auto rev1_json = make_bucket_config_json(1, ports, 0, /*with_forward_map=*/false);
+  const auto rev2_rebal_json = make_bucket_config_json(2, ports, 0, /*with_forward_map=*/true);
+  const auto rev3_done_json = make_bucket_config_json(3, ports, 0, /*with_forward_map=*/false);
+  node.set_bootstrap_config(rev1_json);
+  node.set_poll_response(poll_behavior::respond_ok, rev3_done_json);
+  node.start();
+
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  couchbase::core::cluster_options options{};
+  options.config_poll_interval = 5s;
+  options.config_poll_floor = 50ms;
+  options.key_value_timeout = 5s;
+
+  auto bucket = make_bucket(io, tls, node.port(), options);
+  std::atomic<std::int64_t> latest_rev{ 0 };
+  bucket->on_configuration_update(
+    std::make_shared<recording_config_listener>([&](const configuration& cfg) {
+      if (cfg.rev.has_value()) {
+        latest_rev.store(cfg.rev.value(), std::memory_order_release);
+      }
+    }));
+
+  auto run_until = [&io](auto&& predicate, std::chrono::milliseconds budget) -> bool {
+    const auto deadline = std::chrono::steady_clock::now() + budget;
+    while (!predicate() && std::chrono::steady_clock::now() < deadline) {
+      io.restart();
+      io.run_for(10ms);
+    }
+    return predicate();
+  };
+
+  bool bootstrapped{ false };
+  bucket->bootstrap([&](std::error_code ec, const configuration&) {
+    assert_success(ec, "bucket bootstrap succeeds");
+    bootstrapped = true;
+  });
+  assert_true(run_until(
+                [&]() {
+                  return bootstrapped;
+                },
+                scaled_budget(2s)),
+              "bucket bootstrapped");
+
+  // Confirm the 5 s heartbeat has not fired.
+  run_until(
+    []() {
+      return false;
+    },
+    100ms);
+  const auto polls_before_rebalance = node.poll_count();
+
+  // Apply rev 2 with vBucketMapForward to tighten the 5 s heartbeat to 1 s.
+  auto cfg2 = couchbase::core::protocol::parse_config(rev2_rebal_json, "127.0.0.1", node.port());
+  bucket->update_config(std::move(cfg2));
+
+  const bool polled_during_rebalance = run_until(
+    [&]() {
+      return node.poll_count() > polls_before_rebalance &&
+             latest_rev.load(std::memory_order_acquire) >= 3;
+    },
+    scaled_budget(2500ms));
+
+  // Rev 3 clears vBucketMapForward; confirm no poll fires for 1.5 s.
+  const auto polls_after_rev3 = node.poll_count();
+  run_until(
+    []() {
+      return false;
+    },
+    1500ms);
+  const auto polls_after_revert_window = node.poll_count();
+
+  bucket->close();
+  io.restart();
+  io.run();
+  node.stop();
+
+  assert_true(polled_during_rebalance, "rebalance config polled within 2.5 s");
+  assert_eq(latest_rev.load(std::memory_order_acquire),
+            std::int64_t{ 3 },
+            "rebalance poll delivered rev 3");
+  assert_eq(polls_after_revert_window,
+            polls_after_rev3,
+            "poll cadence returned to 5 s after vBucketMapForward cleared");
+
+  // Bootstrapping directly into a config that already has vBucketMapForward starts at 1s.
+  {
+    loopback_kv_node rebal_node{};
+    const std::vector<std::uint16_t> rebal_ports{ rebal_node.port() };
+    rebal_node.set_bootstrap_config(
+      make_bucket_config_json(1, rebal_ports, 0, /*with_forward_map=*/true));
+    rebal_node.set_poll_response(
+      poll_behavior::respond_ok,
+      make_bucket_config_json(2, rebal_ports, 0, /*with_forward_map=*/false));
+    rebal_node.start();
+
+    asio::io_context rebal_io{};
+    couchbase::core::tls_context_provider rebal_tls{};
+    couchbase::core::cluster_options rebal_opts{};
+    rebal_opts.config_poll_interval = 5s;
+    rebal_opts.config_poll_floor = 50ms;
+    rebal_opts.key_value_timeout = 5s;
+
+    auto rebal_bucket = make_bucket(rebal_io, rebal_tls, rebal_node.port(), rebal_opts);
+    std::atomic<std::int64_t> rebal_rev{ 0 };
+    rebal_bucket->on_configuration_update(
+      std::make_shared<recording_config_listener>([&](const configuration& cfg) {
+        if (cfg.rev.has_value()) {
+          rebal_rev.store(cfg.rev.value(), std::memory_order_release);
+        }
+      }));
+
+    auto wait_rebal = [&rebal_io](auto&& predicate, std::chrono::milliseconds budget) -> bool {
+      const auto deadline = std::chrono::steady_clock::now() + budget;
+      while (!predicate() && std::chrono::steady_clock::now() < deadline) {
+        rebal_io.restart();
+        rebal_io.run_for(10ms);
+      }
+      return predicate();
+    };
+
+    bool rebal_booted{ false };
+    rebal_bucket->bootstrap([&](std::error_code ec, const configuration&) {
+      assert_success(ec, "rebalancing bucket bootstrap succeeds");
+      rebal_booted = true;
+    });
+    assert_true(wait_rebal(
+                  [&]() {
+                    return rebal_booted;
+                  },
+                  scaled_budget(2s)),
+                "rebalancing bucket bootstrapped");
+
+    const bool first_poll_fast = wait_rebal(
+      [&]() {
+        return rebal_node.poll_count() >= 1 && rebal_rev.load(std::memory_order_acquire) >= 2;
+      },
+      scaled_budget(2500ms));
+
+    rebal_bucket->close();
+    rebal_io.restart();
+    rebal_io.run();
+    rebal_node.stop();
+
+    assert_true(first_poll_fast, "bootstrap config with vBucketMapForward polled within 2.5 s");
+  }
+}
+
+void
+bucket_fetch_timeout_clamps_to_one_to_five_seconds([[maybe_unused]] context& ctx)
+{
+  // Lower bound: 50 ms poll interval and KV timeout with 250 ms server delay succeed under the
+  // 1 s fetch timeout floor.
+  {
+    loopback_kv_node node0{};
+    loopback_kv_node node1{};
+    const std::vector<std::uint16_t> ports{ node0.port(), node1.port() };
+    node0.set_bootstrap_config(make_bucket_config_json(1, ports, 0));
+    node1.set_bootstrap_config(make_bucket_config_json(1, ports, 1));
+    node0.set_poll_delay(250ms);
+    node0.set_poll_response(poll_behavior::respond_ok, make_bucket_config_json(2, ports, 0));
+    node1.set_poll_response(poll_behavior::respond_ok, make_bucket_config_json(3, ports, 1));
+    node0.start();
+    node1.start();
+
+    asio::io_context io{};
+    couchbase::core::tls_context_provider tls{};
+    couchbase::core::cluster_options options{};
+    options.enable_lazy_connections = true;
+    options.config_poll_interval = 50ms;
+    options.config_poll_floor = 50ms;
+    options.key_value_timeout = 50ms;
+
+    auto boot_options = options;
+    boot_options.key_value_timeout = 5s;
+
+    auto bucket = make_bucket(io, tls, node0.port(), options);
+    std::atomic<std::int64_t> latest_rev{ 0 };
+    bucket->on_configuration_update(
+      std::make_shared<recording_config_listener>([&](const configuration& cfg) {
+        if (cfg.rev.has_value()) {
+          latest_rev.store(cfg.rev.value(), std::memory_order_release);
+          if (cfg.rev.value() >= 2) {
+            io.stop();
+          }
+        }
+      }));
+
+    auto s0 = bootstrap_session(io, boot_options, node0.port(), bucket);
+    auto s1 = bootstrap_session(io, boot_options, node1.port(), bucket);
+    bucket->unit_test_api().add_session(0, s0);
+    bucket->unit_test_api().add_session(1, s1);
+
+    bucket->fetch_config();
+
+    asio::steady_timer guard{ io };
+    guard.expires_after(scaled_budget(3s));
+    guard.async_wait([&](std::error_code ec) {
+      if (!ec) {
+        io.stop();
+      }
+    });
+    io.run();
+    guard.cancel();
+
+    bucket->close();
+    io.restart();
+    io.run();
+    node0.stop();
+    node1.stop();
+
+    assert_eq(node0.poll_count(), std::size_t{ 1 }, "node0 received poll");
+    assert_eq(node1.poll_count(),
+              std::size_t{ 0 },
+              "250 ms reply stayed on node0 without failover to node1");
+    assert_eq(latest_rev.load(std::memory_order_acquire),
+              std::int64_t{ 2 },
+              "node0 delivered rev 2 under the 1 s fetch timeout floor");
+  }
+
+  // Upper bound: 10 s poll interval and 10 s KV timeout fail over at the 5 s fetch timeout cap.
+  {
+    loopback_kv_node node0{};
+    loopback_kv_node node1{};
+    const std::vector<std::uint16_t> ports{ node0.port(), node1.port() };
+    node0.set_bootstrap_config(make_bucket_config_json(1, ports, 0));
+    node1.set_bootstrap_config(make_bucket_config_json(1, ports, 1));
+    node0.set_poll_response(poll_behavior::hang);
+    node1.set_poll_response(poll_behavior::respond_ok, make_bucket_config_json(2, ports, 1));
+    node0.start();
+    node1.start();
+
+    asio::io_context io{};
+    couchbase::core::tls_context_provider tls{};
+    couchbase::core::cluster_options options{};
+    options.enable_lazy_connections = true;
+    options.config_poll_interval = 10s;
+    options.config_poll_floor = 50ms;
+    options.key_value_timeout = 10s;
+
+    auto bucket = make_bucket(io, tls, node0.port(), options);
+    std::atomic<std::int64_t> latest_rev{ 0 };
+    bucket->on_configuration_update(
+      std::make_shared<recording_config_listener>([&](const configuration& cfg) {
+        if (cfg.rev.has_value()) {
+          latest_rev.store(cfg.rev.value(), std::memory_order_release);
+          if (cfg.rev.value() >= 2) {
+            io.stop();
+          }
+        }
+      }));
+
+    auto s0 = bootstrap_session(io, options, node0.port(), bucket);
+    auto s1 = bootstrap_session(io, options, node1.port(), bucket);
+    bucket->unit_test_api().add_session(0, s0);
+    bucket->unit_test_api().add_session(1, s1);
+
+    const auto start = std::chrono::steady_clock::now();
+    bucket->fetch_config();
+
+    asio::steady_timer guard{ io };
+    guard.expires_after(scaled_budget(7500ms));
+    guard.async_wait([&](std::error_code ec) {
+      if (!ec) {
+        io.stop();
+      }
+    });
+    io.run();
+    guard.cancel();
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+
+    bucket->close();
+    io.restart();
+    io.run();
+    node0.stop();
+    node1.stop();
+
+    assert_eq(node0.poll_count(), std::size_t{ 1 }, "node0 received hung poll");
+    assert_eq(node1.poll_count(), std::size_t{ 1 }, "poll failed over to node1 at 5s cap");
+    assert_eq(latest_rev.load(std::memory_order_acquire),
+              std::int64_t{ 2 },
+              "failover after 5s cap delivered rev 2");
+    assert_true(elapsed >= 4500ms && elapsed < scaled_budget(7500ms),
+                "failover completed at the 5 s fetch timeout cap");
+  }
+}
+
+void
+zero_config_poll_interval_disables_bucket_polling_but_applies_pushes([[maybe_unused]] context& ctx)
+{
+  // network_options keeps <= 0 ms to disable polling and floors positive intervals.
+  {
+    couchbase::network_options opts{};
+    opts.config_poll_interval(0ms);
+    assert_eq(
+      opts.build().config_poll_interval, 0ms, "network_options preserves 0ms to disable polling");
+    opts.config_poll_interval(-100ms);
+    assert_eq(opts.build().config_poll_interval,
+              -100ms,
+              "network_options preserves negative interval to disable polling");
+    opts.config_poll_interval(10ms);
+    assert_eq(opts.build().config_poll_interval,
+              couchbase::network_options::default_config_poll_floor,
+              "network_options floors positive intervals below config_poll_floor");
+  }
+
+  auto check_disabled_case = [](std::chrono::milliseconds interval,
+                                std::chrono::milliseconds floor,
+                                std::string_view label) {
+    loopback_kv_node node{};
+    const std::vector<std::uint16_t> ports{ node.port() };
+    node.set_bootstrap_config(make_bucket_config_json(1, ports, 0));
+    node.set_poll_response(poll_behavior::respond_ok, make_bucket_config_json(1, ports, 0));
+    node.start();
+
+    asio::io_context io{};
+    couchbase::core::tls_context_provider tls{};
+    couchbase::core::cluster_options options{};
+    options.config_poll_interval = interval;
+    options.config_poll_floor = floor;
+
+    auto bucket = make_bucket(io, tls, node.port(), options);
+    std::atomic<std::int64_t> latest_rev{ 0 };
+    bucket->on_configuration_update(
+      std::make_shared<recording_config_listener>([&](const configuration& cfg) {
+        if (cfg.rev.has_value()) {
+          latest_rev.store(cfg.rev.value(), std::memory_order_release);
+        }
+      }));
+
+    auto run_until = [&io](auto&& predicate, std::chrono::milliseconds budget) -> bool {
+      const auto deadline = std::chrono::steady_clock::now() + budget;
+      while (!predicate() && std::chrono::steady_clock::now() < deadline) {
+        io.restart();
+        io.run_for(10ms);
+      }
+      return predicate();
+    };
+
+    bool bootstrapped{ false };
+    bucket->bootstrap([&](std::error_code ec, const configuration&) {
+      assert_success(ec, fmt::format("bucket bootstrap succeeds ({})", label));
+      bootstrapped = true;
+    });
+    assert_true(run_until(
+                  [&]() {
+                    return bootstrapped;
+                  },
+                  scaled_budget(2s)),
+                fmt::format("bucket bootstrapped ({})", label));
+
+    // Wait 300ms: zero periodic polls must arrive.
+    run_until(
+      []() {
+        return false;
+      },
+      300ms);
+    const auto polls_after_wait = node.poll_count();
+
+    // Server push rev 2 with vBucketMapForward applies and leaves periodic polling disabled.
+    node.push_config(1, 2, "default", make_bucket_config_json(2, ports, 0, true));
+    const bool pushed_applied = run_until(
+      [&]() {
+        return latest_rev.load(std::memory_order_acquire) >= 2;
+      },
+      scaled_budget(2s));
+
+    run_until(
+      []() {
+        return false;
+      },
+      150ms);
+    const auto polls_after_push = node.poll_count();
+
+    bucket->close();
+    io.restart();
+    io.run();
+    node.stop();
+
+    assert_eq(polls_after_wait,
+              std::size_t{ 0 },
+              fmt::format("zero periodic polls sent over 300ms ({})", label));
+    assert_true(pushed_applied,
+                fmt::format("server push rev 2 applied with polling disabled ({})", label));
+    assert_eq(polls_after_push,
+              std::size_t{ 0 },
+              fmt::format("push with forward map did not arm periodic polling ({})", label));
+  };
+
+  check_disabled_case(0ms, 50ms, "interval=0ms, floor=50ms");
+  check_disabled_case(0ms, 0ms, "interval=0ms, floor=0ms");
+  check_disabled_case(-100ms, 50ms, "interval=-100ms, floor=50ms");
+
+  // On-demand fetch_config() and empty-vbmap follow-up run once each at 0 ms interval and floor.
+  {
+    loopback_kv_node node{};
+    const std::vector<std::uint16_t> ports{ node.port() };
+    const auto empty_vbmap_json = fmt::format(
+      R"({{"revEpoch":1,"rev":2,"name":"default","nodeLocator":"vbucket","nodesExt":[{{"thisNode":true,"hostname":"127.0.0.1","services":{{"kv":{}}}}}],"vBucketServerMap":{{"numReplicas":0,"vBucketMap":[]}}}})",
+      node.port());
+    const auto rev3_json = make_bucket_config_json(3, ports, 0);
+    node.set_bootstrap_config(make_bucket_config_json(1, ports, 0));
+    node.set_poll_response(poll_behavior::respond_ok, empty_vbmap_json);
+    node.set_on_poll_received([&]() {
+      if (node.poll_count() == 1) {
+        node.set_poll_response(poll_behavior::respond_ok, rev3_json);
+      }
+    });
+    node.start();
+
+    asio::io_context io{};
+    couchbase::core::tls_context_provider tls{};
+    couchbase::core::cluster_options options{};
+    options.config_poll_interval = 0ms;
+    options.config_poll_floor = 0ms;
+
+    auto bucket = make_bucket(io, tls, node.port(), options);
+    std::atomic<std::int64_t> latest_rev{ 0 };
+    bucket->on_configuration_update(
+      std::make_shared<recording_config_listener>([&](const configuration& cfg) {
+        if (cfg.rev.has_value()) {
+          latest_rev.store(cfg.rev.value(), std::memory_order_release);
+        }
+      }));
+
+    auto run_until = [&io](auto&& predicate, std::chrono::milliseconds budget) -> bool {
+      const auto deadline = std::chrono::steady_clock::now() + budget;
+      while (!predicate() && std::chrono::steady_clock::now() < deadline) {
+        io.restart();
+        io.run_for(10ms);
+      }
+      return predicate();
+    };
+
+    bool bootstrapped{ false };
+    bucket->bootstrap([&](std::error_code ec, const configuration&) {
+      assert_success(ec, "bootstrap succeeds with 0ms interval and 0ms floor");
+      bootstrapped = true;
+    });
+    assert_true(run_until(
+                  [&]() {
+                    return bootstrapped;
+                  },
+                  scaled_budget(2s)),
+                "bucket bootstrapped");
+
+    bucket->fetch_config();
+    assert_true(run_until(
+                  [&]() {
+                    return latest_rev.load(std::memory_order_acquire) >= 3;
+                  },
+                  scaled_budget(2s)),
+                "on-demand fetch and empty-vbmap follow-up delivered rev 3");
+    const auto polls_after_recovery = node.poll_count();
+
+    run_until(
+      []() {
+        return false;
+      },
+      200ms);
+    const auto polls_after_idle = node.poll_count();
+
+    bucket->close();
+    io.restart();
+    io.run();
+    node.stop();
+
+    assert_eq(polls_after_recovery,
+              std::size_t{ 2 },
+              "exactly one on-demand poll and one empty-vbmap follow-up ran");
+    assert_eq(
+      polls_after_idle, polls_after_recovery, "follow-up poll did not re-arm periodic polling");
+  }
+}
+
+void
+config_poll_flushes_ahead_of_queued_kv_writes([[maybe_unused]] context& ctx)
+{
+  loopback_kv_node node{};
+  const std::vector<std::uint16_t> ports{ node.port() };
+  node.set_bootstrap_config(make_bucket_config_json(1, ports, 0));
+  node.set_poll_response(poll_behavior::respond_ok, make_bucket_config_json(2, ports, 0));
+  node.set_small_recv_buffer(true);
+  node.pause_reads_after_bootstrap(true);
+  node.start();
+
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  couchbase::core::cluster_options options{};
+  options.enable_lazy_connections = true;
+  options.config_poll_interval = 30s;
+  options.config_poll_floor = 50ms;
+  options.key_value_timeout = 5s;
+
+  auto bucket = make_bucket(io, tls, node.port(), options);
+  std::atomic<std::int64_t> latest_rev{ 0 };
+  bucket->on_configuration_update(
+    std::make_shared<recording_config_listener>([&](const configuration& cfg) {
+      if (cfg.rev.has_value()) {
+        latest_rev.store(cfg.rev.value(), std::memory_order_release);
+      }
+    }));
+
+  auto s0 = bootstrap_session(io, options, node.port(), bucket);
+  bucket->unit_test_api().add_session(0, s0);
+
+  auto make_large_upsert = [](std::uint32_t opaque, std::size_t value_size) {
+    // Minimal valid MCBP SET (0x01) request: 8-byte extras, 4-byte key, value_size payload.
+    const std::uint8_t extlen = 8;
+    const std::uint16_t keylen = 4;
+    const auto bodylen = static_cast<std::uint32_t>(extlen + keylen + value_size);
+    std::vector<std::byte> pkt(24 + bodylen, std::byte{ 0x41 });
+    pkt[0] = std::byte{ 0x80 };
+    pkt[1] = std::byte{ 0x01 }; // upsert (set)
+    pkt[2] = std::byte{ 0x00 };
+    pkt[3] = std::byte{ 0x04 };
+    pkt[4] = std::byte{ extlen };
+    pkt[5] = std::byte{ 0x00 };
+    pkt[6] = std::byte{ 0x00 };
+    pkt[7] = std::byte{ 0x00 };
+    pkt[8] = static_cast<std::byte>((bodylen >> 24U) & 0xffU);
+    pkt[9] = static_cast<std::byte>((bodylen >> 16U) & 0xffU);
+    pkt[10] = static_cast<std::byte>((bodylen >> 8U) & 0xffU);
+    pkt[11] = static_cast<std::byte>(bodylen & 0xffU);
+    pkt[12] = static_cast<std::byte>((opaque >> 24U) & 0xffU);
+    pkt[13] = static_cast<std::byte>((opaque >> 16U) & 0xffU);
+    pkt[14] = static_cast<std::byte>((opaque >> 8U) & 0xffU);
+    pkt[15] = static_cast<std::byte>(opaque & 0xffU);
+    for (std::size_t i = 16; i < 24 + extlen; ++i) {
+      pkt[i] = std::byte{ 0 };
+    }
+    return pkt;
+  };
+
+  constexpr std::size_t batch1_count = 48;
+  constexpr std::size_t batch2_count = 8;
+  constexpr std::size_t value_size = 0x10000;
+  std::atomic<std::size_t> kv_replies{ 0 };
+
+  // Batch #1: 48 x 64 KiB (3 MiB) fills loopback TCP buffers so async_write stays in flight while
+  // server reads are paused.
+  for (std::size_t i = 0; i < batch1_count; ++i) {
+    const auto opaque = s0.next_opaque();
+    s0.write_and_subscribe(opaque,
+                           make_large_upsert(opaque, value_size),
+                           [&](std::error_code ec,
+                               couchbase::retry_reason,
+                               couchbase::core::io::mcbp_message&&,
+                               const std::optional<couchbase::core::key_value_error_map_info>&) {
+                             if (!ec) {
+                               kv_replies.fetch_add(1, std::memory_order_acq_rel);
+                             }
+                           });
+  }
+  // Drive ready handlers so the posted do_write() moves batch #1 into writing_ and starts
+  // async_write on the paused socket regardless of runner speed (e.g. under Valgrind).
+  io.poll();
+
+  // Batch #2: 8 more unsent KV frames queued behind the in-flight batch #1.
+  for (std::size_t i = 0; i < batch2_count; ++i) {
+    const auto opaque = s0.next_opaque();
+    s0.write_and_subscribe(opaque,
+                           make_large_upsert(opaque, value_size),
+                           [&](std::error_code ec,
+                               couchbase::retry_reason,
+                               couchbase::core::io::mcbp_message&&,
+                               const std::optional<couchbase::core::key_value_error_map_info>&) {
+                             if (!ec) {
+                               kv_replies.fetch_add(1, std::memory_order_acq_rel);
+                             }
+                           });
+  }
+
+  // Enqueue the config poll while batch #2 is waiting in the output queue.
+  bucket->fetch_config();
+
+  // Resume server reads and drain all frames + config reply.
+  node.resume_reads();
+  const auto deadline = std::chrono::steady_clock::now() + scaled_budget(4s);
+  while ((kv_replies.load(std::memory_order_acquire) < batch1_count + batch2_count ||
+          latest_rev.load(std::memory_order_acquire) < 2) &&
+         std::chrono::steady_clock::now() < deadline) {
+    io.restart();
+    io.run_for(10ms);
+  }
+
+  const auto completed_kv = kv_replies.load(std::memory_order_acquire);
+  const auto frames = node.received_frames();
+  bucket->close();
+  io.restart();
+  io.run();
+  node.stop();
+
+  assert_eq(completed_kv, batch1_count + batch2_count, "all queued KV writes completed intact");
+  assert_eq(latest_rev.load(std::memory_order_acquire),
+            std::int64_t{ 2 },
+            "priority config poll delivered rev 2");
+  assert_eq(frames.size(),
+            batch1_count + batch2_count + 1,
+            "server received all KV frames and the GET_CLUSTER_CONFIG frame");
+
+  std::optional<std::size_t> poll_pos{};
+  for (std::size_t i = 0; i < frames.size(); ++i) {
+    const auto [opcode, opaque, bodylen] = frames[i];
+    static_cast<void>(opaque);
+    if (opcode == 0xb5) {
+      poll_pos = i;
+      assert_eq(bodylen, std::uint32_t{ 0 }, "GET_CLUSTER_CONFIG frame arrived uncorrupted");
+    } else {
+      assert_eq(opcode, std::uint8_t{ 0x01 }, "KV frame opcode arrived uncorrupted");
+      assert_eq(bodylen,
+                static_cast<std::uint32_t>(8 + 4 + value_size),
+                "KV frame body length arrived uncorrupted");
+    }
+  }
+  assert_true(poll_pos.has_value(), "GET_CLUSTER_CONFIG frame reached the server");
+  assert_eq(
+    *poll_pos, batch1_count, "GET_CLUSTER_CONFIG flushed right after batch #1 and before batch #2");
+}
+
+void
+config_poll_policy_handles_disable_rebalance_and_timeout_bounds([[maybe_unused]] context& ctx)
+{
+  using couchbase::core::config_fetch_timeout;
+  using couchbase::core::effective_config_poll_interval;
+  using couchbase::core::followup_config_poll_delay;
+
+  // Disable semantics (<= 0 ms) across floor and rebalance states.
+  assert_false(effective_config_poll_interval(0ms, 50ms, false).has_value(),
+               "0 ms interval disables polling with 50 ms floor");
+  assert_false(effective_config_poll_interval(0ms, 0ms, false).has_value(),
+               "0 ms interval disables polling with 0 ms floor");
+  assert_false(effective_config_poll_interval(-100ms, 50ms, true).has_value(),
+               "negative interval disables polling during rebalance");
+
+  // Positive intervals respect floor and 1 s rebalance cap.
+  assert_eq(effective_config_poll_interval(10ms, 50ms, false).value(),
+            50ms,
+            "positive interval below floor clamps up to floor");
+  assert_eq(effective_config_poll_interval(5s, 50ms, false).value(),
+            5s,
+            "normal interval preserved when not rebalancing");
+  assert_eq(effective_config_poll_interval(5s, 50ms, true).value(),
+            1s,
+            "rebalancing caps 5 s interval to 1 s");
+  assert_eq(effective_config_poll_interval(500ms, 50ms, true).value(),
+            500ms,
+            "rebalancing keeps sub-1 s interval");
+  assert_eq(effective_config_poll_interval(200ms, 0ms, false).value(),
+            200ms,
+            "positive interval preserved with 0 ms floor");
+
+  // Fetch timeout clamps to [1 s, 5 s].
+  assert_eq(config_fetch_timeout(std::nullopt), 1s, "disabled polling clamps fetch timeout to 1 s");
+  assert_eq(config_fetch_timeout(50ms), 1s, "50 ms poll interval clamps fetch timeout to 1 s");
+  assert_eq(config_fetch_timeout(1s), 1s, "1 s lower boundary preserved");
+  assert_eq(config_fetch_timeout(2500ms), 2500ms, "default 2.5 s preserved");
+  assert_eq(config_fetch_timeout(5s), 5s, "5 s upper boundary preserved");
+  assert_eq(config_fetch_timeout(10s), 5s, "10 s poll interval clamps fetch timeout to 5 s");
+
+  // Follow-up delay stays positive when floor <= 0 ms.
+  assert_eq(followup_config_poll_delay(50ms), 50ms, "positive floor preserved");
+  assert_eq(followup_config_poll_delay(0ms),
+            couchbase::core::timeout_defaults::config_poll_floor,
+            "0 ms floor falls back to default positive floor");
+}
 } // namespace
 
 auto
@@ -1870,6 +2684,15 @@ tests() -> test_suite
         {},
         timeout::network },
       { CASE(bootstrap_error_lists_the_available_networks), {}, timeout::network },
+      { CASE(rebalance_forward_map_accelerates_poll_to_one_second_and_reverts), {}, timeout::slow },
+      { CASE(bucket_fetch_timeout_clamps_to_one_to_five_seconds), {}, timeout::slow },
+      { CASE(zero_config_poll_interval_disables_bucket_polling_but_applies_pushes),
+        {},
+        timeout::network },
+      { CASE(config_poll_flushes_ahead_of_queued_kv_writes), {}, timeout::network },
+      { CASE(config_poll_policy_handles_disable_rebalance_and_timeout_bounds),
+        {},
+        timeout::instant },
     },
   };
 }

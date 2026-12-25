@@ -43,6 +43,7 @@
 #include "core/app_telemetry_meter.hxx"
 #include "core/app_telemetry_reporter.hxx"
 #include "core/config_listener.hxx"
+#include "core/config_poll_policy.hxx"
 #include "core/conversational_query/component.hxx"
 #include "core/core_sdk_shim.hxx"
 #include "core/diagnostics.hxx"
@@ -2442,15 +2443,18 @@ public:
     }
   }
 
-  [[nodiscard]] auto gcccp_poll_interval() const -> std::chrono::milliseconds
+  [[nodiscard]] auto gcccp_poll_interval() const -> std::optional<std::chrono::milliseconds>
   {
-    const auto floor = origin_.options().config_poll_floor;
-    const auto interval = origin_.options().config_poll_interval;
-    return floor > interval ? floor : interval;
+    return effective_config_poll_interval(origin_.options().config_poll_interval,
+                                          origin_.options().config_poll_floor);
   }
 
   void start_gcccp_polling()
   {
+    const auto interval = gcccp_poll_interval();
+    if (!interval.has_value()) {
+      return;
+    }
     const std::scoped_lock lock(gcccp_poll_mutex_);
     if (stopped_ || gcccp_poll_timer_armed_) {
       return;
@@ -2459,7 +2463,7 @@ public:
       gcccp_poll_timer_.emplace(ctx_);
     }
     gcccp_poll_timer_armed_ = true;
-    gcccp_poll_timer_->expires_after(gcccp_poll_interval());
+    gcccp_poll_timer_->expires_after(*interval);
     gcccp_poll_timer_->async_wait([weak_self = weak_from_this()](std::error_code ec) {
       if (ec == asio::error::operation_aborted) {
         return;
@@ -2476,6 +2480,11 @@ public:
       return;
     }
     const auto interval = gcccp_poll_interval();
+    if (!interval.has_value()) {
+      const std::scoped_lock lock(gcccp_poll_mutex_);
+      gcccp_poll_timer_armed_ = false;
+      return;
+    }
     {
       const std::scoped_lock lock(gcccp_poll_mutex_);
       if (stopped_) {
@@ -2486,7 +2495,7 @@ public:
         gcccp_poll_timer_.emplace(ctx_);
       }
       gcccp_poll_timer_armed_ = true;
-      gcccp_poll_timer_->expires_after(interval);
+      gcccp_poll_timer_->expires_after(*interval);
       gcccp_poll_timer_->async_wait([weak_self = weak_from_this()](std::error_code ec) {
         if (ec == asio::error::operation_aborted) {
           return;
@@ -2538,7 +2547,7 @@ public:
     req.opaque(opaque);
 
     auto attempt_done = std::make_shared<std::atomic_bool>(false);
-    const auto fetch_timeout = std::min(interval, origin_.options().key_value_timeout);
+    const auto fetch_timeout = config_fetch_timeout(interval);
     {
       const std::scoped_lock lock(gcccp_poll_mutex_);
       if (stopped_ || gcccp_poll_in_flight_) {
@@ -2549,7 +2558,7 @@ public:
 
     // Subscribe before arming gcccp_fetch_timer_ so timeout or close() cannot discard before
     // the opaque is registered on the session.
-    session->write_and_subscribe(
+    session->write_priority_and_subscribe(
       opaque,
       req.data(),
       [weak_self = weak_from_this(), session = *session, opaque, attempt_done](

@@ -1825,6 +1825,15 @@ public:
     output_queue_.stage(std::move(buf));
   }
 
+  void write_priority(std::vector<std::byte>&& buf)
+  {
+    if (stopped_) {
+      return;
+    }
+    CB_LOG_TRACE("{} MCBP send (priority) {}", log_prefix_, mcbp_header_view(buf));
+    output_queue_.stage_priority(std::move(buf));
+  }
+
   void flush()
   {
     if (stopped_) {
@@ -1847,6 +1856,19 @@ public:
     CB_LOG_TRACE("{} MCBP send {}", log_prefix_, mcbp_header_view(buf));
     // Stage the buffer and post do_write only on the idle -> scheduled transition (single lock).
     if (output_queue_.enqueue(std::move(buf))) {
+      asio::post(stream_->get_executor(), [self = shared_from_this()]() {
+        self->do_write();
+      });
+    }
+  }
+
+  void write_priority_and_flush(std::vector<std::byte>&& buf)
+  {
+    if (stopped_) {
+      return;
+    }
+    CB_LOG_TRACE("{} MCBP send (priority) {}", log_prefix_, mcbp_header_view(buf));
+    if (output_queue_.enqueue_priority(std::move(buf))) {
       asio::post(stream_->get_executor(), [self = shared_from_this()]() {
         self->do_write();
       });
@@ -1963,7 +1985,8 @@ public:
 
   void write_and_subscribe(std::uint32_t opaque,
                            std::vector<std::byte>&& data,
-                           command_handler&& handler)
+                           command_handler&& handler,
+                           bool priority = false)
   {
     if (stopped_) {
       CB_LOG_WARNING("{} MCBP cancel operation, while trying to write to closed session, opaque={}",
@@ -1979,17 +2002,26 @@ public:
       const std::scoped_lock lock(command_handlers_mutex_);
       command_handlers_.insert(opaque, std::move(handler));
     }
+    auto send = [this, priority](std::vector<std::byte>&& frame) {
+      if (priority) {
+        write_priority_and_flush(std::move(frame));
+      } else {
+        write_and_flush(std::move(frame));
+      }
+    };
     if (bootstrapped_ && stream_->is_open()) {
-      write_and_flush(std::move(data));
+      send(std::move(data));
     } else {
       CB_LOG_DEBUG("{} the stream is not ready yet, put the message into pending buffer, opaque={}",
                    log_prefix_,
                    opaque);
       const std::scoped_lock lock(pending_buffer_mutex_);
       if (bootstrapped_ && stream_->is_open()) {
-        write_and_flush(std::move(data));
+        send(std::move(data));
+      } else if (priority) {
+        pending_priority_buffer_.emplace_back(std::move(data));
       } else {
-        pending_buffer_.emplace_back(data);
+        pending_buffer_.emplace_back(std::move(data));
       }
     }
   }
@@ -2040,14 +2072,22 @@ public:
   [[nodiscard]] auto pending_frames() -> std::vector<std::vector<std::byte>>
   {
     const std::scoped_lock lock(pending_buffer_mutex_);
-    return pending_buffer_;
+    std::vector<std::vector<std::byte>> frames;
+    frames.reserve(pending_priority_buffer_.size() + pending_buffer_.size());
+    frames.insert(frames.end(), pending_priority_buffer_.begin(), pending_priority_buffer_.end());
+    frames.insert(frames.end(), pending_buffer_.begin(), pending_buffer_.end());
+    return frames;
   }
 
   [[nodiscard]] auto pending_opcodes() -> std::vector<protocol::client_opcode>
   {
     const std::scoped_lock lock(pending_buffer_mutex_);
     std::vector<protocol::client_opcode> opcodes;
-    opcodes.reserve(pending_buffer_.size());
+    opcodes.reserve(pending_priority_buffer_.size() + pending_buffer_.size());
+    for (const auto& buffer : pending_priority_buffer_) {
+      // The second byte of a request header is its opcode.
+      opcodes.push_back(static_cast<protocol::client_opcode>(buffer.at(1)));
+    }
     for (const auto& buffer : pending_buffer_) {
       // The second byte of a request header is its opcode.
       opcodes.push_back(static_cast<protocol::client_opcode>(buffer.at(1)));
@@ -2730,17 +2770,26 @@ private:
     }
     state_ = diag::endpoint_state::connected;
     const std::scoped_lock lock(pending_buffer_mutex_);
-    bootstrapped_ = true;
     if (auto h = std::move(bootstrap_handler_); h) {
       h->stop();
     }
     handler_ = std::make_shared<message_handler>(this);
     handler_->start();
-    if (!pending_buffer_.empty()) {
+    const bool has_pending = !pending_priority_buffer_.empty() || !pending_buffer_.empty();
+    if (has_pending) {
+      for (auto& buf : pending_priority_buffer_) {
+        write_priority(std::move(buf));
+      }
+      pending_priority_buffer_.clear();
       for (auto& buf : pending_buffer_) {
         write(std::move(buf));
       }
       pending_buffer_.clear();
+    }
+    // Publish readiness after staging pre-bootstrap frames so concurrent fast-path writes append
+    // behind them, and before flush() posts do_write().
+    bootstrapped_ = true;
+    if (has_pending) {
       flush();
     }
   }
@@ -3157,6 +3206,7 @@ private:
   std::shared_ptr<std::vector<asio::const_buffer>> write_buffers_{
     std::make_shared<std::vector<asio::const_buffer>>()
   };
+  std::vector<std::vector<std::byte>> pending_priority_buffer_{};
   std::vector<std::vector<std::byte>> pending_buffer_{};
   std::mutex pending_buffer_mutex_{};
   std::string bootstrap_hostname_{};
@@ -3412,7 +3462,15 @@ mcbp_session::write_and_subscribe(std::uint32_t opaque,
                                   std::vector<std::byte>&& data,
                                   command_handler&& handler)
 {
-  return impl_->write_and_subscribe(opaque, std::move(data), std::move(handler));
+  return impl_->write_and_subscribe(opaque, std::move(data), std::move(handler), false);
+}
+
+void
+mcbp_session::write_priority_and_subscribe(std::uint32_t opaque,
+                                           std::vector<std::byte>&& data,
+                                           command_handler&& handler)
+{
+  return impl_->write_and_subscribe(opaque, std::move(data), std::move(handler), true);
 }
 
 void

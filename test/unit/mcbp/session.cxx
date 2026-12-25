@@ -21,8 +21,10 @@
 //
 // bootstrap_hello_updates_supported_features_bitmask and
 // mcbp_session_bootstrap_validates_scram_step_and_server_verifier bootstrap against a loopback
-// listener. a_close_error_after_refused_connect_to_last_endpoint_advances_bootstrap bootstraps
-// over a fake stream_impl. The remaining session cases never call bootstrap(), so no socket opens.
+// listener. a_close_error_after_refused_connect_to_last_endpoint_advances_bootstrap,
+// pending_priority_frames_preserve_fifo_ahead_of_post_bootstrap_priority_and_kv, and
+// concurrent_priority_submission_cannot_overtake_pending_bootstrap_drain bootstrap over a fake
+// stream_impl. The remaining session cases never call bootstrap(), so no socket opens.
 
 #include "framework/test_registry.hxx"
 
@@ -49,6 +51,7 @@
 #include <couchbase/error_codes.hxx>
 #include <couchbase/retry_reason.hxx>
 
+#include <asio/executor_work_guard.hpp>
 #include <asio/io_context.hpp>
 #include <asio/ip/tcp.hpp>
 #include <asio/post.hpp>
@@ -61,12 +64,14 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <functional>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -1263,6 +1268,437 @@ concurrent_config_updates_and_reads_are_race_free([[maybe_unused]] context& ctx)
   assert_true(final_cfg.has_value(), "session holds the final configuration");
   assert_eq(final_cfg->rev.value_or(0), std::int64_t{ 200 }, "final revision reached 200");
 }
+
+class recording_bootstrap_stream : public couchbase::core::io::stream_impl
+{
+public:
+  struct state {
+    std::mutex mutex{};
+    std::condition_variable cv{};
+    std::vector<std::pair<std::uint8_t, std::uint32_t>> post_bootstrap_frames{};
+    bool regular_dispatched{ false };
+    bool stop_waiting{ false };
+  };
+
+  recording_bootstrap_stream(asio::io_context& ctx, std::shared_ptr<state> st)
+    : stream_impl(ctx, false)
+    , state_(std::move(st))
+  {
+  }
+
+  [[nodiscard]] auto local_endpoint() const -> asio::ip::tcp::endpoint override
+  {
+    return {};
+  }
+
+  [[nodiscard]] auto is_open() const -> bool override
+  {
+    return open_.load(std::memory_order_acquire);
+  }
+
+  void close(couchbase::core::utils::movable_function<void(std::error_code)>&& handler) override
+  {
+    open_.store(false, std::memory_order_release);
+    if (pending_read_handler_) {
+      auto read_handler = std::move(pending_read_handler_);
+      asio::post(strand_, [read_handler = std::move(read_handler)]() mutable {
+        read_handler(asio::error::operation_aborted, 0);
+      });
+    }
+    asio::post(strand_, [handler = std::move(handler)]() mutable {
+      handler({});
+    });
+  }
+
+  void async_connect(
+    const asio::ip::tcp::resolver::results_type::endpoint_type& /* endpoint */,
+    const std::string& /* hostname */,
+    couchbase::core::utils::movable_function<void(std::error_code)>&& handler) override
+  {
+    open_.store(true, std::memory_order_release);
+    asio::post(strand_, [handler = std::move(handler)]() mutable {
+      handler({});
+    });
+  }
+
+  void async_write(
+    couchbase::core::io::const_buffer_span buffers,
+    couchbase::core::utils::movable_function<void(std::error_code, std::size_t)>&& handler) override
+  {
+    std::size_t total_bytes{ 0 };
+    std::vector<std::uint8_t> raw;
+    for (const auto& buf : buffers) {
+      total_bytes += buf.size();
+      const auto* ptr = static_cast<const std::uint8_t*>(buf.data());
+      raw.insert(raw.end(), ptr, ptr + buf.size());
+    }
+
+    std::size_t offset = 0;
+    while (offset + 24 <= raw.size()) {
+      const std::uint8_t opcode = raw[offset + 1];
+      const std::uint32_t bodylen = (static_cast<std::uint32_t>(raw[offset + 8]) << 24U) |
+                                    (static_cast<std::uint32_t>(raw[offset + 9]) << 16U) |
+                                    (static_cast<std::uint32_t>(raw[offset + 10]) << 8U) |
+                                    static_cast<std::uint32_t>(raw[offset + 11]);
+      const std::uint32_t opaque = (static_cast<std::uint32_t>(raw[offset + 12]) << 24U) |
+                                   (static_cast<std::uint32_t>(raw[offset + 13]) << 16U) |
+                                   (static_cast<std::uint32_t>(raw[offset + 14]) << 8U) |
+                                   static_cast<std::uint32_t>(raw[offset + 15]);
+      offset += 24 + bodylen;
+
+      if (!bootstrap_config_sent_) {
+        if (opcode == 0x20) { // sasl_list_mechs
+          enqueue_response(opcode, 0, opaque, "PLAIN");
+        } else if (opcode == 0xb5) { // get_cluster_config
+          bootstrap_config_sent_ = true;
+          enqueue_response(
+            opcode,
+            0,
+            opaque,
+            R"({"revEpoch":1,"rev":1,"nodesExt":[{"thisNode":true,"hostname":"127.0.0.1","services":{"kv":11210}}]})",
+            0x01);
+        } else {
+          enqueue_response(opcode, 0, opaque);
+        }
+      } else {
+        bool notify_regular = false;
+        {
+          const std::scoped_lock lock(state_->mutex);
+          state_->post_bootstrap_frames.emplace_back(opcode, opaque);
+          if (opcode == 0x00 && !state_->regular_dispatched) {
+            state_->regular_dispatched = true;
+            notify_regular = true;
+          }
+        }
+        if (notify_regular) {
+          state_->cv.notify_all();
+        }
+        enqueue_response(opcode, 0, opaque);
+      }
+    }
+
+    deliver_pending_read();
+    asio::post(strand_, [handler = std::move(handler), total_bytes]() mutable {
+      handler({}, total_bytes);
+    });
+  }
+
+  void async_read_some(
+    asio::mutable_buffer buffer,
+    couchbase::core::utils::movable_function<void(std::error_code, std::size_t)>&& handler) override
+  {
+    pending_read_buf_ = buffer;
+    pending_read_handler_ = std::move(handler);
+    deliver_pending_read();
+  }
+
+private:
+  void enqueue_response(std::uint8_t opcode,
+                        std::uint16_t status,
+                        std::uint32_t opaque,
+                        std::string_view value = {},
+                        std::uint8_t datatype = 0)
+  {
+    const auto blen = static_cast<std::uint32_t>(value.size());
+    std::vector<std::uint8_t> pkt(24 + blen, 0);
+    pkt[0] = 0x81;
+    pkt[1] = opcode;
+    pkt[5] = datatype;
+    pkt[6] = static_cast<std::uint8_t>((status >> 8U) & 0xffU);
+    pkt[7] = static_cast<std::uint8_t>(status & 0xffU);
+    pkt[8] = static_cast<std::uint8_t>((blen >> 24U) & 0xffU);
+    pkt[9] = static_cast<std::uint8_t>((blen >> 16U) & 0xffU);
+    pkt[10] = static_cast<std::uint8_t>((blen >> 8U) & 0xffU);
+    pkt[11] = static_cast<std::uint8_t>(blen & 0xffU);
+    pkt[12] = static_cast<std::uint8_t>((opaque >> 24U) & 0xffU);
+    pkt[13] = static_cast<std::uint8_t>((opaque >> 16U) & 0xffU);
+    pkt[14] = static_cast<std::uint8_t>((opaque >> 8U) & 0xffU);
+    pkt[15] = static_cast<std::uint8_t>(opaque & 0xffU);
+    for (std::size_t i = 0; i < value.size(); ++i) {
+      pkt[24 + i] = static_cast<std::uint8_t>(value[i]);
+    }
+    inbound_.insert(inbound_.end(), pkt.begin(), pkt.end());
+  }
+
+  void deliver_pending_read()
+  {
+    if (!pending_read_handler_ || inbound_.empty()) {
+      return;
+    }
+    const std::size_t n = std::min(pending_read_buf_.size(), inbound_.size());
+    std::memcpy(pending_read_buf_.data(), inbound_.data(), n);
+    inbound_.erase(inbound_.begin(), inbound_.begin() + static_cast<std::ptrdiff_t>(n));
+    auto handler = std::move(pending_read_handler_);
+    asio::post(strand_, [handler = std::move(handler), n]() mutable {
+      handler({}, n);
+    });
+  }
+
+  std::shared_ptr<state> state_;
+  std::atomic<bool> open_{ false };
+  bool bootstrap_config_sent_{ false };
+  std::vector<std::uint8_t> inbound_{};
+  asio::mutable_buffer pending_read_buf_{};
+  couchbase::core::utils::movable_function<void(std::error_code, std::size_t)>
+    pending_read_handler_{};
+};
+
+auto
+make_minimal_mcbp_frame(std::uint8_t opcode, std::uint32_t opaque) -> std::vector<std::byte>
+{
+  std::vector<std::byte> pkt(24, std::byte{ 0 });
+  pkt[0] = std::byte{ 0x80 };
+  pkt[1] = std::byte{ opcode };
+  pkt[12] = static_cast<std::byte>((opaque >> 24U) & 0xffU);
+  pkt[13] = static_cast<std::byte>((opaque >> 16U) & 0xffU);
+  pkt[14] = static_cast<std::byte>((opaque >> 8U) & 0xffU);
+  pkt[15] = static_cast<std::byte>(opaque & 0xffU);
+  return pkt;
+}
+
+void
+pending_priority_frames_preserve_fifo_ahead_of_post_bootstrap_priority_and_kv(
+  [[maybe_unused]] context& ctx)
+{
+  asio::io_context io{};
+  auto stream_state = std::make_shared<recording_bootstrap_stream::state>();
+  couchbase::core::cluster_credentials creds{ "user", "pass" };
+  creds.allowed_sasl_mechanisms = { "PLAIN" };
+  auto origin = couchbase::core::origin(
+    creds, couchbase::core::utils::parse_connection_string("couchbase://127.0.0.1:11210"));
+  origin.options().enable_dns_srv = false;
+  origin.options().enable_tls = false;
+
+  auto session = couchbase::core::io::mcbp_session_unit_test_api::make_session_with_stream(
+    "test-client-id",
+    "test-node-uuid",
+    io,
+    std::make_unique<recording_bootstrap_stream>(io, stream_state),
+    std::move(origin),
+    std::make_shared<stub_bootstrap_listener>());
+  const drain_on_exit drain{ session, io };
+
+  std::error_code boot_ec{};
+  session.bootstrap(
+    [&boot_ec](std::error_code ec, const couchbase::core::topology::configuration&) {
+      boot_ec = ec;
+    });
+
+  // Buffer priority A and regular KV R before bootstrap completes.
+  constexpr std::uint32_t opaque_a = 1001;
+  constexpr std::uint32_t opaque_r = 1002;
+  constexpr std::uint32_t opaque_b = 1003;
+  auto noop_handler = [](std::error_code,
+                         couchbase::retry_reason,
+                         couchbase::core::io::mcbp_message&&,
+                         const std::optional<couchbase::core::key_value_error_map_info>&) {
+  };
+  session.write_priority_and_subscribe(
+    opaque_a, make_minimal_mcbp_frame(0xb5, opaque_a), noop_handler);
+  session.write_and_subscribe(opaque_r, make_minimal_mcbp_frame(0x00, opaque_r), noop_handler);
+
+  // Step io_context one handler at a time until on_bootstrap() completes, before the flushed
+  // do_write() runs, then submit priority B.
+  bool submitted_b = false;
+  while (io.run_one() > 0) {
+    if (!submitted_b && session.is_bootstrapped()) {
+      submitted_b = true;
+      session.write_priority_and_subscribe(
+        opaque_b, make_minimal_mcbp_frame(0xb5, opaque_b), noop_handler);
+    }
+    const std::scoped_lock lock(stream_state->mutex);
+    if (stream_state->post_bootstrap_frames.size() >= 3) {
+      break;
+    }
+  }
+
+  std::vector<std::pair<std::uint8_t, std::uint32_t>> recorded;
+  {
+    const std::scoped_lock lock(stream_state->mutex);
+    recorded = stream_state->post_bootstrap_frames;
+  }
+
+  assert_false(static_cast<bool>(boot_ec), "recording stream bootstrap succeeds");
+  assert_true(submitted_b, "priority B was submitted right after bootstrap before write dispatch");
+  assert_eq(recorded.size(), std::size_t{ 3 }, "all three post-bootstrap frames flushed");
+  assert_eq(recorded[0].second, opaque_a, "pending priority A flushes first");
+  assert_eq(recorded[1].second, opaque_b, "post-bootstrap priority B flushes second");
+  assert_eq(recorded[2].second, opaque_r, "regular KV R flushes after priority frames");
+}
+
+void
+concurrent_priority_submission_cannot_overtake_pending_bootstrap_drain(
+  [[maybe_unused]] context& ctx)
+{
+  constexpr std::size_t iterations = 10;
+  constexpr std::size_t pending_priority_count = 16;
+  constexpr std::size_t pending_regular_count = 8;
+
+  for (std::size_t iter = 0; iter < iterations; ++iter) {
+    const bool hold_until_regular_dispatch = (iter % 2 == 1);
+    asio::io_context io{};
+    auto stream_state = std::make_shared<recording_bootstrap_stream::state>();
+    couchbase::core::cluster_credentials creds{ "user", "pass" };
+    creds.allowed_sasl_mechanisms = { "PLAIN" };
+    auto origin = couchbase::core::origin(
+      creds, couchbase::core::utils::parse_connection_string("couchbase://127.0.0.1:11210"));
+    origin.options().enable_dns_srv = false;
+    origin.options().enable_tls = false;
+    origin.options().bootstrap_timeout = scaled_budget(std::chrono::seconds(2));
+    origin.options().key_value_timeout = scaled_budget(std::chrono::seconds(2));
+
+    auto session = couchbase::core::io::mcbp_session_unit_test_api::make_session_with_stream(
+      "test-client-id",
+      "test-node-uuid",
+      io,
+      std::make_unique<recording_bootstrap_stream>(io, stream_state),
+      std::move(origin),
+      std::make_shared<stub_bootstrap_listener>());
+
+    auto noop_handler = [](std::error_code,
+                           couchbase::retry_reason,
+                           couchbase::core::io::mcbp_message&&,
+                           const std::optional<couchbase::core::key_value_error_map_info>&) {
+    };
+
+    std::error_code boot_ec{};
+    session.bootstrap(
+      [&boot_ec](std::error_code ec, const couchbase::core::topology::configuration&) {
+        boot_ec = ec;
+      });
+
+    for (std::size_t i = 0; i < pending_priority_count; ++i) {
+      const auto opaque = static_cast<std::uint32_t>(1000 + i);
+      session.write_priority_and_subscribe(
+        opaque, make_minimal_mcbp_frame(0xb5, opaque), noop_handler);
+    }
+    for (std::size_t i = 0; i < pending_regular_count; ++i) {
+      const auto opaque = static_cast<std::uint32_t>(2000 + i);
+      session.write_and_subscribe(opaque, make_minimal_mcbp_frame(0x00, opaque), noop_handler);
+    }
+
+    constexpr std::uint32_t concurrent_priority_opaque = 3000;
+    constexpr std::uint32_t concurrent_regular_opaque = 4000;
+    std::atomic_bool stop_spinner{ false };
+    std::atomic_bool contender_ready{ false };
+    std::atomic_bool submitted{ false };
+    std::thread contender([&]() {
+      contender_ready.store(true, std::memory_order_release);
+      if (hold_until_regular_dispatch) {
+        std::unique_lock lock(stream_state->mutex);
+        stream_state->cv.wait(lock, [&]() {
+          return stream_state->regular_dispatched || stream_state->stop_waiting;
+        });
+      } else {
+        while (!session.is_bootstrapped() && !stop_spinner.load(std::memory_order_acquire)) {
+          std::this_thread::yield();
+        }
+      }
+      if (!stop_spinner.load(std::memory_order_acquire)) {
+        session.write_priority_and_subscribe(
+          concurrent_priority_opaque,
+          make_minimal_mcbp_frame(0xb5, concurrent_priority_opaque),
+          noop_handler);
+        session.write_and_subscribe(concurrent_regular_opaque,
+                                    make_minimal_mcbp_frame(0x00, concurrent_regular_opaque),
+                                    noop_handler);
+        submitted.store(true, std::memory_order_release);
+      }
+    });
+
+    while (!contender_ready.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+
+    auto work = asio::make_work_guard(io);
+    const std::size_t expected_total = pending_priority_count + pending_regular_count + 2;
+    const auto deadline = std::chrono::steady_clock::now() + scaled_budget(std::chrono::seconds(2));
+    while (std::chrono::steady_clock::now() < deadline) {
+      io.run_one_for(std::chrono::milliseconds(5));
+      const std::scoped_lock lock(stream_state->mutex);
+      if (submitted.load(std::memory_order_acquire) &&
+          stream_state->post_bootstrap_frames.size() >= expected_total) {
+        break;
+      }
+    }
+    work.reset();
+
+    stop_spinner.store(true, std::memory_order_release);
+    {
+      const std::scoped_lock lock(stream_state->mutex);
+      stream_state->stop_waiting = true;
+    }
+    stream_state->cv.notify_all();
+    contender.join();
+    session.stop(couchbase::retry_reason::do_not_retry);
+    io.restart();
+    io.run();
+
+    std::vector<std::pair<std::uint8_t, std::uint32_t>> recorded;
+    {
+      const std::scoped_lock lock(stream_state->mutex);
+      recorded = stream_state->post_bootstrap_frames;
+    }
+
+    assert_false(static_cast<bool>(boot_ec), "recording stream bootstrap succeeds");
+    assert_eq(recorded.size(), expected_total, "all pending and concurrent frames flushed");
+    for (std::size_t i = 0; i < pending_priority_count; ++i) {
+      assert_eq(recorded[i].second,
+                static_cast<std::uint32_t>(1000 + i),
+                "pending priority frame flushed ahead of regular and concurrent submissions");
+    }
+    if (hold_until_regular_dispatch) {
+      assert_eq(recorded[pending_priority_count].second,
+                std::uint32_t{ 2000 },
+                "held contender allowed regular dispatch to start before concurrent submission");
+    }
+
+    std::vector<std::uint32_t> priority_opaques;
+    std::vector<std::uint32_t> regular_opaques;
+    std::size_t concurrent_priority_pos = recorded.size();
+    std::size_t concurrent_regular_pos = recorded.size();
+    for (std::size_t idx = 0; idx < recorded.size(); ++idx) {
+      const auto [opcode, opaque] = recorded[idx];
+      if (opcode == 0xb5) {
+        priority_opaques.push_back(opaque);
+        if (opaque == concurrent_priority_opaque) {
+          concurrent_priority_pos = idx;
+        }
+      } else if (opcode == 0x00) {
+        regular_opaques.push_back(opaque);
+        if (opaque == concurrent_regular_opaque) {
+          concurrent_regular_pos = idx;
+        }
+      }
+    }
+
+    assert_eq(priority_opaques.size(),
+              pending_priority_count + 1,
+              "all pending and concurrent priority frames recorded");
+    for (std::size_t i = 0; i < pending_priority_count; ++i) {
+      assert_eq(priority_opaques[i],
+                static_cast<std::uint32_t>(1000 + i),
+                "pending priority frame stayed ahead of concurrent priority submission");
+    }
+    assert_eq(priority_opaques.back(),
+              concurrent_priority_opaque,
+              "concurrent priority frame followed drained pending priority frames");
+
+    assert_eq(regular_opaques.size(),
+              pending_regular_count + 1,
+              "all pending and concurrent regular frames recorded");
+    for (std::size_t i = 0; i < pending_regular_count; ++i) {
+      assert_eq(regular_opaques[i],
+                static_cast<std::uint32_t>(2000 + i),
+                "pending regular frame stayed ahead of concurrent regular submission");
+    }
+    assert_eq(regular_opaques.back(),
+              concurrent_regular_opaque,
+              "concurrent regular frame followed drained pending regular frames");
+    assert_true(concurrent_priority_pos < concurrent_regular_pos,
+                "concurrent priority frame flushed before concurrent regular frame");
+  }
+}
 } // namespace
 
 auto
@@ -1292,6 +1728,10 @@ tests() -> test_suite
       { CASE(bootstrap_hello_updates_supported_features_bitmask) },
       { CASE(a_close_error_after_refused_connect_to_last_endpoint_advances_bootstrap) },
       { CASE(concurrent_config_updates_and_reads_are_race_free) },
+      { CASE(pending_priority_frames_preserve_fifo_ahead_of_post_bootstrap_priority_and_kv) },
+      { CASE(concurrent_priority_submission_cannot_overtake_pending_bootstrap_drain),
+        {},
+        timeout::network },
     },
   };
 }

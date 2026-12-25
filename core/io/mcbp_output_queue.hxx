@@ -28,13 +28,15 @@ namespace couchbase::core::io
  * Send-side buffering for an mcbp connection.
  *
  * A KV operation appends its encoded frame from the caller's thread while the connection's write
- * loop (`do_write` / the async_write completion) runs on an IO thread; this queue owns both buffers
- * and the single flag that coordinates them, so all of that state is mutated under one lock.
+ * loop (`do_write` / the async_write completion) runs on an IO thread; this queue owns the pending
+ * and in-flight buffers and the single flag that coordinates them, so all of that state is mutated
+ * under one lock.
  *
- * The flag exists to eliminate a per-operation `asio::post`. `enqueue()`/`mark_for_dispatch()` only
- * ask the caller to schedule a write on the idle -> scheduled transition; while a write is already
- * scheduled or in flight they return false, because the in-flight write's completion is what
- * re-drives the loop. Draining the queue to empty returns it to idle so the next enqueue re-arms.
+ * The flag exists to eliminate a per-operation `asio::post`. `enqueue()`, `enqueue_priority()`,
+ * and `mark_for_dispatch()` only ask the caller to schedule a write on the idle -> scheduled
+ * transition; while a write is already scheduled or in flight they return false, because the
+ * in-flight write's completion is what re-drives the loop. Draining the queue to empty returns it
+ * to idle so the next enqueue re-arms.
  */
 class mcbp_output_queue
 {
@@ -55,6 +57,20 @@ public:
   }
 
   /**
+   * Append a priority buffer so it flushes ahead of unsent regular buffers once any in-flight
+   * write completes.
+   *
+   * @return true if the caller must schedule a write (the queue transitioned from idle to
+   * scheduled); false if a write is already scheduled or in flight.
+   */
+  [[nodiscard]] auto enqueue_priority(buffer&& buf) -> bool
+  {
+    const std::scoped_lock lock(mutex_);
+    priority_output_.emplace_back(std::move(buf));
+    return arm();
+  }
+
+  /**
    * Append a buffer without requesting a write. Used to refill the queue before a single
    * mark_for_dispatch(), e.g. when draining the bootstrap pending buffer.
    */
@@ -62,6 +78,16 @@ public:
   {
     const std::scoped_lock lock(mutex_);
     output_.emplace_back(std::move(buf));
+  }
+
+  /**
+   * Append a priority buffer without requesting a write. Used when draining pre-bootstrap
+   * priority frames before a single mark_for_dispatch().
+   */
+  void stage_priority(buffer&& buf)
+  {
+    const std::scoped_lock lock(mutex_);
+    priority_output_.emplace_back(std::move(buf));
   }
 
   /**
@@ -73,14 +99,15 @@ public:
   [[nodiscard]] auto mark_for_dispatch() -> bool
   {
     const std::scoped_lock lock(mutex_);
-    if (output_.empty()) {
+    if (priority_output_.empty() && output_.empty()) {
       return false;
     }
     return arm();
   }
 
   /**
-   * Move all queued buffers into the writing batch so it can be handed to async_write.
+   * Move queued buffers into the writing batch so it can be handed to async_write.
+   * Priority buffers drain in their own batch ahead of regular buffers.
    *
    * @return true if there is a batch to send (see writing()); false if nothing is queued (the queue
    * is returned to idle) or a write is already in flight (left untouched).
@@ -92,6 +119,10 @@ public:
       // A batch is still in flight; issuing another async_write concurrently would corrupt the
       // stream. Leave it scheduled — the in-flight completion will re-drive us.
       return false;
+    }
+    if (!priority_output_.empty()) {
+      std::swap(writing_, priority_output_);
+      return true;
     }
     if (output_.empty()) {
       scheduled_ = false;
@@ -121,7 +152,7 @@ public:
   {
     const std::scoped_lock lock(mutex_);
     writing_.clear();
-    if (output_.empty()) {
+    if (priority_output_.empty() && output_.empty()) {
       scheduled_ = false;
       return false;
     }
@@ -134,6 +165,7 @@ public:
   void reset()
   {
     const std::scoped_lock lock(mutex_);
+    priority_output_.clear();
     output_.clear();
     writing_.clear();
     scheduled_ = false;
@@ -151,6 +183,7 @@ private:
     return true;
   }
 
+  std::vector<buffer> priority_output_{};
   std::vector<buffer> output_{};
   std::vector<buffer> writing_{};
   bool scheduled_{ false };
