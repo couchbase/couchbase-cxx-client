@@ -65,7 +65,7 @@ public:
    * Set lower limit and automatically format so that default date_time parser will be able to parse
    * it on the server.
    *
-   * @param value start limit as a `tm` (broken down timestamp)
+   * @param value start limit as a `tm` (broken down timestamp interpreted as UTC)
    *
    * @return this query for chaining purposes.
    *
@@ -92,7 +92,7 @@ public:
    * Set lower limit and automatically format so that default date_time parser will be able to parse
    * it on the server.
    *
-   * @param value start limit as a `tm` (broken down timestamp)
+   * @param value start limit as a `tm` (broken down timestamp interpreted as UTC)
    * @param inclusive whether to include limit value into the interval.
    *
    * @return this query for chaining purposes.
@@ -155,7 +155,7 @@ public:
    * Set upper limit and automatically format so that default date_time parser will be able to parse
    * it on the server.
    *
-   * @param value end limit as a `tm` (broken down timestamp)
+   * @param value end limit as a `tm` (broken down timestamp interpreted as UTC)
    *
    * @return this query for chaining purposes.
    *
@@ -182,7 +182,7 @@ public:
    * Set upper limit and automatically format so that default date_time parser will be able to parse
    * it on the server.
    *
-   * @param value end limit as a `tm` (broken down timestamp)
+   * @param value end limit as a `tm` (broken down timestamp interpreted as UTC)
    * @param inclusive whether to include limit value into the interval.
    *
    * @return this query for chaining purposes.

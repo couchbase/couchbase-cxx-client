@@ -32,6 +32,8 @@ namespace couchbase
 {
 
 static constexpr const char* iso_8601_format = "{:%Y-%m-%dT%H:%M:%S%z}";
+// Standard std::tm carries no portable UTC offset; interpret broken-down bounds as UTC.
+static constexpr const char* tm_iso_8601_format = "{:%Y-%m-%dT%H:%M:%S}+0000";
 
 auto
 date_range_query::start(std::chrono::system_clock::time_point value) -> date_range_query&
@@ -43,7 +45,7 @@ date_range_query::start(std::chrono::system_clock::time_point value) -> date_ran
 auto
 date_range_query::start(std::tm value) -> date_range_query&
 {
-  start_ = fmt::format(iso_8601_format, value);
+  start_ = fmt::format(tm_iso_8601_format, value);
   return *this;
 }
 
@@ -59,7 +61,7 @@ date_range_query::start(std::chrono::system_clock::time_point value, bool inclus
 auto
 date_range_query::start(std::tm value, bool inclusive) -> date_range_query&
 {
-  start_ = fmt::format(iso_8601_format, value);
+  start_ = fmt::format(tm_iso_8601_format, value);
   inclusive_start_ = inclusive;
   return *this;
 }
@@ -75,7 +77,7 @@ date_range_query::end(std::chrono::system_clock::time_point value) -> date_range
 auto
 date_range_query::end(std::tm value) -> date_range_query&
 {
-  end_ = fmt::format(iso_8601_format, value);
+  end_ = fmt::format(tm_iso_8601_format, value);
   return *this;
 }
 
@@ -91,7 +93,7 @@ date_range_query::end(std::chrono::system_clock::time_point value, bool inclusiv
 auto
 date_range_query::end(std::tm value, bool inclusive) -> date_range_query&
 {
-  end_ = fmt::format(iso_8601_format, value);
+  end_ = fmt::format(tm_iso_8601_format, value);
   inclusive_end_ = inclusive;
   return *this;
 }

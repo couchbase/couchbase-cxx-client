@@ -35,6 +35,7 @@
 #include <couchbase/conjunction_query.hxx>
 #include <couchbase/custom_filter_query.hxx>
 #include <couchbase/custom_score_query.hxx>
+#include <couchbase/date_range.hxx>
 #include <couchbase/date_range_query.hxx>
 #include <couchbase/disjunction_query.hxx>
 #include <couchbase/doc_id_query.hxx>
@@ -63,9 +64,11 @@
 #include <tao/json.hpp>
 #include <tao/json/to_string.hpp>
 
+#include <chrono>
 #include <cstdint>
 #include <ctime>
 #include <initializer_list>
+#include <optional>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -390,6 +393,86 @@ a_date_range_query_encodes_string_and_tm_bounds([[maybe_unused]] context& ctx)
 {"end":"2001-10-31T00:00:00+0000","field":"review_date","start":"2001-10-09T10:20:30+0000"}
 )"_json,
               "a std::tm is rendered in the wire format");
+
+    auto inclusive_query = couchbase::date_range_query()
+                             .field("review_date")
+                             .start(start_tm, /* inclusive= */ true)
+                             .end(end_tm, /* inclusive= */ false);
+    const auto inclusive_encoded = inclusive_query.encode();
+    assert_success(inclusive_encoded.ec, "the inclusive tm query encodes");
+    assert_eq(inclusive_encoded.query,
+              R"(
+{"end":"2001-10-31T00:00:00+0000","field":"review_date","inclusive_end":false,
+ "inclusive_start":true,"start":"2001-10-09T10:20:30+0000"}
+)"_json,
+              "std::tm bounds preserve requested inclusivity");
+  }
+
+  {
+    std::tm start_tm{};
+    start_tm.tm_year = 2025 - 1900;
+    start_tm.tm_mon = 0;
+    start_tm.tm_mday = 1;
+    start_tm.tm_isdst = 1;
+#if defined(__APPLE__) || defined(__linux__) || defined(__FreeBSD__)
+    start_tm.tm_gmtoff = -8 * 3600;
+#endif
+
+    std::tm end_tm{};
+    end_tm.tm_year = 2025 - 1900;
+    end_tm.tm_mon = 11;
+    end_tm.tm_mday = 31;
+    end_tm.tm_hour = 23;
+    end_tm.tm_min = 59;
+    end_tm.tm_sec = 59;
+
+    const couchbase::date_range both("both", start_tm, end_tm);
+    assert_eq(both.start(),
+              std::optional<std::string>{ "2025-01-01T00:00:00+0000" },
+              "std::tm start bound uses UTC regardless of dst or tm_gmtoff");
+    assert_eq(both.end(), std::optional<std::string>{ "2025-12-31T23:59:59+0000" }, "end bound");
+
+    const auto start_only = couchbase::date_range::with_start("start_only", start_tm);
+    assert_eq(
+      start_only.start(), std::optional<std::string>{ "2025-01-01T00:00:00+0000" }, "with_start");
+    assert_true(!start_only.end().has_value(), "with_start leaves end unset");
+
+    const auto end_only = couchbase::date_range::with_end("end_only", end_tm);
+    assert_true(!end_only.start().has_value(), "with_end leaves start unset");
+    assert_eq(end_only.end(), std::optional<std::string>{ "2025-12-31T23:59:59+0000" }, "with_end");
+  }
+
+  {
+    const auto has_utc_suffix = [](const std::string& value) {
+      return value.size() >= 5 && value.compare(value.size() - 5, 5, "+0000") == 0;
+    };
+    const auto start_tp = std::chrono::system_clock::from_time_t(1735689600);
+    const auto end_tp = std::chrono::system_clock::from_time_t(1767225599);
+
+    const couchbase::date_range range("year_2025", start_tp, end_tp);
+    assert_true(range.start().has_value(), "time_point start is set");
+    assert_true(range.start()->rfind("2025-01-01T00:00:00", 0) == 0,
+                "time_point start date prefix");
+    assert_true(has_utc_suffix(*range.start()), "time_point start UTC offset");
+    assert_true(range.end().has_value(), "time_point end is set");
+    assert_true(range.end()->rfind("2025-12-31T23:59:59", 0) == 0, "time_point end date prefix");
+    assert_true(has_utc_suffix(*range.end()), "time_point end UTC offset");
+
+    auto tp_query = couchbase::date_range_query()
+                      .field("review_date")
+                      .start(start_tp, /* inclusive= */ true)
+                      .end(end_tp, /* inclusive= */ false);
+    const auto tp_encoded = tp_query.encode();
+    assert_success(tp_encoded.ec, "time_point query encodes");
+    const auto encoded_start = tp_encoded.query.at("start").get_string();
+    const auto encoded_end = tp_encoded.query.at("end").get_string();
+    assert_true(encoded_start.rfind("2025-01-01T00:00:00", 0) == 0,
+                "encoded time_point start prefix");
+    assert_true(has_utc_suffix(encoded_start), "encoded time_point start UTC offset");
+    assert_true(encoded_end.rfind("2025-12-31T23:59:59", 0) == 0, "encoded time_point end prefix");
+    assert_true(has_utc_suffix(encoded_end), "encoded time_point end UTC offset");
+    assert_eq(tp_encoded.query.at("inclusive_start").get_boolean(), true, "inclusive_start");
+    assert_eq(tp_encoded.query.at("inclusive_end").get_boolean(), false, "inclusive_end");
   }
 }
 
