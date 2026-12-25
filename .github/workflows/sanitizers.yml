@@ -279,6 +279,9 @@ jobs:
         timeout-minutes: 20
         env:
           HOST: ${{ steps.cbdino.outputs.ip }}
+          # 7.0+ travel-sample holds 63,288 documents across _default, inventory, and tenant scopes.
+          SAMPLE_BUCKET: travel-sample
+          SAMPLE_MIN_ITEMS: "60000"
         run: ./bin/check-cluster
       - name: Run integration tests (${{ matrix.sanitizer }}, ${{ matrix.tls }})
         timeout-minutes: 120

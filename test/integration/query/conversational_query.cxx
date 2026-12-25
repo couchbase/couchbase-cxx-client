@@ -20,7 +20,6 @@
 
 #include "utils/integration_test_guard.hxx"
 #include "utils/mock_llm.hxx"
-#include "utils/test_data.hxx"
 
 #include "core/logger/logger.hxx"
 #include "core/operations/document_query.hxx"
@@ -189,16 +188,18 @@ query_node_addresses(::test::utils::integration_test_guard& integration) -> std:
 // cluster and the configuration barrier in query_node_addresses carry no deadline of their own.
 constexpr std::chrono::milliseconds allowlist_write_deadline{ 10s };
 constexpr std::chrono::milliseconds query_node_deadline{ 15s };
-// The cluster's query_timeout, which bounded the count before it retried.
+// Matches the cluster's query_timeout.
 constexpr std::chrono::milliseconds hotel_count_deadline{ 20s };
+constexpr std::chrono::milliseconds hotel_seed_deadline{ 10s };
 constexpr std::chrono::milliseconds allowlist_remove_deadline{ 5s };
 constexpr std::chrono::milliseconds fixture_budget =
   timeout::integration + allowlist_write_deadline + query_node_deadline + hotel_count_deadline +
-  allowlist_remove_deadline;
+  hotel_seed_deadline + allowlist_remove_deadline;
 
-// The bound on one probe in wait_for_query_nodes, before scaling, so a node that hangs leaves the
-// deadline to the others.
+// The bound on one attempt inside the fixture retry loops, before scaling, so a stalled request
+// leaves deadline budget for retries.
 constexpr std::chrono::milliseconds query_node_probe_timeout{ 5s };
+constexpr std::chrono::milliseconds hotel_setup_attempt_timeout{ 5s };
 
 // Admits the mock to the Query CURL allowlist for the lifetime of a case, as
 // origin() + mock_llm::path_prefix. Query matches entries as URL prefixes, path included.
@@ -440,33 +441,40 @@ hotel_collection(const couchbase::cluster& cluster) -> couchbase::collection
   return cluster.bucket("travel-sample").scope("inventory").collection("hotel");
 }
 
-// Fixture set-up only: retries the answers a loaded node gives, request_canceled, timeouts and
-// service_not_available (a 503), until the deadline. Any other error fails at once.
-void
-ensure_a_hotel(const couchbase::cluster& cluster)
+auto
+is_transient_setup_error(std::error_code ec) -> bool
 {
-  const auto budget = scaled_budget(hotel_count_deadline);
-  const auto deadline = std::chrono::steady_clock::now() + budget;
+  return ec == errc::common::request_canceled || ec == errc::common::ambiguous_timeout ||
+         ec == errc::common::unambiguous_timeout || ec == errc::common::service_not_available;
+}
+
+// Fixture set-up only: retries transient errors on the count query and seed upsert until each
+// deadline. Any other error fails at once.
+void
+ensure_a_paris_hotel(const couchbase::cluster& cluster)
+{
+  const auto count_budget = scaled_budget(hotel_count_deadline);
+  const auto count_deadline = std::chrono::steady_clock::now() + count_budget;
+  const auto attempt_timeout = scaled_budget(hotel_setup_attempt_timeout);
   couchbase::query_result result;
   while (true) {
-    auto [err, counted] = cluster
-                            .query("SELECT RAW COUNT(*) FROM `travel-sample`.inventory.hotel",
-                                   couchbase::query_options{}.timeout(time_left(deadline)))
-                            .get();
+    auto [err, counted] =
+      cluster
+        .query(
+          R"(SELECT RAW COUNT(*) FROM `travel-sample`.inventory.hotel h WHERE h.city = "Paris")",
+          couchbase::query_options{}.readonly(true).timeout(
+            std::min(time_left(count_deadline), attempt_timeout)))
+        .get();
     if (!err.ec()) {
       result = std::move(counted);
       break;
     }
-    const auto transient = err.ec() == errc::common::request_canceled ||
-                           err.ec() == errc::common::ambiguous_timeout ||
-                           err.ec() == errc::common::unambiguous_timeout ||
-                           err.ec() == errc::common::service_not_available;
-    if (!transient) {
-      assert_success(err, "the hotel collection can be counted");
+    if (!is_transient_setup_error(err.ec())) {
+      assert_success(err, "the Paris hotels can be counted");
     }
-    if (std::chrono::steady_clock::now() >= deadline) {
-      fail("the hotel collection could not be counted within " +
-           std::to_string(std::chrono::duration_cast<std::chrono::seconds>(budget).count()) +
+    if (std::chrono::steady_clock::now() >= count_deadline) {
+      fail("the Paris hotels could not be counted within " +
+           std::to_string(std::chrono::duration_cast<std::chrono::seconds>(count_budget).count()) +
            " s; last error: " + err.ec().message());
     }
     std::this_thread::sleep_for(200ms);
@@ -479,9 +487,28 @@ ensure_a_hotel(const couchbase::cluster& cluster)
   const tao::json::value hotel{ { "type", "hotel" },
                                 { "name", "Hotel Le M" },
                                 { "city", "Paris" } };
-  auto [upsert_err, upserted] =
-    hotel_collection(cluster).upsert(::test::utils::uniq_id("hotel"), hotel).get();
-  assert_success(upsert_err, "a hotel is stored");
+  const auto seed_budget = scaled_budget(hotel_seed_deadline);
+  const auto seed_deadline = std::chrono::steady_clock::now() + seed_budget;
+  while (true) {
+    auto [upsert_err, upserted] = hotel_collection(cluster)
+                                    .upsert("hotel_conversational_query_seed",
+                                            hotel,
+                                            couchbase::upsert_options{}.timeout(
+                                              std::min(time_left(seed_deadline), attempt_timeout)))
+                                    .get();
+    if (!upsert_err.ec()) {
+      return;
+    }
+    if (!is_transient_setup_error(upsert_err.ec())) {
+      assert_success(upsert_err, "a Paris hotel is stored");
+    }
+    if (std::chrono::steady_clock::now() >= seed_deadline) {
+      fail("a Paris hotel could not be stored within " +
+           std::to_string(std::chrono::duration_cast<std::chrono::seconds>(seed_budget).count()) +
+           " s; last error: " + upsert_err.ec().message());
+    }
+    std::this_thread::sleep_for(200ms);
+  }
 }
 
 struct fixture {
@@ -499,7 +526,7 @@ struct fixture {
     , allowlist{ integration, mock }
     , hotel{ conversational_keyspace::from_collection(hotel_collection(cluster)) }
   {
-    ensure_a_hotel(cluster);
+    ensure_a_paris_hotel(cluster);
   }
 
   [[nodiscard]] auto model() const -> conversational_model_options
