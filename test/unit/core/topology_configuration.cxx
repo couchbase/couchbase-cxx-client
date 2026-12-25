@@ -15,16 +15,19 @@
  *   limitations under the License.
  */
 
+#include "framework/errors.hxx"
 #include "framework/test_registry.hxx"
 #include "utils/topology_fixtures.hxx"
 
 #include "core/app_telemetry_address.hxx"
 #include "core/app_telemetry_meter.hxx"
 #include "core/bucket.hxx"
+#include "core/bucket_unit_test_api.hxx"
 #include "core/cluster_credentials.hxx"
 #include "core/cluster_options.hxx"
 #include "core/document_id.hxx"
 #include "core/impl/replica_utils.hxx"
+#include "core/impl/resolve_node_id.hxx"
 #include "core/logger/logger.hxx"
 #include "core/metrics/meter_wrapper.hxx"
 #include "core/origin.hxx"
@@ -1420,6 +1423,326 @@ select_network_matches_without_help_from_the_external_fallback([[maybe_unused]] 
             "TLS seed matches the alternate TLS port");
 }
 
+void
+non_kv_nodes_in_nodes_ext_do_not_shift_vbucket_server_group_or_session_lookups(
+  [[maybe_unused]] context& ctx)
+{
+  constexpr std::string_view json = R"({
+    "revEpoch": 1,
+    "rev": 5,
+    "name": "default",
+    "nodeLocator": "vbucket",
+    "nodesExt": [
+      {
+        "hostname": "query-0.example.com",
+        "serverGroup": "group-a",
+        "nodeUUID": "query-0-uuid",
+        "services": { "n1ql": 8093 }
+      },
+      {
+        "thisNode": true,
+        "hostname": "kv-0.example.com",
+        "serverGroup": "group-b",
+        "nodeUUID": "kv-0-uuid",
+        "services": { "kv": 11210 }
+      },
+      {
+        "hostname": "search-0.example.com",
+        "serverGroup": "group-c",
+        "nodeUUID": "search-0-uuid",
+        "services": { "fts": 8094 }
+      },
+      {
+        "hostname": "kv-1.example.com",
+        "serverGroup": "group-d",
+        "nodeUUID": "kv-1-uuid",
+        "services": { "kv": 11211 }
+      }
+    ],
+    "vBucketServerMap": {
+      "numReplicas": 1,
+      "vBucketMap": [[0, 1]],
+      "vBucketMapForward": [[1, 2]]
+    }
+  })";
+
+  const auto config = std::make_shared<configuration>(
+    couchbase::core::protocol::parse_config(json, "kv-0.example.com", 11210));
+  assert_eq(config->kv_node_count(), std::size_t{ 2 }, "only KV entries occupy vBucket slots");
+  assert_eq(config->index_for_this_node(),
+            std::size_t{ 0 },
+            "thisNode KV server index ignores preceding query-only node");
+  const couchbase::core::document_id id{ "default", "_default", "_default", "doc-key" };
+
+  const auto group_a = couchbase::core::impl::effective_nodes(
+    id, config, read_preference::selected_server_group, "group-a");
+  assert_eq(
+    group_a.size(), std::size_t{ 0 }, "query-only nodesExt[0] does not match server index 0");
+
+  const auto group_b = couchbase::core::impl::effective_nodes(
+    id, config, read_preference::selected_server_group, "group-b");
+  assert_eq(group_b.size(), std::size_t{ 1 }, "vBucket server index 0 resolves to kv-0 (group-b)");
+  assert_false(group_b[0].is_replica, "group-b holds the active copy");
+  assert_eq(group_b[0].index, std::size_t{ 0 }, "active copy chain index is 0");
+
+  const auto group_c = couchbase::core::impl::effective_nodes(
+    id, config, read_preference::selected_server_group, "group-c");
+  assert_eq(
+    group_c.size(), std::size_t{ 0 }, "search-only nodesExt[2] does not match server index 1");
+
+  const auto group_d = couchbase::core::impl::effective_nodes(
+    id, config, read_preference::selected_server_group, "group-d");
+  assert_eq(group_d.size(), std::size_t{ 1 }, "vBucket server index 1 resolves to kv-1 (group-d)");
+  assert_true(group_d[0].is_replica, "group-d holds the first replica");
+  assert_eq(group_d[0].index, std::size_t{ 1 }, "replica chain index is 1");
+
+  const auto [nid_ec, nid] = couchbase::core::impl::resolve_node_id_from_config(
+    config, "doc-key", couchbase::core::topology::transport::plain);
+  assert_success(nid_ec, "resolve_node_id_from_config resolves active copy");
+  assert_eq(nid.id(), std::string{ "kv-0-uuid" }, "vBucket server index 0 resolves to kv-0 UUID");
+
+  assert_true(config->server_by_vbucket_forward(0, 0) == std::size_t{ 1 },
+              "forward index 1 is within KV node count");
+  assert_false(config->server_by_vbucket_forward(0, 1).has_value(),
+               "forward index 2 exceeds KV node count and is rejected");
+
+  auto oob_cfg = *config;
+  oob_cfg.vbmap = configuration::vbucket_map{ { 0, 2 } };
+  assert_false(oob_cfg.server_by_vbucket(0, 1).has_value(),
+               "vbmap index 2 exceeds KV node count and is rejected");
+  const auto oob_decision =
+    couchbase::core::impl::resolve_replica_index(oob_cfg, 0, 0, /* wrap */ false);
+  assert_eq(oob_decision.ec,
+            couchbase::errc::key_value::replica_index_currently_unavailable,
+            "replica index pointing past KV node count is treated as unavailable");
+
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  couchbase::core::cluster_credentials auth{};
+  auth.username = "user";
+  auth.password = "pass";
+  auth.allowed_sasl_mechanisms = { "PLAIN" };
+  couchbase::core::cluster_options opts{};
+  opts.enable_lazy_connections = true;
+  auto b = std::make_shared<couchbase::core::bucket>(
+    "client-id",
+    io,
+    tls,
+    couchbase::core::tracing::tracer_wrapper::create(nullptr, nullptr),
+    couchbase::core::metrics::meter_wrapper::create(nullptr, nullptr),
+    std::make_shared<couchbase::core::orphan_reporter>(io,
+                                                       couchbase::core::orphan_reporter_options{}),
+    std::make_shared<couchbase::core::app_telemetry_meter>(),
+    "default",
+    couchbase::core::origin{ auth, "kv-0.example.com", 11210, opts },
+    std::vector<couchbase::core::protocol::hello_feature>{},
+    nullptr);
+  b->update_config(*config);
+  assert_true(b->connect_session(0), "slot 0 connects kv-0");
+  assert_true(b->connect_session(1), "slot 1 connects kv-1");
+  assert_false(b->connect_session(2), "slot 2 does not exist past KV node count");
+  const auto s0 = b->unit_test_api().find_session_by_index(0);
+  const auto s1 = b->unit_test_api().find_session_by_index(1);
+  assert_true(s0.has_value() && s0->bootstrap_hostname() == "kv-0.example.com" &&
+                s0->bootstrap_port_number() == 11210,
+              "sessions_[0] targets kv-0 (group-b), matching effective_nodes()");
+  assert_true(s1.has_value() && s1->bootstrap_hostname() == "kv-1.example.com" &&
+                s1->bootstrap_port_number() == 11211,
+              "sessions_[1] targets kv-1 (group-d), matching effective_nodes()");
+  b->close();
+  io.run();
+}
+
+void
+nodes_ext_entries_past_nodes_array_keep_other_services_without_kv_slots(
+  [[maybe_unused]] context& ctx)
+{
+  constexpr std::string_view json = R"({
+    "revEpoch": 1,
+    "rev": 7,
+    "name": "default",
+    "nodeLocator": "vbucket",
+    "nodes": [
+      { "hostname": "node1.example.com:8091" },
+      { "hostname": "node2.example.com:8091" }
+    ],
+    "nodesExt": [
+      {
+        "thisNode": true,
+        "hostname": "node1.example.com",
+        "serverGroup": "g0",
+        "services": { "kv": 11210, "kvSSL": 11207, "mgmt": 8091 }
+      },
+      {
+        "hostname": "node2.example.com",
+        "serverGroup": "g1",
+        "services": { "kv": 11210, "kvSSL": 11207, "mgmt": 8091 }
+      },
+      {
+        "hostname": "node3.example.com",
+        "serverGroup": "g2",
+        "services": { "kv": 11210, "kvSSL": 11207, "n1ql": 8093, "mgmt": 8091 },
+        "alternateAddresses": {
+          "external": {
+            "hostname": "ext3.example.com",
+            "ports": { "kv": 31210, "kvSSL": 31207, "n1ql": 38093 }
+          }
+        }
+      }
+    ],
+    "vBucketServerMap": {
+      "numReplicas": 1,
+      "vBucketMap": [[0, 1], [2, 0]],
+      "vBucketMapForward": [[2, 1], [0, 1]]
+    }
+  })";
+
+  const auto config = std::make_shared<configuration>(
+    couchbase::core::protocol::parse_config(json, "node1.example.com", 11210));
+  assert_eq(config->nodes.size(), std::size_t{ 3 }, "all three nodesExt entries remain in nodes");
+
+  const auto& evicted = config->nodes[2];
+  assert_eq(evicted.services_plain.query.value_or(0),
+            std::uint16_t{ 8093 },
+            "evicted node keeps default query port");
+  assert_eq(evicted.port_or("external", couchbase::core::service_type::query, false, 0),
+            std::uint16_t{ 38093 },
+            "evicted node keeps external query port");
+  assert_false(evicted.services_plain.key_value.has_value(),
+               "evicted node has no default plain kv port");
+  assert_false(evicted.services_tls.key_value.has_value(),
+               "evicted node has no default tls kv port");
+  assert_eq(evicted.port_or("external", couchbase::core::service_type::key_value, false, 0),
+            std::uint16_t{ 0 },
+            "evicted node has no external plain kv port");
+  assert_eq(evicted.port_or("external", couchbase::core::service_type::key_value, true, 0),
+            std::uint16_t{ 0 },
+            "evicted node has no external tls kv port");
+
+  assert_true(config->server_by_vbucket(0, 0) == std::size_t{ 0 }, "vb 0 active is 0");
+  assert_true(config->server_by_vbucket(0, 1) == std::size_t{ 1 }, "vb 0 replica is 1");
+  assert_false(config->server_by_vbucket(1, 0).has_value(),
+               "vb 1 active index 2 is past bounded KV node count");
+  assert_false(config->server_by_vbucket_forward(0, 0).has_value(),
+               "forward index 2 is past bounded KV node count");
+  assert_true(config->server_by_vbucket_with_forward(0, 0) == std::size_t{ 0 },
+              "out-of-range forward index falls back to vbmap");
+
+  std::string vb1_key{};
+  for (int k = 0; k < 64; ++k) {
+    auto candidate = fmt::format("key-{}", k);
+    if (config->map_key(candidate, 0).first == 1) {
+      vb1_key = std::move(candidate);
+      break;
+    }
+  }
+  assert_false(vb1_key.empty(), "found key mapping to vBucket 1");
+  const couchbase::core::document_id id{ "default", "_default", "_default", vb1_key };
+  const auto g2 = couchbase::core::impl::effective_nodes(
+    id, config, read_preference::selected_server_group, "g2");
+  assert_eq(
+    g2.size(), std::size_t{ 0 }, "evicted node past nodes bound never matches effective_nodes");
+  const auto g0 = couchbase::core::impl::effective_nodes(
+    id, config, read_preference::selected_server_group, "g0");
+  assert_eq(g0.size(), std::size_t{ 1 }, "replica slot 0 on vBucket 1 still matches g0");
+
+  const auto zero_port_blank =
+    couchbase::core::topology::make_blank_configuration("127.0.0.1", 0, 0);
+  assert_eq(zero_port_blank.kv_node_count(),
+            std::size_t{ 0 },
+            "port 0 does not count as an active KV service");
+
+  constexpr std::string_view empty_nodes_json = R"({
+    "rev": 8,
+    "name": "default",
+    "nodeLocator": "vbucket",
+    "nodes": [],
+    "nodesExt": [
+      { "hostname": "node1.example.com", "services": { "kv": 11210, "n1ql": 8093 } }
+    ],
+    "vBucketServerMap": { "numReplicas": 0, "vBucketMap": [[0]] }
+  })";
+  const auto empty_nodes_cfg =
+    couchbase::core::protocol::parse_config(empty_nodes_json, "node1.example.com", 11210);
+  assert_eq(empty_nodes_cfg.kv_node_count(), std::size_t{ 0 }, "empty nodes array yields 0 KV");
+  assert_eq(empty_nodes_cfg.nodes[0].services_plain.query.value_or(0),
+            std::uint16_t{ 8093 },
+            "empty nodes array preserves non-KV ports");
+  assert_false(empty_nodes_cfg.server_by_vbucket(0, 0).has_value(),
+               "empty nodes array rejects vBucket index 0");
+
+  constexpr std::string_view null_nodes_json = R"({
+    "rev": 9,
+    "name": "default",
+    "nodeLocator": "vbucket",
+    "nodes": null,
+    "nodesExt": [
+      { "thisNode": true, "hostname": "node1.example.com", "services": { "kv": 11210 } }
+    ],
+    "vBucketServerMap": { "numReplicas": 0, "vBucketMap": [[0]] }
+  })";
+  const auto null_nodes_cfg =
+    couchbase::core::protocol::parse_config(null_nodes_json, "node1.example.com", 11210);
+  assert_eq(null_nodes_cfg.kv_node_count(), std::size_t{ 1 }, "null nodes imposes no bound");
+
+  constexpr std::string_view longer_nodes_json = R"({
+    "rev": 9,
+    "name": "default",
+    "nodeLocator": "vbucket",
+    "nodes": [
+      { "hostname": "node1.example.com:8091" },
+      { "hostname": "node2.example.com:8091" },
+      { "hostname": "node3.example.com:8091" }
+    ],
+    "nodesExt": [
+      { "thisNode": true, "hostname": "node1.example.com", "services": { "kv": 11210 } }
+    ],
+    "vBucketServerMap": { "numReplicas": 0, "vBucketMap": [[0]] }
+  })";
+  const auto longer_nodes_cfg =
+    couchbase::core::protocol::parse_config(longer_nodes_json, "node1.example.com", 11210);
+  assert_eq(
+    longer_nodes_cfg.kv_node_count(), std::size_t{ 1 }, "longer nodes array keeps all KV entries");
+
+  // Preserve CXXCBC-1319 slot numbering when a non-KV node precedes an unreachable KV node.
+  constexpr std::string_view mixed_external_json = R"({
+    "revEpoch": 1,
+    "rev": 10,
+    "name": "default",
+    "nodeLocator": "vbucket",
+    "nodesExt": [
+      { "hostname": "q0.internal", "serverGroup": "gq", "services": { "n1ql": 8093 } },
+      { "hostname": "kv0.internal", "serverGroup": "g0", "services": { "kv": 11210 } },
+      {
+        "thisNode": true,
+        "hostname": "kv1.internal",
+        "serverGroup": "g1",
+        "services": { "kv": 11210 },
+        "alternateAddresses": {
+          "external": { "hostname": "ext1.example.com", "ports": { "kv": 31210 } }
+        }
+      }
+    ],
+    "vBucketServerMap": { "numReplicas": 1, "vBucketMap": [[0, 1]] }
+  })";
+  const auto mixed_ext = std::make_shared<configuration>(
+    couchbase::core::protocol::parse_config(mixed_external_json, "kv1.internal", 11210));
+  assert_eq(mixed_ext->kv_node_count(), std::size_t{ 2 }, "two KV slots despite query prefix");
+  assert_eq(mixed_ext->index_for_this_node(),
+            std::size_t{ 1 },
+            "thisNode KV-1 stays at slot 1 behind unreachable KV-0");
+  assert_eq(couchbase::core::impl::effective_nodes(
+              id, mixed_ext, read_preference::selected_server_group, "g0")
+              .size(),
+            std::size_t{ 1 },
+            "slot 0 resolves to unreachable KV-0 group g0");
+  assert_eq(couchbase::core::impl::effective_nodes(
+              id, mixed_ext, read_preference::selected_server_group, "g1")
+              .size(),
+            std::size_t{ 1 },
+            "slot 1 resolves to reachable KV-1 group g1");
+}
+
 } // namespace
 
 auto
@@ -1480,6 +1803,12 @@ tests() -> test_suite
       { CASE(auto_selection_reports_fallback_when_no_seed_node_matches), {}, timeout::instant },
       { CASE(the_external_fallback_does_not_claim_to_cover_every_node), {}, timeout::instant },
       { CASE(a_given_network_is_explicit_and_missing_names_are_flagged), {}, timeout::instant },
+      { CASE(non_kv_nodes_in_nodes_ext_do_not_shift_vbucket_server_group_or_session_lookups),
+        {},
+        timeout::fast },
+      { CASE(nodes_ext_entries_past_nodes_array_keep_other_services_without_kv_slots),
+        {},
+        timeout::instant },
     },
   };
 }

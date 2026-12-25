@@ -76,7 +76,7 @@ data_node_count(const topology::configuration& config) -> std::uint32_t
 {
   return static_cast<std::uint32_t>(
     std::count_if(config.nodes.begin(), config.nodes.end(), [](const auto& node) {
-      return node.services_plain.key_value.has_value() || node.services_tls.key_value.has_value();
+      return node.has_kv_service();
     }));
 }
 } // namespace
@@ -176,8 +176,8 @@ vbucket_map_ready(const topology::configuration& config) -> bool
       return false;
     }
     for (std::size_t i = 0; i < copies; ++i) {
-      if (chain[i] < 0 || static_cast<std::size_t>(chain[i]) >=
-                            config.nodes.size()) { // -1 => copy not yet assigned to a node
+      if (chain[i] < 0 ||
+          config.kv_node_by_server_index(static_cast<std::size_t>(chain[i])) == nullptr) {
         return false;
       }
     }

@@ -27,6 +27,7 @@
 #include "core/cluster_label_listener.hxx"
 #include "core/cluster_options.hxx"
 #include "core/config_listener.hxx"
+#include "core/error_context/key_value_status_code.hxx"
 #include "core/impl/dns_srv_tracker.hxx"
 #include "core/io/dns_config.hxx"
 #include "core/io/http_session_manager.hxx"
@@ -35,6 +36,7 @@
 #include "core/metrics/noop_meter.hxx"
 #include "core/origin.hxx"
 #include "core/orphan_reporter.hxx"
+#include "core/protocol/cmd_get_cluster_config.hxx"
 #include "core/tls_context_provider.hxx"
 #include "core/topology/configuration.hxx"
 #include "core/tracing/noop_tracer.hxx"
@@ -177,14 +179,16 @@ public:
     if (stopped_.exchange(true, std::memory_order_acq_rel)) {
       return;
     }
+    if (!thread_.joinable()) {
+      std::error_code ec;
+      socket_.close(ec);
+      return;
+    }
     asio::post(io_, [this]() {
       std::error_code ec;
       socket_.close(ec);
-      io_.stop();
     });
-    if (thread_.joinable()) {
-      thread_.join();
-    }
+    thread_.join();
   }
 
 private:
@@ -702,9 +706,9 @@ class loopback_kv_server
 {
 public:
   explicit loopback_kv_server(std::string config_json)
-    : acceptor_{ io_, asio::ip::tcp::endpoint{ asio::ip::make_address("127.0.0.1"), 0 } }
+    : config_json_{ std::move(config_json) }
+    , acceptor_{ io_, asio::ip::tcp::endpoint{ asio::ip::make_address("127.0.0.1"), 0 } }
     , port_{ acceptor_.local_endpoint().port() }
-    , config_json_{ std::move(config_json) }
   {
   }
 
@@ -739,6 +743,65 @@ public:
     silent_.store(silent, std::memory_order_release);
   }
 
+  void set_poll_config_status(std::uint16_t status)
+  {
+    poll_config_status_.store(status, std::memory_order_release);
+  }
+
+  void set_drop_config_polls(bool drop)
+  {
+    drop_config_polls_.store(drop, std::memory_order_release);
+  }
+
+  void set_poll_config_json(std::string json)
+  {
+    const std::scoped_lock lock(mutex_);
+    poll_config_json_ = std::move(json);
+  }
+
+  void set_hold_bootstrap_config(bool hold)
+  {
+    hold_bootstrap_config_.store(hold, std::memory_order_release);
+  }
+
+  [[nodiscard]] auto held_bootstrap_config_count() const -> std::size_t
+  {
+    return held_bootstrap_config_count_.load(std::memory_order_acquire);
+  }
+
+  void release_held_bootstrap_config()
+  {
+    hold_bootstrap_config_.store(false, std::memory_order_release);
+    asio::post(io_, [this]() {
+      std::vector<held_config_reply> pending{};
+      {
+        const std::scoped_lock lock(mutex_);
+        pending.swap(held_bootstrap_replies_);
+      }
+      for (auto& reply : pending) {
+        if (!stopped_.load(std::memory_order_acquire)) {
+          send_resp(reply.state->sock, reply.opcode, 0, reply.opaque, reply.json, 0x01);
+          read_header(reply.state);
+        }
+      }
+    });
+  }
+
+  [[nodiscard]] auto poll_requests() const -> std::size_t
+  {
+    return poll_requests_.load(std::memory_order_acquire);
+  }
+
+  [[nodiscard]] auto poll_error_responses() const -> std::size_t
+  {
+    return poll_error_responses_.load(std::memory_order_acquire);
+  }
+
+  [[nodiscard]] auto active_connections() const -> std::size_t
+  {
+    return active_connections_.load(std::memory_order_acquire);
+  }
+
   void drop_active_connections()
   {
     asio::post(io_, [this]() {
@@ -764,24 +827,41 @@ public:
     if (stopped_.exchange(true, std::memory_order_acq_rel)) {
       return;
     }
+    if (!thread_.joinable()) {
+      std::error_code ec;
+      acceptor_.close(ec);
+      const std::scoped_lock lock(mutex_);
+      held_bootstrap_replies_.clear();
+      return;
+    }
     asio::post(io_, [this]() {
       std::error_code ec;
       acceptor_.close(ec);
+      {
+        const std::scoped_lock lock(mutex_);
+        held_bootstrap_replies_.clear();
+      }
       for (auto& sock : sockets_) {
         sock->close(ec);
       }
       sockets_.clear();
-      io_.stop();
     });
-    if (thread_.joinable()) {
-      thread_.join();
-    }
+    thread_.join();
   }
 
 private:
   struct conn_state {
     std::shared_ptr<asio::ip::tcp::socket> sock;
     std::array<std::uint8_t, 24> hdr{};
+    bool bootstrap_config_sent{ false };
+    std::atomic<std::size_t>* active_counter{ nullptr };
+
+    ~conn_state()
+    {
+      if (active_counter != nullptr) {
+        active_counter->fetch_sub(1, std::memory_order_acq_rel);
+      }
+    }
   };
 
   void send_resp(const std::shared_ptr<asio::ip::tcp::socket>& sock,
@@ -825,6 +905,8 @@ private:
       if (!silent_.load(std::memory_order_acquire)) {
         auto state = std::make_shared<conn_state>();
         state->sock = sock;
+        active_connections_.fetch_add(1, std::memory_order_acq_rel);
+        state->active_counter = &active_connections_;
         read_header(std::move(state));
       }
       accept_next();
@@ -858,10 +940,35 @@ private:
             send_resp(state->sock, opcode, 0, opaque, "PLAIN");
           } else if (opcode == 0xb5) {
             config_requests_.fetch_add(1, std::memory_order_acq_rel);
+            const bool is_poll = state->bootstrap_config_sent;
+            state->bootstrap_config_sent = true;
+            if (is_poll) {
+              poll_requests_.fetch_add(1, std::memory_order_acq_rel);
+              if (drop_config_polls_.load(std::memory_order_acquire)) {
+                read_header(state);
+                return;
+              }
+              const auto poll_status = poll_config_status_.load(std::memory_order_acquire);
+              if (poll_status != 0) {
+                poll_error_responses_.fetch_add(1, std::memory_order_acq_rel);
+                send_resp(state->sock, opcode, poll_status, opaque);
+                read_header(state);
+                return;
+              }
+            }
             std::string json;
             {
               const std::scoped_lock lock(mutex_);
-              json = config_json_;
+              json = (is_poll && !poll_config_json_.empty()) ? poll_config_json_ : config_json_;
+            }
+            if (!is_poll && hold_bootstrap_config_.load(std::memory_order_acquire)) {
+              {
+                const std::scoped_lock lock(mutex_);
+                held_bootstrap_replies_.push_back(
+                  held_config_reply{ state, opcode, opaque, std::move(json) });
+              }
+              held_bootstrap_config_count_.fetch_add(1, std::memory_order_acq_rel);
+              return;
             }
             send_resp(state->sock, opcode, 0, opaque, json, 0x01);
           }
@@ -883,15 +990,31 @@ private:
       });
   }
 
+  struct held_config_reply {
+    std::shared_ptr<conn_state> state;
+    std::uint8_t opcode{ 0 };
+    std::uint32_t opaque{ 0 };
+    std::string json{};
+  };
+
+  std::atomic_bool silent_{ false };
+  std::atomic_bool drop_config_polls_{ false };
+  std::atomic_bool hold_bootstrap_config_{ false };
+  std::atomic<std::uint16_t> poll_config_status_{ 0 };
+  std::atomic_bool stopped_{ false };
+  std::atomic<std::size_t> accepted_{ 0 };
+  std::atomic<std::size_t> active_connections_{ 0 };
+  std::atomic<std::size_t> config_requests_{ 0 };
+  std::atomic<std::size_t> held_bootstrap_config_count_{ 0 };
+  std::atomic<std::size_t> poll_requests_{ 0 };
+  std::atomic<std::size_t> poll_error_responses_{ 0 };
+  std::mutex mutex_{};
+  std::string config_json_;
+  std::string poll_config_json_{};
+  std::vector<held_config_reply> held_bootstrap_replies_{};
   asio::io_context io_{};
   asio::ip::tcp::acceptor acceptor_;
   std::uint16_t port_;
-  std::mutex mutex_{};
-  std::string config_json_;
-  std::atomic_bool silent_{ false };
-  std::atomic_bool stopped_{ false };
-  std::atomic<std::size_t> accepted_{ 0 };
-  std::atomic<std::size_t> config_requests_{ 0 };
   std::vector<std::shared_ptr<asio::ip::tcp::socket>> sockets_{};
   std::thread thread_{};
 };
@@ -1171,6 +1294,1514 @@ rebootstrap_preserves_existing_healthy_session_to_same_address([[maybe_unused]] 
   assert_true(preserved,
               "rebootstrap preserved existing healthy bootstrapped session at same address");
 }
+
+auto
+make_two_node_kv_config_json(std::int64_t epoch,
+                             std::int64_t rev,
+                             std::uint16_t port_0,
+                             std::uint16_t port_1,
+                             std::size_t this_index) -> std::string
+{
+  return fmt::format(
+    R"({{"revEpoch":{},"rev":{},"name":"default","nodeLocator":"vbucket","nodesExt":[{{"hostname":"127.0.0.1","services":{{"kv":{}}}{}}},{{"hostname":"127.0.0.1","services":{{"kv":{}}}{}}}],"vBucketServerMap":{{"numReplicas":1,"vBucketMap":[[0,1],[1,0]]}}}})",
+    epoch,
+    rev,
+    port_0,
+    this_index == 0 ? R"(,"thisNode":true)" : "",
+    port_1,
+    this_index == 1 ? R"(,"thisNode":true)" : "");
+}
+
+struct io_runner {
+  asio::io_context io{};
+  asio::executor_work_guard<asio::io_context::executor_type> work{ asio::make_work_guard(io) };
+  std::thread thread{ [this]() {
+    io.run();
+  } };
+
+  void stop()
+  {
+    work.reset();
+    if (thread.joinable()) {
+      thread.join();
+    }
+  }
+
+  ~io_runner()
+  {
+    stop();
+  }
+};
+
+struct cluster_guard {
+  couchbase::core::cluster& cluster;
+  bool closed{ false };
+
+  void close()
+  {
+    if (closed) {
+      return;
+    }
+    closed = true;
+    std::promise<void> close_p;
+    auto close_f = close_p.get_future();
+    cluster.close([&close_p]() {
+      close_p.set_value();
+    });
+    close_f.get();
+  }
+
+  ~cluster_guard()
+  {
+    close();
+  }
+};
+
+void
+run_poll_exhaustion_rebootstrap_case(bool drop_replies,
+                                     std::uint16_t error_status = static_cast<std::uint16_t>(
+                                       couchbase::core::key_value_status_code::unknown_command),
+                                     bool lazy_connections = false)
+{
+  loopback_kv_server old_node_0{ "" };
+  loopback_kv_server old_node_1{ "" };
+  old_node_0.set_config_json(
+    make_two_node_kv_config_json(5, 50, old_node_0.port(), old_node_1.port(), 0));
+  old_node_1.set_config_json(
+    make_two_node_kv_config_json(5, 50, old_node_0.port(), old_node_1.port(), 1));
+  old_node_0.start();
+  old_node_1.start();
+
+  loopback_kv_server replacement_node{ "" };
+  replacement_node.set_config_json(make_kv_config_json(1, 2, replacement_node.port()));
+  replacement_node.start();
+
+  loopback_dns_srv_server dns{ "127.0.0.1", old_node_0.port() };
+  dns.start();
+
+  io_runner runner{};
+
+  couchbase::core::cluster_options options{};
+  options.enable_dns_srv = true;
+  options.enable_lazy_connections = lazy_connections;
+  options.dns_config =
+    couchbase::core::io::dns::dns_config{ "127.0.0.1", dns.port(), scaled_budget(500ms) };
+  options.bootstrap_timeout = scaled_budget(1s);
+  options.connect_timeout = scaled_budget(1s);
+  options.key_value_timeout = scaled_budget(150ms);
+  options.config_poll_interval = scaled_budget(100ms);
+  options.config_poll_floor = scaled_budget(50ms);
+
+  auto cluster = couchbase::core::cluster(runner.io);
+  cluster_guard cluster_cleanup{ cluster };
+  {
+    std::promise<std::error_code> open_p;
+    auto open_f = open_p.get_future();
+    cluster.open(
+      couchbase::core::origin{ make_credentials(), "cluster.test.local", "11210", options },
+      [&open_p](std::error_code ec) {
+        open_p.set_value(ec);
+      });
+    assert_success(open_f.get(), "cluster opens via loopback DNS SRV server");
+  }
+  {
+    std::promise<std::error_code> bucket_p;
+    auto bucket_f = bucket_p.get_future();
+    cluster.open_bucket("default", [&bucket_p](std::error_code ec) {
+      bucket_p.set_value(ec);
+    });
+    assert_success(bucket_f.get(), "bucket opens against two-node cluster");
+  }
+
+  if (!lazy_connections) {
+    const auto ready_deadline = std::chrono::steady_clock::now() + scaled_budget(3s);
+    while (old_node_1.config_requests() == 0 && std::chrono::steady_clock::now() < ready_deadline) {
+      std::this_thread::sleep_for(10ms);
+    }
+    assert_true(old_node_1.config_requests() >= 1, "second KV node bootstrapped");
+    // Server increments config_requests before the client finishes processing the reply.
+    std::this_thread::sleep_for(50ms);
+  }
+
+  const auto queries_before = dns.queries_received();
+  assert_eq(replacement_node.config_requests(),
+            std::size_t{ 0 },
+            "replacement node has no traffic before poll exhaustion");
+
+  dns.set_target("127.0.0.1", replacement_node.port());
+  if (drop_replies) {
+    old_node_0.set_drop_config_polls(true);
+    old_node_1.set_drop_config_polls(true);
+  } else {
+    old_node_0.set_poll_config_status(error_status);
+    old_node_1.set_poll_config_status(error_status);
+  }
+
+  const auto wait_deadline =
+    std::chrono::steady_clock::now() + scaled_budget(drop_replies ? 8s : 3s);
+  while (replacement_node.config_requests() == 0 &&
+         std::chrono::steady_clock::now() < wait_deadline) {
+    std::this_thread::sleep_for(20ms);
+  }
+
+  const auto queries_after = dns.queries_received();
+  const auto replacement_configs = replacement_node.config_requests();
+  const auto polls_0 = old_node_0.poll_requests();
+  const auto polls_1 = old_node_1.poll_requests();
+
+  cluster_cleanup.close();
+  runner.stop();
+  dns.stop();
+  old_node_0.stop();
+  old_node_1.stop();
+  replacement_node.stop();
+
+  assert_true(polls_0 >= 1, "first KV node received config poll");
+  if (!lazy_connections) {
+    assert_true(polls_1 >= 1, "second KV node received config poll");
+  }
+  assert_true(queries_after > queries_before,
+              "bucket poll exhaustion across live KV sessions triggered DNS SRV refresh");
+  assert_true(replacement_configs >= 1, "DNS SRV refresh rebootstrapped onto replacement KV node");
+}
+
+void
+bucket_poll_exhaustion_on_errors_triggers_srv_refresh_and_rebootstrap([[maybe_unused]] context& ctx)
+{
+  run_poll_exhaustion_rebootstrap_case(/* drop_replies */ false);
+}
+
+void
+bucket_poll_exhaustion_on_timeouts_triggers_srv_refresh_and_rebootstrap(
+  [[maybe_unused]] context& ctx)
+{
+  run_poll_exhaustion_rebootstrap_case(/* drop_replies */ true);
+}
+
+void
+bucket_poll_exhaustion_on_wire_temporary_failure_and_lazy_mode_triggers_srv_refresh(
+  [[maybe_unused]] context& ctx)
+{
+  run_poll_exhaustion_rebootstrap_case(
+    /* drop_replies */ false,
+    static_cast<std::uint16_t>(couchbase::core::key_value_status_code::temporary_failure),
+    /* lazy_connections */ true);
+}
+
+void
+bucket_poll_partial_failure_does_not_trigger_srv_refresh([[maybe_unused]] context& ctx)
+{
+  loopback_kv_server failing_node{ "" };
+  loopback_kv_server healthy_node{ "" };
+  failing_node.set_config_json(
+    make_two_node_kv_config_json(1, 10, failing_node.port(), healthy_node.port(), 0));
+  healthy_node.set_config_json(
+    make_two_node_kv_config_json(1, 10, failing_node.port(), healthy_node.port(), 1));
+  failing_node.start();
+  healthy_node.start();
+
+  loopback_dns_srv_server dns{ "127.0.0.1", failing_node.port() };
+  dns.start();
+
+  io_runner runner{};
+
+  couchbase::core::cluster_options options{};
+  options.enable_dns_srv = true;
+  options.dns_config =
+    couchbase::core::io::dns::dns_config{ "127.0.0.1", dns.port(), scaled_budget(500ms) };
+  options.bootstrap_timeout = scaled_budget(1s);
+  options.connect_timeout = scaled_budget(1s);
+  options.key_value_timeout = scaled_budget(200ms);
+  options.config_poll_interval = scaled_budget(80ms);
+  options.config_poll_floor = scaled_budget(50ms);
+
+  auto cluster = couchbase::core::cluster(runner.io);
+  cluster_guard cluster_cleanup{ cluster };
+  {
+    std::promise<std::error_code> open_p;
+    auto open_f = open_p.get_future();
+    cluster.open(
+      couchbase::core::origin{ make_credentials(), "cluster.test.local", "11210", options },
+      [&open_p](std::error_code ec) {
+        open_p.set_value(ec);
+      });
+    assert_success(open_f.get(), "cluster opens via loopback DNS SRV server");
+  }
+  {
+    std::promise<std::error_code> bucket_p;
+    auto bucket_f = bucket_p.get_future();
+    cluster.open_bucket("default", [&bucket_p](std::error_code ec) {
+      bucket_p.set_value(ec);
+    });
+    assert_success(bucket_f.get(), "bucket opens against two-node cluster");
+  }
+
+  const auto ready_deadline = std::chrono::steady_clock::now() + scaled_budget(3s);
+  while (healthy_node.config_requests() == 0 && std::chrono::steady_clock::now() < ready_deadline) {
+    std::this_thread::sleep_for(10ms);
+  }
+  assert_true(healthy_node.config_requests() >= 1, "healthy sibling KV node bootstrapped");
+  // Server increments config_requests before the client finishes processing the reply.
+  std::this_thread::sleep_for(50ms);
+
+  const auto healthy_before = healthy_node.poll_requests();
+  const auto queries_before = dns.queries_received();
+  failing_node.set_poll_config_status(
+    static_cast<std::uint16_t>(couchbase::core::key_value_status_code::unknown_command));
+
+  const auto poll_deadline = std::chrono::steady_clock::now() + scaled_budget(3s);
+  while (failing_node.poll_error_responses() < 2 &&
+         std::chrono::steady_clock::now() < poll_deadline) {
+    std::this_thread::sleep_for(20ms);
+  }
+  const auto healthy_target = std::max(healthy_before + 2, healthy_node.poll_requests() + 1);
+  while (healthy_node.poll_requests() < healthy_target &&
+         std::chrono::steady_clock::now() < poll_deadline) {
+    std::this_thread::sleep_for(20ms);
+  }
+
+  const auto queries_after = dns.queries_received();
+  const auto failing_errors = failing_node.poll_error_responses();
+  const auto healthy_polls = healthy_node.poll_requests();
+
+  cluster_cleanup.close();
+  runner.stop();
+  dns.stop();
+  failing_node.stop();
+  healthy_node.stop();
+
+  assert_true(failing_errors >= 2, "failing node sent repeated post-injection error replies");
+  assert_true(healthy_polls >= healthy_before + 2, "healthy sibling handled fallback polls");
+  assert_eq(queries_after,
+            queries_before,
+            "partial poll failure with a healthy sibling does not trigger DNS SRV refresh");
+}
+
+void
+bucket_poll_exhaustion_skips_srv_refresh_for_zero_kv_nodes_and_missing_network(
+  [[maybe_unused]] context& ctx)
+{
+  {
+    loopback_kv_server poll_target{ "" };
+    poll_target.set_config_json(make_kv_config_json(1, 1, poll_target.port()));
+    poll_target.set_poll_config_status(
+      static_cast<std::uint16_t>(couchbase::core::key_value_status_code::unknown_command));
+    poll_target.start();
+
+    loopback_dns_srv_server dns{ "127.0.0.1", poll_target.port() };
+    dns.start();
+
+    asio::io_context io{};
+    couchbase::core::tls_context_provider tls{};
+    couchbase::core::io::dns::dns_config dns_cfg{ "127.0.0.1", dns.port(), scaled_budget(500ms) };
+    auto tracker = std::make_shared<couchbase::core::impl::dns_srv_tracker>(
+      io, "cluster.test.local", dns_cfg, /* use_tls */ false, /* refresh_cooldown */ 10s);
+
+    couchbase::core::cluster_options options{};
+    options.enable_lazy_connections = true;
+    options.config_poll_interval = 30s;
+    options.config_poll_floor = 50ms;
+    couchbase::core::origin origin{ make_credentials(), "127.0.0.1", poll_target.port(), options };
+
+    auto bucket = std::make_shared<couchbase::core::bucket>(
+      "client-id",
+      io,
+      tls,
+      couchbase::core::tracing::tracer_wrapper::create(nullptr, nullptr),
+      couchbase::core::metrics::meter_wrapper::create(nullptr, nullptr),
+      std::make_shared<couchbase::core::orphan_reporter>(
+        io, couchbase::core::orphan_reporter_options{}),
+      std::make_shared<couchbase::core::app_telemetry_meter>(),
+      "default",
+      origin,
+      std::vector<couchbase::core::protocol::hello_feature>{},
+      tracker);
+
+    couchbase::core::io::mcbp_session session(
+      "client-id", {}, io, origin, nullptr, "default", {}, nullptr);
+    bool session_ready{ false };
+    session.bootstrap([&](std::error_code ec, const configuration&) {
+      assert_success(ec, "helper session bootstrapped");
+      session_ready = true;
+      io.stop();
+    });
+    io.run_for(scaled_budget(2s));
+    assert_true(session_ready, "helper session reached bootstrapped state");
+
+    configuration zero_kv{};
+    zero_kv.epoch = 1;
+    zero_kv.rev = 2;
+    zero_kv.node_locator = configuration::node_locator_type::vbucket;
+    zero_kv.vbmap = configuration::vbucket_map{ { 0 } };
+    configuration::node query_only{};
+    query_only.index = 0;
+    query_only.hostname = "127.0.0.1";
+    query_only.services_plain.query = 8093;
+    zero_kv.nodes.push_back(query_only);
+    bucket->update_config(zero_kv);
+    bucket->unit_test_api().add_session(0, session);
+
+    bucket->fetch_config();
+    const auto deadline = std::chrono::steady_clock::now() + scaled_budget(2s);
+    while (poll_target.poll_requests() == 0 && std::chrono::steady_clock::now() < deadline) {
+      io.restart();
+      io.run_for(10ms);
+    }
+    io.restart();
+    io.run_for(scaled_budget(150ms));
+
+    const auto polls_seen = poll_target.poll_requests();
+    const auto dns_queries = dns.queries_received();
+    bucket->close();
+    io.restart();
+    io.run();
+    dns.stop();
+    poll_target.stop();
+
+    assert_true(polls_seen >= 1, "poll reached the session");
+    assert_eq(dns_queries,
+              std::size_t{ 0 },
+              "zero-KV-node configuration does not trigger a DNS SRV refresh");
+  }
+
+  // Missing-network temporary_failure must not refresh DNS SRV (CXXCBC-1319).
+  {
+    loopback_kv_server node{ "" };
+    const auto valid_external_json = fmt::format(
+      R"({{"revEpoch":1,"rev":1,"name":"default","nodeLocator":"vbucket","nodesExt":[{{"thisNode":true,"hostname":"internal.local","services":{{"kv":11210}},"alternateAddresses":{{"external":{{"hostname":"127.0.0.1","ports":{{"kv":{}}}}}}}}}],"vBucketServerMap":{{"numReplicas":0,"vBucketMap":[[0]]}}}})",
+      node.port());
+    const std::string missing_external_json =
+      R"({"revEpoch":1,"rev":2,"name":"default","nodeLocator":"vbucket","nodesExt":[{"thisNode":true,"hostname":"internal.local","services":{"kv":11210}}],"vBucketServerMap":{"numReplicas":0,"vBucketMap":[[0]]}})";
+    node.set_config_json(valid_external_json);
+    node.set_poll_config_json(missing_external_json);
+    node.start();
+
+    loopback_dns_srv_server dns{ "127.0.0.1", node.port() };
+    dns.start();
+
+    asio::io_context io{};
+    couchbase::core::tls_context_provider tls{};
+    couchbase::core::io::dns::dns_config dns_cfg{ "127.0.0.1", dns.port(), scaled_budget(500ms) };
+    auto tracker = std::make_shared<couchbase::core::impl::dns_srv_tracker>(
+      io, "cluster.test.local", dns_cfg, /* use_tls */ false, /* refresh_cooldown */ 10s);
+
+    couchbase::core::cluster_options options{};
+    options.network = "external";
+    options.enable_tls = false;
+    options.config_poll_interval = 30s;
+    options.config_poll_floor = 50ms;
+
+    auto bucket = std::make_shared<couchbase::core::bucket>(
+      "client-id",
+      io,
+      tls,
+      couchbase::core::tracing::tracer_wrapper::create(nullptr, nullptr),
+      couchbase::core::metrics::meter_wrapper::create(nullptr, nullptr),
+      std::make_shared<couchbase::core::orphan_reporter>(
+        io, couchbase::core::orphan_reporter_options{}),
+      std::make_shared<couchbase::core::app_telemetry_meter>(),
+      "default",
+      couchbase::core::origin{ make_credentials(), "127.0.0.1", node.port(), options },
+      std::vector<couchbase::core::protocol::hello_feature>{},
+      tracker);
+
+    bool bootstrapped{ false };
+    bucket->bootstrap([&](std::error_code ec, const configuration&) {
+      assert_success(ec, "external bucket bootstrapped");
+      bootstrapped = true;
+      io.stop();
+    });
+    io.run_for(scaled_budget(2s));
+    assert_true(bootstrapped, "external bucket reached bootstrapped state");
+
+    const auto polls_before = node.poll_requests();
+    bucket->fetch_config();
+    const auto deadline = std::chrono::steady_clock::now() + scaled_budget(2s);
+    while (node.poll_requests() <= polls_before && std::chrono::steady_clock::now() < deadline) {
+      io.restart();
+      io.run_for(10ms);
+    }
+    io.restart();
+    io.run_for(scaled_budget(150ms));
+
+    const auto polls_after = node.poll_requests();
+    const auto dns_queries = dns.queries_received();
+    bucket->close();
+    io.restart();
+    io.run();
+    dns.stop();
+    node.stop();
+
+    assert_true(polls_after > polls_before, "missing-network poll reached node");
+    assert_eq(dns_queries,
+              std::size_t{ 0 },
+              "missing active-network config reply does not trigger a DNS SRV refresh");
+  }
+}
+
+void
+bucket_poll_exhaustion_after_node_removal_triggers_srv_refresh([[maybe_unused]] context& ctx)
+{
+  loopback_kv_server node_a{ "" };
+  loopback_kv_server node_b{ "" };
+  node_a.set_config_json(make_two_node_kv_config_json(5, 50, node_a.port(), node_b.port(), 0));
+  node_b.set_config_json(make_two_node_kv_config_json(5, 50, node_a.port(), node_b.port(), 1));
+  node_a.start();
+  node_b.start();
+
+  loopback_kv_server replacement_node{ "" };
+  replacement_node.set_config_json(make_kv_config_json(1, 2, replacement_node.port()));
+  replacement_node.start();
+
+  loopback_dns_srv_server dns{ "127.0.0.1", replacement_node.port() };
+  dns.start();
+
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  couchbase::core::io::dns::dns_config dns_cfg{ "127.0.0.1", dns.port(), scaled_budget(500ms) };
+  auto tracker = std::make_shared<couchbase::core::impl::dns_srv_tracker>(
+    io, "cluster.test.local", dns_cfg, /* use_tls */ false, /* refresh_cooldown */ 10s);
+
+  std::atomic_bool refresh_called{ false };
+  couchbase::core::cluster_options options{};
+  options.key_value_timeout = scaled_budget(200ms);
+  options.config_poll_interval = 30s;
+  options.config_poll_floor = 50ms;
+
+  auto bucket = std::make_shared<couchbase::core::bucket>(
+    "client-id",
+    io,
+    tls,
+    couchbase::core::tracing::tracer_wrapper::create(nullptr, nullptr),
+    couchbase::core::metrics::meter_wrapper::create(nullptr, nullptr),
+    std::make_shared<couchbase::core::orphan_reporter>(io,
+                                                       couchbase::core::orphan_reporter_options{}),
+    std::make_shared<couchbase::core::app_telemetry_meter>(),
+    "default",
+    couchbase::core::origin{ make_credentials(), "127.0.0.1", node_a.port(), options },
+    std::vector<couchbase::core::protocol::hello_feature>{},
+    tracker);
+
+  tracker->on_refresh([&](couchbase::core::origin::node_list seeds) {
+    refresh_called.store(true, std::memory_order_release);
+    bucket->rebootstrap(std::move(seeds));
+  });
+
+  bool bootstrapped{ false };
+  bucket->bootstrap([&](std::error_code ec, const configuration&) {
+    assert_success(ec, "two-node bucket bootstrapped");
+    bootstrapped = true;
+    io.stop();
+  });
+  io.run_for(scaled_budget(2s));
+  assert_true(bootstrapped, "bucket reached bootstrapped state");
+
+  const auto b_deadline = std::chrono::steady_clock::now() + scaled_budget(2s);
+  while (node_b.config_requests() == 0 && std::chrono::steady_clock::now() < b_deadline) {
+    io.restart();
+    io.run_for(10ms);
+  }
+  assert_true(node_b.config_requests() >= 1, "second KV node bootstrapped");
+  io.restart();
+  io.run_for(scaled_budget(50ms));
+
+  const auto shrunk_json = fmt::format(
+    R"({{"revEpoch":5,"rev":51,"name":"default","nodeLocator":"vbucket","nodesExt":[{{"thisNode":true,"hostname":"127.0.0.1","services":{{"kv":{}}}}}],"vBucketServerMap":{{"numReplicas":0,"vBucketMap":[[0],[0]]}}}})",
+    node_a.port());
+  const auto shrunk_cfg =
+    couchbase::core::protocol::parse_config(shrunk_json, "127.0.0.1", node_a.port());
+  bucket->update_config(shrunk_cfg);
+
+  const auto shrink_deadline = std::chrono::steady_clock::now() + scaled_budget(2s);
+  while (node_b.active_connections() > 0 && std::chrono::steady_clock::now() < shrink_deadline) {
+    io.restart();
+    io.run_for(10ms);
+  }
+  assert_eq(node_b.active_connections(),
+            std::size_t{ 0 },
+            "removed node B session was closed after two-to-one topology shrink");
+  assert_eq(node_a.accepted_count(),
+            std::size_t{ 1 },
+            "surviving node A session was reused across topology shrink");
+
+  node_a.set_poll_config_status(
+    static_cast<std::uint16_t>(couchbase::core::key_value_status_code::unknown_command));
+  bucket->fetch_config();
+
+  const auto rebootstrap_deadline = std::chrono::steady_clock::now() + scaled_budget(2s);
+  while (replacement_node.config_requests() == 0 &&
+         std::chrono::steady_clock::now() < rebootstrap_deadline) {
+    io.restart();
+    io.run_for(10ms);
+  }
+
+  const auto node_a_errors = node_a.poll_error_responses();
+  const auto dns_queries = dns.queries_received();
+  const auto replacement_configs = replacement_node.config_requests();
+  const bool refreshed = refresh_called.load(std::memory_order_acquire);
+
+  tracker->clear_refresh_callback();
+  bucket->close();
+  io.restart();
+  io.run();
+  dns.stop();
+  node_a.stop();
+  node_b.stop();
+  replacement_node.stop();
+
+  assert_true(node_a_errors >= 1, "surviving node A received failing poll after shrink");
+  assert_true(refreshed, "dns_srv_tracker invoked refresh callback after node removal");
+  assert_true(dns_queries >= 1, "poll exhaustion after node removal triggers DNS SRV query");
+  assert_true(replacement_configs >= 1,
+              "DNS SRV refresh after node removal rebootstraps onto replacement node");
+}
+
+void
+bucket_poll_exhaustion_after_mid_poll_topology_update_skips_srv_refresh(
+  [[maybe_unused]] context& ctx)
+{
+  loopback_kv_server node_a{ "" };
+  loopback_kv_server node_c{ "" };
+  node_a.set_config_json(make_kv_config_json(1, 10, node_a.port()));
+  node_a.set_drop_config_polls(true);
+  node_c.set_config_json(make_two_node_kv_config_json(1, 11, node_a.port(), node_c.port(), 1));
+  node_a.start();
+  node_c.start();
+
+  loopback_dns_srv_server dns{ "127.0.0.1", node_a.port() };
+  dns.start();
+
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  couchbase::core::io::dns::dns_config dns_cfg{ "127.0.0.1", dns.port(), scaled_budget(500ms) };
+  auto tracker = std::make_shared<couchbase::core::impl::dns_srv_tracker>(
+    io, "cluster.test.local", dns_cfg, /* use_tls */ false, /* refresh_cooldown */ 10s);
+
+  couchbase::core::cluster_options options{};
+  options.config_poll_interval = 0ms;
+  options.config_poll_floor = 50ms;
+
+  auto bucket = std::make_shared<couchbase::core::bucket>(
+    "client-id",
+    io,
+    tls,
+    couchbase::core::tracing::tracer_wrapper::create(nullptr, nullptr),
+    couchbase::core::metrics::meter_wrapper::create(nullptr, nullptr),
+    std::make_shared<couchbase::core::orphan_reporter>(io,
+                                                       couchbase::core::orphan_reporter_options{}),
+    std::make_shared<couchbase::core::app_telemetry_meter>(),
+    "default",
+    couchbase::core::origin{ make_credentials(), "127.0.0.1", node_a.port(), options },
+    std::vector<couchbase::core::protocol::hello_feature>{},
+    tracker);
+
+  bool bootstrapped{ false };
+  bucket->bootstrap([&](std::error_code ec, const configuration&) {
+    assert_success(ec, "single-node bucket bootstrapped");
+    bootstrapped = true;
+    io.stop();
+  });
+  io.run_for(scaled_budget(2s));
+  assert_true(bootstrapped, "bucket reached bootstrapped state");
+
+  bucket->fetch_config();
+  const auto poll_deadline = std::chrono::steady_clock::now() + scaled_budget(2s);
+  while (node_a.poll_requests() == 0 && std::chrono::steady_clock::now() < poll_deadline) {
+    io.restart();
+    io.run_for(10ms);
+  }
+  assert_true(node_a.poll_requests() >= 1, "in-flight poll reached node A");
+
+  const auto updated_cfg = couchbase::core::protocol::parse_config(
+    make_two_node_kv_config_json(1, 11, node_a.port(), node_c.port(), 0),
+    "127.0.0.1",
+    node_a.port());
+  bucket->update_config(updated_cfg);
+
+  const auto c_deadline = std::chrono::steady_clock::now() + scaled_budget(2s);
+  while (node_c.config_requests() == 0 && std::chrono::steady_clock::now() < c_deadline) {
+    io.restart();
+    io.run_for(10ms);
+  }
+  assert_true(node_c.config_requests() >= 1, "healthy node C bootstrapped during in-flight poll");
+
+  io.restart();
+  // Config fetch timeout is clamped to at least 1 s (min_config_fetch_timeout).
+  io.run_for(1200ms + scaled_budget(300ms));
+
+  const auto dns_queries = dns.queries_received();
+  bucket->close();
+  io.restart();
+  io.run();
+  dns.stop();
+  node_a.stop();
+  node_c.stop();
+
+  assert_eq(dns_queries,
+            std::size_t{ 0 },
+            "stale poll timeout after topology update does not erase healthy node C or refresh");
+}
+
+void
+bucket_poll_exhaustion_with_no_bucket_candidate_does_not_erase_excluded_endpoint(
+  [[maybe_unused]] context& ctx)
+{
+  loopback_kv_server node_a{ "" };
+  loopback_kv_server node_b{ "" };
+  node_a.set_config_json(make_two_node_kv_config_json(1, 10, node_a.port(), node_b.port(), 0));
+  node_b.set_config_json(make_two_node_kv_config_json(1, 10, node_a.port(), node_b.port(), 1));
+  node_a.start();
+  node_b.start();
+
+  loopback_dns_srv_server dns{ "127.0.0.1", node_a.port() };
+  dns.start();
+
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  couchbase::core::io::dns::dns_config dns_cfg{ "127.0.0.1", dns.port(), scaled_budget(500ms) };
+  auto tracker = std::make_shared<couchbase::core::impl::dns_srv_tracker>(
+    io, "cluster.test.local", dns_cfg, /* use_tls */ false, /* refresh_cooldown */ 10s);
+
+  couchbase::core::cluster_options options{};
+  options.key_value_timeout = scaled_budget(200ms);
+  options.config_poll_interval = 30s;
+  options.config_poll_floor = 50ms;
+
+  auto bucket = std::make_shared<couchbase::core::bucket>(
+    "client-id",
+    io,
+    tls,
+    couchbase::core::tracing::tracer_wrapper::create(nullptr, nullptr),
+    couchbase::core::metrics::meter_wrapper::create(nullptr, nullptr),
+    std::make_shared<couchbase::core::orphan_reporter>(io,
+                                                       couchbase::core::orphan_reporter_options{}),
+    std::make_shared<couchbase::core::app_telemetry_meter>(),
+    "default",
+    couchbase::core::origin{ make_credentials(), "127.0.0.1", node_a.port(), options },
+    std::vector<couchbase::core::protocol::hello_feature>{},
+    tracker);
+
+  bool bootstrapped{ false };
+  bucket->bootstrap([&](std::error_code ec, const configuration&) {
+    assert_success(ec, "two-node bucket bootstrapped");
+    bootstrapped = true;
+    io.stop();
+  });
+  io.run_for(scaled_budget(2s));
+  assert_true(bootstrapped, "bucket reached bootstrapped state");
+
+  const auto b_deadline = std::chrono::steady_clock::now() + scaled_budget(2s);
+  while (node_b.config_requests() == 0 && std::chrono::steady_clock::now() < b_deadline) {
+    io.restart();
+    io.run_for(10ms);
+  }
+  assert_true(node_b.config_requests() >= 1, "second KV node bootstrapped");
+  io.restart();
+  io.run_for(scaled_budget(50ms));
+
+  node_a.set_poll_config_status(
+    static_cast<std::uint16_t>(couchbase::core::key_value_status_code::unknown_command));
+  node_b.set_poll_config_status(
+    static_cast<std::uint16_t>(couchbase::core::key_value_status_code::no_bucket));
+
+  bucket->fetch_config();
+  const auto poll_deadline = std::chrono::steady_clock::now() + scaled_budget(2s);
+  while ((node_a.poll_error_responses() == 0 || node_b.poll_error_responses() == 0) &&
+         std::chrono::steady_clock::now() < poll_deadline) {
+    io.restart();
+    io.run_for(10ms);
+  }
+  io.restart();
+  io.run_for(scaled_budget(150ms));
+
+  const auto a_errors = node_a.poll_error_responses();
+  const auto b_errors = node_b.poll_error_responses();
+  const auto dns_queries = dns.queries_received();
+
+  bucket->close();
+  io.restart();
+  io.run();
+  dns.stop();
+  node_a.stop();
+  node_b.stop();
+
+  assert_true(a_errors >= 1, "node A returned eligible poll error");
+  assert_true(b_errors >= 1, "node B returned no_bucket (request_canceled)");
+  assert_eq(dns_queries,
+            std::size_t{ 0 },
+            "excluded no_bucket endpoint is not reported with sibling's eligible error");
+}
+
+auto
+wait_for_bucket_revision(const std::shared_ptr<couchbase::core::bucket>& bucket,
+                         std::int64_t expected_rev,
+                         std::chrono::milliseconds budget) -> bool
+{
+  const auto deadline = std::chrono::steady_clock::now() + budget;
+  while (std::chrono::steady_clock::now() < deadline) {
+    std::optional<std::int64_t> observed{};
+    bucket->with_configuration(
+      [&observed](std::error_code ec,
+                  const std::shared_ptr<couchbase::core::topology::configuration>& cfg) {
+        if (!ec && cfg != nullptr && cfg->rev.has_value()) {
+          observed = *cfg->rev;
+        }
+      });
+    if (observed == expected_rev) {
+      return true;
+    }
+    std::this_thread::sleep_for(1ms);
+  }
+  return false;
+}
+
+void
+concurrent_topology_shrink_does_not_restore_removed_endpoint_in_tracker(
+  [[maybe_unused]] context& ctx)
+{
+  loopback_kv_server node_a{ "" };
+  loopback_kv_server node_b{ "" };
+  loopback_kv_server replacement_node{ "" };
+  const auto single_rev1 = fmt::format(
+    R"({{"revEpoch":1,"rev":1,"name":"default","nodeLocator":"vbucket","nodesExt":[{{"thisNode":true,"hostname":"127.0.0.1","services":{{"kv":{}}}}}],"vBucketServerMap":{{"numReplicas":0,"vBucketMap":[[0],[0]]}}}})",
+    node_a.port());
+  node_a.set_config_json(single_rev1);
+  node_b.set_config_json(make_two_node_kv_config_json(1, 2, node_a.port(), node_b.port(), 1));
+  replacement_node.set_config_json(make_kv_config_json(1, 5, replacement_node.port()));
+  node_a.start();
+  node_b.start();
+  replacement_node.start();
+
+  loopback_dns_srv_server dns{ "127.0.0.1", replacement_node.port() };
+  dns.start();
+
+  struct gated_bootstrap_listener : couchbase::core::impl::bootstrap_state_listener {
+    std::shared_ptr<couchbase::core::impl::dns_srv_tracker> inner;
+    std::chrono::milliseconds gate_budget;
+    std::atomic_bool gate_armed{ false };
+    std::atomic_bool timed_out{ false };
+    std::mutex mu{};
+    std::condition_variable cv{};
+    bool entered{ false };
+    bool released{ false };
+
+    gated_bootstrap_listener(std::shared_ptr<couchbase::core::impl::dns_srv_tracker> tracker,
+                             std::chrono::milliseconds budget)
+      : inner(std::move(tracker))
+      , gate_budget(budget)
+    {
+    }
+
+    void report_bootstrap_error(const std::string& endpoint, std::error_code ec) override
+    {
+      inner->report_bootstrap_error(endpoint, ec);
+    }
+
+    void report_bootstrap_success(const std::vector<std::string>& endpoints) override
+    {
+      if (endpoints.size() == 2 && gate_armed.exchange(false, std::memory_order_acq_rel)) {
+        std::unique_lock lock(mu);
+        entered = true;
+        cv.notify_all();
+        if (!cv.wait_for(lock, gate_budget, [this]() {
+              return released;
+            })) {
+          timed_out.store(true, std::memory_order_release);
+        }
+      }
+      inner->report_bootstrap_success(endpoints);
+    }
+
+    void register_config_listener(
+      std::shared_ptr<couchbase::core::config_listener> listener) override
+    {
+      inner->register_config_listener(std::move(listener));
+    }
+
+    void unregister_config_listener(
+      std::shared_ptr<couchbase::core::config_listener> listener) override
+    {
+      inner->unregister_config_listener(std::move(listener));
+    }
+
+    void release()
+    {
+      const std::scoped_lock lock(mu);
+      released = true;
+      cv.notify_all();
+    }
+  };
+
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  couchbase::core::io::dns::dns_config dns_cfg{ "127.0.0.1", dns.port(), scaled_budget(500ms) };
+  auto tracker = std::make_shared<couchbase::core::impl::dns_srv_tracker>(
+    io, "cluster.test.local", dns_cfg, /* use_tls */ false, /* refresh_cooldown */ 10s);
+  auto gated = std::make_shared<gated_bootstrap_listener>(tracker, scaled_budget(2s));
+
+  couchbase::core::cluster_options options{};
+  options.enable_lazy_connections = true;
+  options.config_poll_interval = 0ms;
+  options.config_poll_floor = 50ms;
+
+  auto bucket = std::make_shared<couchbase::core::bucket>(
+    "client-id",
+    io,
+    tls,
+    couchbase::core::tracing::tracer_wrapper::create(nullptr, nullptr),
+    couchbase::core::metrics::meter_wrapper::create(nullptr, nullptr),
+    std::make_shared<couchbase::core::orphan_reporter>(io,
+                                                       couchbase::core::orphan_reporter_options{}),
+    std::make_shared<couchbase::core::app_telemetry_meter>(),
+    "default",
+    couchbase::core::origin{ make_credentials(), "127.0.0.1", node_a.port(), options },
+    std::vector<couchbase::core::protocol::hello_feature>{},
+    gated);
+
+  std::atomic_bool refresh_called{ false };
+  tracker->on_refresh([&](couchbase::core::origin::node_list seeds) {
+    refresh_called.store(true, std::memory_order_release);
+    bucket->rebootstrap(std::move(seeds));
+  });
+
+  bool bootstrapped{ false };
+  bucket->bootstrap([&](std::error_code ec, const configuration&) {
+    assert_success(ec, "single-node lazy bucket bootstrapped");
+    bootstrapped = true;
+    io.stop();
+  });
+  io.run_for(scaled_budget(2s));
+  assert_true(bootstrapped, "bucket reached bootstrapped state");
+
+  const auto cfg_ab = couchbase::core::protocol::parse_config(
+    make_two_node_kv_config_json(1, 2, node_a.port(), node_b.port(), 0),
+    "127.0.0.1",
+    node_a.port());
+  const auto single_rev3 = fmt::format(
+    R"({{"revEpoch":1,"rev":3,"name":"default","nodeLocator":"vbucket","nodesExt":[{{"thisNode":true,"hostname":"127.0.0.1","services":{{"kv":{}}}}}],"vBucketServerMap":{{"numReplicas":0,"vBucketMap":[[0],[0]]}}}})",
+    node_a.port());
+  const auto cfg_a =
+    couchbase::core::protocol::parse_config(single_rev3, "127.0.0.1", node_a.port());
+
+  gated->gate_armed.store(true, std::memory_order_release);
+  std::thread t1([&]() {
+    bucket->update_config(cfg_ab);
+  });
+  bool reached{ false };
+  {
+    std::unique_lock lock(gated->mu);
+    reached = gated->cv.wait_for(lock, scaled_budget(2s), [&]() {
+      return gated->entered;
+    });
+  }
+  if (!reached) {
+    gated->release();
+    t1.join();
+    tracker->clear_refresh_callback();
+    bucket->close();
+    io.restart();
+    io.run();
+    dns.stop();
+    node_a.stop();
+    node_b.stop();
+    replacement_node.stop();
+  }
+  assert_true(reached, "rev 2 update paused before tracker publication");
+  std::thread t2([&]() {
+    bucket->update_config(cfg_a);
+  });
+  const bool rev3_committed = wait_for_bucket_revision(bucket, 3, scaled_budget(2s));
+  gated->release();
+  t1.join();
+  t2.join();
+  const bool gate_timed_out = gated->timed_out.load(std::memory_order_acquire);
+  if (!rev3_committed || gate_timed_out) {
+    tracker->clear_refresh_callback();
+    bucket->close();
+    io.restart();
+    io.run();
+    dns.stop();
+    node_a.stop();
+    node_b.stop();
+    replacement_node.stop();
+  }
+  assert_true(rev3_committed, "rev 3 topology shrink committed before releasing rev 2 gate");
+  assert_false(gate_timed_out, "rev 2 publication gate released before timing out");
+
+  node_a.set_poll_config_status(
+    static_cast<std::uint16_t>(couchbase::core::key_value_status_code::unknown_command));
+  bucket->fetch_config();
+
+  const auto deadline = std::chrono::steady_clock::now() + scaled_budget(2s);
+  while (replacement_node.config_requests() == 0 && std::chrono::steady_clock::now() < deadline) {
+    io.restart();
+    io.run_for(10ms);
+  }
+
+  const auto node_a_errors = node_a.poll_error_responses();
+  const auto dns_queries = dns.queries_received();
+  const auto replacement_configs = replacement_node.config_requests();
+  const bool refreshed = refresh_called.load(std::memory_order_acquire);
+
+  tracker->clear_refresh_callback();
+  bucket->close();
+  io.restart();
+  io.run();
+  dns.stop();
+  node_a.stop();
+  node_b.stop();
+  replacement_node.stop();
+
+  assert_true(node_a_errors >= 1, "node A received failing poll after concurrent shrink");
+  assert_true(refreshed, "serialized tracker publications preserved shrunk endpoint set");
+  assert_true(dns_queries >= 1, "poll exhaustion triggered DNS SRV query after concurrent shrink");
+  assert_true(replacement_configs >= 1,
+              "DNS SRV refresh rebootstrapped onto replacement node after concurrent shrink");
+}
+
+void
+lazy_poll_exhaustion_skips_srv_refresh_when_sibling_bootstraps_same_rev_mid_poll(
+  [[maybe_unused]] context& ctx)
+{
+  loopback_kv_server node_a{ "" };
+  loopback_kv_server node_b{ "" };
+  node_a.set_config_json(make_two_node_kv_config_json(1, 10, node_a.port(), node_b.port(), 0));
+  node_a.set_drop_config_polls(true);
+  node_b.set_config_json(make_two_node_kv_config_json(1, 10, node_a.port(), node_b.port(), 1));
+  node_a.start();
+  node_b.start();
+
+  loopback_dns_srv_server dns{ "127.0.0.1", node_a.port() };
+  dns.start();
+
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  couchbase::core::io::dns::dns_config dns_cfg{ "127.0.0.1", dns.port(), scaled_budget(500ms) };
+  auto tracker = std::make_shared<couchbase::core::impl::dns_srv_tracker>(
+    io, "cluster.test.local", dns_cfg, /* use_tls */ false, /* refresh_cooldown */ 10s);
+
+  couchbase::core::cluster_options options{};
+  options.enable_lazy_connections = true;
+  options.config_poll_interval = 0ms;
+  options.config_poll_floor = 50ms;
+
+  auto bucket = std::make_shared<couchbase::core::bucket>(
+    "client-id",
+    io,
+    tls,
+    couchbase::core::tracing::tracer_wrapper::create(nullptr, nullptr),
+    couchbase::core::metrics::meter_wrapper::create(nullptr, nullptr),
+    std::make_shared<couchbase::core::orphan_reporter>(io,
+                                                       couchbase::core::orphan_reporter_options{}),
+    std::make_shared<couchbase::core::app_telemetry_meter>(),
+    "default",
+    couchbase::core::origin{ make_credentials(), "127.0.0.1", node_a.port(), options },
+    std::vector<couchbase::core::protocol::hello_feature>{},
+    tracker);
+
+  bool bootstrapped{ false };
+  bucket->bootstrap([&](std::error_code ec, const configuration&) {
+    assert_success(ec, "lazy bucket bootstrapped via node A");
+    bootstrapped = true;
+    io.stop();
+  });
+  io.run_for(scaled_budget(2s));
+  assert_true(bootstrapped, "bucket reached bootstrapped state");
+
+  bucket->fetch_config();
+  const auto poll_deadline = std::chrono::steady_clock::now() + scaled_budget(2s);
+  while (node_a.poll_requests() == 0 && std::chrono::steady_clock::now() < poll_deadline) {
+    io.restart();
+    io.run_for(10ms);
+  }
+  assert_true(node_a.poll_requests() >= 1, "in-flight poll reached node A");
+
+  assert_true(bucket->connect_session(1), "lazy slot 1 connects node B during in-flight poll");
+  const auto b_deadline = std::chrono::steady_clock::now() + scaled_budget(2s);
+  while (node_b.config_requests() == 0 && std::chrono::steady_clock::now() < b_deadline) {
+    io.restart();
+    io.run_for(10ms);
+  }
+  assert_true(node_b.config_requests() >= 1, "healthy node B bootstrapped with same revision");
+
+  io.restart();
+  // Config fetch timeout is clamped to at least 1 s (min_config_fetch_timeout).
+  io.run_for(1200ms + scaled_budget(300ms));
+
+  const auto dns_queries = dns.queries_received();
+  bucket->close();
+  io.restart();
+  io.run();
+  dns.stop();
+  node_a.stop();
+  node_b.stop();
+
+  assert_eq(dns_queries,
+            std::size_t{ 0 },
+            "poll timeout on node A does not report newly bootstrapped healthy node B as failed");
+}
+
+auto
+make_three_node_kv_config_json(std::int64_t epoch,
+                               std::int64_t rev,
+                               std::uint16_t port_a,
+                               std::uint16_t port_b,
+                               std::uint16_t port_c,
+                               std::size_t this_node_index) -> std::string
+{
+  return fmt::format(
+    R"({{"revEpoch":{},"rev":{},"name":"default","nodeLocator":"vbucket","nodesExt":[{{{}"hostname":"127.0.0.1","services":{{"kv":{}}}}},{{{}"hostname":"127.0.0.1","services":{{"kv":{}}}}},{{{}"hostname":"127.0.0.1","services":{{"kv":{}}}}}],"vBucketServerMap":{{"numReplicas":1,"vBucketMap":[[0,1],[1,2]]}}}})",
+    epoch,
+    rev,
+    this_node_index == 0 ? R"("thisNode":true,)" : "",
+    port_a,
+    this_node_index == 1 ? R"("thisNode":true,)" : "",
+    port_b,
+    this_node_index == 2 ? R"("thisNode":true,)" : "",
+    port_c);
+}
+
+void
+held_stale_sibling_bootstrap_reply_does_not_restore_removed_endpoint([[maybe_unused]] context& ctx)
+{
+  loopback_kv_server node_a{ "" };
+  loopback_kv_server node_b{ "" };
+  loopback_kv_server node_c{ "" };
+  loopback_kv_server replacement_node{ "" };
+  node_a.set_config_json(
+    make_three_node_kv_config_json(1, 10, node_a.port(), node_b.port(), node_c.port(), 0));
+  node_b.set_config_json(
+    make_three_node_kv_config_json(1, 10, node_a.port(), node_b.port(), node_c.port(), 1));
+  node_b.set_hold_bootstrap_config(true);
+  node_c.set_config_json(
+    make_three_node_kv_config_json(1, 10, node_a.port(), node_b.port(), node_c.port(), 2));
+  replacement_node.set_config_json(make_kv_config_json(1, 20, replacement_node.port()));
+  node_a.start();
+  node_b.start();
+  node_c.start();
+  replacement_node.start();
+
+  loopback_dns_srv_server dns{ "127.0.0.1", replacement_node.port() };
+  dns.start();
+
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  couchbase::core::io::dns::dns_config dns_cfg{ "127.0.0.1", dns.port(), scaled_budget(500ms) };
+  auto tracker = std::make_shared<couchbase::core::impl::dns_srv_tracker>(
+    io, "cluster.test.local", dns_cfg, /* use_tls */ false, /* refresh_cooldown */ 10s);
+
+  couchbase::core::cluster_options options{};
+  options.enable_lazy_connections = false;
+  options.config_poll_interval = 0ms;
+  options.config_poll_floor = 50ms;
+
+  auto bucket = std::make_shared<couchbase::core::bucket>(
+    "client-id",
+    io,
+    tls,
+    couchbase::core::tracing::tracer_wrapper::create(nullptr, nullptr),
+    couchbase::core::metrics::meter_wrapper::create(nullptr, nullptr),
+    std::make_shared<couchbase::core::orphan_reporter>(io,
+                                                       couchbase::core::orphan_reporter_options{}),
+    std::make_shared<couchbase::core::app_telemetry_meter>(),
+    "default",
+    couchbase::core::origin{ make_credentials(), "127.0.0.1", node_a.port(), options },
+    std::vector<couchbase::core::protocol::hello_feature>{},
+    tracker);
+
+  std::atomic_bool refresh_called{ false };
+  tracker->on_refresh([&](couchbase::core::origin::node_list seeds) {
+    refresh_called.store(true, std::memory_order_release);
+    bucket->rebootstrap(std::move(seeds));
+  });
+
+  bool bootstrapped{ false };
+  bucket->bootstrap([&](std::error_code ec, const configuration&) {
+    assert_success(ec, "three-node bucket bootstrapped on node A");
+    bootstrapped = true;
+  });
+  const auto hold_deadline = std::chrono::steady_clock::now() + scaled_budget(2s);
+  while ((!bootstrapped || node_b.held_bootstrap_config_count() == 0) &&
+         std::chrono::steady_clock::now() < hold_deadline) {
+    io.restart();
+    io.run_for(10ms);
+  }
+  assert_true(bootstrapped, "bucket reached bootstrapped state");
+  assert_true(node_b.held_bootstrap_config_count() >= 1,
+              "node B received and held its rev 10 bootstrap config request");
+
+  // Shrink topology from {A, B, C} (rev 10) to {A, B} (rev 11) while B's rev 10 reply is held.
+  const auto cfg_ab_rev11 = couchbase::core::protocol::parse_config(
+    make_two_node_kv_config_json(1, 11, node_a.port(), node_b.port(), 0),
+    "127.0.0.1",
+    node_a.port());
+  bucket->update_config(cfg_ab_rev11);
+  io.restart();
+  io.run_for(50ms);
+
+  // Release B's stale rev 10 {A, B, C} bootstrap reply and let B finish bootstrapping.
+  node_b.release_held_bootstrap_config();
+  io.restart();
+  io.run_for(100ms);
+
+  // Fail config polls on both surviving nodes A and B.
+  node_a.set_poll_config_status(
+    static_cast<std::uint16_t>(couchbase::core::key_value_status_code::unknown_command));
+  node_b.set_poll_config_status(
+    static_cast<std::uint16_t>(couchbase::core::key_value_status_code::unknown_command));
+  bucket->fetch_config();
+
+  const auto refresh_deadline = std::chrono::steady_clock::now() + scaled_budget(2s);
+  while (replacement_node.config_requests() == 0 &&
+         std::chrono::steady_clock::now() < refresh_deadline) {
+    io.restart();
+    io.run_for(10ms);
+  }
+
+  const auto node_a_errors = node_a.poll_error_responses();
+  const auto node_b_errors = node_b.poll_error_responses();
+  const auto dns_queries = dns.queries_received();
+  const auto replacement_configs = replacement_node.config_requests();
+  const bool refreshed = refresh_called.load(std::memory_order_acquire);
+
+  tracker->clear_refresh_callback();
+  bucket->close();
+  io.restart();
+  io.run();
+  dns.stop();
+  node_a.stop();
+  node_b.stop();
+  node_c.stop();
+  replacement_node.stop();
+
+  assert_true(node_a_errors >= 1, "node A received failing config poll");
+  assert_true(node_b_errors >= 1, "node B received failing config poll after held reply completed");
+  assert_true(refreshed, "stale rev 10 bootstrap reply did not restore removed node C in tracker");
+  assert_true(dns_queries >= 1, "exhausting surviving nodes triggered DNS SRV query");
+  assert_true(replacement_configs >= 1, "DNS SRV refresh rebootstrapped onto replacement node");
+}
+
+void
+stale_poll_exhaustion_does_not_erase_concurrently_published_endpoint([[maybe_unused]] context& ctx)
+{
+  loopback_kv_server node_a{ "" };
+  loopback_kv_server node_b{ "" };
+  loopback_kv_server replacement_node{ "" };
+  node_a.set_config_json(make_two_node_kv_config_json(1, 10, node_a.port(), node_b.port(), 0));
+  node_b.set_config_json(make_two_node_kv_config_json(1, 10, node_a.port(), node_b.port(), 1));
+  replacement_node.set_config_json(make_kv_config_json(1, 20, replacement_node.port()));
+  node_a.start();
+  node_b.start();
+  replacement_node.start();
+
+  loopback_dns_srv_server dns{ "127.0.0.1", replacement_node.port() };
+  dns.start();
+
+  const std::string node_b_endpoint = fmt::format("127.0.0.1:{}", node_b.port());
+
+  struct gated_error_listener : couchbase::core::impl::bootstrap_state_listener {
+    std::shared_ptr<couchbase::core::impl::dns_srv_tracker> inner;
+    std::string target_b_endpoint;
+    std::chrono::milliseconds gate_budget;
+    std::atomic_bool gate_armed{ false };
+    std::atomic_bool timed_out{ false };
+    std::atomic_bool saw_single_b_success{ false };
+    std::atomic<std::size_t> errors_after_single_b_success{ 0 };
+    std::mutex mu{};
+    std::condition_variable cv{};
+    bool entered{ false };
+    bool released{ false };
+
+    gated_error_listener(std::shared_ptr<couchbase::core::impl::dns_srv_tracker> tracker,
+                         std::string b_endpoint,
+                         std::chrono::milliseconds budget)
+      : inner(std::move(tracker))
+      , target_b_endpoint(std::move(b_endpoint))
+      , gate_budget(budget)
+    {
+    }
+
+    void report_bootstrap_error(const std::string& endpoint, std::error_code ec) override
+    {
+      if (gate_armed.exchange(false, std::memory_order_acq_rel)) {
+        std::unique_lock lock(mu);
+        entered = true;
+        cv.notify_all();
+        if (!cv.wait_for(lock, gate_budget, [this]() {
+              return released;
+            })) {
+          timed_out.store(true, std::memory_order_release);
+        }
+      }
+      if (saw_single_b_success.load(std::memory_order_acquire)) {
+        errors_after_single_b_success.fetch_add(1, std::memory_order_acq_rel);
+      }
+      inner->report_bootstrap_error(endpoint, ec);
+    }
+
+    void report_bootstrap_success(const std::vector<std::string>& endpoints) override
+    {
+      inner->report_bootstrap_success(endpoints);
+      if (endpoints.size() == 1 && endpoints[0] == target_b_endpoint) {
+        saw_single_b_success.store(true, std::memory_order_release);
+      }
+    }
+
+    void register_config_listener(
+      std::shared_ptr<couchbase::core::config_listener> listener) override
+    {
+      inner->register_config_listener(std::move(listener));
+    }
+
+    void unregister_config_listener(
+      std::shared_ptr<couchbase::core::config_listener> listener) override
+    {
+      inner->unregister_config_listener(std::move(listener));
+    }
+
+    void release()
+    {
+      const std::scoped_lock lock(mu);
+      released = true;
+      cv.notify_all();
+    }
+  };
+
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  couchbase::core::io::dns::dns_config dns_cfg{ "127.0.0.1", dns.port(), scaled_budget(500ms) };
+  auto tracker = std::make_shared<couchbase::core::impl::dns_srv_tracker>(
+    io, "cluster.test.local", dns_cfg, /* use_tls */ false, /* refresh_cooldown */ 0ms);
+  auto gated = std::make_shared<gated_error_listener>(tracker, node_b_endpoint, scaled_budget(2s));
+
+  couchbase::core::cluster_options options{};
+  options.enable_lazy_connections = false;
+  options.config_poll_interval = 0ms;
+  options.config_poll_floor = 50ms;
+
+  auto bucket = std::make_shared<couchbase::core::bucket>(
+    "client-id",
+    io,
+    tls,
+    couchbase::core::tracing::tracer_wrapper::create(nullptr, nullptr),
+    couchbase::core::metrics::meter_wrapper::create(nullptr, nullptr),
+    std::make_shared<couchbase::core::orphan_reporter>(io,
+                                                       couchbase::core::orphan_reporter_options{}),
+    std::make_shared<couchbase::core::app_telemetry_meter>(),
+    "default",
+    couchbase::core::origin{ make_credentials(), "127.0.0.1", node_a.port(), options },
+    std::vector<couchbase::core::protocol::hello_feature>{},
+    gated);
+
+  bool bootstrapped{ false };
+  bucket->bootstrap([&](std::error_code ec, const configuration&) {
+    assert_success(ec, "two-node bucket bootstrapped");
+    bootstrapped = true;
+  });
+  const auto bootstrap_deadline = std::chrono::steady_clock::now() + scaled_budget(2s);
+  while ((!bootstrapped || node_b.config_requests() == 0) &&
+         std::chrono::steady_clock::now() < bootstrap_deadline) {
+    io.restart();
+    io.run_for(10ms);
+  }
+  io.restart();
+  io.run_for(100ms);
+  assert_true(bootstrapped, "bucket reached bootstrapped state");
+  assert_true(node_b.config_requests() >= 1, "node B bootstrapped before poll exhaustion test");
+
+  const auto single_b_rev11 = fmt::format(
+    R"({{"revEpoch":1,"rev":11,"name":"default","nodeLocator":"vbucket","nodesExt":[{{"thisNode":true,"hostname":"127.0.0.1","services":{{"kv":{}}}}}],"vBucketServerMap":{{"numReplicas":0,"vBucketMap":[[0],[0]]}}}})",
+    node_b.port());
+  const auto cfg_b_rev11 =
+    couchbase::core::protocol::parse_config(single_b_rev11, "127.0.0.1", node_b.port());
+
+  node_a.set_poll_config_status(
+    static_cast<std::uint16_t>(couchbase::core::key_value_status_code::unknown_command));
+  node_b.set_poll_config_status(
+    static_cast<std::uint16_t>(couchbase::core::key_value_status_code::unknown_command));
+  gated->gate_armed.store(true, std::memory_order_release);
+
+  io.restart();
+  auto work = asio::make_work_guard(io);
+  std::thread io_thread([&]() {
+    io.run();
+  });
+
+  bucket->fetch_config();
+
+  bool reached{ false };
+  {
+    std::unique_lock lock(gated->mu);
+    reached = gated->cv.wait_for(lock, scaled_budget(2s), [&]() {
+      return gated->entered;
+    });
+  }
+  if (!reached) {
+    gated->release();
+    bucket->close();
+    work.reset();
+    io_thread.join();
+    dns.stop();
+    node_a.stop();
+    node_b.stop();
+    replacement_node.stop();
+  }
+  assert_true(reached, "poll exhaustion paused before forwarding stale failure batch");
+
+  std::thread t2([&]() {
+    bucket->update_config(cfg_b_rev11);
+  });
+  const bool rev11_committed = wait_for_bucket_revision(bucket, 11, scaled_budget(2s));
+  gated->release();
+  t2.join();
+  const bool gate_timed_out = gated->timed_out.load(std::memory_order_acquire);
+  if (!rev11_committed || gate_timed_out) {
+    bucket->close();
+    work.reset();
+    io_thread.join();
+    dns.stop();
+    node_a.stop();
+    node_b.stop();
+    replacement_node.stop();
+  }
+  assert_true(rev11_committed, "rev 11 topology update committed before releasing failure gate");
+  assert_false(gate_timed_out, "failure batch gate released before timing out");
+
+  // Wait for any DNS query posted prior to the rev 11 {B} publication to finish, then probe
+  // tracker membership with an unrelated endpoint error to confirm {B} remains intact.
+  std::this_thread::sleep_for(150ms);
+  const auto dns_baseline = dns.queries_received();
+  tracker->report_bootstrap_error("127.0.0.1:1", couchbase::errc::common::unambiguous_timeout);
+  std::this_thread::sleep_for(150ms);
+  const auto dns_after_probe = dns.queries_received();
+
+  const bool saw_b_success = gated->saw_single_b_success.load(std::memory_order_acquire);
+  const auto stale_errors_after_b =
+    gated->errors_after_single_b_success.load(std::memory_order_acquire);
+
+  bucket->close();
+  work.reset();
+  io_thread.join();
+  dns.stop();
+  node_a.stop();
+  node_b.stop();
+  replacement_node.stop();
+
+  assert_true(saw_b_success, "rev 11 single-node {B} configuration published to tracker");
+  assert_eq(stale_errors_after_b,
+            std::size_t{ 0 },
+            "stale failure batch serialized before newer {B} publication");
+  assert_eq(dns_after_probe,
+            dns_baseline,
+            "newly published {B} endpoint remained in tracker after concurrent exhaustion");
+}
+
+void
+poll_exhaustion_skips_srv_refresh_when_failed_session_reconnects_mid_poll(
+  [[maybe_unused]] context& ctx)
+{
+  loopback_kv_server node_a{ "" };
+  loopback_kv_server node_b{ "" };
+  loopback_kv_server replacement_node{ "" };
+  node_a.set_config_json(make_two_node_kv_config_json(1, 10, node_a.port(), node_b.port(), 0));
+  node_b.set_config_json(make_two_node_kv_config_json(1, 10, node_a.port(), node_b.port(), 1));
+  replacement_node.set_config_json(make_kv_config_json(1, 20, replacement_node.port()));
+  node_a.start();
+  node_b.start();
+  replacement_node.start();
+
+  loopback_dns_srv_server dns{ "127.0.0.1", replacement_node.port() };
+  dns.start();
+
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  couchbase::core::io::dns::dns_config dns_cfg{ "127.0.0.1", dns.port(), scaled_budget(500ms) };
+  auto tracker = std::make_shared<couchbase::core::impl::dns_srv_tracker>(
+    io, "cluster.test.local", dns_cfg, /* use_tls */ false, /* refresh_cooldown */ 10s);
+
+  couchbase::core::cluster_options options{};
+  options.enable_lazy_connections = false;
+  options.config_poll_interval = 0ms;
+  options.config_poll_floor = 50ms;
+
+  auto bucket = std::make_shared<couchbase::core::bucket>(
+    "client-id",
+    io,
+    tls,
+    couchbase::core::tracing::tracer_wrapper::create(nullptr, nullptr),
+    couchbase::core::metrics::meter_wrapper::create(nullptr, nullptr),
+    std::make_shared<couchbase::core::orphan_reporter>(io,
+                                                       couchbase::core::orphan_reporter_options{}),
+    std::make_shared<couchbase::core::app_telemetry_meter>(),
+    "default",
+    couchbase::core::origin{ make_credentials(), "127.0.0.1", node_a.port(), options },
+    std::vector<couchbase::core::protocol::hello_feature>{},
+    tracker);
+
+  bool bootstrapped{ false };
+  bucket->bootstrap([&](std::error_code ec, const configuration&) {
+    assert_success(ec, "two-node bucket bootstrapped");
+    bootstrapped = true;
+  });
+  const auto bootstrap_deadline = std::chrono::steady_clock::now() + scaled_budget(2s);
+  while ((!bootstrapped || node_b.config_requests() == 0) &&
+         std::chrono::steady_clock::now() < bootstrap_deadline) {
+    io.restart();
+    io.run_for(10ms);
+  }
+  io.restart();
+  io.run_for(100ms);
+  assert_true(bootstrapped, "bucket reached bootstrapped state");
+  assert_true(node_b.config_requests() >= 1, "node B bootstrapped before poll");
+
+  node_a.set_poll_config_status(
+    static_cast<std::uint16_t>(couchbase::core::key_value_status_code::unknown_command));
+  node_b.set_drop_config_polls(true);
+  bucket->fetch_config();
+
+  // Wait until node A fails its poll and node B receives the in-flight poll request.
+  const auto poll_deadline = std::chrono::steady_clock::now() + scaled_budget(2s);
+  while ((node_a.poll_error_responses() == 0 || node_b.poll_requests() == 0) &&
+         std::chrono::steady_clock::now() < poll_deadline) {
+    io.restart();
+    io.run_for(10ms);
+  }
+  assert_true(node_a.poll_error_responses() >= 1, "old session A failed its config poll");
+  assert_true(node_b.poll_requests() >= 1, "node B received the in-flight poll request");
+
+  // Drop old session A and let a replacement session bootstrap at the same endpoint and rev 10
+  // before node B's 1 s poll timeout fires.
+  const auto node_a_configs_before = node_a.config_requests();
+  node_a.drop_active_connections();
+  const auto reconnect_deadline = std::chrono::steady_clock::now() + scaled_budget(2s);
+  while (node_a.config_requests() == node_a_configs_before &&
+         std::chrono::steady_clock::now() < reconnect_deadline) {
+    io.restart();
+    io.run_for(10ms);
+  }
+  assert_true(node_a.config_requests() > node_a_configs_before,
+              "replacement session A bootstrapped at same endpoint and revision mid-poll");
+
+  // Pump past node B's 1 s poll timeout so the stale poll round finishes exhausting.
+  const auto exhaust_deadline = std::chrono::steady_clock::now() + scaled_budget(1500ms);
+  while (std::chrono::steady_clock::now() < exhaust_deadline) {
+    io.restart();
+    io.run_for(20ms);
+  }
+
+  const auto dns_queries = dns.queries_received();
+  bucket->close();
+  io.restart();
+  io.run();
+  dns.stop();
+  node_a.stop();
+  node_b.stop();
+  replacement_node.stop();
+
+  assert_eq(dns_queries,
+            std::size_t{ 0 },
+            "exhausting old A and B did not report healthy replacement session A as failed");
+}
 } // namespace
 
 auto
@@ -1199,6 +2830,43 @@ tests() -> test_suite
       { CASE(rebootstrap_preserves_existing_healthy_session_to_same_address),
         {},
         timeout::network },
+      { CASE(bucket_poll_exhaustion_on_errors_triggers_srv_refresh_and_rebootstrap),
+        {},
+        timeout::network },
+      { CASE(bucket_poll_exhaustion_on_timeouts_triggers_srv_refresh_and_rebootstrap),
+        {},
+        timeout::slow },
+      { CASE(bucket_poll_exhaustion_on_wire_temporary_failure_and_lazy_mode_triggers_srv_refresh),
+        {},
+        timeout::network },
+      { CASE(bucket_poll_partial_failure_does_not_trigger_srv_refresh), {}, timeout::network },
+      { CASE(bucket_poll_exhaustion_skips_srv_refresh_for_zero_kv_nodes_and_missing_network),
+        {},
+        timeout::network },
+      { CASE(bucket_poll_exhaustion_after_node_removal_triggers_srv_refresh),
+        {},
+        timeout::network },
+      { CASE(bucket_poll_exhaustion_after_mid_poll_topology_update_skips_srv_refresh),
+        {},
+        timeout::slow },
+      { CASE(bucket_poll_exhaustion_with_no_bucket_candidate_does_not_erase_excluded_endpoint),
+        {},
+        timeout::network },
+      { CASE(concurrent_topology_shrink_does_not_restore_removed_endpoint_in_tracker),
+        {},
+        timeout::network },
+      { CASE(lazy_poll_exhaustion_skips_srv_refresh_when_sibling_bootstraps_same_rev_mid_poll),
+        {},
+        timeout::slow },
+      { CASE(held_stale_sibling_bootstrap_reply_does_not_restore_removed_endpoint),
+        {},
+        timeout::network },
+      { CASE(stale_poll_exhaustion_does_not_erase_concurrently_published_endpoint),
+        {},
+        timeout::network },
+      { CASE(poll_exhaustion_skips_srv_refresh_when_failed_session_reconnects_mid_poll),
+        {},
+        timeout::slow },
     },
   };
 }

@@ -133,6 +133,11 @@ struct traits<couchbase::core::topology::configuration> {
     }
 
     if (auto* nodes_ext = v.find("nodesExt"); nodes_ext != nullptr && !nodes_ext->is_null()) {
+      const auto* nodes_arr = v.find("nodes");
+      const std::optional<std::size_t> nodes_bound =
+        (nodes_arr != nullptr && nodes_arr->is_array())
+          ? std::optional<std::size_t>{ nodes_arr->get_array().size() }
+          : std::nullopt;
       size_t index = 0;
       for (const auto& j : nodes_ext->get_array()) {
         couchbase::core::topology::configuration::node n;
@@ -179,6 +184,17 @@ struct traits<couchbase::core::topology::configuration> {
               }
               n.alt.emplace(entry.first, addr);
             }
+          }
+        }
+        // Only nodesExt entries within nodes.size() serve KV for this bucket.
+        // Entries past that bound keep non-KV services and drop KV ports on all networks.
+        if (nodes_bound.has_value() && n.index >= *nodes_bound) {
+          n.services_plain.key_value.reset();
+          n.services_tls.key_value.reset();
+          for (auto& [alt_name, addr] : n.alt) {
+            static_cast<void>(alt_name);
+            addr.services_plain.key_value.reset();
+            addr.services_tls.key_value.reset();
           }
         }
         result.nodes.emplace_back(n);
@@ -466,6 +482,8 @@ struct traits<couchbase::core::topology::configuration> {
       result.prod = n->get_string();
       result.capabilities.prod = result.prod;
     }
+
+    result.rebuild_kv_node_indices();
 
     return result;
   }

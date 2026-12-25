@@ -118,6 +118,28 @@ struct parsed_seed {
 };
 
 auto
+has_any_port(const configuration::port_map& services) -> bool
+{
+  return services.key_value.value_or(0) != 0 || services.management.value_or(0) != 0 ||
+         services.analytics.value_or(0) != 0 || services.search.value_or(0) != 0 ||
+         services.views.value_or(0) != 0 || services.query.value_or(0) != 0 ||
+         services.eventing.value_or(0) != 0;
+}
+
+auto
+has_any_service_ports(const std::vector<configuration::node>& nodes) -> bool
+{
+  return std::any_of(nodes.begin(), nodes.end(), [](const auto& n) {
+    if (has_any_port(n.services_plain) || has_any_port(n.services_tls)) {
+      return true;
+    }
+    return std::any_of(n.alt.begin(), n.alt.end(), [](const auto& entry) {
+      return has_any_port(entry.second.services_plain) || has_any_port(entry.second.services_tls);
+    });
+  });
+}
+
+auto
 seed_matches(const parsed_seed& seed,
              std::string_view host,
              const configuration::port_map& services) -> bool
@@ -139,6 +161,18 @@ configuration::node::has_address_for(const std::string& network) const -> bool
   }
   const auto address = alt.find(network);
   return address != alt.end() && !address->second.hostname.empty();
+}
+
+auto
+configuration::node::has_kv_service() const -> bool
+{
+  if (services_plain.key_value.value_or(0) != 0 || services_tls.key_value.value_or(0) != 0) {
+    return true;
+  }
+  return std::any_of(alt.begin(), alt.end(), [](const auto& entry) {
+    return entry.second.services_plain.key_value.value_or(0) != 0 ||
+           entry.second.services_tls.key_value.value_or(0) != 0;
+  });
 }
 
 auto
@@ -378,12 +412,74 @@ configuration::rev_str() const -> std::string
 auto
 configuration::index_for_this_node() const -> std::size_t
 {
-  for (const auto& n : nodes) {
-    if (n.this_node) {
-      return n.index;
+  const auto kv_nodes = kv_node_count();
+  for (std::size_t kv_index = 0; kv_index < kv_nodes; ++kv_index) {
+    if (const auto* n = kv_node_by_server_index(kv_index); n != nullptr && n->this_node) {
+      return kv_index;
     }
   }
   throw std::runtime_error("no nodes marked as this_node");
+}
+
+void
+configuration::rebuild_kv_node_indices()
+{
+  std::vector<std::size_t> indices;
+  indices.reserve(nodes.size());
+  for (std::size_t i = 0; i < nodes.size(); ++i) {
+    if (nodes[i].has_kv_service()) {
+      indices.push_back(i);
+    }
+  }
+  kv_node_indices = std::move(indices);
+}
+
+auto
+configuration::kv_node_count() const -> std::size_t
+{
+  if (kv_node_indices.has_value()) {
+    return kv_node_indices->size();
+  }
+  if (nodes.empty()) {
+    return 0;
+  }
+  if (!has_any_service_ports(nodes)) {
+    return nodes.size();
+  }
+  return static_cast<std::size_t>(std::count_if(nodes.begin(), nodes.end(), [](const auto& n) {
+    return n.has_kv_service();
+  }));
+}
+
+auto
+configuration::kv_node_by_server_index(std::size_t server_index) const -> const configuration::node*
+{
+  if (kv_node_indices.has_value()) {
+    if (server_index < kv_node_indices->size()) {
+      const auto node_idx = (*kv_node_indices)[server_index];
+      if (node_idx < nodes.size()) {
+        return &nodes[node_idx];
+      }
+    }
+    return nullptr;
+  }
+  if (nodes.empty()) {
+    return nullptr;
+  }
+  if (!has_any_service_ports(nodes)) {
+    return server_index < nodes.size() ? &nodes[server_index] : nullptr;
+  }
+  std::size_t kv_index{ 0 };
+  for (const auto& n : nodes) {
+    if (!n.has_kv_service()) {
+      continue;
+    }
+    if (kv_index == server_index) {
+      return &n;
+    }
+    ++kv_index;
+  }
+  return nullptr;
 }
 
 auto
@@ -398,7 +494,7 @@ configuration::server_by_vbucket_forward(std::uint16_t vbucket, std::size_t inde
     return {};
   }
   if (const auto server_index = chain[index];
-      server_index >= 0 && static_cast<std::size_t>(server_index) < nodes.size()) {
+      server_index >= 0 && static_cast<std::size_t>(server_index) < kv_node_count()) {
     return static_cast<std::size_t>(server_index);
   }
   return {};
@@ -431,7 +527,11 @@ configuration::server_by_vbucket(std::uint16_t vbucket, std::size_t index) const
     return {};
   }
   if (auto server_index = chain[index]; server_index >= 0) {
-    return static_cast<std::size_t>(server_index);
+    const auto idx = static_cast<std::size_t>(server_index);
+    if ((kv_node_indices.has_value() || !nodes.empty()) && idx >= kv_node_count()) {
+      return {};
+    }
+    return idx;
   }
   return {};
 }
@@ -518,6 +618,7 @@ make_blank_configuration(const std::string& hostname,
   result.nodes[0].this_node = true;
   result.nodes[0].services_plain.key_value = plain_port;
   result.nodes[0].services_tls.key_value = tls_port;
+  result.rebuild_kv_node_indices();
   return result;
 }
 
@@ -542,6 +643,7 @@ make_blank_configuration(const std::vector<std::pair<std::string, std::string>>&
     }
     result.nodes.emplace_back(node);
   }
+  result.rebuild_kv_node_indices();
   return result;
 }
 } // namespace couchbase::core::topology
