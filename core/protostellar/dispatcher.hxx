@@ -22,10 +22,12 @@
 #include <asio/io_context.hpp>
 #include <asio/post.hpp>
 
+#include <grpc/support/time.h>
 #include <grpcpp/grpcpp.h>
 #include <grpcpp/support/client_callback.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -61,14 +63,15 @@ public:
   // The tracker OWNS a shared_ptr to each context so a snapshot can keep it alive while cancelling
   // even if a concurrent completion removes and releases the caller's own reference. Returns false
   // once cancel_and_drain() has closed the tracker so callers do not launch RPCs after teardown.
-  [[nodiscard]] auto add(std::shared_ptr<grpc::ClientContext> context) -> bool
+  [[nodiscard]] auto add(std::shared_ptr<grpc::ClientContext> context,
+                         std::shared_ptr<std::atomic<bool>> client_canceled = {}) -> bool
   {
     auto* key = context.get();
     const std::scoped_lock lock{ mutex_ };
     if (closed_) {
       return false;
     }
-    outstanding_.emplace(key, entry{ std::move(context), {}, {} });
+    outstanding_.emplace(key, entry{ std::move(context), {}, {}, std::move(client_canceled) });
     return true;
   }
 
@@ -77,14 +80,18 @@ public:
   // registered, so that hook cannot run against freed storage.
   [[nodiscard]] auto add(std::shared_ptr<grpc::ClientContext> context,
                          std::function<void()> on_cancel,
-                         std::shared_ptr<void> owner) -> bool
+                         std::shared_ptr<void> owner,
+                         std::shared_ptr<std::atomic<bool>> client_canceled = {}) -> bool
   {
     auto* key = context.get();
     const std::scoped_lock lock{ mutex_ };
     if (closed_) {
       return false;
     }
-    outstanding_.emplace(key, entry{ std::move(context), std::move(on_cancel), std::move(owner) });
+    outstanding_.emplace(
+      key,
+      entry{
+        std::move(context), std::move(on_cancel), std::move(owner), std::move(client_canceled) });
     return true;
   }
 
@@ -150,6 +157,9 @@ public:
       }
     }
     for (const auto& item : pending) {
+      if (item.client_canceled) {
+        item.client_canceled->store(true, std::memory_order_release);
+      }
       item.context->TryCancel();
       if (item.on_cancel) {
         item.on_cancel();
@@ -173,6 +183,9 @@ private:
     // Keeps a self-owning call object (the streaming reactor) alive for as long as it is
     // registered, so on_cancel cannot run against freed storage.
     std::shared_ptr<void> owner;
+    // Latched before TryCancel so the completion distinguishes local cancellation from a peer
+    // deadline expiry arriving as RST_STREAM(CANCEL).
+    std::shared_ptr<std::atomic<bool>> client_canceled;
   };
 
   std::mutex mutex_{};
@@ -190,8 +203,10 @@ class pending_call
 {
 public:
   pending_call() = default;
-  explicit pending_call(std::shared_ptr<grpc::ClientContext> context)
+  explicit pending_call(std::shared_ptr<grpc::ClientContext> context,
+                        std::shared_ptr<std::atomic<bool>> client_canceled = {})
     : context_{ std::move(context) }
+    , client_canceled_{ std::move(client_canceled) }
   {
   }
   explicit pending_call(std::function<void()> cancel_fn)
@@ -201,6 +216,9 @@ public:
 
   void cancel() const
   {
+    if (client_canceled_) {
+      client_canceled_->store(true, std::memory_order_release);
+    }
     if (context_) {
       context_->TryCancel();
     }
@@ -211,6 +229,7 @@ public:
 
 private:
   std::shared_ptr<grpc::ClientContext> context_{};
+  std::shared_ptr<std::atomic<bool>> client_canceled_{};
   std::function<void()> cancel_fn_{};
 };
 
@@ -228,9 +247,32 @@ private:
 // the server, hence unambiguous_timeout even for a mutation. The clamp exists so a caller that
 // forgets, or a retry loop passing on what is left of a budget, cannot produce an unbounded call.
 [[nodiscard]] inline auto
-call_deadline(std::chrono::milliseconds timeout) -> std::chrono::system_clock::time_point
+call_deadline(std::chrono::milliseconds timeout) -> gpr_timespec
 {
-  return std::chrono::system_clock::now() + std::max(timeout, std::chrono::milliseconds{ 1 });
+  const auto clamped = std::max(timeout, std::chrono::milliseconds{ 1 });
+  return gpr_time_add(gpr_now(GPR_CLOCK_MONOTONIC),
+                      gpr_time_from_millis(clamped.count(), GPR_TIMESPAN));
+}
+
+// Peer deadline expiry over HTTP/2 arrives as RST_STREAM(CANCEL) (HTTP/2 CANCEL).
+// grpc-core maps GRPC_HTTP2_CANCEL to DEADLINE_EXCEEDED only when Timestamp::Now() > deadline,
+// rounding the deadline up and Now() down to whole milliseconds. Reclassify a non-local CANCELLED
+// completion to DEADLINE_EXCEEDED once the monotonic deadline has passed.
+[[nodiscard]] inline auto
+normalize_completion_status(grpc::Status status,
+                            const std::atomic<bool>* client_canceled,
+                            gpr_timespec deadline) -> grpc::Status
+{
+  if (status.error_code() == grpc::StatusCode::CANCELLED &&
+      (client_canceled == nullptr || !client_canceled->load(std::memory_order_acquire)) &&
+      gpr_time_cmp(gpr_now(GPR_CLOCK_MONOTONIC), deadline) >= 0) {
+    return grpc::Status{
+      grpc::StatusCode::DEADLINE_EXCEEDED,
+      status.error_message().empty() ? "Deadline Exceeded" : status.error_message(),
+      status.error_details(),
+    };
+  }
+  return status;
 }
 
 // Default channel arguments: TCP keepalive so an idle channel detects a dead gateway.
@@ -259,11 +301,15 @@ public:
   streaming_reactor(asio::io_context& io,
                     std::shared_ptr<call_tracker> tracker,
                     std::shared_ptr<grpc::ClientContext> context,
+                    std::shared_ptr<std::atomic<bool>> client_canceled,
+                    gpr_timespec deadline,
                     utils::movable_function<void(Response)> on_row,
                     utils::movable_function<void(grpc::Status)> on_done)
     : io_{ io }
     , tracker_{ std::move(tracker) }
     , context_{ std::move(context) }
+    , client_canceled_{ std::move(client_canceled) }
+    , deadline_{ deadline }
     , on_row_{ std::move(on_row) }
     , on_done_{ std::move(on_done) }
   {
@@ -373,6 +419,7 @@ public:
     // remove() erases it, and remove() never dereferences it.
     auto tracker = tracker_;
     auto* context = context_.get();
+    auto normalized_status = normalize_completion_status(status, client_canceled_.get(), deadline_);
     // Copy the status into the closure -- it is a reference parameter, so the posted task must own
     // its own copy rather than capture a reference that dangles once OnDone returns.
     //
@@ -380,15 +427,16 @@ public:
     // task is destroyed unrun because the io_context went away first. A shared_ptr rather than the
     // unique_ptr this held before backpressure, because the cancel hook needs a weak reference to
     // the same object.
-    asio::post(io_, [self = this->shared_from_this(), status_copy = status]() mutable {
-      // Move caller callbacks out so their captures (such as cluster_impl) drop on io_ rather than
-      // on a gRPC thread when call_tracker::remove() releases the reactor.
-      auto on_done = std::move(self->on_done_);
-      self->on_row_ = {};
-      if (on_done) {
-        on_done(std::move(status_copy));
-      }
-    });
+    asio::post(
+      io_, [self = this->shared_from_this(), status_copy = std::move(normalized_status)]() mutable {
+        // Move caller callbacks out so their captures (such as cluster_impl) drop on io_ rather
+        // than on a gRPC thread when call_tracker::remove() releases the reactor.
+        auto on_done = std::move(self->on_done_);
+        self->on_row_ = {};
+        if (on_done) {
+          on_done(std::move(status_copy));
+        }
+      });
     tracker->remove(context);
   }
 
@@ -403,6 +451,8 @@ private:
   std::shared_ptr<call_tracker> tracker_;
   Response current_{};
   std::shared_ptr<grpc::ClientContext> context_;
+  std::shared_ptr<std::atomic<bool>> client_canceled_;
+  gpr_timespec deadline_;
   utils::movable_function<void(Response)> on_row_;
   utils::movable_function<void(grpc::Status)> on_done_;
 };
@@ -467,16 +517,19 @@ public:
   {
     struct call_state {
       std::shared_ptr<grpc::ClientContext> context{ std::make_shared<grpc::ClientContext>() };
+      std::shared_ptr<std::atomic<bool>> client_canceled{ std::make_shared<std::atomic<bool>>(
+        false) };
       Response response{};
     };
     auto state = std::make_shared<call_state>();
-    state->context->set_deadline(call_deadline(timeout));
+    const auto deadline = call_deadline(timeout);
+    state->context->set_deadline(deadline);
 
     // Register the call so shutdown can cancel and drain it. The context is kept alive both by
     // `state` (captured by the callback below) and by the tracker's own reference, so the raw
     // pointer the tracker keys on is valid for the TryCancel in cancel_and_drain().
     auto* context = state->context.get();
-    if (!tracker->add(state->context)) {
+    if (!tracker->add(state->context, state->client_canceled)) {
       std::forward<Handler>(handler)(grpc::Status{ grpc::StatusCode::CANCELLED, "cluster closed" },
                                      Response{});
       return {};
@@ -494,7 +547,9 @@ public:
       std::forward<Invoker>(invoker)(
         *state->context,
         state->response,
-        [state, handler_holder, io_ptr, tracker, context](grpc::Status status) {
+        [state, handler_holder, io_ptr, tracker, context, deadline](grpc::Status status) {
+          status =
+            normalize_completion_status(std::move(status), state->client_canceled.get(), deadline);
           // Post before deregistering. remove() is what releases cancel_and_drain(), so
           // deregistering first would let ~dispatcher() return -- and its owner tear the
           // io_context down -- while this thread is still inside asio::post(*io_ptr, ...), which
@@ -511,7 +566,7 @@ public:
       throw;
     }
 
-    return pending_call{ state->context };
+    return pending_call{ state->context, state->client_canceled };
   }
 
   // Issue a unary RPC.
@@ -540,11 +595,13 @@ public:
                      utils::movable_function<void(grpc::Status)> on_done) -> pending_call
   {
     auto context = std::make_shared<grpc::ClientContext>();
-    context->set_deadline(call_deadline(timeout));
+    auto client_canceled = std::make_shared<std::atomic<bool>>(false);
+    const auto deadline = call_deadline(timeout);
+    context->set_deadline(deadline);
     // gRPC only borrows the reactor for the duration of the call; ownership stays with this
     // shared_ptr and the continuations the reactor posts.
     auto reactor = std::make_shared<streaming_reactor<Response>>(
-      io_, tracker_, context, std::move(on_row), std::move(on_done));
+      io_, tracker_, context, client_canceled, deadline, std::move(on_row), std::move(on_done));
     // Register before launch so shutdown can cancel it; the reactor deregisters in OnDone. The hook
     // releases the reactor's read hold, without which a cancelled-but-parked stream never reaches
     // OnDone and the drain blocks forever; the reactor doubles as the owner so the hook always has
@@ -556,7 +613,8 @@ public:
               locked->release_hold();
             }
           },
-          reactor)) {
+          reactor,
+          client_canceled)) {
       reactor->fail_closed();
       return {};
     }
@@ -574,7 +632,7 @@ public:
       }
       throw;
     }
-    return pending_call{ context };
+    return pending_call{ context, client_canceled };
   }
 
 private:

@@ -34,6 +34,7 @@
 
 #include <grpcpp/server_builder.h>
 
+#include <atomic>
 #include <chrono>
 #include <functional>
 #include <memory>
@@ -54,8 +55,10 @@ using namespace std::chrono_literals;
 class test_kv_service final : public kv::KvService::Service
 {
 public:
-  explicit test_kv_service(std::chrono::milliseconds delay)
+  explicit test_kv_service(std::chrono::milliseconds delay,
+                           grpc::Status reply_status = grpc::Status::OK)
     : delay_{ delay }
+    , reply_status_{ std::move(reply_status) }
   {
   }
 
@@ -71,6 +74,9 @@ public:
         std::this_thread::sleep_for(10ms);
       }
     }
+    if (!reply_status_.ok()) {
+      return reply_status_;
+    }
     response->set_content_uncompressed("value:" + request->key());
     response->set_cas(0xdead'beefULL);
     return grpc::Status::OK;
@@ -78,14 +84,16 @@ public:
 
 private:
   std::chrono::milliseconds delay_;
+  grpc::Status reply_status_;
 };
 
 // Owns an in-process gRPC server and hands out channels to it.
 class in_process_server : private pins_callback_queue
 {
 public:
-  explicit in_process_server(std::chrono::milliseconds delay)
-    : service_{ delay }
+  explicit in_process_server(std::chrono::milliseconds delay,
+                             grpc::Status reply_status = grpc::Status::OK)
+    : service_{ delay, std::move(reply_status) }
   {
     grpc::ServerBuilder builder;
     builder.RegisterService(&service_);
@@ -325,6 +333,117 @@ close_drains_in_flight_calls_and_rejects_subsequent_dispatches_inline([[maybe_un
   assert_true(post_ran_inline, "post_or_invoke() after close() invokes inline without touching io");
 }
 
+void
+normalize_completion_status_reclassifies_expired_server_cancel([[maybe_unused]] context& ctx)
+{
+  using ::couchbase::core::protostellar::call_deadline;
+  using ::couchbase::core::protostellar::normalize_completion_status;
+
+  const auto now = gpr_now(GPR_CLOCK_MONOTONIC);
+  const auto past = gpr_time_sub(now, gpr_time_from_millis(1, GPR_TIMESPAN));
+  const auto future = gpr_time_add(now, gpr_time_from_seconds(60, GPR_TIMESPAN));
+  const std::atomic<bool> not_canceled{ false };
+  const std::atomic<bool> client_canceled{ true };
+
+  // Non-local CANCELLED at or past the deadline becomes DEADLINE_EXCEEDED with its message intact.
+  const auto expired_rst = normalize_completion_status(
+    grpc::Status{ grpc::StatusCode::CANCELLED, "Received RST_STREAM with error code 8" },
+    &not_canceled,
+    past);
+  assert_true(expired_rst.error_code() == grpc::StatusCode::DEADLINE_EXCEEDED,
+              "expired non-client CANCELLED becomes DEADLINE_EXCEEDED");
+  assert_eq(expired_rst.error_message(),
+            std::string{ "Received RST_STREAM with error code 8" },
+            "error message is preserved");
+
+  const auto empty_msg = normalize_completion_status(
+    grpc::Status{ grpc::StatusCode::CANCELLED, "" }, &not_canceled, past);
+  assert_true(empty_msg.error_code() == grpc::StatusCode::DEADLINE_EXCEEDED,
+              "expired empty-message CANCELLED becomes DEADLINE_EXCEEDED");
+  assert_eq(empty_msg.error_message(),
+            std::string{ "Deadline Exceeded" },
+            "empty message falls back to Deadline Exceeded");
+
+  // Null client_canceled flag is treated as not client-canceled.
+  const auto null_flag = normalize_completion_status(
+    grpc::Status{ grpc::StatusCode::CANCELLED, "expired" }, nullptr, past);
+  assert_true(null_flag.error_code() == grpc::StatusCode::DEADLINE_EXCEEDED,
+              "null client_canceled flag reclassifies expired CANCELLED");
+
+  // Server CANCELLED before the deadline stays CANCELLED.
+  const auto early_cancel = normalize_completion_status(
+    grpc::Status{ grpc::StatusCode::CANCELLED, "server cancelled" }, &not_canceled, future);
+  assert_true(early_cancel.error_code() == grpc::StatusCode::CANCELLED,
+              "server CANCELLED before deadline stays CANCELLED");
+
+  // Saturated max timeout stays in the future without signed overflow.
+  const auto max_deadline = call_deadline(std::chrono::milliseconds::max());
+  const auto max_cancel = normalize_completion_status(
+    grpc::Status{ grpc::StatusCode::CANCELLED, "server cancelled" }, &not_canceled, max_deadline);
+  assert_true(max_cancel.error_code() == grpc::StatusCode::CANCELLED,
+              "max timeout deadline does not wrap into the past");
+
+  // Local client cancellation stays CANCELLED even after the deadline has passed.
+  const auto local_cancel = normalize_completion_status(
+    grpc::Status{ grpc::StatusCode::CANCELLED, "Cancelled" }, &client_canceled, past);
+  assert_true(local_cancel.error_code() == grpc::StatusCode::CANCELLED,
+              "client-initiated cancellation stays CANCELLED past deadline");
+
+  // Non-CANCELLED statuses are untouched even past the deadline.
+  const auto not_found = normalize_completion_status(
+    grpc::Status{ grpc::StatusCode::NOT_FOUND, "missing" }, &not_canceled, past);
+  assert_true(not_found.error_code() == grpc::StatusCode::NOT_FOUND,
+              "non-CANCELLED status is never rewritten");
+}
+
+void
+server_cancel_before_deadline_stays_cancelled([[maybe_unused]] context& ctx)
+{
+  in_process_server server{ 0ms, grpc::Status{ grpc::StatusCode::CANCELLED, "server cancelled" } };
+  const auto outcome = run_get(timeout::network, server, /*cancel_immediately=*/false);
+  assert_true(outcome.status.error_code() == grpc::StatusCode::CANCELLED,
+              "immediate server CANCELLED before deadline stays CANCELLED");
+}
+
+void
+server_cancel_at_deadline_surfaces_as_deadline_exceeded([[maybe_unused]] context& ctx)
+{
+  using ::couchbase::core::protostellar::call_tracker;
+
+  asio::io_context io;
+  auto work = asio::make_work_guard(io);
+  auto tracker = std::make_shared<call_tracker>();
+
+  grpc::Status outcome_status{};
+  dispatcher::unary_on<kv::GetResponse>(
+    io,
+    tracker,
+    1ms,
+    [](grpc::ClientContext&, kv::GetResponse&, std::function<void(grpc::Status)> callback) {
+      std::this_thread::sleep_for(5ms);
+      callback(grpc::Status{
+        grpc::StatusCode::CANCELLED,
+        "Received RST_STREAM with error code 8",
+        "rst-details",
+      });
+    },
+    [&](grpc::Status status, kv::GetResponse) {
+      outcome_status = std::move(status);
+      work.reset();
+    });
+
+  io.run();
+
+  assert_true(outcome_status.error_code() == grpc::StatusCode::DEADLINE_EXCEEDED,
+              "post-deadline CANCELLED in unary_on() surfaces as DEADLINE_EXCEEDED");
+  assert_eq(outcome_status.error_message(),
+            std::string{ "Received RST_STREAM with error code 8" },
+            "unary_on() preserves peer error message");
+  assert_eq(outcome_status.error_details(),
+            std::string{ "rst-details" },
+            "unary_on() preserves peer error details");
+}
+
 } // namespace
 
 auto
@@ -343,6 +462,9 @@ tests() -> test_suite
       { CASE(close_drains_in_flight_calls_and_rejects_subsequent_dispatches_inline),
         {},
         timeout::network },
+      { CASE(normalize_completion_status_reclassifies_expired_server_cancel), {}, timeout::fast },
+      { CASE(server_cancel_before_deadline_stays_cancelled), {}, timeout::network },
+      { CASE(server_cancel_at_deadline_surfaces_as_deadline_exceeded), {}, timeout::fast },
     },
   };
 }
