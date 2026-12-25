@@ -1,0 +1,28 @@
+libcouchbase_cxx_client.so.1.6 against previous commit 005ab6e: no ABI change
+
+Leaf changes summary: 0 artifact changed
+Changed leaf types summary: 0 leaf type changed
+Removed/Changed/Added functions summary: 0 Removed, 0 Changed, 0 Added function
+Removed/Changed/Added variables summary: 0 Removed, 0 Changed, 0 Added variable
+Unreachable types summary: 4 removed, 0 changed, 10 added types
+
+4 removed types unreachable from any public interface:
+
+  [D] 'enum couchbase::core::io::dns::response_code' at dns_message.hxx:251:1
+  [D] 'struct __gnu_cxx::__ops::_Iter_pred<couchbase::core::topology::configuration::has_address_for(conststd::string&)const::<lambda(constauto:29&)>>' at predefined_ops.h:304:1
+  [D] 'struct __gnu_cxx::__ops::_Iter_pred<couchbase::core::topology::configuration::has_endpoint_for(conststd::string&,couchbase::core::service_type,bool)const::<lambda(constauto:30&)>>' at predefined_ops.h:304:1
+  [D] 'struct __gnu_cxx::__ops::_Iter_pred<couchbase::core::topology::configuration::has_node(conststd::string&,couchbase::core::service_type,bool,conststd::string&,conststd::string&)const::<lambda(constauto:31&)>>' at predefined_ops.h:304:1
+
+10 added types unreachable from any public interface:
+
+  [A] 'class fmt::v11::generic_context<fmt::v11::basic_appender<char>,char>'
+  [A] 'enum couchbase::core::io::dns::dns_srv_outcome' at dns_client.hxx:35:1
+  [A] 'enum couchbase::core::topology::network_selection_reason' at configuration.hxx:52:1
+  [A] 'struct __gnu_cxx::__ops::_Iter_pred<couchbase::core::topology::configuration::has_address_for(conststd::string&)const::<lambda(constauto:32&)>>' at predefined_ops.h:304:1
+  [A] 'struct __gnu_cxx::__ops::_Iter_pred<couchbase::core::topology::configuration::has_endpoint_for(conststd::string&,couchbase::core::service_type,bool)const::<lambda(constauto:33&)>>' at predefined_ops.h:304:1
+  [A] 'struct __gnu_cxx::__ops::_Iter_pred<couchbase::core::topology::configuration::has_node(conststd::string&,couchbase::core::service_type,bool,conststd::string&,conststd::string&)const::<lambda(constauto:34&)>>' at predefined_ops.h:304:1
+  [A] 'struct std::_Enable_copy_move<true,true,true,true,std::optional<couchbase::core::io::dns::response_code>>' at enable_special_members.h:89:1
+  [A] 'struct std::_Enable_copy_move<true,true,true,true,std::optional<couchbase::core::topology::network_selection>>' at enable_special_members.h:89:1
+  [A] 'struct std::_Optional_payload_base<couchbase::core::io::dns::response_code>::_Empty_byte' at optional:203:1
+  [A] 'struct std::_Optional_payload_base<couchbase::core::topology::network_selection>::_Empty_byte' at optional:203:1
+
