@@ -159,6 +159,9 @@ public:
   void write_and_subscribe(std::uint32_t opaque,
                            std::vector<std::byte>&& data,
                            command_handler&& handler);
+  void write_priority_and_subscribe(std::uint32_t opaque,
+                                    std::vector<std::byte>&& data,
+                                    command_handler&& handler);
   // connect_attempts holds the attempt counter of each address, keyed by host:port. An address
   // without one gets a fresh counter.
   void bootstrap(

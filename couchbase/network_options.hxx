@@ -176,7 +176,7 @@ public:
 
   auto config_poll_interval(std::chrono::milliseconds interval) -> network_options&
   {
-    if (interval < config_poll_floor_) {
+    if (interval > std::chrono::milliseconds::zero() && interval < config_poll_floor_) {
       interval = config_poll_floor_;
     }
     config_poll_interval_ = interval;

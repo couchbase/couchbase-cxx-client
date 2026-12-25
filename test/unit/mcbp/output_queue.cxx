@@ -180,6 +180,87 @@ finish_writing_coalesces_queued_batches_and_returns_idle_when_empty([[maybe_unus
   assert_true(queue.enqueue(byte_buffer(std::byte{ 0x04 })),
               "returning to idle lets the next enqueue re-arm dispatch without a redundant post");
 }
+
+void
+priority_buffers_flush_ahead_of_unsent_regular_buffers_without_cutting_in_flight(
+  [[maybe_unused]] context& ctx)
+{
+  mcbp_output_queue queue;
+  assert_true(queue.enqueue(byte_buffer(std::byte{ 0x01 })), "regular enqueue arms dispatch");
+  assert_true(queue.begin_writing(), "in-flight batch claimed");
+
+  // Regular and priority frames arrive while batch #1 is in flight.
+  assert_false(queue.enqueue(byte_buffer(std::byte{ 0x02 })),
+               "regular enqueue during flight does not re-arm");
+  assert_false(queue.enqueue(byte_buffer(std::byte{ 0x03 })),
+               "second regular enqueue during flight does not re-arm");
+  assert_false(queue.enqueue_priority(byte_buffer(std::byte{ 0x10 })),
+               "priority enqueue during flight does not re-arm");
+  assert_false(queue.enqueue(byte_buffer(std::byte{ 0x04 })),
+               "trailing regular enqueue during flight does not re-arm");
+  assert_false(queue.enqueue_priority(byte_buffer(std::byte{ 0x11 })),
+               "second priority enqueue during flight does not re-arm");
+
+  // In-flight batch stays intact.
+  assert_false(queue.begin_writing(), "cannot start a second batch while first is in flight");
+  assert_eq(queue.writing().size(), std::size_t{ 1 }, "in-flight batch size unchanged");
+  assert_eq(queue.writing()[0][0], std::byte{ 0x01 }, "in-flight batch content unchanged");
+
+  // Priority frames drain first in FIFO order, then regular frames drain in FIFO order.
+  assert_true(queue.finish_writing(), "pending priority and regular frames require follow-up");
+  assert_true(queue.begin_writing(), "priority batch claimed ahead of regular frames");
+  assert_eq(queue.writing().size(), std::size_t{ 2 }, "both priority frames batched together");
+  assert_eq(queue.writing()[0][0], std::byte{ 0x10 }, "first priority frame leads");
+  assert_eq(queue.writing()[1][0], std::byte{ 0x11 }, "second priority frame preserves FIFO");
+
+  assert_true(queue.finish_writing(), "unsent regular frames remain after priority batch");
+  assert_true(queue.begin_writing(), "regular batch claimed after priority batch");
+  assert_eq(queue.writing().size(), std::size_t{ 3 }, "all three regular frames batched");
+  assert_eq(queue.writing()[0][0], std::byte{ 0x02 }, "first regular frame leads");
+  assert_eq(queue.writing()[1][0], std::byte{ 0x03 }, "second regular frame follows");
+  assert_eq(queue.writing()[2][0], std::byte{ 0x04 }, "third regular frame trails");
+
+  assert_false(queue.finish_writing(), "queue returns to idle once both queues drain");
+}
+
+void
+priority_enqueue_arms_idle_queue_and_reset_clears_priority_buffers([[maybe_unused]] context& ctx)
+{
+  mcbp_output_queue queue;
+  assert_true(queue.enqueue_priority(byte_buffer(std::byte{ 0x10 })),
+              "priority enqueue on idle queue arms dispatch");
+  assert_false(queue.enqueue_priority(byte_buffer(std::byte{ 0x11 })),
+               "second priority enqueue does not re-arm");
+
+  queue.reset();
+  assert_false(queue.mark_for_dispatch(), "reset clears priority buffers");
+  assert_false(queue.begin_writing(), "nothing left to write after reset");
+  assert_true(queue.enqueue_priority(byte_buffer(std::byte{ 0x12 })),
+              "queue is idle after reset so priority enqueue arms again");
+}
+
+void
+stage_priority_preserves_order_ahead_of_regular_and_later_priority_enqueues(
+  [[maybe_unused]] context& ctx)
+{
+  mcbp_output_queue queue;
+  queue.stage_priority(byte_buffer(std::byte{ 0x10 }));
+  queue.stage(byte_buffer(std::byte{ 0x01 }));
+  assert_true(queue.mark_for_dispatch(), "staged frames arm dispatch once");
+  assert_false(queue.enqueue_priority(byte_buffer(std::byte{ 0x11 })),
+               "priority enqueue before begin_writing coalesces into scheduled dispatch");
+
+  assert_true(queue.begin_writing(), "priority batch claimed first");
+  assert_eq(queue.writing().size(), std::size_t{ 2 }, "staged and enqueued priority frames batch");
+  assert_eq(queue.writing()[0][0], std::byte{ 0x10 }, "staged priority frame A leads");
+  assert_eq(queue.writing()[1][0], std::byte{ 0x11 }, "later priority frame B follows in FIFO");
+
+  assert_true(queue.finish_writing(), "staged regular frame remains");
+  assert_true(queue.begin_writing(), "regular batch claimed after priority batch");
+  assert_eq(queue.writing().size(), std::size_t{ 1 }, "regular batch holds staged KV frame");
+  assert_eq(queue.writing()[0][0], std::byte{ 0x01 }, "regular KV frame R trails");
+  assert_false(queue.finish_writing(), "queue returns to idle");
+}
 } // namespace
 
 auto
@@ -197,6 +278,9 @@ tests() -> test_suite
       { CASE(mark_for_dispatch_schedules_staged_data_exactly_once) },
       { CASE(reset_clears_both_buffers_and_returns_the_queue_to_idle) },
       { CASE(finish_writing_coalesces_queued_batches_and_returns_idle_when_empty) },
+      { CASE(priority_buffers_flush_ahead_of_unsent_regular_buffers_without_cutting_in_flight) },
+      { CASE(priority_enqueue_arms_idle_queue_and_reset_clears_priority_buffers) },
+      { CASE(stage_priority_preserves_order_ahead_of_regular_and_later_priority_enqueues) },
     },
   };
 }
