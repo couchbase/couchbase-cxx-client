@@ -91,6 +91,7 @@ public:
       srv_record ar;
       if (!read_name(payload, offset, ar.name) || payload.size() - offset < rr_fixed_header_size) {
         message.answers.clear();
+        message.cnames.clear();
         return message;
       }
 
@@ -115,18 +116,35 @@ public:
       size = utils::network_to_host(size);
       if (payload.size() - offset < size) {
         message.answers.clear();
+        message.cnames.clear();
         return message;
       }
       const std::size_t rdata_end = offset + size;
 
+      if (ar.klass == resource_class::in && ar.type == resource_type::cname) {
+        cname_record cr{};
+        cr.name = std::move(ar.name);
+        cr.type = ar.type;
+        cr.klass = ar.klass;
+        cr.ttl = ar.ttl;
+        if (!read_name(payload, offset, cr.target) || offset != rdata_end) {
+          message.answers.clear();
+          message.cnames.clear();
+          return message;
+        }
+        message.cnames.emplace_back(std::move(cr));
+        continue;
+      }
+
       if (ar.klass != resource_class::in || ar.type != resource_type::srv) {
-        // ignore everything except SRV answers
+        // ignore everything except SRV answers and CNAME aliases
         offset = rdata_end;
         continue;
       }
 
       if (size < 3 * sizeof(std::uint16_t) + 1) {
         message.answers.clear();
+        message.cnames.clear();
         return message;
       }
 
@@ -144,6 +162,7 @@ public:
 
       if (!read_name(payload, offset, ar.target) || offset != rdata_end) {
         message.answers.clear();
+        message.cnames.clear();
         return message;
       }
 
