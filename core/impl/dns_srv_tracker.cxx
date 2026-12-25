@@ -349,10 +349,9 @@ dns_srv_tracker::report_bootstrap_error(const std::string& endpoint, std::error_
   }
 
   if (trigger_dns_srv_refresh) {
-    CB_LOG_DEBUG(
-      "all nodes failed to bootstrap, triggering DNS-SRV refresh, ec={}, last endpoint=\"{}\"",
-      ec.message(),
-      logger::system_data(endpoint));
+    CB_LOG_DEBUG("no known KV node, triggering DNS-SRV refresh, ec={}, last endpoint=\"{}\"",
+                 ec.message(),
+                 logger::system_data(endpoint));
     return asio::post(ctx_, [self = shared_from_this()]() mutable {
       self->do_dns_refresh();
     });
