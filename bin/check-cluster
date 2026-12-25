@@ -21,7 +21,8 @@
 #   bin/check-cluster --self-test  check the rules below against a simulated cluster
 #
 # Environment: HOST (localhost), USERNAME (Administrator), PASSWORD (password), BUCKET (default),
-# REBALANCE_ATTEMPTS (4), REBALANCE_PAUSE (15 seconds), CHECK_DEADLINE (900 seconds).
+# REBALANCE_ATTEMPTS (4), REBALANCE_PAUSE (15 seconds), CHECK_DEADLINE (900 seconds),
+# SAMPLE_BUCKET (unset), SAMPLE_MIN_ITEMS (1), SAMPLE_ATTEMPTS (3).
 #
 # The cluster is ready when all of these hold, checked in this order on every pass:
 #
@@ -39,6 +40,12 @@
 # 5. Every node serves BUCKET with a vBucket map, and every node of the bucket reports healthy.
 #    Nodes can disagree while a change propagates, so every node is asked on every pass, and the
 #    cluster is ready only when all of them serve it in the same pass.
+# 6. When SAMPLE_BUCKET is set: if absent, install it via /sampleBuckets/install; wait while any
+#    loadingSampleBucket task is queued or running for it; verify every node serves it with a
+#    healthy vBucket map and basicStats.itemCount >= SAMPLE_MIN_ITEMS. When every node serves the
+#    bucket healthy with no active load task and itemCount stalls below SAMPLE_MIN_ITEMS for
+#    SAMPLE_SETTLE_GRACE seconds, delete the incomplete bucket, wait for every node to confirm 404,
+#    and reinstall it, up to SAMPLE_ATTEMPTS times.
 #
 # A failed request is a condition not yet met, never a verdict. A condition not yet met is polled
 # again after a pause that starts at one second and grows by half up to five. The cluster is refused
@@ -57,14 +64,21 @@ module CheckCluster
   # How long a rebalance the server accepted may take to report itself running. Until it is seen
   # running, the cluster still reads unbalanced, which is not yet the attempt failing.
   REBALANCE_START_GRACE = 30
+  # How long a sample bucket may stay below SAMPLE_MIN_ITEMS with no loadingSampleBucket task
+  # running and no itemCount increase before the load is treated as stalled and retried.
+  SAMPLE_SETTLE_GRACE = 15
 
-  # The management API of the cluster. Each method returns parsed JSON, or nil for a request that
-  # failed or did not answer JSON.
+  # The management API of the cluster. GET methods return parsed JSON (or :not_found / nil);
+  # mutating methods return true on success and nil on failure, recording last_error.
   class Http
-    def initialize(username, password, timeout: 10)
+    attr_reader :last_error
+
+    def initialize(username, password, timeout: 10, mutate_timeout: 30)
       @username = username
       @password = password
       @timeout = timeout
+      @mutate_timeout = mutate_timeout
+      @last_error = nil
     end
 
     # address is host:port, an IPv6 host in brackets.
@@ -72,24 +86,49 @@ module CheckCluster
       call(address, Net::HTTP::Get.new(path))
     end
 
+    def get_optional(address, path)
+      call(address, Net::HTTP::Get.new(path), not_found_value: :not_found)
+    end
+
     def post(address, path, form)
       request = Net::HTTP::Post.new(path)
       request.set_form_data(form)
-      call(address, request)
+      call(address, request, parse_json: false, read_timeout: @mutate_timeout)
+    end
+
+    def post_json(address, path, payload)
+      request = Net::HTTP::Post.new(path)
+      request["Content-Type"] = "application/json"
+      request.body = JSON.generate(payload)
+      call(address, request, parse_json: false, read_timeout: @mutate_timeout)
+    end
+
+    def delete(address, path)
+      call(address, Net::HTTP::Delete.new(path), parse_json: false, not_found_value: true, read_timeout: @mutate_timeout)
     end
 
     private
 
-    def call(address, request)
+    def call(address, request, parse_json: true, not_found_value: nil, read_timeout: @timeout)
+      @last_error = nil
       uri = URI("http://#{address}")
       request.basic_auth(@username, @password)
-      response = Net::HTTP.start(uri.hostname, uri.port, open_timeout: @timeout, read_timeout: @timeout) do |http|
+      response = Net::HTTP.start(uri.hostname, uri.port, open_timeout: @timeout, read_timeout: read_timeout,
+                                 write_timeout: @timeout) do |http|
         http.request(request)
       end
-      return nil unless response.is_a?(Net::HTTPSuccess)
+      return not_found_value if response.is_a?(Net::HTTPNotFound) && !not_found_value.nil?
+      unless response.is_a?(Net::HTTPSuccess)
+        body = response.body.to_s.strip
+        @last_error = body.empty? ? "HTTP #{response.code}" : "HTTP #{response.code}: #{body[0, 200]}"
+        return nil
+      end
+      return true unless parse_json
 
-      response.body.to_s.empty? ? {} : JSON.parse(response.body)
-    rescue StandardError
+      body = response.body.to_s.strip
+      body.empty? ? {} : JSON.parse(body)
+    rescue StandardError => e
+      @last_error = "#{e.class}: #{e.message}"
       nil
     end
   end
@@ -98,6 +137,7 @@ module CheckCluster
   # for a number of seconds, and out receives the progress lines.
   class Check
     def initialize(http:, address:, bucket:, attempts:, pause:, deadline:,
+                   sample_bucket: nil, sample_min_items: 1, sample_attempts: 3, sample_settle: SAMPLE_SETTLE_GRACE,
                    clock: -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }, sleeper: ->(s) { sleep(s) },
                    out: $stdout)
       @http = http
@@ -106,6 +146,10 @@ module CheckCluster
       @attempts_max = attempts
       @pause = pause
       @deadline = deadline
+      @sample_bucket = sample_bucket && !sample_bucket.empty? ? sample_bucket : nil
+      @sample_min_items = sample_min_items
+      @sample_attempts_max = sample_attempts
+      @sample_settle = sample_settle
       @clock = clock
       @sleeper = sleeper
       @out = out
@@ -113,18 +157,29 @@ module CheckCluster
 
     # 0 when ready, 1 when refused.
     def run
-      ["/pools", "/pools/default", "/pools/default/buckets/#{@bucket}"].each do |path|
+      paths = ["/pools", "/pools/default", bucket_path(@bucket)]
+      paths << bucket_path(@sample_bucket) if @sample_bucket
+      paths.each do |path|
         @out.puts "GET #{path}: #{JSON.generate(@http.get(@address, path))}"
       end
       @until = @clock.call + @deadline
       @poll = POLL_FIRST
       @attempts = 0
       @serving = []
+      @sample_attempts = 0
+      @sample_items = 0
+      @sample_last_count = -1
+      @sample_idle_since = nil
+      @sample_deleting = false
+      @sample_installing = false
+      @sample_last_error = nil
       loop do
         verdict, text = pass
         case verdict
         when :ready
-          @out.puts "cluster ready: balanced, every node healthy, bucket #{@bucket} served by #{@serving.join(' ')}"
+          summary = "cluster ready: balanced, every node healthy, bucket #{@bucket} served by #{@serving.join(' ')}"
+          summary = "#{summary}, sample bucket #{@sample_bucket} loaded (#{@sample_items} items)" if @sample_bucket
+          @out.puts summary
           return 0
         when :refused
           @out.puts text
@@ -137,12 +192,21 @@ module CheckCluster
 
     private
 
-    # One pass over the conditions: [:ready], [:refused, message] or [:wait, reason].
-    def pass
-      cluster_state || bucket_state
+    def bucket_path(name)
+      "/pools/default/buckets/#{URI.encode_www_form_component(name)}"
     end
 
-    # Conditions 1 to 4, or nil when all hold. Keeps the nodes for bucket_state.
+    # One pass over the conditions: [:ready], [:refused, message] or [:wait, reason].
+    def pass
+      if (state = cluster_state || bucket_state)
+        @sample_idle_since = nil
+        return state
+      end
+
+      sample_bucket_state || [:ready]
+    end
+
+    # Conditions 1 to 4, or nil when all hold. Keeps the nodes and bucket list for later checks.
     def cluster_state
       pools = @http.get(@address, "/pools/default")
       nodes = pools.is_a?(Hash) && pools["nodes"].is_a?(Array) ? pools["nodes"] : []
@@ -162,16 +226,165 @@ module CheckCluster
       end
 
       @nodes = nodes
+      @bucket_names = pools["bucketNames"].is_a?(Array) ? pools["bucketNames"].filter_map { |b| b["bucketName"] if b.is_a?(Hash) } : nil
       nil
+    end
+
+    def node_hostnames
+      @nodes.map { |n| n["hostname"] }.uniq
     end
 
     # Condition 5, over the nodes cluster_state read. Every node is asked on every pass.
     def bucket_state
-      hostnames = @nodes.map { |n| n["hostname"] }.uniq
-      @serving, pending = hostnames.partition do |hostname|
-        serves?(@http.get(hostname, "/pools/default/buckets/#{@bucket}"))
+      @serving, pending = node_hostnames.partition do |hostname|
+        serves?(@http.get(hostname, bucket_path(@bucket)))
       end
-      pending.empty? ? [:ready] : [:wait, "bucket #{@bucket} not served healthy by: #{pending.join(' ')}"]
+      pending.empty? ? nil : [:wait, "bucket #{@bucket} not served healthy by: #{pending.join(' ')}"]
+    end
+
+    # Condition 6, when SAMPLE_BUCKET is configured.
+    def sample_bucket_state
+      return nil unless @sample_bucket
+
+      tasks = @http.get(@address, "/pools/default/tasks")
+      unless tasks.is_a?(Array)
+        @sample_idle_since = nil
+        return [:wait, "/pools/default/tasks did not answer"]
+      end
+
+      loading = tasks.any? do |t|
+        t.is_a?(Hash) && t["type"] == "loadingSampleBucket" &&
+          (t["status"].nil? || %w[queued running].include?(t["status"])) &&
+          (t["bucket"].nil? || t["bucket"] == @sample_bucket)
+      end
+      if loading
+        @sample_idle_since = nil
+        @sample_installing = false
+        @sample_deleting = false
+        @sample_last_count = -1
+        return [:wait, "sample bucket #{@sample_bucket} is loading"]
+      end
+
+      presence = sample_bucket_presence
+      if presence == :unknown
+        @sample_idle_since = nil
+        return [:wait, "sample bucket #{@sample_bucket} status could not be read"]
+      end
+
+      if @sample_deleting
+        return [:wait, "waiting for sample bucket #{@sample_bucket} to be deleted"] unless sample_bucket_deleted?(presence)
+
+        @sample_deleting = false
+        @sample_installing = true
+      end
+
+      if @sample_installing
+        return issue_sample_install unless presence == :present
+
+        @sample_installing = false
+      end
+
+      if presence == :absent
+        reason = "sample bucket #{@sample_bucket} is not present"
+        return begin_sample_reload(false, reason) if @sample_attempts.zero? && @sample_attempts_max.positive?
+
+        return handle_stalled_sample(false, reason)
+      end
+
+      responses = node_hostnames.map { |hostname| [hostname, @http.get_optional(hostname, bucket_path(@sample_bucket))] }
+      pending = responses.reject { |_hostname, bucket| serves?(bucket) }.map(&:first)
+      unless pending.empty?
+        @sample_idle_since = nil
+        return [:wait, "sample bucket #{@sample_bucket} not served healthy by: #{pending.join(' ')}"]
+      end
+
+      item_count = responses.map { |_hostname, bucket| bucket.dig("basicStats", "itemCount").to_i }.min
+      if item_count >= @sample_min_items
+        @sample_items = item_count
+        return nil
+      end
+
+      if item_count > @sample_last_count
+        @sample_last_count = item_count
+        @sample_idle_since = @clock.call
+      end
+
+      handle_stalled_sample(true, "sample bucket #{@sample_bucket} has #{item_count} items (need at least #{@sample_min_items})")
+    end
+
+    def sample_bucket_presence
+      return @bucket_names.include?(@sample_bucket) ? :present : :absent unless @bucket_names.nil?
+
+      case @http.get_optional(@address, bucket_path(@sample_bucket))
+      when :not_found then :absent
+      when Hash then :present
+      else :unknown
+      end
+    end
+
+    def sample_bucket_deleted?(presence)
+      presence == :absent && node_hostnames.all? { |h| @http.get_optional(h, bucket_path(@sample_bucket)) == :not_found }
+    end
+
+    def issue_sample_install
+      if @clock.call >= @until
+        return [:refused, "cluster not ready after #{@deadline} seconds: sample bucket #{@sample_bucket} could not be installed#{sample_error_suffix(' (', ')')}"]
+      end
+      unless @http.post_json(@address, "/sampleBuckets/install", [@sample_bucket])
+        log_sample_error("install")
+        return [:wait, "retrying install of sample bucket #{@sample_bucket}#{sample_error_suffix(': ')}"]
+      end
+
+      @sample_installing = false
+      @sample_last_error = nil
+      @sample_idle_since = @clock.call
+      @sample_last_count = -1
+      @poll = POLL_FIRST
+      [:wait, "installing sample bucket #{@sample_bucket} (attempt #{@sample_attempts} of #{@sample_attempts_max})"]
+    end
+
+    def handle_stalled_sample(present, reason)
+      @sample_idle_since ||= @clock.call
+      return [:wait, reason] if @clock.call - @sample_idle_since < @sample_settle
+      return [:refused, "#{reason} after #{@sample_attempts} reload attempts"] if @sample_attempts >= @sample_attempts_max
+
+      begin_sample_reload(present, reason)
+    end
+
+    def begin_sample_reload(present, reason)
+      return [:refused, "cluster not ready after #{@deadline} seconds: #{reason}"] if @clock.call >= @until
+
+      if present && !@http.delete(@address, bucket_path(@sample_bucket))
+        log_sample_error("delete")
+        return [:wait, "failed to delete incomplete sample bucket #{@sample_bucket}#{sample_error_suffix(': ')}; retrying"]
+      end
+
+      @sample_attempts += 1
+      @sample_last_count = -1
+      @sample_idle_since = nil
+      @sample_last_error = nil
+      @poll = POLL_FIRST
+      if present
+        @sample_deleting = true
+        @out.puts "#{reason}; deleting and reloading (attempt #{@sample_attempts} of #{@sample_attempts_max})"
+        return [:wait, "deleting incomplete sample bucket #{@sample_bucket}"]
+      end
+
+      @sample_installing = true
+      @out.puts "#{reason}; installing (attempt #{@sample_attempts} of #{@sample_attempts_max})"
+      issue_sample_install
+    end
+
+    def sample_error_suffix(prefix, suffix = "")
+      @sample_last_error ? "#{prefix}#{@sample_last_error}#{suffix}" : ""
+    end
+
+    def log_sample_error(action)
+      err = @http.respond_to?(:last_error) ? @http.last_error : nil
+      return if err.nil? || err == @sample_last_error
+
+      @sample_last_error = err
+      @out.puts "sample bucket #{@sample_bucket} #{action} failed: #{err}"
     end
 
     def serves?(bucket)
@@ -237,10 +450,10 @@ module CheckCluster
   # `warm_at` seconds, the bucket has no vBucket map until `map_at` seconds, and nothing answers
   # until `answers_after` seconds.
   class FakeCluster
-    attr_reader :posts
+    attr_reader :posts, :deletes, :json_posts, :last_error
 
     def initialize(clock, failures:, start_delay: 0, warm_at: 0, map_at: 0, answers_after: 0, healthy: nil,
-                   serves: nil)
+                   serves: nil, sample: nil, unbalanced: nil)
       @clock = clock
       @failures = failures
       @start_delay = start_delay
@@ -251,22 +464,69 @@ module CheckCluster
       @serves = serves || ->(now, _hostname) { now >= [@warm_at, @map_at].max }
       @answers_after = answers_after
       @balanced = failures.negative?
+      @unbalanced = unbalanced
       @running_until = nil
       @posts = []
+      @deletes = []
+      @json_posts = []
+      @sample = sample
+      @last_error = nil
+      @delete_fail_count = 0
+      @install_fail_count = 0
     end
 
     def get(address, path)
+      result = get_optional(address, path)
+      result == :not_found ? nil : result
+    end
+
+    def get_optional(address, path)
       return nil if @clock.call < @answers_after
 
       settle
       case path
       when "/pools" then {}
       when "/pools/default"
-        {"nodes" => nodes, "rebalanceStatus" => running? ? "running" : "none",
-         "servicesNeedRebalance" => running? || @balanced ? nil : [{"code" => "service_not_balanced", "services" => %w[index fts]}]}
-      when "/pools/default/tasks" then [{"type" => "rebalance", "errorMessage" => "Rebalance failed"}]
-      when %r{\A/pools/default/buckets/}
-        {"nodes" => nodes, "vBucketServerMap" => {"vBucketMap" => @serves.call(@clock.call, address.split(":").first) ? [[0]] : []}, "address" => address}
+        need_rebalance = if @unbalanced
+                           @unbalanced.call(@clock.call, @posts.size)
+                         else
+                           !@balanced
+                         end
+        resp = {"nodes" => nodes, "rebalanceStatus" => running? ? "running" : "none",
+                "servicesNeedRebalance" => running? || !need_rebalance ? nil : [{"code" => "service_not_balanced", "services" => %w[index fts]}]}
+        unless @sample && @sample[:omit_bucket_names]
+          bucket_names = [{"bucketName" => "default"}]
+          bucket_names << {"bucketName" => @sample[:name]} if @sample && sample_present?
+          resp["bucketNames"] = bucket_names
+        end
+        resp
+      when "/pools/default/tasks"
+        return @sample[:tasks].call(@clock.call, @sample[:reloads] || 0) if @sample && @sample[:tasks]
+
+        tasks = [{"type" => "rebalance", "errorMessage" => "Rebalance failed"}]
+        if @sample && sample_loading?
+          status = @sample.fetch(:loading_status, "running")
+          task = {"type" => "loadingSampleBucket", "bucket" => @sample.fetch(:loading_bucket, @sample[:name])}
+          task["status"] = status unless status == :omit
+          tasks << task
+        end
+        tasks
+      when %r{\A/pools/default/buckets/(.+)\z}
+        bucket_name = URI.decode_www_form_component(Regexp.last_match(1))
+        host = address.split(":").first
+        if @sample && bucket_name == @sample[:name]
+          if @sample[:get_error] && @sample[:get_error].call(@clock.call, host)
+            return nil
+          end
+          return :not_found unless sample_present_on?(host)
+
+          items = sample_items(host)
+          served = @sample[:serves] ? @sample[:serves].call(@clock.call, host) : true
+          {"nodes" => nodes, "vBucketServerMap" => {"vBucketMap" => served ? [[0]] : []},
+           "basicStats" => {"itemCount" => items}, "address" => address}
+        else
+          {"nodes" => nodes, "vBucketServerMap" => {"vBucketMap" => @serves.call(@clock.call, host) ? [[0]] : []}, "address" => address}
+        end
       end
     end
 
@@ -274,13 +534,71 @@ module CheckCluster
       @posts << [path, form]
       @starts_at = @clock.call + @start_delay
       @running_until = @starts_at + 2
-      {}
+      true
+    end
+
+    def post_json(_address, path, payload)
+      @last_error = nil
+      @json_posts << [path, payload]
+      if @sample && @install_fail_count < (@sample[:install_failures] || 0)
+        @install_fail_count += 1
+        @last_error = "HTTP 503: Service Unavailable"
+        return nil
+      end
+      if @sample && path == "/sampleBuckets/install"
+        @sample[:reloads] = (@sample[:reloads] || 0) + 1
+        @sample[:present] = true unless @sample[:stay_absent]
+        @sample[:deleted_at] = nil
+      end
+      true
+    end
+
+    def delete(_address, path)
+      @last_error = nil
+      @deletes << path
+      if @sample && @delete_fail_count < (@sample[:delete_failures] || 0)
+        @delete_fail_count += 1
+        @last_error = "HTTP 500: Internal Server Error"
+        return nil
+      end
+      if @sample && path == "/pools/default/buckets/#{URI.encode_www_form_component(@sample[:name])}"
+        @sample[:deleted_at] = @clock.call
+      end
+      true
     end
 
     private
 
     def running? = @running_until && @clock.call >= @starts_at && @clock.call < @running_until
     def warm? = @clock.call >= @warm_at
+
+    def sample_present?
+      if @sample[:deleted_at]
+        return @clock.call < @sample[:deleted_at] + (@sample[:delete_delay] || 0)
+      end
+
+      @sample.fetch(:present, true)
+    end
+
+    def sample_present_on?(host)
+      if @sample[:deleted_at] && @sample[:peer_delete_delay] && host != "node1"
+        return @clock.call < @sample[:deleted_at] + @sample[:peer_delete_delay]
+      end
+
+      sample_present?
+    end
+
+    def sample_loading?
+      return @sample[:loading].call(@clock.call, @sample[:reloads] || 0) if @sample[:loading]
+
+      false
+    end
+
+    def sample_items(host)
+      return @sample[:items].call(@clock.call, @sample[:reloads] || 0, host) if @sample[:items]
+
+      @sample[:item_count] || 0
+    end
 
     def settle
       return unless @running_until && @clock.call >= @running_until
@@ -304,14 +622,17 @@ module CheckCluster
 
   def self.self_test
     check = ->(name, actual, expected) { raise "#{name}: expected #{expected.inspect}, got #{actual.inspect}" unless actual == expected }
-    simulate = lambda do |deadline: 900, pause: 15, **cluster|
+    simulate = lambda do |deadline: 900, pause: 15, sample_bucket: nil, sample_min_items: 1, sample_attempts: 3, sample_settle: SAMPLE_SETTLE_GRACE, **cluster|
       now = 0.0
       clock = -> { now }
       fake = FakeCluster.new(clock, **cluster)
       out = StringIO.new
       status = Check.new(http: fake, address: "node1:8091", bucket: "default", attempts: 4, pause: pause, deadline: deadline,
+                         sample_bucket: sample_bucket, sample_min_items: sample_min_items,
+                         sample_attempts: sample_attempts, sample_settle: sample_settle,
                          clock: clock, sleeper: ->(s) { now += s }, out: out).run
-      {status: status, posts: fake.posts.size, last: out.string.lines.last.to_s.strip, seconds: now, out: out.string}
+      {status: status, posts: fake.posts.size, deletes: fake.deletes.size, json_posts: fake.json_posts.size,
+       last: out.string.lines.last.to_s.strip, seconds: now, out: out.string}
     end
 
     r = simulate.call(failures: -1)
@@ -397,6 +718,181 @@ module CheckCluster
     Check.new(http: FakeCluster.new(-> { now }, failures: -1, warm_at: 10_000), address: "node1:8091", bucket: "default",
               attempts: 4, pause: 15, deadline: 20, clock: -> { now }, sleeper: ->(s) { polls << s; now += s }, out: StringIO.new).run
     check.call("poll backs off by half up to five seconds", polls.first(6), [1.0, 1.5, 2.25, 3.375, 5.0, 5.0])
+
+    # Loopback HTTP checks for post_json, delete, and get_optional.
+    run_http = lambda do |name, status_line, body, expected_line, &block|
+      srv = TCPServer.new("127.0.0.1", 0)
+      seen = {}
+      t = Thread.new do
+        client = srv.accept
+        raw = +""
+        raw << client.readpartial(4096) until raw.include?("\r\n\r\n")
+        head, req_body = raw.split("\r\n\r\n", 2)
+        content_length = head[/^Content-Length:\s*(\d+)/i, 1].to_i
+        req_body = +req_body.to_s
+        req_body << client.readpartial(4096) while req_body.bytesize < content_length
+        seen[:request_line] = head.lines.first.to_s.strip
+        seen[:headers] = head
+        seen[:body] = req_body.byteslice(0, content_length)
+        client.write("HTTP/1.1 #{status_line}\r\nContent-Length: #{body.bytesize}\r\nConnection: close\r\n\r\n#{body}")
+        client.close
+      end
+      t.report_on_exception = false
+      http = Http.new("u", "p", timeout: 5, mutate_timeout: 5)
+      res = block.call(http, "127.0.0.1:#{srv.addr[1]}")
+      t.join(5)
+      srv.close
+      check.call("#{name} request line", seen[:request_line], expected_line)
+      [res, http.last_error, seen]
+    end
+
+    res, err, seen = run_http.call("post_json 202 []", "202 Accepted", "[]", "POST /sampleBuckets/install HTTP/1.1") { |h, a| h.post_json(a, "/sampleBuckets/install", ["travel-sample"]) }
+    check.call("post_json 202 [] succeeds", [res, err, seen[:body]], [true, nil, '["travel-sample"]'])
+    check.call("post_json sends application/json", seen[:headers].downcase.include?("content-type: application/json"), true)
+
+    res, err, = run_http.call("post_json 202 text", "202 Accepted", "OK\n", "POST /sampleBuckets/install HTTP/1.1") { |h, a| h.post_json(a, "/sampleBuckets/install", ["travel-sample"]) }
+    check.call("post_json 202 non-JSON succeeds", [res, err], [true, nil])
+
+    res, err, = run_http.call("post_json 400", "400 Bad Request", '["already loaded"]', "POST /sampleBuckets/install HTTP/1.1") { |h, a| h.post_json(a, "/sampleBuckets/install", ["travel-sample"]) }
+    check.call("post_json 400 records error", [res, err], [nil, 'HTTP 400: ["already loaded"]'])
+
+    res, err, = run_http.call("delete 200", "200 OK", "", "DELETE /pools/default/buckets/travel-sample HTTP/1.1") { |h, a| h.delete(a, "/pools/default/buckets/travel-sample") }
+    check.call("delete 200 succeeds", [res, err], [true, nil])
+
+    res, err, = run_http.call("delete 404", "404 Not Found", "Not found", "DELETE /pools/default/buckets/travel-sample HTTP/1.1") { |h, a| h.delete(a, "/pools/default/buckets/travel-sample") }
+    check.call("delete 404 succeeds", [res, err], [true, nil])
+
+    res, err, = run_http.call("delete 500", "500 Internal Server Error", "boom", "DELETE /pools/default/buckets/travel-sample HTTP/1.1") { |h, a| h.delete(a, "/pools/default/buckets/travel-sample") }
+    check.call("delete 500 records error", [res, err], [nil, "HTTP 500: boom"])
+
+    res, err, = run_http.call("get_optional 404", "404 Not Found", "", "GET /pools/default/buckets/travel-sample HTTP/1.1") { |h, a| h.get_optional(a, "/pools/default/buckets/travel-sample") }
+    check.call("get_optional 404 returns :not_found", [res, err], [:not_found, nil])
+
+    res, err, = run_http.call("get_optional 500", "500 Internal Server Error", "err", "GET /pools/default/buckets/travel-sample HTTP/1.1") { |h, a| h.get_optional(a, "/pools/default/buckets/travel-sample") }
+    check.call("get_optional 500 returns nil", [res, err], [nil, "HTTP 500: err"])
+
+    r = simulate.call(failures: -1, sample_bucket: "")
+    check.call("empty sample_bucket keeps legacy output", r[:last],
+               "cluster ready: balanced, every node healthy, bucket default served by node1:8091 node2:8091 node3:8091")
+
+    r = simulate.call(failures: -1, sample_bucket: "travel-sample", sample_min_items: 60_000,
+                      sample: {name: "travel-sample", item_count: 60_000})
+    check.call("loaded sample bucket ready at exact boundary", [r[:status], r[:deletes], r[:json_posts], r[:seconds]], [0, 0, 0, 0.0])
+    check.call("ready line names sample bucket", r[:last],
+               "cluster ready: balanced, every node healthy, bucket default served by node1:8091 node2:8091 node3:8091, sample bucket travel-sample loaded (60000 items)")
+
+    r = simulate.call(failures: -1, sample_bucket: "travel-sample", sample_min_items: 60_000, sample_settle: 10,
+                      sample: {name: "travel-sample", items: ->(_t, reloads, _host) { reloads >= 1 ? 63_288 : 59_999 }})
+    check.call("sample bucket one below minimum is reloaded", [r[:status], r[:deletes], r[:json_posts]], [0, 1, 1])
+
+    r = simulate.call(failures: -1, sample_bucket: "travel-sample", sample_min_items: 60_000,
+                      sample: {name: "travel-sample",
+                               loading: ->(t, _reloads) { t >= 3 && t < 25 },
+                               items: ->(t, _reloads, _host) { t >= 27 ? 63_288 : (t >= 25 ? 33_000 : 0) }})
+    check.call("waits out running loadingSampleBucket without reload", [r[:status], r[:deletes], r[:json_posts], r[:seconds] >= 27], [0, 0, 0, true])
+
+    r = simulate.call(failures: -1, sample_bucket: "travel-sample", sample_min_items: 60_000, sample_settle: 5,
+                      sample: {name: "travel-sample", loading_status: "queued",
+                               loading: ->(t, _reloads) { t < 20 },
+                               items: ->(t, _reloads, _host) { t >= 20 ? 63_288 : 0 }})
+    check.call("waits out queued loadingSampleBucket without reload", [r[:status], r[:deletes], r[:json_posts]], [0, 0, 0])
+
+    r = simulate.call(failures: -1, sample_bucket: "travel-sample", sample_min_items: 60_000, sample_settle: 5,
+                      sample: {name: "travel-sample", loading_status: :omit,
+                               loading: ->(t, _reloads) { t < 15 },
+                               items: ->(t, _reloads, _host) { t >= 15 ? 63_288 : 0 }})
+    check.call("waits out status-less loadingSampleBucket without reload", [r[:status], r[:deletes], r[:json_posts]], [0, 0, 0])
+
+    r = simulate.call(failures: -1, sample_bucket: "travel-sample", sample_min_items: 60_000, sample_settle: 5,
+                      sample: {name: "travel-sample", loading_status: "failed",
+                               loading: ->(_t, reloads) { reloads.zero? },
+                               items: ->(_t, reloads, _host) { reloads >= 1 ? 63_288 : 6 }})
+    check.call("failed loadingSampleBucket task still triggers reload", [r[:status], r[:deletes], r[:json_posts]], [0, 1, 1])
+
+    r = simulate.call(failures: -1, sample_bucket: "travel-sample", sample_min_items: 60_000, sample_settle: 5,
+                      sample: {name: "travel-sample", loading_bucket: "beer-sample",
+                               loading: ->(_t, reloads) { reloads.zero? },
+                               items: ->(_t, reloads, _host) { reloads >= 1 ? 63_288 : 6 }})
+    check.call("other bucket loadingSampleBucket does not suppress reload", [r[:status], r[:deletes], r[:json_posts]], [0, 1, 1])
+
+    r = simulate.call(failures: -1, sample_bucket: "travel-sample", sample_min_items: 60_000, sample_settle: 5,
+                      sample: {name: "travel-sample",
+                               tasks: ->(t, _reloads) { t < 20 ? nil : [] },
+                               items: ->(t, _reloads, _host) { t >= 20 ? 63_288 : 6 }})
+    check.call("unanswered tasks waits without deleting", [r[:status], r[:deletes], r[:json_posts]], [0, 0, 0])
+
+    r = simulate.call(failures: -1, sample_bucket: "travel-sample", sample_min_items: 60_000, sample_settle: 5,
+                      sample: {name: "travel-sample",
+                               get_error: ->(t, host) { host == "node2" && t < 20 },
+                               item_count: 63_288})
+    check.call("transient node HTTP error never deletes loaded bucket", [r[:status], r[:deletes], r[:json_posts], r[:seconds] >= 20], [0, 0, 0, true])
+
+    r = simulate.call(failures: -1, sample_bucket: "travel-sample", sample_min_items: 60_000, sample_settle: 5,
+                      sample: {name: "travel-sample",
+                               serves: ->(t, host) { host != "node3" || t >= 20 },
+                               item_count: 63_288})
+    check.call("2 of 3 nodes warming longer than sample_settle never deletes bucket", [r[:status], r[:deletes], r[:json_posts], r[:seconds] >= 20], [0, 0, 0, true])
+
+    r = simulate.call(failures: -1, sample_bucket: "travel-sample", sample_min_items: 60_000, sample_settle: 15,
+                      sample: {name: "travel-sample",
+                               items: ->(t, _reloads, host) { host == "node3" && t < 8 ? 30_000 : 63_288 }})
+    check.call("lagging node itemCount is waited for without reload", [r[:status], r[:deletes], r[:json_posts], r[:seconds] >= 8], [0, 0, 0, true])
+
+    r = simulate.call(failures: -1, sample_bucket: "travel-sample", sample_min_items: 60_000, sample_settle: 10,
+                      unbalanced: ->(t, posts) { t >= 6 && posts.zero? },
+                      sample: {name: "travel-sample",
+                               items: ->(t, _reloads, _host) { t >= 14 ? 63_288 : 6 }})
+    check.call("rebalance resets sample settle timer", [r[:status], r[:posts], r[:deletes], r[:json_posts]], [0, 1, 0, 0])
+
+    r = simulate.call(failures: -1, sample_bucket: "travel-sample", sample_min_items: 60_000, sample_settle: 10,
+                      sample: {name: "travel-sample",
+                               items: ->(t, _reloads, _host) { [63_288, (t * 2_000).to_i].min }})
+    check.call("rising itemCount resets settle window", [r[:status], r[:deletes], r[:json_posts]], [0, 0, 0])
+
+    r = simulate.call(failures: -1, sample_bucket: "travel-sample", sample_min_items: 60_000, sample_settle: 15,
+                      sample: {name: "travel-sample", delete_delay: 2, peer_delete_delay: 6,
+                               items: ->(_t, reloads, _host) { reloads >= 1 ? 63_288 : 6 }})
+    check.call("stalled partial sample bucket waits for peer 404 before reinstall", [r[:status], r[:deletes], r[:json_posts], r[:seconds] >= 21], [0, 1, 1, true])
+
+    r = simulate.call(failures: -1, sample_bucket: "travel-sample", sample_min_items: 60_000, sample_settle: 15,
+                      sample: {name: "travel-sample", present: false,
+                               items: ->(_t, reloads, _host) { reloads >= 1 ? 63_288 : 0 }})
+    check.call("missing sample bucket is installed immediately without delete", [r[:status], r[:deletes], r[:json_posts], r[:seconds] < 10], [0, 0, 1, true])
+
+    r = simulate.call(failures: -1, sample_bucket: "travel-sample", sample_min_items: 60_000, sample_attempts: 0, sample_settle: 5,
+                      sample: {name: "travel-sample", present: false})
+    check.call("zero sample_attempts refuses absent bucket without installing", [r[:status], r[:deletes], r[:json_posts]], [1, 0, 0])
+
+    r = simulate.call(failures: -1, sample_bucket: "travel-sample", sample_min_items: 60_000, sample_attempts: 1, sample_settle: 5,
+                      sample: {name: "travel-sample", delete_failures: 2, install_failures: 2,
+                               items: ->(_t, reloads, _host) { reloads >= 1 ? 63_288 : 6 }})
+    check.call("transient delete and install failures retry within one attempt", [r[:status], r[:deletes], r[:json_posts]], [0, 3, 3])
+    check.call("transient error logged to output", r[:out].include?("HTTP 500") && r[:out].include?("HTTP 503"), true)
+
+    r = simulate.call(failures: -1, sample_bucket: "travel-sample", sample_min_items: 60_000, sample_settle: 5,
+                      sample: {name: "travel-sample", omit_bucket_names: true,
+                               get_error: ->(t, _host) { t < 15 },
+                               item_count: 63_288})
+    check.call("omitted bucketNames treats GET error as unknown, not absent", [r[:status], r[:deletes], r[:json_posts]], [0, 0, 0])
+
+    r = simulate.call(failures: -1, deadline: 8, sample_bucket: "travel-sample", sample_min_items: 60_000, sample_settle: 10,
+                      sample: {name: "travel-sample", items: ->(_t, _reloads, _host) { 6 }})
+    check.call("deadline before settle issues no delete", [r[:status], r[:deletes], r[:json_posts]], [1, 0, 0])
+
+    r = simulate.call(failures: -1, deadline: 10, sample_bucket: "travel-sample", sample_min_items: 60_000, sample_settle: 5,
+                      sample: {name: "travel-sample", delete_delay: 100, items: ->(_t, _reloads, _host) { 6 }})
+    check.call("deadline mid-delete issues no install", [r[:status], r[:deletes], r[:json_posts]], [1, 1, 0])
+
+    r = simulate.call(failures: -1, deadline: 5, sample_bucket: "travel-sample", sample_min_items: 60_000, sample_settle: 5,
+                      sample: {name: "travel-sample", present: false, stay_absent: true, install_failures: 100})
+    check.call("deadline mid-install refuses with last error", [r[:status], r[:last].include?("HTTP 503")], [1, true])
+
+    r = simulate.call(failures: -1, sample_bucket: "travel-sample", sample_min_items: 60_000, sample_attempts: 2, sample_settle: 10,
+                      sample: {name: "travel-sample", items: ->(_t, _reloads, _host) { 6 }})
+    check.call("refused after sample reload attempts exhausted", [r[:status], r[:deletes], r[:json_posts]], [1, 2, 2])
+    check.call("sample refusal names count and attempts", r[:last],
+               "sample bucket travel-sample has 6 items (need at least 60000) after 2 reload attempts")
+
     puts "ok"
     0
   end
@@ -412,7 +908,10 @@ module CheckCluster
     Check.new(http: Http.new(env.call("USERNAME", "Administrator"), env.call("PASSWORD", "password")),
               address: address(env.call("HOST", "localhost")), bucket: env.call("BUCKET", "default"),
               attempts: Integer(env.call("REBALANCE_ATTEMPTS", "4")), pause: Integer(env.call("REBALANCE_PAUSE", "15")),
-              deadline: Integer(env.call("CHECK_DEADLINE", "900"))).run
+              deadline: Integer(env.call("CHECK_DEADLINE", "900")),
+              sample_bucket: env.call("SAMPLE_BUCKET", ""),
+              sample_min_items: Integer(env.call("SAMPLE_MIN_ITEMS", "1")),
+              sample_attempts: Integer(env.call("SAMPLE_ATTEMPTS", "3"))).run
   end
 end
 
