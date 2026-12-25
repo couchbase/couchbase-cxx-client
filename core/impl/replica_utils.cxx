@@ -127,7 +127,7 @@ resolve_replica_index(const topology::configuration& config,
     // A -1 entry and a node index the topology does not list mean the same
     // thing here: nothing to send to.
     if (const auto server = config.server_by_vbucket(vbucket, replica + 1);
-        server.has_value() && server.value() < config.nodes.size()) {
+        server.has_value() && config.kv_node_by_server_index(server.value()) != nullptr) {
       return server;
     }
     return {};
@@ -157,10 +157,12 @@ effective_nodes(const document_id& id,
 
   for (std::size_t idx = 0U; idx <= config->num_replicas.value_or(0U); ++idx) {
     auto [vbid, server] = config->map_key(id.key(), idx);
-    if (server.has_value() && server.value() < config->nodes.size()) {
+    if (const auto* node =
+          server.has_value() ? config->kv_node_by_server_index(server.value()) : nullptr;
+        node != nullptr) {
       const bool is_replica = idx != 0;
       available_nodes.emplace_back(readable_node{ is_replica, idx });
-      if (preferred_server_group == config->nodes[server.value()].server_group) {
+      if (preferred_server_group == node->server_group) {
         local_nodes.emplace_back(readable_node{ is_replica, idx });
       }
     }

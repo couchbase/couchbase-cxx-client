@@ -148,6 +148,8 @@ struct configuration {
 
     [[nodiscard]] auto has_address_for(const std::string& network) const -> bool;
 
+    [[nodiscard]] auto has_kv_service() const -> bool;
+
     [[nodiscard]] auto port_or(service_type type, bool is_tls, std::uint16_t default_value) const
       -> std::uint16_t;
 
@@ -221,6 +223,9 @@ struct configuration {
   couchbase::core::uuid::uuid_t id{};
   std::optional<std::uint32_t> num_replicas{};
   std::vector<node> nodes{};
+  // Maps each vBucketMap server index to its index in nodes.
+  // Populated by rebuild_kv_node_indices(); absent on unbuilt configs.
+  std::optional<std::vector<std::size_t>> kv_node_indices{};
   std::optional<std::string> uuid{};
   std::optional<std::string> bucket{};
   std::optional<vbucket_map> vbmap{};
@@ -301,6 +306,9 @@ struct configuration {
   [[nodiscard]] auto rev_str() const -> std::string;
 
   [[nodiscard]] auto index_for_this_node() const -> std::size_t;
+  void rebuild_kv_node_indices();
+  [[nodiscard]] auto kv_node_count() const -> std::size_t;
+  [[nodiscard]] auto kv_node_by_server_index(std::size_t server_index) const -> const node*;
   [[nodiscard]] auto has_node(const std::string& network,
                               service_type type,
                               bool is_tls,

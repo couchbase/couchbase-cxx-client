@@ -60,15 +60,17 @@ resolve_node_id_from_config(const std::shared_ptr<topology::configuration>& conf
   // Only the server_index half of the mapping is needed here; the vbucket id
   // is intentionally discarded (avoids an unused structured-binding name).
   const auto server_index = config->map_key(document_key, 0).second;
-  if (!server_index.has_value() || server_index.value() >= config->nodes.size()) {
+  const auto* node =
+    server_index.has_value() ? config->kv_node_by_server_index(server_index.value()) : nullptr;
+  if (node == nullptr) {
     // An unresolvable server_index means the vBucket map is present but does
-    // not map this key to a known node (out-of-range or missing entry).
+    // not map this key to a known KV node (out-of-range or missing entry).
     // Surface this as configuration_not_available rather than
     // request_canceled so callers can distinguish an unusable map from an
     // actual caller-initiated cancellation.
     return { errc::network::configuration_not_available, {} };
   }
-  auto resolved = config->nodes[server_index.value()].effective_node_id(t);
+  auto resolved = node->effective_node_id(t);
   if (!resolved) {
     // The node maps to the key but carries no identity for the selected
     // transport (e.g. no KV port for that port pair). Returning success here

@@ -87,6 +87,48 @@
 
 namespace couchbase::core
 {
+namespace
+{
+class session_bootstrap_state_listener final : public impl::bootstrap_state_listener
+{
+public:
+  explicit session_bootstrap_state_listener(
+    std::shared_ptr<impl::bootstrap_state_listener> delegate)
+    : delegate_{ std::move(delegate) }
+  {
+  }
+
+  void report_bootstrap_error(const std::string& endpoint, std::error_code ec) override
+  {
+    if (delegate_ != nullptr) {
+      delegate_->report_bootstrap_error(endpoint, ec);
+    }
+  }
+
+  void report_bootstrap_success(const std::vector<std::string>& /* endpoints */) override
+  {
+    // Bucket membership is published from bucket_impl in configuration application order.
+  }
+
+  void register_config_listener(std::shared_ptr<config_listener> listener) override
+  {
+    if (delegate_ != nullptr) {
+      delegate_->register_config_listener(std::move(listener));
+    }
+  }
+
+  void unregister_config_listener(std::shared_ptr<config_listener> listener) override
+  {
+    if (delegate_ != nullptr) {
+      delegate_->unregister_config_listener(std::move(listener));
+    }
+  }
+
+private:
+  std::shared_ptr<impl::bootstrap_state_listener> delegate_;
+};
+} // namespace
+
 class bucket_impl
   : public std::enable_shared_from_this<bucket_impl>
   , public config_listener
@@ -114,6 +156,10 @@ public:
     , app_telemetry_meter_{ std::move(app_telemetry) }
     , known_features_{ std::move(known_features) }
     , state_listener_{ std::move(state_listener) }
+    , session_state_listener_{ state_listener_ != nullptr
+                                 ? std::make_shared<session_bootstrap_state_listener>(
+                                     state_listener_)
+                                 : nullptr }
     , origin_{ std::move(origin) }
     , codec_{ { known_features_.begin(), known_features_.end() } }
     , ctx_{ ctx }
@@ -610,16 +656,6 @@ public:
     return { 0, std::nullopt };
   }
 
-  // A node occupies a vBucket slot when it serves KV on either its default ports or the active
-  // network, so an unreachable node on a non-default network keeps its slot index without shifting
-  // subsequent nodes.
-  [[nodiscard]] auto is_kv_node(const topology::configuration::node& node) const -> bool
-  {
-    const bool tls = origin_.options().enable_tls;
-    return node.port_or(service_type::key_value, tls, 0) != 0 ||
-           node.port_or(origin_.options().network, service_type::key_value, tls, 0) != 0;
-  }
-
   /**
    * A command deferred for this index is only ever dispatched or completed by
    * one of two events: a bootstrap finishing, or the bucket closing.
@@ -646,18 +682,7 @@ public:
       return true;
     }
 
-    const topology::configuration::node* target_node{ nullptr };
-    std::size_t kv_node_index{ 0 };
-    for (const auto& candidate : config_->nodes) {
-      if (!is_kv_node(candidate)) {
-        continue;
-      }
-      if (kv_node_index == index) {
-        target_node = &candidate;
-        break;
-      }
-      ++kv_node_index;
-    }
+    const auto* target_node = config_->kv_node_by_server_index(index);
     if (target_node == nullptr) {
       // The index was resolved against an earlier configuration and the KV node it
       // named is no longer in the topology, so there is nothing to connect to.
@@ -677,27 +702,28 @@ public:
       return false;
     }
     const couchbase::core::origin origin(origin_.credentials(), hostname, port, origin_.options());
-    io::mcbp_session session = origin_.options().enable_tls ? io::mcbp_session(client_id_,
-                                                                               node.node_uuid,
-                                                                               ctx_,
-                                                                               tls_,
-                                                                               origin,
-                                                                               state_listener_,
-                                                                               name_,
-                                                                               known_features_,
-                                                                               stats_collector_)
-                                                            : io::mcbp_session(client_id_,
-                                                                               node.node_uuid,
-                                                                               ctx_,
-                                                                               origin,
-                                                                               state_listener_,
-                                                                               name_,
-                                                                               known_features_,
-                                                                               stats_collector_);
+    io::mcbp_session session = origin_.options().enable_tls
+                                 ? io::mcbp_session(client_id_,
+                                                    node.node_uuid,
+                                                    ctx_,
+                                                    tls_,
+                                                    origin,
+                                                    session_state_listener_,
+                                                    name_,
+                                                    known_features_,
+                                                    stats_collector_)
+                                 : io::mcbp_session(client_id_,
+                                                    node.node_uuid,
+                                                    ctx_,
+                                                    origin,
+                                                    session_state_listener_,
+                                                    name_,
+                                                    known_features_,
+                                                    stats_collector_);
     CB_LOG_DEBUG(R"({} rev={}, connect idx={}, session="{}", address="{}")",
                  log_prefix_,
                  config_->rev_str(),
-                 node.index,
+                 index,
                  session.id(),
                  logger::system_data(fmt::format("{}:{}", hostname, port)));
     session.bootstrap(
@@ -708,6 +734,7 @@ public:
         }
         self->record_session_bootstrapped(session.bootstrap_address());
         self->update_config(std::move(cfg));
+        self->publish_active_endpoints_for_session(session.id());
         session.on_configuration_update(self);
         session.share_applied_revision(self->applied_revision_);
         session.on_stop([id = session.id(), self]() -> void {
@@ -746,6 +773,7 @@ public:
   void record_session_bootstrapped(const std::string& address)
   {
     const std::scoped_lock lock(sessions_mutex_);
+    ++session_bootstrap_seq_;
     reconnect_schedule_.session_bootstrapped(address, std::chrono::steady_clock::now());
   }
 
@@ -763,18 +791,18 @@ public:
       return;
     }
 
-    std::size_t kv_node_index{ 0 };
-    for (std::size_t index = 0; index < config_->nodes.size(); ++index) {
-      const auto& node = config_->nodes[index];
-      if (!is_kv_node(node)) {
+    const auto kv_nodes = config_->kv_node_count();
+    for (std::size_t kv_node_index = 0; kv_node_index < kv_nodes; ++kv_node_index) {
+      const auto* node_ptr = config_->kv_node_by_server_index(kv_node_index);
+      if (node_ptr == nullptr) {
         continue;
       }
+      const auto& node = *node_ptr;
 
       const auto& hostname = node.hostname_for(origin_.options().network);
       auto port = node.port_or(
         origin_.options().network, service_type::key_value, origin_.options().enable_tls, 0);
       if (hostname.empty() || port == 0) {
-        ++kv_node_index;
         continue;
       }
 
@@ -815,32 +843,31 @@ public:
             std::swap(current->second, ptr->second);
           }
         }
-        ++kv_node_index;
         continue;
       }
       if (!may_connect(fmt::format("{}:{}", hostname, port))) {
-        ++kv_node_index;
         continue;
       }
       const couchbase::core::origin origin(
         origin_.credentials(), hostname, port, origin_.options());
-      io::mcbp_session session = origin_.options().enable_tls ? io::mcbp_session(client_id_,
-                                                                                 node.node_uuid,
-                                                                                 ctx_,
-                                                                                 tls_,
-                                                                                 origin,
-                                                                                 state_listener_,
-                                                                                 name_,
-                                                                                 known_features_,
-                                                                                 stats_collector_)
-                                                              : io::mcbp_session(client_id_,
-                                                                                 node.node_uuid,
-                                                                                 ctx_,
-                                                                                 origin,
-                                                                                 state_listener_,
-                                                                                 name_,
-                                                                                 known_features_,
-                                                                                 stats_collector_);
+      io::mcbp_session session = origin_.options().enable_tls
+                                   ? io::mcbp_session(client_id_,
+                                                      node.node_uuid,
+                                                      ctx_,
+                                                      tls_,
+                                                      origin,
+                                                      session_state_listener_,
+                                                      name_,
+                                                      known_features_,
+                                                      stats_collector_)
+                                   : io::mcbp_session(client_id_,
+                                                      node.node_uuid,
+                                                      ctx_,
+                                                      origin,
+                                                      session_state_listener_,
+                                                      name_,
+                                                      known_features_,
+                                                      stats_collector_);
       CB_LOG_DEBUG(R"({} rev={}, restart idx={}, session="{}", address="{}")",
                    log_prefix_,
                    config_->rev_str(),
@@ -855,6 +882,7 @@ public:
           }
           self->record_session_bootstrapped(session.bootstrap_address());
           self->update_config(std::move(cfg));
+          self->publish_active_endpoints_for_session(session.id());
           session.on_configuration_update(self);
           session.share_applied_revision(self->applied_revision_);
           session.on_stop([id = session.id(), self]() {
@@ -866,7 +894,6 @@ public:
         { { session.bootstrap_address(),
             reconnect_schedule_.connect_attempts(session.bootstrap_address()) } });
       sessions_.insert_or_assign(kv_node_index, std::move(session));
-      ++kv_node_index;
     }
   }
 
@@ -922,7 +949,7 @@ public:
                                                         ctx_,
                                                         tls_,
                                                         origin_,
-                                                        state_listener_,
+                                                        session_state_listener_,
                                                         name_,
                                                         known_features_,
                                                         stats_collector_)
@@ -930,7 +957,7 @@ public:
                                                         {},
                                                         ctx_,
                                                         origin_,
-                                                        state_listener_,
+                                                        session_state_listener_,
                                                         name_,
                                                         known_features_,
                                                         stats_collector_);
@@ -1066,23 +1093,24 @@ public:
       }
       origin seed_origin = origin_;
       seed_origin.set_nodes(seeds);
-      session_opt.emplace(seed_origin.options().enable_tls ? io::mcbp_session(client_id_,
-                                                                              {},
-                                                                              ctx_,
-                                                                              tls_,
-                                                                              seed_origin,
-                                                                              state_listener_,
-                                                                              name_,
-                                                                              known_features_,
-                                                                              stats_collector_)
-                                                           : io::mcbp_session(client_id_,
-                                                                              {},
-                                                                              ctx_,
-                                                                              seed_origin,
-                                                                              state_listener_,
-                                                                              name_,
-                                                                              known_features_,
-                                                                              stats_collector_));
+      session_opt.emplace(seed_origin.options().enable_tls
+                            ? io::mcbp_session(client_id_,
+                                               {},
+                                               ctx_,
+                                               tls_,
+                                               seed_origin,
+                                               session_state_listener_,
+                                               name_,
+                                               known_features_,
+                                               stats_collector_)
+                            : io::mcbp_session(client_id_,
+                                               {},
+                                               ctx_,
+                                               seed_origin,
+                                               session_state_listener_,
+                                               name_,
+                                               known_features_,
+                                               stats_collector_));
       generation = ++rebootstrap_generation_;
       previous = std::exchange(rebootstrap_session_, *session_opt);
     }
@@ -1242,14 +1270,25 @@ public:
     }
   }
 
+  struct failed_poll_attempt {
+    std::string session_id{};
+    std::string endpoint{};
+    std::error_code ec{};
+  };
+
   struct config_poll_state {
     asio::steady_timer timer;
     std::vector<io::mcbp_session> candidates{};
     std::size_t next_candidate{ 0 };
     std::optional<io::mcbp_session> active_session{};
     std::uint32_t active_opaque{ 0 };
+    std::uint32_t config_generation{ 0 };
+    std::uint64_t session_bootstrap_seq{ 0 };
     bool completed{ false };
     bool saw_invalid_config{ false };
+    bool saw_missing_network{ false };
+    bool saw_invalid_wire_config{ false };
+    std::vector<failed_poll_attempt> failed_attempts{};
 
     explicit config_poll_state(asio::io_context& ctx)
       : timer(ctx)
@@ -1260,6 +1299,7 @@ public:
   void try_next_config_poll_candidate(const std::shared_ptr<config_poll_state>& state)
   {
     std::optional<io::mcbp_session> session{};
+    std::vector<failed_poll_attempt> exhausted_failures{};
     {
       const std::scoped_lock lock(poll_mutex_);
       if (closed_ || state->completed) {
@@ -1287,6 +1327,10 @@ public:
             schedule_followup = !closed_;
           }
         }
+        if (!closed_ && !state->saw_missing_network && !state->saw_invalid_wire_config) {
+          exhausted_failures = std::move(state->failed_attempts);
+        }
+        state->failed_attempts.clear();
         const auto next_interval = current_poll_interval_locked();
         if (next_interval.has_value()) {
           CB_LOG_DEBUG(R"({} config poll exhausted all candidate sessions, retry in {})",
@@ -1304,13 +1348,94 @@ public:
             arm_heartbeat_timer_locked(target, /*is_followup=*/true);
           }
         }
-        return;
       }
+    }
+
+    if (!session) {
+      if (state_listener_ != nullptr && !exhausted_failures.empty()) {
+        auto is_eligible_poll_error = [](std::error_code ec) -> bool {
+          return ec && ec != errc::common::request_canceled && ec != errc::common::bucket_not_found;
+        };
+        std::error_code poll_ec{};
+        bool saw_excluded_failure = false;
+        for (const auto& attempt : exhausted_failures) {
+          if (is_eligible_poll_error(attempt.ec)) {
+            if (!poll_ec) {
+              poll_ec = attempt.ec;
+            }
+          } else {
+            saw_excluded_failure = true;
+          }
+        }
+        if (poll_ec) {
+          std::vector<std::pair<std::string, std::error_code>> reports_to_send{};
+          auto append_unique = [&reports_to_send](const std::string& ep, std::error_code ec) {
+            if (ep.empty()) {
+              return;
+            }
+            const bool already_present =
+              std::any_of(reports_to_send.begin(), reports_to_send.end(), [&ep](const auto& item) {
+                return item.first == ep;
+              });
+            if (!already_present) {
+              reports_to_send.emplace_back(ep, ec);
+            }
+          };
+          const std::scoped_lock publish_lock(state_listener_publish_mutex_);
+          {
+            const std::shared_lock config_lock(config_mutex_);
+            const std::shared_lock sessions_lock(sessions_mutex_);
+            if (config_ != nullptr && config_->kv_node_count() > 0 &&
+                config_generation_ == state->config_generation &&
+                session_bootstrap_seq_ == state->session_bootstrap_seq) {
+              auto was_attempted = [&exhausted_failures](const std::string& session_id) {
+                return std::any_of(exhausted_failures.begin(),
+                                   exhausted_failures.end(),
+                                   [&session_id](const auto& item) {
+                                     return item.session_id == session_id;
+                                   });
+              };
+              const bool has_unpolled_healthy_session = std::any_of(
+                sessions_.begin(), sessions_.end(), [&was_attempted](const auto& entry) {
+                  return entry.second.is_bootstrapped() && !entry.second.is_stopped() &&
+                         !was_attempted(entry.second.id());
+                });
+              if (!has_unpolled_healthy_session) {
+                const auto& network = origin_.options().network;
+                const bool tls = origin_.options().enable_tls;
+                const auto kv_nodes = config_->kv_node_count();
+                reports_to_send.reserve(kv_nodes + exhausted_failures.size());
+                for (const auto& attempt : exhausted_failures) {
+                  if (is_eligible_poll_error(attempt.ec)) {
+                    append_unique(attempt.endpoint, attempt.ec);
+                  }
+                }
+                if (!saw_excluded_failure) {
+                  for (std::size_t i = 0; i < kv_nodes; ++i) {
+                    if (const auto* node = config_->kv_node_by_server_index(i); node != nullptr) {
+                      if (const auto ep = node->endpoint(network, service_type::key_value, tls);
+                          ep) {
+                        append_unique(*ep, poll_ec);
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+          for (const auto& [endpoint, ec] : reports_to_send) {
+            state_listener_->report_bootstrap_error(endpoint, ec);
+          }
+        }
+      }
+      return;
     }
 
     protocol::client_request<protocol::get_cluster_config_request_body> req;
     const auto opaque = session->next_opaque();
     req.opaque(opaque);
+    const auto session_id = session->id();
+    const auto endpoint = session->bootstrap_address();
 
     auto attempt_done = std::make_shared<std::atomic_bool>(false);
     // Subscribe before arming the fetch timer so timeout or close() cannot call discard()
@@ -1318,10 +1443,10 @@ public:
     session->write_priority_and_subscribe(
       opaque,
       req.data(),
-      [self = shared_from_this(), state, opaque, attempt_done](
+      [self = shared_from_this(), state, opaque, attempt_done, session_id, endpoint](
         std::error_code ec,
         retry_reason /* reason */,
-        io::mcbp_message&& /* msg */,
+        io::mcbp_message&& msg,
         const std::optional<key_value_error_map_info>& /* error_info */) mutable {
         if (attempt_done->exchange(true, std::memory_order_acq_rel)) {
           return;
@@ -1351,8 +1476,21 @@ public:
             }
             return;
           }
-          if (ec == errc::key_value::document_not_found) {
+          // mcbp_session keeps msg.header on wire success when rejecting a config.
+          // It synthesizes temporary_failure (missing network) or not_found (unusable config).
+          const bool wire_success =
+            msg.header.magic != 0 &&
+            msg.header.status() == static_cast<std::uint16_t>(key_value_status_code::success);
+          if (wire_success && ec == errc::common::temporary_failure) {
+            state->saw_missing_network = true;
+          } else if (wire_success && ec == errc::key_value::document_not_found) {
             state->saw_invalid_config = true;
+            state->saw_invalid_wire_config = true;
+          } else {
+            if (ec == errc::key_value::document_not_found) {
+              state->saw_invalid_config = true;
+            }
+            state->failed_attempts.push_back(failed_poll_attempt{ session_id, endpoint, ec });
           }
         }
         CB_LOG_DEBUG(R"({} config poll failed (opaque={}, ec={}), trying next session)",
@@ -1387,6 +1525,13 @@ public:
             if (attempt_done->exchange(true, std::memory_order_acq_rel)) {
               return;
             }
+            {
+              const std::scoped_lock lock(self->poll_mutex_);
+              if (!self->closed_ && !state->completed) {
+                state->failed_attempts.push_back(failed_poll_attempt{
+                  session.id(), session.bootstrap_address(), errc::common::unambiguous_timeout });
+              }
+            }
             static_cast<void>(session.discard(opaque));
             CB_LOG_DEBUG(
               R"({} config poll timed out on session="{}" (opaque={}), trying next session)",
@@ -1417,9 +1562,14 @@ public:
       }
     }
     std::vector<io::mcbp_session> candidates{};
+    std::uint32_t poll_config_generation{ 0 };
+    std::uint64_t poll_session_bootstrap_seq{ 0 };
     bool no_sessions{ false };
     {
+      const std::shared_lock config_lock(config_mutex_);
       const std::shared_lock lock(sessions_mutex_);
+      poll_config_generation = config_generation_;
+      poll_session_bootstrap_seq = session_bootstrap_seq_;
       no_sessions = sessions_.empty();
       if (!no_sessions) {
         candidates.reserve(sessions_.size());
@@ -1462,6 +1612,8 @@ public:
 
     auto state = std::make_shared<config_poll_state>(ctx_);
     state->candidates = std::move(candidates);
+    state->config_generation = poll_config_generation;
+    state->session_bootstrap_seq = poll_session_bootstrap_seq;
     {
       const std::scoped_lock lock(poll_mutex_);
       if (closed_) {
@@ -1640,6 +1792,7 @@ public:
     bool bucket_closed = false;
     std::shared_ptr<topology::configuration> published_config{};
     std::uint64_t published_config_seq{ 0 };
+    std::vector<std::string> applied_kv_endpoints{};
     std::vector<io::mcbp_session> dropped_sessions{};
     {
       const std::scoped_lock lock(config_mutex_, sessions_mutex_);
@@ -1715,12 +1868,13 @@ public:
         }
 
         if (!superseded) {
+          config.rebuild_kv_node_indices();
           if (network != "default" && network != "auto" && !network.empty()) {
             std::vector<std::string> unreachable_nodes{};
             for (const auto& node : config.nodes) {
               const auto kv_port =
                 node.port_or(network, service_type::key_value, origin_.options().enable_tls, 0);
-              if (!node.has_address_for(network) || (is_kv_node(node) && kv_port == 0)) {
+              if (!node.has_address_for(network) || (node.has_kv_service() && kv_port == 0)) {
                 unreachable_nodes.push_back(
                   node.hostname.empty() ? fmt::format("node#{}", node.index) : node.hostname);
               }
@@ -1764,24 +1918,38 @@ public:
           }
           published_config_seq = ++applied_config_seq_;
           published_config = config_;
+          if (state_listener_ != nullptr &&
+              (config.force || !added.empty() || !removed.empty() || sequence_changed)) {
+            const auto kv_nodes = config.kv_node_count();
+            const bool tls = origin_.options().enable_tls;
+            applied_kv_endpoints.reserve(kv_nodes);
+            for (std::size_t i = 0; i < kv_nodes; ++i) {
+              if (const auto* node = config.kv_node_by_server_index(i); node != nullptr) {
+                if (const auto ep = node->endpoint(network, service_type::key_value, tls); ep) {
+                  applied_kv_endpoints.push_back(*ep);
+                }
+              }
+            }
+          }
           configured_ = true;
 
           if (!closed && (recovered_session.has_value() || !added.empty() || !removed.empty() ||
                           sequence_changed)) {
             std::map<size_t, io::mcbp_session> new_sessions{};
 
-            std::size_t next_index{ 0 };
-            for (const auto& node : config.nodes) {
-              if (!is_kv_node(node)) {
+            const auto kv_nodes = config.kv_node_count();
+            for (std::size_t next_index = 0; next_index < kv_nodes; ++next_index) {
+              const auto* node_ptr = config.kv_node_by_server_index(next_index);
+              if (node_ptr == nullptr) {
                 continue;
               }
+              const auto& node = *node_ptr;
               const auto& hostname = node.hostname_for(origin_.options().network);
               auto port = node.port_or(origin_.options().network,
                                        service_type::key_value,
                                        origin_.options().enable_tls,
                                        0);
               if (hostname.empty() || port == 0) {
-                ++next_index;
                 continue;
               }
 
@@ -1810,7 +1978,6 @@ public:
                                next_index);
                   new_sessions.insert_or_assign(next_index, std::move(it->second));
                   reused_session = true;
-                  ++next_index;
                   sessions_.erase(it);
                   if (recovered_matches_node) {
                     dropped_sessions.push_back(std::move(*recovered_session));
@@ -1833,13 +2000,11 @@ public:
                   self->remove_session(id);
                 });
                 new_sessions.insert_or_assign(next_index, std::move(session));
-                ++next_index;
                 continue;
               }
 
               if (origin_.options().enable_lazy_connections ||
                   !may_connect(fmt::format("{}:{}", hostname, port))) {
-                ++next_index;
                 continue;
               }
               const couchbase::core::origin origin(
@@ -1850,7 +2015,7 @@ public:
                                                               ctx_,
                                                               tls_,
                                                               origin,
-                                                              state_listener_,
+                                                              session_state_listener_,
                                                               name_,
                                                               known_features_,
                                                               stats_collector_)
@@ -1858,7 +2023,7 @@ public:
                                                               node.node_uuid,
                                                               ctx_,
                                                               origin,
-                                                              state_listener_,
+                                                              session_state_listener_,
                                                               name_,
                                                               known_features_,
                                                               stats_collector_);
@@ -1867,7 +2032,7 @@ public:
                            config.rev_str(),
                            session.id(),
                            logger::system_data(fmt::format("{}:{}", hostname, port)),
-                           node.index);
+                           next_index);
               session.bootstrap(
                 [self = shared_from_this(), session, idx = next_index](
                   std::error_code err, topology::configuration cfg) mutable {
@@ -1883,6 +2048,7 @@ public:
                   }
                   self->record_session_bootstrapped(session.bootstrap_address());
                   self->update_config(std::move(cfg));
+                  self->publish_active_endpoints_for_session(session.id());
                   session.on_configuration_update(self);
                   session.share_applied_revision(self->applied_revision_);
                   session.on_stop([id = session.id(), self]() {
@@ -1894,7 +2060,6 @@ public:
                 { { session.bootstrap_address(),
                     reconnect_schedule_.connect_attempts(session.bootstrap_address()) } });
               new_sessions.insert_or_assign(next_index, std::move(session));
-              ++next_index;
             }
             std::swap(sessions_, new_sessions);
 
@@ -1946,6 +2111,13 @@ public:
       schedule_config_poll(followup_config_poll_delay(origin_.options().config_poll_floor));
       return false;
     }
+    if (!closed_ && state_listener_ != nullptr && !applied_kv_endpoints.empty()) {
+      const std::scoped_lock publish_lock(state_listener_publish_mutex_);
+      if (!closed_ && published_config_seq > published_state_listener_seq_) {
+        published_state_listener_seq_ = published_config_seq;
+        state_listener_->report_bootstrap_success(applied_kv_endpoints);
+      }
+    }
     if (published_config) {
       const bool has_forward_map =
         published_config->vbmap_forward.has_value() && !published_config->vbmap_forward->empty();
@@ -1963,6 +2135,49 @@ public:
       drain_deferred_queue({});
     }
     return true;
+  }
+
+  void publish_active_endpoints_for_session(const std::string& session_id)
+  {
+    if (closed_ || state_listener_ == nullptr) {
+      return;
+    }
+    const std::scoped_lock publish_lock(state_listener_publish_mutex_);
+    if (closed_) {
+      return;
+    }
+    std::uint64_t active_seq{ 0 };
+    std::vector<std::string> active_kv_endpoints{};
+    {
+      const std::shared_lock config_lock(config_mutex_);
+      const std::shared_lock sessions_lock(sessions_mutex_);
+      if (config_ == nullptr) {
+        return;
+      }
+      const bool session_live =
+        std::any_of(sessions_.begin(), sessions_.end(), [&session_id](const auto& entry) {
+          return entry.second.id() == session_id && !entry.second.is_stopped();
+        });
+      if (!session_live) {
+        return;
+      }
+      active_seq = applied_config_seq_;
+      const auto& network = origin_.options().network;
+      const bool tls = origin_.options().enable_tls;
+      const auto kv_nodes = config_->kv_node_count();
+      active_kv_endpoints.reserve(kv_nodes);
+      for (std::size_t i = 0; i < kv_nodes; ++i) {
+        if (const auto* node = config_->kv_node_by_server_index(i); node != nullptr) {
+          if (const auto ep = node->endpoint(network, service_type::key_value, tls); ep) {
+            active_kv_endpoints.push_back(*ep);
+          }
+        }
+      }
+    }
+    if (!closed_ && !active_kv_endpoints.empty() && active_seq >= published_state_listener_seq_) {
+      published_state_listener_seq_ = active_seq;
+      state_listener_->report_bootstrap_success(active_kv_endpoints);
+    }
   }
 
   [[nodiscard]] auto find_session_by_index(std::size_t index) const
@@ -2007,18 +2222,18 @@ public:
       return 0;
     }
     std::vector<std::size_t> reachable_indices{};
-    std::size_t kv_node_index{ 0 };
     const auto& network = origin_.options().network;
     const bool tls = origin_.options().enable_tls;
-    for (const auto& node : config_->nodes) {
-      if (!is_kv_node(node)) {
+    const auto kv_nodes = config_->kv_node_count();
+    for (std::size_t kv_node_index = 0; kv_node_index < kv_nodes; ++kv_node_index) {
+      const auto* node_ptr = config_->kv_node_by_server_index(kv_node_index);
+      if (node_ptr == nullptr) {
         continue;
       }
-      if (!node.hostname_for(network).empty() &&
-          node.port_or(network, service_type::key_value, tls, 0) != 0) {
+      if (!node_ptr->hostname_for(network).empty() &&
+          node_ptr->port_or(network, service_type::key_value, tls, 0) != 0) {
         reachable_indices.push_back(kv_node_index);
       }
-      ++kv_node_index;
     }
     if (reachable_indices.empty()) {
       return 0;
@@ -2102,16 +2317,16 @@ public:
     std::vector<std::string> missing_remotes;
     std::vector<std::size_t> missing_indices;
     if (config != nullptr) {
-      std::size_t kv_node_index{ 0 };
-      for (const auto& node : config->nodes) {
-        if (!is_kv_node(node)) {
+      const auto kv_nodes = config->kv_node_count();
+      for (std::size_t kv_node_index = 0; kv_node_index < kv_nodes; ++kv_node_index) {
+        const auto* node_ptr = config->kv_node_by_server_index(kv_node_index);
+        if (node_ptr == nullptr) {
           continue;
         }
-        const auto& hostname = node.hostname_for(origin_.options().network);
-        const auto port = node.port_or(
+        const auto& hostname = node_ptr->hostname_for(origin_.options().network);
+        const auto port = node_ptr->port_or(
           origin_.options().network, service_type::key_value, origin_.options().enable_tls, 0);
         if (hostname.empty() || port == 0) {
-          ++kv_node_index;
           continue;
         }
         if (sessions.find(kv_node_index) == sessions.end()) {
@@ -2119,7 +2334,6 @@ public:
           missing_remotes.push_back(fmt::format("{}:{}", hostname, port));
           missing_indices.push_back(kv_node_index);
         }
-        ++kv_node_index;
       }
     }
     for (const auto idx : missing_indices) {
@@ -2222,6 +2436,7 @@ private:
   const std::shared_ptr<core::app_telemetry_meter> app_telemetry_meter_;
   const std::vector<protocol::hello_feature> known_features_;
   const std::shared_ptr<impl::bootstrap_state_listener> state_listener_;
+  const std::shared_ptr<impl::bootstrap_state_listener> session_state_listener_;
   origin origin_;
   mcbp::codec codec_;
 
@@ -2258,6 +2473,8 @@ private:
     std::make_shared<io::applied_revision>()
   };
   std::mutex config_listeners_mutex_{};
+  std::mutex state_listener_publish_mutex_{};
+  std::uint64_t published_state_listener_seq_{ 0 };
 
   std::queue<utils::movable_function<void(std::error_code)>> deferred_commands_{};
   std::mutex deferred_commands_mutex_{};
@@ -2270,6 +2487,7 @@ private:
   mcbp::operation_queue retry_backoff_queue_{};
 
   std::map<size_t, io::mcbp_session> sessions_{};
+  std::uint64_t session_bootstrap_seq_{ 0 };
   // The very first session is only moved into sessions_ once it finishes bootstrapping; until then
   // it lives solely inside its own bootstrap continuation (which captures a copy of the session and
   // this bucket). If the cluster is closed while that bootstrap is in flight (e.g. a bucket that
