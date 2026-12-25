@@ -27,9 +27,33 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 
 namespace couchbase::core::io
 {
+// Returns the largest uncompressed Snappy payload length permitted for this frame, combining:
+// 1. the parser's configured cap,
+// 2. the remaining room before std::vector::max_size() and 32-bit MCBP bodylen, and
+// 3. Snappy's format ceiling (at most 64 output bytes per 3-byte copy-2 tag).
+auto
+mcbp_parser::max_allowed_snappy_uncompressed_length(std::size_t compressed_size,
+                                                    std::size_t prefix_size,
+                                                    std::size_t max_body_capacity,
+                                                    std::size_t configured_limit) -> std::size_t
+{
+  const std::size_t max_body_size =
+    std::min<std::size_t>(max_body_capacity, std::numeric_limits<std::uint32_t>::max());
+  const std::size_t effective_limit = std::min(configured_limit, max_body_size - prefix_size);
+
+  constexpr std::size_t max_snappy_copy_bytes{ 64 };
+  constexpr std::size_t min_snappy_copy_tag_bytes{ 3 };
+  const std::size_t copy_tags = compressed_size / min_snappy_copy_tag_bytes;
+  if (copy_tags >= effective_limit / max_snappy_copy_bytes) {
+    return effective_limit;
+  }
+  return std::min(effective_limit, (copy_tags + 1U) * max_snappy_copy_bytes);
+}
+
 auto
 mcbp_parser::next(mcbp_message& msg) -> mcbp_parser::result
 {
@@ -55,7 +79,8 @@ mcbp_parser::next(mcbp_message& msg) -> mcbp_parser::result
   msg.body.clear();
   std::uint32_t key_size = utils::network_to_host(msg.header.keylen);
   std::uint32_t prefix_size = static_cast<std::uint32_t>(msg.header.extlen) + key_size;
-  if (msg.header.magic == static_cast<std::uint8_t>(protocol::magic::alt_client_response)) {
+  if (msg.header.magic == static_cast<std::uint8_t>(protocol::magic::alt_client_response) ||
+      msg.header.magic == static_cast<std::uint8_t>(protocol::magic::alt_client_request)) {
     const auto sizes = msg.header.alt_sizes();
     key_size = sizes.key;
     prefix_size = static_cast<std::uint32_t>(sizes.framing_extras) +
@@ -86,10 +111,23 @@ mcbp_parser::next(mcbp_message& msg) -> mcbp_parser::result
     const auto* compressed_data = reinterpret_cast<const char*>(frame + header_size + prefix_size);
     const std::size_t compressed_size{ body_size - prefix_size };
     std::size_t uncompressed_length{ 0 };
-    // The declared length comes from the server. Where size_t is 32 bits, prefix_size plus a length
-    // near its maximum wraps, and the resize would leave less room than the prefix copy writes.
-    if (snappy::GetUncompressedLength(compressed_data, compressed_size, &uncompressed_length) &&
-        uncompressed_length <= msg.body.max_size() - prefix_size) {
+    if (snappy::GetUncompressedLength(compressed_data, compressed_size, &uncompressed_length)) {
+      const std::size_t limit = max_allowed_snappy_uncompressed_length(
+        compressed_size, prefix_size, msg.body.max_size(), max_uncompressed_size_);
+      if (uncompressed_length > limit) {
+        CB_LOG_WARNING(
+          "rejecting malformed frame: Snappy uncompressed length ({}) exceeds limit ({}), "
+          "compressed_size={}, prefix_size={}, magic={:x}, opcode={:x}",
+          uncompressed_length,
+          limit,
+          compressed_size,
+          prefix_size,
+          msg.header.magic,
+          msg.header.opcode);
+        reset();
+        return result::failure;
+      }
+      const std::size_t initial_capacity = msg.body.capacity();
       msg.body.resize(prefix_size + uncompressed_length);
       if (prefix_size > 0) {
         std::memcpy(msg.body.data(), frame + header_size, prefix_size);
@@ -101,6 +139,8 @@ mcbp_parser::next(mcbp_message& msg) -> mcbp_parser::result
         // patch header with new body size
         msg.header.bodylen =
           utils::host_to_network(static_cast<std::uint32_t>(prefix_size + uncompressed_length));
+      } else if (msg.body.capacity() > initial_capacity && msg.body.capacity() > body_size) {
+        std::vector<std::byte>{}.swap(msg.body);
       } else {
         msg.body.clear();
       }

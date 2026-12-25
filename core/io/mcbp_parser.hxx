@@ -19,11 +19,19 @@
 
 #include "mcbp_message.hxx"
 
+#include <cstddef>
 #include <iterator>
 
 namespace couchbase::core::io
 {
 struct mcbp_parser {
+  static constexpr std::size_t default_max_uncompressed_size{ std::size_t{ 64 } * 1024U * 1024U };
+
+  explicit mcbp_parser(std::size_t max_uncompressed_size = default_max_uncompressed_size)
+    : max_uncompressed_size_{ max_uncompressed_size }
+  {
+  }
+
   enum class result {
     ok,
     need_data,
@@ -42,9 +50,23 @@ struct mcbp_parser {
     read_offset_ = 0;
   }
 
+  [[nodiscard]] auto max_uncompressed_size() const -> std::size_t
+  {
+    return max_uncompressed_size_;
+  }
+
+  [[nodiscard]] static auto max_allowed_snappy_uncompressed_length(std::size_t compressed_size,
+                                                                   std::size_t prefix_size,
+                                                                   std::size_t max_body_capacity,
+                                                                   std::size_t configured_limit)
+    -> std::size_t;
+
   auto next(mcbp_message& msg) -> result;
 
   std::vector<std::byte> buf;
   std::size_t read_offset_{ 0 };
+
+private:
+  std::size_t max_uncompressed_size_;
 };
 } // namespace couchbase::core::io
