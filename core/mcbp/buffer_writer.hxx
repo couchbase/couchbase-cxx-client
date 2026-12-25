@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include "frame_type.hxx"
+
 #include <cinttypes>
 #include <vector>
 
@@ -29,7 +31,7 @@ struct buffer_writer {
   void write_uint16(std::uint16_t val);
   void write_uint32(std::uint32_t val);
   void write_uint64(std::uint64_t val);
-  void write_frame_header(std::uint8_t type, std::size_t length);
+  void write_frame_header(frame_type type, std::size_t length);
   void write(const std::vector<std::byte>& val);
 
   std::vector<std::byte> store_;

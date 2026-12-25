@@ -30,6 +30,116 @@
 
 namespace couchbase::core::mcbp
 {
+namespace
+{
+auto
+decode_framing_extras(protocol::magic magic, gsl::span<std::byte> frames, packet& pkt)
+  -> std::error_code
+{
+  std::size_t offset = 0;
+
+  while (offset < frames.size()) {
+    const std::byte frame_header = frames[offset];
+    ++offset;
+
+    auto frame_type = std::to_integer<mcbp::frame_type>((frame_header & std::byte{ 0xf0 }) >> 4);
+    if (frame_type == 0x0f) {
+      if (offset >= frames.size()) {
+        CB_LOG_DEBUG("extended frame type byte missing at frames_len ({})", frames.size());
+        return errc::network::protocol_error;
+      }
+      frame_type = static_cast<mcbp::frame_type>(frame_type +
+                                                 std::to_integer<mcbp::frame_type>(frames[offset]));
+      ++offset;
+    }
+
+    auto frame_len = std::to_integer<std::size_t>(frame_header & std::byte{ 0x0f });
+    if (frame_len == 0x0f) {
+      if (offset >= frames.size()) {
+        CB_LOG_DEBUG("extended frame length byte missing at frames_len ({})", frames.size());
+        return errc::network::protocol_error;
+      }
+      frame_len += std::to_integer<std::size_t>(frames[offset]);
+      ++offset;
+    }
+
+    if (frames.size() - offset < frame_len) {
+      CB_LOG_DEBUG(
+        "frame length ({}) exceeds remaining frames_len ({})", frame_len, frames.size() - offset);
+      return errc::network::protocol_error;
+    }
+
+    switch (magic) {
+      case protocol::magic::alt_client_request:
+        if (frame_type == mcbp::request_barrier && frame_len == 0) {
+          pkt.barrier_frame_ = mcbp::barrier_frame{};
+        } else if (frame_type == mcbp::request_sync_durability &&
+                   (frame_len == 1 || frame_len == 3)) {
+          pkt.durability_level_frame_ = mcbp::durability_level_frame{
+            static_cast<mcbp::durability_level>(frames[offset]),
+          };
+          if (frame_len == 3) {
+            pkt.durability_timeout_frame_ = mcbp::durability_timeout_frame{
+              std::chrono::milliseconds{ big_endian::read_uint16(frames, offset + 1) },
+            };
+          } else {
+            // Duplicate sync-durability frames overwrite previous ones; clear any prior timeout.
+            pkt.durability_timeout_frame_.reset();
+          }
+        } else if (frame_type == mcbp::request_stream_id && frame_len == 2) {
+          pkt.stream_id_frame_ = mcbp::stream_id_frame{
+            big_endian::read_uint16(frames, offset),
+          };
+        } else if (frame_type == mcbp::request_open_tracing && frame_len > 0) {
+          pkt.open_tracing_frame_ = mcbp::open_tracing_frame{
+            big_endian::read(frames, offset, frame_len),
+          };
+        } else if (frame_type == mcbp::request_preserve_expiry && frame_len == 0) {
+          pkt.preserve_expiry_frame_ = mcbp::preserve_expiry_frame{};
+        } else if (frame_type == mcbp::request_user_impersonation && frame_len > 0) {
+          pkt.user_impersonation_frame_ = mcbp::user_impersonation_frame{
+            big_endian::read(frames, offset, frame_len),
+          };
+        } else {
+          pkt.unsupported_frames_.emplace_back(mcbp::unsupported_frame{
+            frame_type,
+            big_endian::read(frames, offset, frame_len),
+          });
+        }
+        break;
+
+      case protocol::magic::alt_client_response:
+        if (frame_type == mcbp::response_server_duration && frame_len == 2) {
+          pkt.server_duration_frame_ = mcbp::server_duration_frame{
+            mcbp::decode_server_duration(big_endian::read_uint16(frames, offset)),
+          };
+        } else if (frame_type == mcbp::response_read_units && frame_len == 2) {
+          pkt.read_units_frame_ = mcbp::read_units_frame{
+            big_endian::read_uint16(frames, offset),
+          };
+        } else if (frame_type == mcbp::response_write_units && frame_len == 2) {
+          pkt.write_units_frame_ = mcbp::write_units_frame{
+            big_endian::read_uint16(frames, offset),
+          };
+        } else {
+          pkt.unsupported_frames_.emplace_back(mcbp::unsupported_frame{
+            frame_type,
+            big_endian::read(frames, offset, frame_len),
+          });
+        }
+        break;
+
+      default:
+        CB_LOG_DEBUG("got unexpected magic when decoding frames");
+        return errc::network::protocol_error;
+    }
+    offset += frame_len;
+  }
+
+  return {};
+}
+} // namespace
+
 codec::codec(std::set<protocol::hello_feature> enabled_features)
   : enabled_features_{ std::move(enabled_features) }
   , collections_enabled_{ enabled_features_.count(protocol::hello_feature::collections) > 0 }
@@ -333,7 +443,7 @@ codec::decode_packet(gsl::span<std::byte> input) const
   // grab the length of the full body
   const std::uint32_t body_len = big_endian::read_uint32(header, 8);
   // Read the remaining bytes of the body
-  if (input.size() < header_len + body_len) {
+  if (input.size() - header_len < body_len) {
     return { {}, {}, errc::network::need_more_data };
   }
   const gsl::span<std::byte> body{ input.data() + header_len, body_len };
@@ -345,6 +455,12 @@ auto
 codec::decode_packet(gsl::span<std::byte> header, gsl::span<std::byte> body) const
   -> std::tuple<packet, std::size_t, std::error_code>
 {
+  constexpr std::size_t expected_header_len{ 24 };
+  if (header.size() != expected_header_len) {
+    CB_LOG_DEBUG("unexpected header length ({}), expected {}", header.size(), expected_header_len);
+    return { {}, {}, errc::network::protocol_error };
+  }
+
   packet pkt;
 
   auto magic = static_cast<protocol::magic>(header[0]);
@@ -378,7 +494,13 @@ codec::decode_packet(gsl::span<std::byte> header, gsl::span<std::byte> body) con
   pkt.cas_ = big_endian::read_uint64(header, 16);
 
   const std::size_t header_len = header.size();
-  std::size_t body_len = body.size();
+  const std::size_t declared_body_len = big_endian::read_uint32(header, 8);
+  const std::size_t body_len = body.size();
+  if (declared_body_len != body_len) {
+    CB_LOG_DEBUG(
+      "declared body length ({}) does not match body span size ({})", declared_body_len, body_len);
+    return { {}, {}, errc::network::protocol_error };
+  }
   std::size_t ext_len = big_endian::read_uint8(header, 4);
   std::size_t key_len = big_endian::read_uint16(header, 2);
   std::size_t frames_len = 0;
@@ -405,96 +527,8 @@ codec::decode_packet(gsl::span<std::byte> header, gsl::span<std::byte> body) con
   const std::size_t value_len = body_len - (frames_len + ext_len + key_len);
 
   if (frames_len > 0) {
-    std::size_t frame_offset = 0;
-
-    while (frame_offset < frames_len) {
-      const std::byte frame_header = body[frame_offset];
-      ++frame_offset;
-
-      auto frame_type = std::to_integer<std::uint8_t>((frame_header & std::byte{ 0xf0 }) >> 4);
-      if (frame_type == 0x0f) {
-        frame_type =
-          static_cast<std::uint8_t>(frame_type + std::to_integer<std::uint8_t>(body[frame_offset]));
-        ++frame_offset;
-      }
-
-      auto frame_len = std::to_integer<std::size_t>(frame_header & std::byte{ 0x0f });
-      if (frame_len == 0x0f) {
-        frame_len += std::to_integer<std::size_t>(body[frame_offset]);
-        ++frame_offset;
-      }
-
-      switch (magic) {
-        case protocol::magic::alt_client_request:
-          if (frame_type == mcbp::request_barrier && frame_len == 0) {
-            pkt.barrier_frame_ = mcbp::barrier_frame{};
-          } else if (frame_type == mcbp::request_sync_durability &&
-                     (frame_len == 1 || frame_len == 3)) {
-            pkt.durability_level_frame_ = mcbp::durability_level_frame{
-              static_cast<mcbp::durability_level>(body[frame_offset]),
-            };
-            if (frame_len == 3) {
-              pkt.durability_timeout_frame_ = mcbp::durability_timeout_frame{
-                std::chrono::milliseconds{ big_endian::read_uint16(body, frame_offset + 1) },
-              };
-            } else {
-              // We follow the semantic that duplicate frames overwrite previous ones, since the
-              // timeout frame is 'virtual' to us, we need to clear it in case this is a duplicate
-              // frame.
-              pkt.durability_timeout_frame_.reset();
-            }
-          } else if (frame_type == mcbp::request_stream_id && frame_len == 2) {
-            pkt.stream_id_frame_ = mcbp::stream_id_frame{
-              big_endian::read_uint16(body, frame_offset),
-            };
-          } else if (frame_type == mcbp::request_open_tracing && frame_len > 0) {
-            pkt.open_tracing_frame_ = mcbp::open_tracing_frame{
-              big_endian::read(body, frame_offset, frame_len),
-            };
-          } else if (frame_type == mcbp::request_preserve_expiry && frame_len == 0) {
-            pkt.preserve_expiry_frame_ = mcbp::preserve_expiry_frame{};
-          } else if (frame_type == mcbp::request_user_impersonation && frame_len > 0) {
-            pkt.user_impersonation_frame_ = mcbp::user_impersonation_frame{
-              big_endian::read(body, frame_offset, frame_len),
-            };
-          } else {
-            // If we don't understand this frame type, we record it as an UnsupportedFrame (as
-            // opposed to dropping it blindly)
-            pkt.unsupported_frames_.emplace_back(mcbp::unsupported_frame{
-              frame_type,
-              big_endian::read(body, frame_offset, frame_len),
-            });
-          }
-          break;
-
-        case protocol::magic::alt_client_response:
-          if (frame_type == mcbp::response_server_duration && frame_len == 2) {
-            pkt.server_duration_frame_ = mcbp::server_duration_frame{
-              mcbp::decode_server_duration(big_endian::read_uint16(body, frame_offset)),
-            };
-          } else if (frame_type == mcbp::response_read_units && frame_len == 2) {
-            pkt.read_units_frame_ = mcbp::read_units_frame{
-              big_endian::read_uint16(body, frame_offset),
-            };
-          } else if (frame_type == mcbp::response_write_units && frame_len == 2) {
-            pkt.write_units_frame_ = mcbp::write_units_frame{
-              big_endian::read_uint16(body, frame_offset),
-            };
-          } else {
-            // If we don't understand this frame type, we record it as an UnsupportedFrame (as
-            // opposed to dropping it blindly)
-            pkt.unsupported_frames_.emplace_back(mcbp::unsupported_frame{
-              frame_type,
-              big_endian::read(body, frame_offset, frame_len),
-            });
-          }
-          break;
-
-        default:
-          CB_LOG_DEBUG("got unexpected magic when decoding frames");
-          return { {}, {}, errc::network::protocol_error };
-      }
-      frame_offset += frame_len;
+    if (auto ec = decode_framing_extras(magic, body.subspan(0, frames_len), pkt); ec) {
+      return { {}, {}, ec };
     }
   }
 
