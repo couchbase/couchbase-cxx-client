@@ -240,6 +240,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         # The runner image's Ruby; the script needs only the standard library and gh.
         run: ruby bin/check-action-pins.rb
+      - name: Verify resolve-cb-alias action against mock server
+        run: ruby .github/actions/resolve-cb-alias/resolve.rb --self-test
 
   version:
     runs-on: ubuntu-24.04
