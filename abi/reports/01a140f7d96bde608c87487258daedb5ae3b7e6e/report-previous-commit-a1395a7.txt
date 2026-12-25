@@ -1,0 +1,25 @@
+libcouchbase_cxx_client.so.1.6 against previous commit a1395a7: no ABI change
+
+Leaf changes summary: 0 artifact changed
+Changed leaf types summary: 0 leaf type changed
+Removed/Changed/Added functions summary: 0 Removed, 0 Changed, 0 Added function
+Removed/Changed/Added variables summary: 0 Removed, 0 Changed, 0 Added variable
+Unreachable types summary: 6 removed, 0 changed, 5 added types
+
+6 removed types unreachable from any public interface:
+
+  [D] 'struct std::conditional<true,asio::couchbase_asio_v1_38_2::detail::binder1<couchbase::core::bucket_impl::poll_config(std::error_code)::<lambda(std::error_code)>,std::error_code>&,asio::couchbase_asio_v1_38_2::detail::binder1<couchbase::core::bucket_impl::poll_config(std::error_code)::<lambda(std::error_code)>,std::error_code>>' at type_traits:2461:1
+  [D] 'struct std::conditional<true,asio::couchbase_asio_v1_38_2::detail::binder1<couchbase::core::bucket_impl::schedule_config_poll(std::chrono::milliseconds)::<lambda(std::error_code)>,std::error_code>&,asio::couchbase_asio_v1_38_2::detail::binder1<couchbase::core::bucket_impl::schedule_config_poll(std::chrono::milliseconds)::<lambda(std::error_code)>,std::error_code>>' at type_traits:2461:1
+  [D] 'struct std::conditional<true,asio::couchbase_asio_v1_38_2::detail::binder1<couchbase::core::bucket_impl::try_next_config_poll_candidate(conststd::shared_ptr<config_poll_state>&)::<lambda(std::error_code,couchbase::retry_reason,couchbase::core::io::mcbp_message&&,conststd::optional<couchbase::core::key_value_error_map_info>&)>mutable::<lambda(std::error_code)>,std::error_code>&,asio::couchbase_asio_v1_38_2::detail::binder1<couchbase::core::bucket_impl::try_next_config_poll_candidate(conststd::shared_ptr<config_poll_state>&)::<lambda(std::error_code,couchbase::retry_reason,couchbase::core::io::mcbp_message&&,conststd::optional<couchbase::core::key_value_error_map_info>&)>mutable::<lambda(std::error_code)>,std::error_code>>' at type_traits:2461:1
+  [D] 'struct std::conditional<true,couchbase::core::bucket_impl::poll_config(std::error_code)::<lambda(std::error_code)>&,couchbase::core::bucket_impl::poll_config(std::error_code)::<lambda(std::error_code)>>' at type_traits:2461:1
+  [D] 'struct std::conditional<true,couchbase::core::bucket_impl::schedule_config_poll(std::chrono::milliseconds)::<lambda(std::error_code)>&,couchbase::core::bucket_impl::schedule_config_poll(std::chrono::milliseconds)::<lambda(std::error_code)>>' at type_traits:2461:1
+  [D] 'struct std::conditional<true,couchbase::core::bucket_impl::try_next_config_poll_candidate(conststd::shared_ptr<config_poll_state>&)::<lambda(std::error_code,couchbase::retry_reason,couchbase::core::io::mcbp_message&&,conststd::optional<couchbase::core::key_value_error_map_info>&)>mutable::<lambda(std::error_code)>&,couchbase::core::bucket_impl::try_next_config_poll_candidate(conststd::shared_ptr<config_poll_state>&)::<lambda(std::error_code,couchbase::retry_reason,couchbase::core::io::mcbp_message&&,conststd::optional<couchbase::core::key_value_error_map_info>&)>mutable::<lambda(std::error_code)>>' at type_traits:2461:1
+
+5 added types unreachable from any public interface:
+
+  [A] 'struct asio::couchbase_asio_v1_38_2::detail::recycling_allocator<void, asio::couchbase_asio_v1_38_2::detail::thread_info_base::default_tag>::rebind<asio::couchbase_asio_v1_38_2::detail::executor_op<asio::couchbase_asio_v1_38_2::detail::binder0<couchbase::core::io::mcbp_session_impl::write_priority_and_flush(std::vector<std::byte>&&)::<lambda()> >, std::allocator<void>, asio::couchbase_asio_v1_38_2::detail::scheduler_operation> >' at recycling_allocator.hpp:81:1
+  [A] 'struct std::__allocator_traits_base::__rebind<asio::couchbase_asio_v1_38_2::detail::recycling_allocator<void,asio::couchbase_asio_v1_38_2::detail::thread_info_base::default_tag>,asio::couchbase_asio_v1_38_2::detail::executor_op<asio::couchbase_asio_v1_38_2::detail::binder0<couchbase::core::io::mcbp_session_impl::write_priority_and_flush(std::vector<std::byte>&&)::<lambda()>>,std::allocator<void>,asio::couchbase_asio_v1_38_2::detail::scheduler_operation>,void>' at alloc_traits.h:77:1
+  [A] 'struct std::conditional<true,asio::couchbase_asio_v1_38_2::detail::binder1<couchbase::core::bucket_impl::arm_heartbeat_timer_locked(std::chrono::_V2::steady_clock::time_point,bool)::<lambda(std::error_code)>,std::error_code>&,asio::couchbase_asio_v1_38_2::detail::binder1<couchbase::core::bucket_impl::arm_heartbeat_timer_locked(std::chrono::_V2::steady_clock::time_point,bool)::<lambda(std::error_code)>,std::error_code>>' at type_traits:2461:1
+  [A] 'struct std::conditional<true,couchbase::core::bucket_impl::arm_heartbeat_timer_locked(std::chrono::_V2::steady_clock::time_point,bool)::<lambda(std::error_code)>&,couchbase::core::bucket_impl::arm_heartbeat_timer_locked(std::chrono::_V2::steady_clock::time_point,bool)::<lambda(std::error_code)>>' at type_traits:2461:1
+  [A] 'struct std::decay<asio::couchbase_asio_v1_38_2::detail::binder0<couchbase::core::io::mcbp_session_impl::write_priority_and_flush(std::vector<std::byte>&&)::<lambda()>>>' at type_traits:2387:1
+
