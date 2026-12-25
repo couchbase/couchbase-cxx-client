@@ -521,6 +521,10 @@ struct resource_record {
   std::uint32_t ttl{};
 };
 
+struct cname_record : resource_record {
+  resource_name target{};
+};
+
 struct srv_record : resource_record {
   std::uint16_t priority{};
   std::uint16_t weight{};
@@ -564,7 +568,8 @@ struct dns_message {
   dns_header header{};
   std::vector<question_record> questions{};
   std::vector<srv_record> answers{};
-  // the implementation only cares about SRV answers, so ignore everything else
+  std::vector<cname_record> cnames{};
+  // the implementation only cares about SRV answers and CNAME aliases, so ignore everything else
 
   [[nodiscard]] auto request_size() const -> std::size_t
   {

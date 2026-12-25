@@ -126,10 +126,14 @@ encode_dns_srv_response(std::uint16_t id,
   push_u16(id);
   // QR=1 (0x8000), optional TC=1 (0x0200), RCODE=0.
   push_u16(static_cast<std::uint16_t>(0x8000U | (truncated ? 0x0200U : 0x0000U)));
-  push_u16(0); // QDCOUNT
+  push_u16(1); // QDCOUNT
   push_u16(srv_answer.has_value() ? 1 : 0);
   push_u16(0); // NSCOUNT
   push_u16(0); // ARCOUNT
+
+  push_name("_couchbase._tcp.example.test");
+  push_u16(33); // QTYPE = SRV
+  push_u16(1);  // QCLASS = IN
 
   if (srv_answer.has_value()) {
     push_name("_couchbase._tcp.example.test");
