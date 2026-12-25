@@ -110,7 +110,8 @@ jobs:
       # server behind the history without a change to the SDK.
       - name: Resolve server version
         id: resolve-server
-        uses: couchbaselabs/sdk-resolve-cb-alias-action@3f0d92ad9b0061e46dad23bf3a93dd915ea78343 # v1
+        timeout-minutes: 5
+        uses: ./.github/actions/resolve-cb-alias
         with:
           alias: 8.0-release
       - name: Create Couchbase cluster with cbdinocluster
