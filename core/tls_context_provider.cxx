@@ -33,12 +33,16 @@ tls_context_provider::tls_context_provider(std::shared_ptr<asio::ssl::context> c
 auto
 tls_context_provider::get_ctx() const -> std::shared_ptr<asio::ssl::context>
 {
-  return std::atomic_load(&ctx_);
+  const std::scoped_lock lock(mutex_);
+  return ctx_;
 }
 
 void
 tls_context_provider::set_ctx(std::shared_ptr<asio::ssl::context> new_ctx)
 {
-  std::atomic_store(&ctx_, std::move(new_ctx));
+  {
+    const std::scoped_lock lock(mutex_);
+    std::swap(ctx_, new_ctx);
+  }
 }
 } // namespace couchbase::core
