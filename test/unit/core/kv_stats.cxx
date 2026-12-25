@@ -56,6 +56,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <future>
@@ -666,22 +667,66 @@ a_cancellation_that_races_a_scan_attempt_loses_and_repeats_nothing(context& /* c
 {
   constexpr int rounds = 20'000;
   constexpr int offsets = 128;
-  std::vector<std::error_code> completions{};
+  constexpr int spin_limit = 2'048;
   fixture f{};
   const auto recorder = f.session().shared_stats_recorder();
   const auto race = [&](auto&& action) {
     std::vector<std::shared_ptr<queue_request>> requests{};
+    requests.reserve(static_cast<std::size_t>(rounds));
     for (int i = 0; i < rounds; ++i) {
-      requests.push_back(scan_request(f, /* persistent = */ false, completions));
-      requests.back()->begin_attempt(recorder);
+      auto request = std::make_shared<queue_request>(
+        core::protocol::magic::client_request,
+        client_opcode::range_scan_create,
+        [](const auto& /* response */, const auto& /* request */, std::error_code /* ec */) {
+        });
+      request->stats_collector_ = f.collector();
+      request->begin_attempt(recorder);
+      requests.push_back(std::move(request));
     }
+    // Spin briefly while the peer is running on another core, then sleep on the condition variable
+    // so notify_one() wakes the waiting thread under CPU contention. A thread halves its spin
+    // budget after sleeping and restores it on a spin hit, avoiding wasted spin when only one
+    // thread can run at a time (such as under Valgrind). The waiter writes waiters before reading
+    // ready, and the arriver writes ready before reading waiters; both sides use seq_cst so at
+    // least one observes the other and no wake is missed.
     std::atomic<int> ready{ 0 };
-    const auto run = [&](int side, auto&& step) {
-      for (int i = 0; i < rounds; ++i) {
-        ++ready;
-        while (ready < 2 * (i + 1)) {
-          std::this_thread::yield();
+    std::atomic<int> waiters{ 0 };
+    std::mutex barrier_mutex{};
+    std::condition_variable barrier_cv{};
+    const auto arrive = [&](int target, int& spin_budget) {
+      if (ready.fetch_add(1, std::memory_order_seq_cst) + 1 >= target) {
+        if (waiters.load(std::memory_order_seq_cst) > 0) {
+          {
+            const std::scoped_lock lock(barrier_mutex);
+          }
+          barrier_cv.notify_one();
         }
+        return;
+      }
+      for (int waits = 0; waits < spin_budget; ++waits) {
+        if (ready.load(std::memory_order_relaxed) >= target) {
+          std::atomic_thread_fence(std::memory_order_acquire);
+          spin_budget = spin_limit;
+          return;
+        }
+      }
+      spin_budget /= 2;
+      waiters.fetch_add(1, std::memory_order_seq_cst);
+      if (ready.load(std::memory_order_seq_cst) < target) {
+        std::unique_lock lock(barrier_mutex);
+        barrier_cv.wait(lock, [&] {
+          return ready.load(std::memory_order_acquire) >= target;
+        });
+      }
+      waiters.fetch_sub(1, std::memory_order_seq_cst);
+    };
+    const auto run = [&](int side, auto&& step) {
+      int spin_budget = spin_limit;
+      for (int i = 0; i < rounds; ++i) {
+        if (spin_budget == 0 && (i % 64) == 0) {
+          spin_budget = 64;
+        }
+        arrive(2 * (i + 1), spin_budget);
         // One side waits in the first half of the offsets, and the other one in the second half.
         const int offset = side * (i % offsets - offsets / 2);
         for (std::atomic<int> spin{ 0 }; spin < offset; ++spin) {
