@@ -209,11 +209,16 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
+
+#ifdef COUCHBASE_CXX_CLIENT_TLS_KEY_LOG_FILE
+#include <fstream>
+#endif
 
 namespace couchbase::core
 {
@@ -674,7 +679,7 @@ public:
     SSL_CTX_set_keylog_callback(ctx->native_handle(), [](const SSL* /* ssl */, const char* line) {
       std::ofstream keylog(COUCHBASE_CXX_CLIENT_TLS_KEY_LOG_FILE,
                            std::ios::out | std::ios::app | std::ios::binary);
-      keylog << std::string_view(line) << std::endl;
+      keylog << std::string_view(line) << '\n';
     });
     CB_LOG_CRITICAL("COUCHBASE_CXX_CLIENT_TLS_KEY_LOG_FILE was set to \"{}\" during build, all TLS "
                     "keys will be logged "
