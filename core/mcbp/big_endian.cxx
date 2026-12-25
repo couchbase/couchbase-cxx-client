@@ -17,6 +17,8 @@
 
 #include "big_endian.hxx"
 
+#include <gsl/assert>
+
 namespace couchbase::core::mcbp::big_endian
 {
 auto
@@ -57,9 +59,9 @@ read_uint8(gsl::span<std::byte> buffer, std::size_t offset) -> std::uint8_t
 auto
 read(gsl::span<std::byte> buffer, std::size_t offset, std::size_t length) -> std::vector<std::byte>
 {
-  std::vector<std::byte> ret(length);
-  std::memcpy(ret.data(), buffer.data() + offset, length);
-  return ret;
+  Expects(offset <= buffer.size() && length <= buffer.size() - offset);
+  const auto slice = buffer.subspan(offset, length);
+  return { slice.begin(), slice.end() };
 }
 
 void

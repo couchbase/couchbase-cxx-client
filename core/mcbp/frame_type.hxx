@@ -26,7 +26,7 @@ namespace couchbase::core::mcbp
  * This is a private type since we automatically encode this internally based on
  * whether the specific frame block is attached to the packet.
  */
-using frame_type = std::uint8_t;
+using frame_type = std::uint16_t;
 
 static constexpr frame_type request_barrier{ 0 };
 static constexpr frame_type request_sync_durability{ 1 };

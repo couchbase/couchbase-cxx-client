@@ -17,6 +17,8 @@
 
 #include "buffer_writer.hxx"
 
+#include <gsl/assert>
+
 #include <cstddef>
 #include <cstring>
 
@@ -38,9 +40,10 @@ buffer_writer::write(const std::vector<std::byte>& val)
 }
 
 void
-buffer_writer::write_frame_header(std::uint8_t type, std::size_t length)
+buffer_writer::write_frame_header(frame_type type, std::size_t length)
 {
-  write_byte((std::byte{ type } << 4) | static_cast<std::byte>(length));
+  Expects(type < 0x0f && length <= 0x0f);
+  write_byte((static_cast<std::byte>(type) << 4) | static_cast<std::byte>(length));
 }
 
 void
