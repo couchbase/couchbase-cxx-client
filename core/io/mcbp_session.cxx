@@ -3137,6 +3137,7 @@ private:
           switch (self->parser_.next(msg)) {
             case mcbp_parser::result::ok: {
               if (self->stopped_) {
+                tls_response_body_pool().release(std::move(msg.body));
                 return;
               }
               CB_LOG_TRACE(
@@ -3167,6 +3168,7 @@ private:
               }
               return;
             case mcbp_parser::result::failure:
+              tls_response_body_pool().release(std::move(msg.body));
               self->connection_lost(errc::network::protocol_error, "malformed response");
               return self->stop(retry_reason::key_value_temporary_failure);
           }

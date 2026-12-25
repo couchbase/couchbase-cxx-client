@@ -25,6 +25,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 namespace couchbase::test
@@ -533,6 +534,273 @@ every_split_of_a_mixed_stream_into_three_reads_parses_like_one_read([[maybe_unus
     }
   }
 }
+
+void
+oversized_snappy_uncompressed_length_is_rejected_without_allocating([[maybe_unused]] context& ctx)
+{
+  // Pre-authentication HELLO responses (opcode 0x1f) carrying only a Snappy length varint
+  // claiming 64 MiB (impossible expansion from 4 bytes), 256 MiB, and 4 GiB - 1.
+  const std::vector<std::vector<std::uint8_t>> varints{
+    { 0x80, 0x80, 0x80, 0x20 },       // 64 MiB (0x0400'0000) in 4 bytes
+    { 0x80, 0x80, 0x80, 0x80, 0x01 }, // 256 MiB (0x1000'0000)
+    { 0xff, 0xff, 0xff, 0xff, 0x0f }, // 4 GiB - 1 (0xffff'ffff)
+  };
+
+  for (const auto& varint : varints) {
+    auto header = frame_builder{}
+                    .magic_byte(magic::client_response)
+                    .opcode(0x1f)   // HELLO
+                    .datatype(0x02) // Snappy
+                    .bodylen(static_cast<std::uint32_t>(varint.size()))
+                    .bytes;
+
+    std::vector<std::byte> wire(header.begin(), header.end());
+    for (const auto b : varint) {
+      wire.push_back(static_cast<std::byte>(b));
+    }
+
+    mcbp_parser parser;
+    parser.feed(wire.begin(), wire.end());
+
+    mcbp_message msg{};
+    assert_eq(parser.next(msg),
+              mcbp_parser::result::failure,
+              "oversized Snappy varint is rejected with failure");
+    assert_true(msg.body.empty(), "rejected frame leaves msg.body empty");
+    assert_eq(msg.body.capacity(), std::size_t{ 0 }, "rejected frame allocates zero bytes");
+    assert_true(parser.buf.empty(), "rejected frame resets parser buffer");
+    assert_eq(parser.read_offset_, std::size_t{ 0 }, "rejected frame resets read_offset_");
+  }
+
+  // Recycled response buffer keeps its existing capacity untouched on rejection.
+  {
+    const std::array<std::uint8_t, 5> varint_256m{ 0x80, 0x80, 0x80, 0x80, 0x01 };
+    auto header = frame_builder{}
+                    .magic_byte(magic::alt_client_response)
+                    .opcode(0x00)
+                    .set(2, 3) // framing extras
+                    .set(3, 2) // key
+                    .extlen(1)
+                    .datatype(0x02)
+                    .bodylen(6 + static_cast<std::uint32_t>(varint_256m.size()))
+                    .bytes;
+    std::vector<std::byte> wire(header.begin(), header.end());
+    wire.insert(wire.end(), 6, std::byte{ 0x22 });
+    for (const auto b : varint_256m) {
+      wire.push_back(static_cast<std::byte>(b));
+    }
+
+    mcbp_parser parser;
+    parser.feed(wire.begin(), wire.end());
+    mcbp_message msg{};
+    msg.body.reserve(4096);
+    const auto initial_capacity = msg.body.capacity();
+    assert_eq(parser.next(msg),
+              mcbp_parser::result::failure,
+              "oversized alt_client_response Snappy frame is rejected");
+    assert_true(msg.body.empty(), "recycled buffer is empty after rejection");
+    assert_eq(
+      msg.body.capacity(), initial_capacity, "recycled buffer is not reallocated on rejection");
+  }
+}
+
+void
+snappy_uncompressed_length_boundary_and_uint32_bodylen_overflow_are_enforced(
+  [[maybe_unused]] context& ctx)
+{
+  const std::array<std::uint8_t, 9> snappy_20{
+    0x14, 0x0c, 'A', 'B', 'C', 'D', 0x3e, 0x04, 0x00,
+  };
+  auto header = frame_builder{}
+                  .magic_byte(magic::client_response)
+                  .opcode(0x00)
+                  .extlen(4)
+                  .datatype(0x02) // Snappy
+                  .bodylen(4 + static_cast<std::uint32_t>(snappy_20.size()))
+                  .bytes;
+  std::vector<std::byte> valid_wire(header.begin(), header.end());
+  valid_wire.insert(valid_wire.end(), 4, std::byte{ 0x55 });
+  for (const auto b : snappy_20) {
+    valid_wire.push_back(static_cast<std::byte>(b));
+  }
+
+  // Exact ceiling succeeds.
+  {
+    mcbp_parser parser{ 20 };
+    assert_eq(parser.max_uncompressed_size(), std::size_t{ 20 }, "configured limit is reported");
+    parser.feed(valid_wire.begin(), valid_wire.end());
+    mcbp_message msg{};
+    assert_eq(parser.next(msg), mcbp_parser::result::ok, "uncompressed length equal to limit");
+    assert_eq(msg.body.size(), std::size_t{ 24 }, "prefix and 20 uncompressed bytes present");
+  }
+
+  // Ceiling + 1 fails before allocation.
+  {
+    mcbp_parser parser{ 19 };
+    parser.feed(valid_wire.begin(), valid_wire.end());
+    mcbp_message msg{};
+    assert_eq(parser.next(msg),
+              mcbp_parser::result::failure,
+              "uncompressed length one byte over limit is rejected");
+    assert_true(msg.body.empty(), "msg.body stays empty on limit breach");
+    assert_eq(msg.body.capacity(), std::size_t{ 0 }, "no allocation on limit breach");
+    assert_true(parser.buf.empty(), "parser buffer resets on limit breach");
+  }
+
+  // Valid maximum-ratio Snappy payload (64 KiB of repeated bytes encoded with 64-byte copy-2 tags)
+  // passes the Snappy expansion ceiling and decompresses cleanly.
+  {
+    constexpr std::size_t raw_len = 65536;
+    std::vector<std::uint8_t> compressed{
+      0x80, 0x80, 0x04, // varint: 65536
+      0x00, 'Z',        // 1-byte literal 'Z'
+    };
+    // Emit 1023 copy-2 tags of 64 bytes (65472 bytes) + 1 copy-2 tag of 63 bytes = 65535 bytes.
+    for (std::size_t i = 0; i < 1023; ++i) {
+      compressed.push_back(0xfe); // ((64 - 1) << 2) | 0x02
+      compressed.push_back(0x01);
+      compressed.push_back(0x00);
+    }
+    compressed.push_back(0xfa); // ((63 - 1) << 2) | 0x02
+    compressed.push_back(0x01);
+    compressed.push_back(0x00);
+
+    auto big_hdr = frame_builder{}
+                     .magic_byte(magic::client_response)
+                     .opcode(0x00)
+                     .extlen(4)
+                     .datatype(0x02)
+                     .bodylen(4 + static_cast<std::uint32_t>(compressed.size()))
+                     .bytes;
+    std::vector<std::byte> big_wire(big_hdr.begin(), big_hdr.end());
+    big_wire.insert(big_wire.end(), 4, std::byte{ 0x33 });
+    for (const auto b : compressed) {
+      big_wire.push_back(static_cast<std::byte>(b));
+    }
+
+    mcbp_parser parser;
+    parser.feed(big_wire.begin(), big_wire.end());
+    mcbp_message msg{};
+    assert_eq(parser.next(msg),
+              mcbp_parser::result::ok,
+              "high-ratio legitimate Snappy frame decompresses within expansion ceiling");
+    assert_eq(msg.body.size(), std::size_t{ 4 + raw_len }, "64 KiB payload decompressed");
+    assert_eq(msg.body.back(), static_cast<std::byte>('Z'), "last decompressed byte matches");
+  }
+
+  // Guard against prefix_size + uncompressed_length overflowing uint32_t bodylen even when
+  // max_uncompressed_size is raised to UINT32_MAX or SIZE_MAX.
+  {
+    constexpr std::size_t large_compressed = std::size_t{ 300 } * 1024U * 1024U;
+    constexpr std::size_t prefix = 16;
+    const std::size_t clamped =
+      mcbp_parser::max_allowed_snappy_uncompressed_length(large_compressed,
+                                                          prefix,
+                                                          std::numeric_limits<std::size_t>::max(),
+                                                          std::numeric_limits<std::size_t>::max());
+    assert_eq(clamped,
+              static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max()) - prefix,
+              "max_allowed_snappy_uncompressed_length clamps at UINT32_MAX - prefix_size");
+
+    const std::array<std::uint8_t, 5> max_u32_varint{ 0xff, 0xff, 0xff, 0xff, 0x0f };
+    auto overflow_hdr = frame_builder{}
+                          .magic_byte(magic::client_response)
+                          .opcode(0x00)
+                          .extlen(4)
+                          .datatype(0x02)
+                          .bodylen(4 + static_cast<std::uint32_t>(max_u32_varint.size()))
+                          .bytes;
+    std::vector<std::byte> overflow_wire(overflow_hdr.begin(), overflow_hdr.end());
+    overflow_wire.insert(overflow_wire.end(), 4, std::byte{ 0x11 });
+    for (const auto b : max_u32_varint) {
+      overflow_wire.push_back(static_cast<std::byte>(b));
+    }
+
+    mcbp_parser parser{ std::numeric_limits<std::uint32_t>::max() };
+    parser.feed(overflow_wire.begin(), overflow_wire.end());
+    mcbp_message msg{};
+    assert_eq(parser.next(msg),
+              mcbp_parser::result::failure,
+              "prefix_size + uncompressed_length exceeding uint32_t is rejected");
+    assert_true(msg.body.empty(), "msg.body stays empty on uint32_t overflow");
+    assert_eq(msg.body.capacity(), std::size_t{ 0 }, "no allocation occurs on uint32_t overflow");
+    assert_true(parser.buf.empty(), "parser buffer resets on uint32_t overflow");
+  }
+
+  // Failed RawUncompress within the expansion ceiling releases speculative capacity growth rather
+  // than retaining an inflated buffer for recycling.
+  {
+    std::vector<std::uint8_t> corrupt(100, 0xff);
+    corrupt[0] = 0x80; // varint: 2048 bytes (within (100/3 + 1) * 64 = 2176 ceiling)
+    corrupt[1] = 0x10;
+    auto hdr = frame_builder{}
+                 .magic_byte(magic::client_response)
+                 .opcode(0x00)
+                 .extlen(4)
+                 .datatype(0x02)
+                 .bodylen(4 + static_cast<std::uint32_t>(corrupt.size()))
+                 .bytes;
+    std::vector<std::byte> wire(hdr.begin(), hdr.end());
+    wire.insert(wire.end(), 4, std::byte{ 0x22 });
+    for (const auto b : corrupt) {
+      wire.push_back(static_cast<std::byte>(b));
+    }
+
+    mcbp_parser parser;
+    parser.feed(wire.begin(), wire.end());
+    mcbp_message msg{};
+    msg.body.reserve(64);
+    assert_eq(parser.next(msg),
+              mcbp_parser::result::ok,
+              "corrupted Snappy frame within limit falls back to raw body");
+    assert_eq(msg.body.size(), std::size_t{ 4 + corrupt.size() }, "raw body is preserved");
+    assert_true(msg.body.capacity() < 2048,
+                "speculative decompression capacity is released on RawUncompress failure");
+  }
+
+  // alt_client_request computes framing_extras + extlen + key prefix identically to
+  // alt_client_response when decompressing Snappy payloads.
+  {
+    const std::string payload = "alt-request-snappy-payload";
+    std::vector<std::uint8_t> compressed{
+      static_cast<std::uint8_t>(payload.size()),                // varint length (26)
+      static_cast<std::uint8_t>(((payload.size() - 1U) << 2U)), // 26-byte literal tag
+    };
+    compressed.insert(compressed.end(), payload.begin(), payload.end());
+
+    constexpr std::uint8_t framing_extras_len = 2;
+    constexpr std::uint8_t key_len = 3;
+    constexpr std::uint8_t ext_len = 4;
+    const std::uint32_t prefix = framing_extras_len + ext_len + key_len;
+    auto hdr = frame_builder{}
+                 .magic_byte(magic::alt_client_request)
+                 .opcode(0x01)
+                 .set(2, framing_extras_len)
+                 .set(3, key_len)
+                 .extlen(ext_len)
+                 .datatype(0x02)
+                 .bodylen(prefix + static_cast<std::uint32_t>(compressed.size()))
+                 .bytes;
+    std::vector<std::byte> wire(hdr.begin(), hdr.end());
+    wire.insert(wire.end(), framing_extras_len, std::byte{ 0x10 });
+    wire.insert(wire.end(), ext_len, std::byte{ 0x20 });
+    wire.insert(wire.end(), key_len, std::byte{ 'k' });
+    for (const auto b : compressed) {
+      wire.push_back(static_cast<std::byte>(b));
+    }
+
+    mcbp_parser parser;
+    parser.feed(wire.begin(), wire.end());
+    mcbp_message msg{};
+    assert_eq(parser.next(msg),
+              mcbp_parser::result::ok,
+              "alt_client_request Snappy frame decompresses with framing extras intact");
+    assert_eq(
+      msg.body.size(), std::size_t{ prefix } + payload.size(), "prefix + decompressed size match");
+    assert_eq(msg.body[0], std::byte{ 0x10 }, "framing extras byte preserved");
+    assert_eq(msg.body[prefix], static_cast<std::byte>('a'), "decompressed payload starts cleanly");
+  }
+}
 } // namespace
 
 auto
@@ -552,6 +820,8 @@ tests() -> test_suite
       { CASE(a_snappy_frame_after_another_frame_is_decompressed_from_its_own_offset) },
       { CASE(corrupted_snappy_frame_falls_back_to_raw_body) },
       { CASE(every_split_of_a_mixed_stream_into_three_reads_parses_like_one_read) },
+      { CASE(oversized_snappy_uncompressed_length_is_rejected_without_allocating) },
+      { CASE(snappy_uncompressed_length_boundary_and_uint32_bodylen_overflow_are_enforced) },
     },
   };
 }
