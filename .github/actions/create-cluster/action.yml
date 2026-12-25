@@ -23,53 +23,11 @@ outputs:
 runs:
   using: composite
   steps:
-    - name: Install cbdinocluster
-      shell: bash
-      run: |
-        mkdir -p "$HOME/bin"
-        # v0.0.131 is the floor: earlier releases can lose a node to an unsynchronised append during
-        # docker deployment, and `cbdinocluster ip` can then return that unprovisioned container.
-        # create-cng-cluster pins the same release; bump both together.
-        curl -fsSL --retry 5 --retry-max-time 180 --retry-all-errors --remove-on-error --connect-timeout 15 --max-time 120 -o $HOME/bin/cbdinocluster https://github.com/couchbaselabs/cbdinocluster/releases/download/v0.0.134/cbdinocluster-linux-amd64
-        chmod +x $HOME/bin/cbdinocluster
-        echo "$HOME/bin" >> $GITHUB_PATH
-    - name: Initialize cbdinocluster
-      shell: bash
-      run: |
-        cbdinocluster -v init --auto
-    - name: Start Couchbase cluster
+    - name: Create Couchbase cluster
       id: start-cluster
       shell: bash
       env:
-        CLUSTER_CONFIG: |
-          nodes:
-            - count: 1
-              version: ${{ inputs.version }}
-              services: [kv, n1ql, index]
-            - count: 1
-              version: ${{ inputs.version }}
-              services: [kv, fts]
-            - count: 1
-              version: ${{ inputs.version }}
-              services: [kv, cbas, eventing]
-          docker:
-            kv-memory: 2048
-            fts-memory: 2048
-          expiry: 4h
-      run: |
-        CBDC_ID=$(cbdinocluster -v alloc --def="${CLUSTER_CONFIG}")
-        echo "CBDC_ID=$CBDC_ID" >> "$GITHUB_ENV"
-        echo "ip=$(cbdinocluster -v ip $CBDC_ID)" >> "$GITHUB_OUTPUT"
-        echo "connstr=$(cbdinocluster -v connstr --no-tls $CBDC_ID)" >> "$GITHUB_OUTPUT"
-        echo "tls-connstr=$(cbdinocluster -v connstr --tls $CBDC_ID)" >> "$GITHUB_OUTPUT"
-        echo "id=$CBDC_ID" >> "$GITHUB_OUTPUT"
-        cbdinocluster certificates get-ca $CBDC_ID >> "$GITHUB_WORKSPACE/cluster.crt"
-    - name: Add default bucket
-      shell: bash
-      run: |
-        cbdinocluster buckets add $CBDC_ID default --ram-quota-mb 100
-    - name: Add second bucket for transactions
-      shell: bash
-      if: ${{ inputs.suite == 'transaction' }}
-      run: |
-        cbdinocluster buckets add $CBDC_ID secBucket --ram-quota-mb 100
+        ACTION_PATH: ${{ github.action_path }}
+        SERVER_VERSION: ${{ inputs.version }}
+        SUITE: ${{ inputs.suite }}
+      run: ruby "$ACTION_PATH/create.rb"
