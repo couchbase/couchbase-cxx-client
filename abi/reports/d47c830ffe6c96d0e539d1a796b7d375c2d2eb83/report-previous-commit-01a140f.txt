@@ -1,0 +1,40 @@
+libcouchbase_cxx_client.so.1.6 against previous commit 01a140f: no ABI change
+
+Leaf changes summary: 0 artifact changed
+Changed leaf types summary: 0 leaf type changed
+Removed/Changed/Added functions summary: 0 Removed, 0 Changed, 0 Added function
+Removed/Changed/Added variables summary: 0 Removed, 0 Changed, 0 Added variable
+Unreachable types summary: 3 removed, 0 changed, 23 added types
+
+3 removed types unreachable from any public interface:
+
+  [D] 'struct __gnu_cxx::__ops::_Iter_pred<couchbase::core::topology::configuration::has_address_for(conststd::string&)const::<lambda(constauto:32&)>>' at predefined_ops.h:304:1
+  [D] 'struct __gnu_cxx::__ops::_Iter_pred<couchbase::core::topology::configuration::has_endpoint_for(conststd::string&,couchbase::core::service_type,bool)const::<lambda(constauto:33&)>>' at predefined_ops.h:304:1
+  [D] 'struct __gnu_cxx::__ops::_Iter_pred<couchbase::core::topology::configuration::has_node(conststd::string&,couchbase::core::service_type,bool,conststd::string&,conststd::string&)const::<lambda(constauto:34&)>>' at predefined_ops.h:304:1
+
+23 added types unreachable from any public interface:
+
+  [A] 'class session_bootstrap_state_listener' at bucket.cxx:92:1
+  [A] 'class std::__shared_ptr<couchbase::core::(anonymousnamespace)::session_bootstrap_state_listener,(__gnu_cxx::_Lock_policy)2>' at shared_ptr_base.h:1429:1
+  [A] 'class std::__shared_ptr_access<couchbase::core::(anonymousnamespace)::session_bootstrap_state_listener,(__gnu_cxx::_Lock_policy)2,false,false>' at shared_ptr_base.h:1351:1
+  [A] 'class std::__weak_ptr<couchbase::core::(anonymousnamespace)::session_bootstrap_state_listener,(__gnu_cxx::_Lock_policy)2>' at shared_ptr_base.h:1984:1
+  [A] 'class std::reverse_iterator<__gnu_cxx::__normal_iterator<constcouchbase::core::bucket_impl::failed_poll_attempt*,std::vector<couchbase::core::bucket_impl::failed_poll_attempt,std::allocator<couchbase::core::bucket_impl::failed_poll_attempt>>>>'
+  [A] 'class std::reverse_iterator<__gnu_cxx::__normal_iterator<conststd::pair<std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>,std::error_code>*,std::vector<std::pair<std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>,std::error_code>,std::allocator<std::pair<std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>,std::error_code>>>>>'
+  [A] 'class std::reverse_iterator<__gnu_cxx::__normal_iterator<couchbase::core::bucket_impl::failed_poll_attempt*,std::vector<couchbase::core::bucket_impl::failed_poll_attempt,std::allocator<couchbase::core::bucket_impl::failed_poll_attempt>>>>'
+  [A] 'class std::reverse_iterator<__gnu_cxx::__normal_iterator<std::pair<std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>,std::error_code>*,std::vector<std::pair<std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>,std::error_code>,std::allocator<std::pair<std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>,std::error_code>>>>>'
+  [A] 'class std::shared_ptr<couchbase::core::(anonymousnamespace)::session_bootstrap_state_listener>' at shared_ptr.h:175:1
+  [A] 'class std::weak_ptr<couchbase::core::(anonymousnamespace)::session_bootstrap_state_listener>' at shared_ptr.h:810:1
+  [A] 'struct __gnu_cxx::__ops::_Iter_pred<couchbase::core::topology::(anonymousnamespace)::has_any_service_ports(conststd::vector<couchbase::core::topology::configuration::node>&)::<lambda(constauto:32&)>::<lambda(constauto:33&)>>' at predefined_ops.h:304:1
+  [A] 'struct __gnu_cxx::__ops::_Iter_pred<couchbase::core::topology::(anonymousnamespace)::has_any_service_ports(conststd::vector<couchbase::core::topology::configuration::node>&)::<lambda(constauto:32&)>>' at predefined_ops.h:304:1
+  [A] 'struct __gnu_cxx::__ops::_Iter_pred<couchbase::core::topology::configuration::has_address_for(conststd::string&)const::<lambda(constauto:35&)>>' at predefined_ops.h:304:1
+  [A] 'struct __gnu_cxx::__ops::_Iter_pred<couchbase::core::topology::configuration::has_endpoint_for(conststd::string&,couchbase::core::service_type,bool)const::<lambda(constauto:36&)>>' at predefined_ops.h:304:1
+  [A] 'struct __gnu_cxx::__ops::_Iter_pred<couchbase::core::topology::configuration::has_node(conststd::string&,couchbase::core::service_type,bool,conststd::string&,conststd::string&)const::<lambda(constauto:37&)>>' at predefined_ops.h:304:1
+  [A] 'struct __gnu_cxx::__ops::_Iter_pred<couchbase::core::topology::configuration::kv_node_count()const::<lambda(constauto:38&)>>' at predefined_ops.h:304:1
+  [A] 'struct __gnu_cxx::__ops::_Iter_pred<couchbase::core::topology::configuration::node::has_kv_service()const::<lambda(constauto:34&)>>' at predefined_ops.h:304:1
+  [A] 'struct std::__allocated_ptr<std::allocator<std::_Sp_counted_ptr_inplace<couchbase::core::(anonymousnamespace)::session_bootstrap_state_listener,std::allocator<void>,(__gnu_cxx::_Lock_policy)2>>>' at allocated_ptr.h:47:1
+  [A] 'struct std::allocator_traits<std::allocator<std::_Sp_counted_ptr_inplace<couchbase::core::(anonymousnamespace)::session_bootstrap_state_listener,std::allocator<void>,(__gnu_cxx::_Lock_policy)2>>>' at alloc_traits.h:560:1
+  [A] 'struct std::remove_cv<couchbase::core::(anonymousnamespace)::session_bootstrap_state_listener>' at type_traits:1706:1
+  [A] 'struct std::remove_extent<couchbase::core::(anonymousnamespace)::session_bootstrap_state_listener>' at type_traits:2152:1
+  [A] 'struct std::tuple_element<0,conststd::pair<std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>,std::error_code>>' at utility.h:89:1
+  [A] 'struct std::tuple_element<1,conststd::pair<std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>,std::error_code>>' at utility.h:89:1
+
