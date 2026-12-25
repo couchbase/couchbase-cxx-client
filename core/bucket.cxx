@@ -1037,7 +1037,9 @@ public:
           {
             const std::scoped_lock lock(self->sessions_mutex_);
             self->bootstrapping_session_.reset();
-            new_session.stop(retry_reason::node_not_available, "configuration without this node");
+            new_session.stop(
+              retry_reason::node_not_available,
+              "the configuration does not mark this node as a KV node of the bucket");
           }
           if (self->state_listener_ != nullptr) {
             self->state_listener_->unregister_config_listener(self);
