@@ -511,6 +511,81 @@ cancelling_the_pending_call_ends_the_stream([[maybe_unused]] context& ctx)
   assert_eq(completions, 1, "cancellation still delivers exactly one completion");
 }
 
+void
+a_server_cancel_before_deadline_stays_cancelled([[maybe_unused]] context& ctx)
+{
+  in_process_query_server server{
+    fails_with(grpc::Status{ grpc::StatusCode::CANCELLED, "server cancelled" }),
+  };
+  asio::io_context io;
+  auto work = asio::make_work_guard(io);
+  dispatcher disp{ io, server.channel() };
+  stream_fixture fixture{ disp.channel() };
+
+  grpc::Status final_status;
+  disp.server_stream<v1::QueryResponse>(
+    timeout::network,
+    fixture.invoker(),
+    [](v1::QueryResponse) {
+    },
+    [&](grpc::Status status) {
+      final_status = std::move(status);
+      work.reset();
+    });
+
+  io.run();
+
+  assert_true(final_status.error_code() == grpc::StatusCode::CANCELLED,
+              "immediate server CANCELLED before deadline stays CANCELLED");
+}
+
+void
+a_server_cancel_at_deadline_surfaces_as_deadline_exceeded([[maybe_unused]] context& ctx)
+{
+  using ::couchbase::core::protostellar::call_tracker;
+  using ::couchbase::core::protostellar::streaming_reactor;
+
+  asio::io_context io;
+  auto work = asio::make_work_guard(io);
+  auto tracker = std::make_shared<call_tracker>();
+  auto context = std::make_shared<grpc::ClientContext>();
+  auto client_canceled = std::make_shared<std::atomic<bool>>(false);
+  const auto expired =
+    gpr_time_sub(gpr_now(GPR_CLOCK_MONOTONIC), gpr_time_from_millis(1, GPR_TIMESPAN));
+
+  assert_true(tracker->add(context, client_canceled), "tracker registers call");
+
+  grpc::Status final_status;
+  auto reactor = std::make_shared<streaming_reactor<v1::QueryResponse>>(
+    io,
+    tracker,
+    context,
+    client_canceled,
+    expired,
+    [](v1::QueryResponse) {
+    },
+    [&](grpc::Status status) {
+      final_status = std::move(status);
+      work.reset();
+    });
+
+  reactor->OnDone(grpc::Status{
+    grpc::StatusCode::CANCELLED,
+    "Received RST_STREAM with error code 8",
+    "rst-details",
+  });
+  io.run();
+
+  assert_true(final_status.error_code() == grpc::StatusCode::DEADLINE_EXCEEDED,
+              "post-deadline CANCELLED in OnDone() surfaces as DEADLINE_EXCEEDED");
+  assert_eq(final_status.error_message(),
+            std::string{ "Received RST_STREAM with error code 8" },
+            "OnDone() preserves peer error message");
+  assert_eq(final_status.error_details(),
+            std::string{ "rst-details" },
+            "OnDone() preserves peer error details");
+}
+
 // ── Lifetime ──────────────────────────────────────────────────────────────────
 
 // Tears the dispatcher down while a stream is still in flight, which is what cancel_and_drain()
@@ -833,6 +908,8 @@ tests() -> test_suite
         {},
         timeout::network },
       { CASE(cancelling_the_pending_call_ends_the_stream), {}, timeout::network },
+      { CASE(a_server_cancel_before_deadline_stays_cancelled), {}, timeout::network },
+      { CASE(a_server_cancel_at_deadline_surfaces_as_deadline_exceeded), {}, timeout::fast },
       { CASE(tearing_down_with_an_unrun_completion_releases_the_reactor), {}, timeout::network },
       { CASE(an_invoker_that_throws_leaves_nothing_registered), {}, timeout::network },
       { CASE(destructor_drains_a_parked_stream), {}, timeout::network },
