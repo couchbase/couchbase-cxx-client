@@ -61,9 +61,13 @@ endif()
 # The SDK's own bundled dependencies. These are compiled into the client library in every
 # configuration, and since the tools packages stopped depending on the library package they are
 # carried inside cbc and fit_performer as well, so the same obligation applies to those packages.
-couchbase_install_third_party_licence(spdlog "${spdlog_SOURCE_DIR}/LICENSE")
-couchbase_install_third_party_licence(fmt "${fmt_SOURCE_DIR}/LICENSE.txt"
-                                      "${spdlog_SOURCE_DIR}/include/spdlog/fmt/bundled/fmt.license.rst")
+if(spdlog_SOURCE_DIR)
+  couchbase_install_third_party_licence(spdlog "${spdlog_SOURCE_DIR}/LICENSE")
+endif()
+if(fmt_SOURCE_DIR OR spdlog_SOURCE_DIR)
+  couchbase_install_third_party_licence(fmt "${fmt_SOURCE_DIR}/LICENSE.txt"
+                                        "${spdlog_SOURCE_DIR}/include/spdlog/fmt/bundled/fmt.license.rst")
+endif()
 couchbase_install_third_party_licence(hdr_histogram "${hdr_histogram_SOURCE_DIR}/COPYING.txt")
 couchbase_install_third_party_licence(snappy "${snappy_SOURCE_DIR}/COPYING")
 couchbase_install_third_party_licence(llhttp "${llhttp_SOURCE_DIR}/LICENSE-MIT")
