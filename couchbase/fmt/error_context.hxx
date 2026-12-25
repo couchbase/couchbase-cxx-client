@@ -36,6 +36,6 @@ struct fmt::formatter<couchbase::error_context> {
   template<typename FormatContext>
   auto format(const couchbase::error_context& err_ctx, FormatContext& ctx) const
   {
-    return format_to(ctx.out(), err_ctx.to_json());
+    return fmt::format_to(ctx.out(), "{}", err_ctx.to_json());
   }
 };

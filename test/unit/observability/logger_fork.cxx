@@ -23,7 +23,7 @@
 #include <couchbase/fork_event.hxx>
 
 #include <spdlog/common.h>
-#include <spdlog/fmt/bundled/format.h>
+#include <spdlog/fmt/fmt.h>
 #include <spdlog/logger.h>
 #include <spdlog/sinks/base_sink.h>
 #include <spdlog/sinks/null_sink.h>

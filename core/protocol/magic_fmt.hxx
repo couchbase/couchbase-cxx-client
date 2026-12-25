@@ -19,7 +19,7 @@
 
 #include "magic.hxx"
 
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 
 template<>
 struct fmt::formatter<couchbase::core::protocol::magic> {
@@ -56,6 +56,6 @@ struct fmt::formatter<couchbase::core::protocol::magic> {
         name = "invalid (0x00)";
         break;
     }
-    return format_to(ctx.out(), "{}", name);
+    return fmt::format_to(ctx.out(), "{}", name);
   }
 };

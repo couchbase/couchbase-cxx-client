@@ -19,7 +19,7 @@
 
 #include "core/error_context/query.hxx"
 
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 
 #include <optional>
 #include <string>

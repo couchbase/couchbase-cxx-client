@@ -19,7 +19,7 @@
 
 #include "core/utils/url_codec.hxx"
 
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 
 #include <algorithm>
 #include <string>

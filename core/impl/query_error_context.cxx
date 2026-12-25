@@ -17,7 +17,7 @@
 
 #include "core/error_context/query_error_context.hxx"
 
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 #include <tao/json/to_string.hpp>
 
 #include <couchbase/fmt/retry_reason.hxx>

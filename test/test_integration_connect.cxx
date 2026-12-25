@@ -50,7 +50,7 @@
 #include <asio/ip/udp.hpp>
 #include <asio/post.hpp>
 
-#include <spdlog/fmt/bundled/format.h>
+#include <spdlog/fmt/fmt.h>
 
 #include <atomic>
 #include <cstddef>

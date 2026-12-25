@@ -25,8 +25,8 @@
 #include <couchbase/cluster.hxx>
 #include <couchbase/codec/tao_json_serializer.hxx>
 
-#include <spdlog/fmt/bundled/chrono.h>
-#include <spdlog/fmt/bundled/ranges.h>
+#include <spdlog/fmt/chrono.h>
+#include <spdlog/fmt/ranges.h>
 
 #include <couchbase/fmt/cas.hxx>
 #include <couchbase/fmt/error.hxx>
@@ -205,7 +205,7 @@ public:
 
         if (err.ec()) {
           fmt::print(stderr,
-                     "{} failed to {} value for key {:?}: {}, {}\n",
+                     "{} failed to {} value for key {:?}: {}\n",
                      timestamp(),
                      use_upsert_ ? "upsert" : "get",
                      id,

@@ -19,7 +19,7 @@
 
 #include "hello_feature.hxx"
 
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 
 template<>
 struct fmt::formatter<couchbase::core::protocol::hello_feature> {
@@ -116,6 +116,6 @@ struct fmt::formatter<couchbase::core::protocol::hello_feature> {
         name = "subdoc_binary_xattr";
         break;
     }
-    return format_to(ctx.out(), "{}", name);
+    return fmt::format_to(ctx.out(), "{}", name);
   }
 };

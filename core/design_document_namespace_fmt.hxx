@@ -19,7 +19,7 @@
 
 #include "design_document_namespace.hxx"
 
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 
 template<>
 struct fmt::formatter<couchbase::core::design_document_namespace> {
@@ -42,6 +42,6 @@ struct fmt::formatter<couchbase::core::design_document_namespace> {
         name = "production";
         break;
     }
-    return format_to(ctx.out(), "{}", name);
+    return fmt::format_to(ctx.out(), "{}", name);
   }
 };

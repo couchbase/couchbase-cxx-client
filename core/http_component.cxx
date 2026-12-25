@@ -26,7 +26,7 @@
 #include "tracing/tracer_wrapper.hxx"
 
 #include <asio/error.hpp>
-#include <spdlog/fmt/bundled/chrono.h>
+#include <spdlog/fmt/chrono.h>
 #include <tl/expected.hpp>
 
 #include <memory>

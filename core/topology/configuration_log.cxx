@@ -22,7 +22,7 @@
 #include "core/logger/logger.hxx"
 #include "core/logger/redaction.hxx"
 
-#include <spdlog/fmt/bundled/ranges.h>
+#include <spdlog/fmt/ranges.h>
 
 #include <algorithm>
 #include <cstddef>

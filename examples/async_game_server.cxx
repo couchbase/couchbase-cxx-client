@@ -19,7 +19,7 @@
 #include <couchbase/codec/tao_json_serializer.hxx>
 #include <couchbase/logger.hxx>
 
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 
 #include <couchbase/fmt/error.hxx>
 

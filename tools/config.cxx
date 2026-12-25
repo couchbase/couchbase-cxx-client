@@ -26,7 +26,7 @@
 
 #include <couchbase/cluster.hxx>
 
-#include <spdlog/fmt/bundled/format.h>
+#include <spdlog/fmt/fmt.h>
 #include <tao/json.hpp>
 #include <tao/json/from_string.hpp>
 

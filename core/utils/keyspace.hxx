@@ -19,7 +19,7 @@
 
 #include "core/utils/name_codec.hxx"
 
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 
 #include <string>
 #include <string_view>

@@ -603,7 +603,7 @@ struct cancel_probe_request {
   using error_context_type = couchbase::core::error_context::http;
 
   static inline constexpr couchbase::core::service_type type = couchbase::core::service_type::query;
-  static inline const std::string observability_identifier = "query";
+  [[maybe_unused]] static inline const std::string observability_identifier = "query";
 
   std::optional<std::chrono::milliseconds> timeout{};
   std::optional<std::string> client_context_id{};

@@ -212,7 +212,7 @@ public:
         }
       } else {
         for (const auto& key : result.get_array()) {
-          fmt::println(key.as<std::string>());
+          fmt::println("{}", key.as<std::string>());
         }
       }
     }

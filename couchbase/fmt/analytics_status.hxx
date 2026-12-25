@@ -69,6 +69,6 @@ struct fmt::formatter<couchbase::analytics_status> {
         name = "unknown";
         break;
     }
-    return format_to(ctx.out(), "{}", name);
+    return fmt::format_to(ctx.out(), "{}", name);
   }
 };

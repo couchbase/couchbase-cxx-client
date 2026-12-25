@@ -28,7 +28,7 @@
 #include <couchbase/error_codes.hxx>
 #include <couchbase/tracing/request_span.hxx>
 
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 
 #include <couchbase/fmt/retry_reason.hxx>
 

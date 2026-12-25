@@ -30,7 +30,7 @@
 
 #include <spdlog/async.h>
 #include <spdlog/fmt/bin_to_hex.h>
-#include <spdlog/fmt/bundled/format.h>
+#include <spdlog/fmt/fmt.h>
 #include <spdlog/sinks/base_sink.h>
 #include <spdlog/spdlog.h>
 

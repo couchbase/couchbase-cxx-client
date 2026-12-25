@@ -38,7 +38,7 @@
 #include <asio/strand.hpp>
 #include <asio/write.hpp>
 #include <spdlog/fmt/bin_to_hex.h>
-#include <spdlog/fmt/bundled/chrono.h>
+#include <spdlog/fmt/chrono.h>
 
 #include <array>
 #include <chrono>

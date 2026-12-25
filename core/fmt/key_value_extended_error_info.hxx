@@ -19,7 +19,7 @@
 
 #include "core/error_context/key_value_extended_error_info.hxx"
 
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 
 /**
  * Helper for fmtlib to format @ref couchbase::key_value_extended_error_info objects.
@@ -39,14 +39,15 @@ struct fmt::formatter<couchbase::core::key_value_extended_error_info> {
   auto format(const couchbase::core::key_value_extended_error_info& error, FormatContext& ctx) const
   {
     if (!error.reference().empty() && !error.context().empty()) {
-      return format_to(ctx.out(), R"((ref: "{}", ctx: "{}"))", error.reference(), error.context());
+      return fmt::format_to(
+        ctx.out(), R"((ref: "{}", ctx: "{}"))", error.reference(), error.context());
     }
     if (!error.reference().empty()) {
-      return format_to(ctx.out(), R"((ref: "{}"))", error.reference());
+      return fmt::format_to(ctx.out(), R"((ref: "{}"))", error.reference());
     }
     if (!error.context().empty()) {
-      return format_to(ctx.out(), R"((ctx: "{}"))", error.context());
+      return fmt::format_to(ctx.out(), R"((ctx: "{}"))", error.context());
     }
-    return format_to(ctx.out(), "");
+    return fmt::format_to(ctx.out(), "");
   }
 };

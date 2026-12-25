@@ -32,7 +32,7 @@
 #include <hdr/hdr_histogram_version.h>
 #include <llhttp.h>
 #include <snappy-stubs-public.h>
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 #include <spdlog/version.h>
 #ifdef COUCHBASE_CXX_CLIENT_BUILD_OPENTELEMETRY
 #include <opentelemetry/version.h>

@@ -21,7 +21,7 @@
 
 #include <core/meta/version.hxx>
 
-#include <spdlog/fmt/bundled/format.h>
+#include <spdlog/fmt/fmt.h>
 #include <tao/json.hpp>
 
 namespace

@@ -19,7 +19,7 @@
 
 #include "core/conversational_query/types.hxx"
 
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 
 #include <string>
 #include <string_view>

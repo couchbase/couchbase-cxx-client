@@ -41,8 +41,8 @@
 #include <asio/steady_timer.hpp>
 #include <gsl/util>
 #include <hdr/hdr_histogram.h>
-#include <spdlog/fmt/bundled/chrono.h>
-#include <spdlog/fmt/bundled/std.h>
+#include <spdlog/fmt/chrono.h>
+#include <spdlog/fmt/std.h>
 #include <tao/json.hpp>
 
 #include <couchbase/fmt/cas.hxx>

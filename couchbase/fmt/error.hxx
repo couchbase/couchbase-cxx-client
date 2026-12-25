@@ -38,14 +38,14 @@ struct fmt::formatter<couchbase::error> {
   {
     if (err.message().empty()) {
       if (err.ctx()) {
-        return format_to(ctx.out(), "{} | {}", err.ec().message(), err.ctx().to_json());
+        return fmt::format_to(ctx.out(), "{} | {}", err.ec().message(), err.ctx().to_json());
       }
-      return format_to(ctx.out(), "{}", err.ec().message());
+      return fmt::format_to(ctx.out(), "{}", err.ec().message());
     }
     if (err.ctx()) {
-      return format_to(
+      return fmt::format_to(
         ctx.out(), "{} - {} | {}", err.ec().message(), err.message(), err.ctx().to_json());
     }
-    return format_to(ctx.out(), "{} - {}", err.ec().message(), err.message());
+    return fmt::format_to(ctx.out(), "{} - {}", err.ec().message(), err.message());
   }
 };

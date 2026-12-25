@@ -57,6 +57,6 @@ struct fmt::formatter<couchbase::persist_to> {
         name = "four";
         break;
     }
-    return format_to(ctx.out(), "{}", name);
+    return fmt::format_to(ctx.out(), "{}", name);
   }
 };

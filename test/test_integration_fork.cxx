@@ -55,7 +55,7 @@
 #include <asio/steady_timer.hpp>
 #include <asio/write.hpp>
 
-#include <spdlog/fmt/bundled/format.h>
+#include <spdlog/fmt/fmt.h>
 
 #include <arpa/inet.h>
 #include <netinet/in.h>

@@ -17,8 +17,8 @@
 
 #include "core/mcbp/big_endian.hxx"
 
-#include <spdlog/fmt/bundled/core.h>
-#include <spdlog/fmt/bundled/ranges.h>
+#include <spdlog/fmt/fmt.h>
+#include <spdlog/fmt/ranges.h>
 
 #include <chrono>
 #include <filesystem>

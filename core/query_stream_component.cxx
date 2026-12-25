@@ -31,7 +31,7 @@
 #include <couchbase/error_codes.hxx>
 
 #include <asio/io_context.hpp>
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 #include <tao/json/value.hpp>
 
 #include <chrono>

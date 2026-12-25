@@ -20,7 +20,7 @@
 #include "core/topology/configuration.hxx"
 
 #include <optional>
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 
 #include <gsl/assert>
 #include <gsl/span>

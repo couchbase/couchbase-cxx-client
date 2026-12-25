@@ -24,7 +24,7 @@
 #include <couchbase/codec/tao_json_serializer.hxx>
 
 #include <spdlog/fmt/bin_to_hex.h>
-#include <spdlog/fmt/bundled/chrono.h>
+#include <spdlog/fmt/chrono.h>
 #include <tao/json.hpp>
 
 #include <couchbase/fmt/cas.hxx>

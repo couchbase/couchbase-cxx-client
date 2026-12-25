@@ -36,11 +36,11 @@ struct fmt::formatter<couchbase::mutation_token> {
   template<typename FormatContext>
   auto format(const couchbase::mutation_token& token, FormatContext& ctx) const
   {
-    return format_to(ctx.out(),
-                     "{}:{}:{}:{}",
-                     token.bucket_name(),
-                     token.partition_id(),
-                     token.partition_uuid(),
-                     token.sequence_number());
+    return fmt::format_to(ctx.out(),
+                          "{}:{}:{}:{}",
+                          token.bucket_name(),
+                          token.partition_id(),
+                          token.partition_uuid(),
+                          token.sequence_number());
   }
 };

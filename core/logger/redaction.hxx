@@ -165,8 +165,7 @@
 
 #include "logger.hxx"
 
-#include <spdlog/fmt/bundled/core.h>
-#include <spdlog/fmt/bundled/format.h>
+#include <spdlog/fmt/fmt.h>
 
 #include <cstddef>
 #include <string>

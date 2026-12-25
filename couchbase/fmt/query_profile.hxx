@@ -48,6 +48,6 @@ struct fmt::formatter<couchbase::query_profile> {
         name = "timings";
         break;
     }
-    return format_to(ctx.out(), "{}", name);
+    return fmt::format_to(ctx.out(), "{}", name);
   }
 };

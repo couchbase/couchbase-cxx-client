@@ -16,7 +16,7 @@
 
 #include "oauthbearer.h"
 
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 
 namespace couchbase::core::sasl::mechanism::oauthbearer
 {

@@ -19,7 +19,7 @@
 
 #include "document_id.hxx"
 
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 
 template<>
 struct fmt::formatter<couchbase::core::document_id> {
@@ -32,6 +32,6 @@ struct fmt::formatter<couchbase::core::document_id> {
   template<typename FormatContext>
   auto format(const couchbase::core::document_id& id, FormatContext& ctx) const
   {
-    return format_to(ctx.out(), "{}/{}/{}", id.bucket(), id.collection_path(), id.key());
+    return fmt::format_to(ctx.out(), "{}/{}/{}", id.bucket(), id.collection_path(), id.key());
   }
 };

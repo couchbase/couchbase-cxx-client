@@ -27,7 +27,7 @@
 #include "document_id_fmt.hxx"
 #include "logger/redaction.hxx"
 
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 
 namespace couchbase::core::logger
 {
@@ -68,14 +68,14 @@ struct fmt::formatter<couchbase::core::logger::redacted_document_id> {
     // An id built without a collection carries an empty collection path, and renders with an empty
     // middle component. Keep that shape rather than joining an empty scope and collection.
     if (id.collection_path().empty()) {
-      return format_to(
+      return fmt::format_to(
         ctx.out(), "{}//{}", logger::metadata(id.bucket()), logger::user_data(id.key()));
     }
-    return format_to(ctx.out(),
-                     "{}/{}.{}/{}",
-                     logger::metadata(id.bucket()),
-                     logger::metadata(id.scope()),
-                     logger::metadata(id.collection()),
-                     logger::user_data(id.key()));
+    return fmt::format_to(ctx.out(),
+                          "{}/{}.{}/{}",
+                          logger::metadata(id.bucket()),
+                          logger::metadata(id.scope()),
+                          logger::metadata(id.collection()),
+                          logger::user_data(id.key()));
   }
 };

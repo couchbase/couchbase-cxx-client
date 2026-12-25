@@ -30,7 +30,7 @@
 
 #include <catch2/catch_message.hpp>
 #include <catch2/generators/catch_generators.hpp>
-#include <spdlog/fmt/bundled/ranges.h>
+#include <spdlog/fmt/ranges.h>
 
 #include <atomic>
 #include <chrono>

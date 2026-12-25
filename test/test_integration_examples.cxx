@@ -36,8 +36,8 @@
 #include <couchbase/query_string_query.hxx>
 #include <couchbase/term_facet.hxx>
 
-#include <spdlog/fmt/bundled/chrono.h>
-#include <spdlog/fmt/bundled/ranges.h>
+#include <spdlog/fmt/chrono.h>
+#include <spdlog/fmt/ranges.h>
 #include <tao/json.hpp>
 #include <tao/json/contrib/traits.hpp>
 
@@ -752,7 +752,7 @@ namespace example_fork
 //! [fork-for-scaling]
 #include <couchbase/cluster.hxx>
 
-#include <spdlog/fmt/bundled/ranges.h>
+#include <spdlog/fmt/ranges.h>
 
 // The formatters come after the fmt declaration they extend.
 #include <couchbase/fmt/cas.hxx>

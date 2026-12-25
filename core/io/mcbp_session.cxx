@@ -79,8 +79,8 @@
 #include <asio/ssl/error.hpp>
 #include <asio/steady_timer.hpp>
 #include <spdlog/fmt/bin_to_hex.h>
-#include <spdlog/fmt/bundled/ranges.h>
 #include <spdlog/fmt/chrono.h>
+#include <spdlog/fmt/ranges.h>
 
 #include <algorithm>
 #include <array>
@@ -169,25 +169,27 @@ struct fmt::formatter<mcbp_header_view<Container>> {
   auto format(const mcbp_header_view<Container>& view, FormatContext& ctx) const
   {
     if (view.buf_.size() < sizeof(couchbase::core::io::binary_header)) {
-      return format_to(ctx.out(), "{:n}", spdlog::to_hex(view.buf_));
+      // Qualify fmt::format_to so ADL on spdlog::to_hex's std::vector iterator
+      // cannot pull std::format_to into overload resolution in C++20.
+      return fmt::format_to(ctx.out(), "{:n}", spdlog::to_hex(view.buf_));
     }
 
     const auto* header = reinterpret_cast<const mcbp_header_layout*>(view.buf_.data());
-    return format_to(ctx.out(),
-                     "{{magic=0x{:x}, opcode=0x{:x}, fextlen={}, keylen={}, extlen={}, "
-                     "datatype={}, {}={}, bodylen={}, "
-                     "opaque={}, cas={}}}",
-                     header->magic,
-                     header->opcode,
-                     header->framing_extras_length(),
-                     header->key_length(),
-                     header->extlen,
-                     header->datatype,
-                     header->specific_name(),
-                     couchbase::core::utils::network_to_host(header->specific),
-                     couchbase::core::utils::network_to_host(header->bodylen),
-                     couchbase::core::utils::network_to_host(header->opaque),
-                     couchbase::core::utils::network_to_host(header->cas));
+    return fmt::format_to(ctx.out(),
+                          "{{magic=0x{:x}, opcode=0x{:x}, fextlen={}, keylen={}, extlen={}, "
+                          "datatype={}, {}={}, bodylen={}, "
+                          "opaque={}, cas={}}}",
+                          header->magic,
+                          header->opcode,
+                          header->framing_extras_length(),
+                          header->key_length(),
+                          header->extlen,
+                          header->datatype,
+                          header->specific_name(),
+                          couchbase::core::utils::network_to_host(header->specific),
+                          couchbase::core::utils::network_to_host(header->bodylen),
+                          couchbase::core::utils::network_to_host(header->opaque),
+                          couchbase::core::utils::network_to_host(header->cas));
   }
 };
 
@@ -1716,7 +1718,7 @@ public:
                   resolver_,
                   bootstrap_hostname_,
                   bootstrap_port_,
-                  [self = shared_from_this()](auto ec, auto& endpoints) {
+                  [self = shared_from_this()](auto ec, const auto& endpoints) {
                     self->on_resolve(ec, endpoints);
                   });
   }

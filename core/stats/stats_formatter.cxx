@@ -19,7 +19,7 @@
 #include "latency_histogram.hxx"
 
 #include <spdlog/details/os.h>
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 
 #include <algorithm>
 #include <array>

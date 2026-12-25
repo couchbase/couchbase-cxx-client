@@ -22,7 +22,7 @@
 #include "core/logger/redaction.hxx"
 #include "core/utils/crc32.hxx"
 
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 
 #include <algorithm>
 #include <cctype>

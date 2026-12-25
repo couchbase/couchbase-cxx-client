@@ -24,7 +24,7 @@
 #include "core/utils/binary.hxx"
 
 #include "include_ssl/rand.h"
-#include <spdlog/fmt/bundled/format.h>
+#include <spdlog/fmt/fmt.h>
 
 namespace couchbase::crypto::internal
 {

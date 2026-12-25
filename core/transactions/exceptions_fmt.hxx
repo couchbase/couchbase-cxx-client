@@ -18,7 +18,7 @@
 
 #include "exceptions.hxx"
 
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 
 template<>
 struct fmt::formatter<couchbase::core::transactions::external_exception> {
@@ -103,6 +103,6 @@ struct fmt::formatter<couchbase::core::transactions::external_exception> {
         name = "DOCUMENT_UNRETRIEVABLE_EXCEPTION";
         break;
     }
-    return format_to(ctx.out(), "{}", name);
+    return fmt::format_to(ctx.out(), "{}", name);
   }
 };
