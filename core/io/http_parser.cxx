@@ -18,7 +18,7 @@
 #include "http_parser.hxx"
 
 #include <llhttp.h>
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 
 #include <algorithm>
 #include <utility>

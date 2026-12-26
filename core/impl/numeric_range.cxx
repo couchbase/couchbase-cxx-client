@@ -17,7 +17,7 @@
 
 #include <couchbase/numeric_range.hxx>
 
-#include <spdlog/fmt/bundled/chrono.h>
+#include <spdlog/fmt/chrono.h>
 
 namespace couchbase
 {

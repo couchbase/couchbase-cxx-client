@@ -19,7 +19,7 @@
 
 #include "core/error_context/key_value_error_map_attribute.hxx"
 
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 
 template<>
 struct fmt::formatter<couchbase::core::key_value_error_map_attribute> {
@@ -95,6 +95,6 @@ struct fmt::formatter<couchbase::core::key_value_error_map_attribute> {
         name = "no-retry";
         break;
     }
-    return format_to(ctx.out(), "{}", name);
+    return fmt::format_to(ctx.out(), "{}", name);
   }
 };

@@ -23,7 +23,7 @@
 #include <couchbase/fmt/error.hxx>
 #include <couchbase/fmt/query_status.hxx>
 
-#include <spdlog/fmt/bundled/chrono.h>
+#include <spdlog/fmt/chrono.h>
 #include <tao/json.hpp>
 #include <tao/json/contrib/traits.hpp>
 
@@ -100,8 +100,8 @@ namespace example_query_stream
 #include <couchbase/cluster.hxx>
 #include <couchbase/codec/tao_json_serializer.hxx>
 
-#include <spdlog/fmt/bundled/chrono.h>
-#include <spdlog/fmt/bundled/format.h>
+#include <spdlog/fmt/chrono.h>
+#include <spdlog/fmt/fmt.h>
 #include <tao/json.hpp>
 
 // After the fmt headers: these specialize fmt::formatter, so fmt has to be declared first.
@@ -230,8 +230,8 @@ namespace example_query_stream_iterator
 #include <couchbase/cluster.hxx>
 #include <couchbase/codec/tao_json_serializer.hxx>
 
-#include <spdlog/fmt/bundled/chrono.h>
-#include <spdlog/fmt/bundled/format.h>
+#include <spdlog/fmt/chrono.h>
+#include <spdlog/fmt/fmt.h>
 #include <tao/json.hpp>
 
 // After the fmt headers: this specializes fmt::formatter, so fmt has to be declared first.
@@ -388,7 +388,7 @@ namespace example_query_stream_async
 //! [example-query-stream-async]
 #include <couchbase/cluster.hxx>
 
-#include <spdlog/fmt/bundled/format.h>
+#include <spdlog/fmt/fmt.h>
 
 // After the fmt header: this specializes fmt::formatter, so fmt has to be declared first.
 #include <couchbase/fmt/error.hxx>
@@ -512,7 +512,7 @@ namespace example_analytics_stream
 #include <couchbase/cluster.hxx>
 #include <couchbase/codec/tao_json_serializer.hxx>
 
-#include <spdlog/fmt/bundled/format.h>
+#include <spdlog/fmt/fmt.h>
 #include <tao/json.hpp>
 
 // After the fmt header: these specialize fmt::formatter, so fmt has to be declared first.
@@ -604,7 +604,7 @@ namespace example_query_stream_errors
 #include <couchbase/cluster.hxx>
 #include <couchbase/error_codes.hxx>
 
-#include <spdlog/fmt/bundled/format.h>
+#include <spdlog/fmt/fmt.h>
 
 // After the fmt header: this specializes fmt::formatter, so fmt has to be declared first.
 #include <couchbase/fmt/error.hxx>

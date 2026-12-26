@@ -45,6 +45,6 @@ struct fmt::formatter<couchbase::tls_verify_mode> {
         name = "peer";
         break;
     }
-    return format_to(ctx.out(), "{}", name);
+    return fmt::format_to(ctx.out(), "{}", name);
   }
 };

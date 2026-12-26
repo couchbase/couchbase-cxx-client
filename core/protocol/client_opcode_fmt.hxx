@@ -19,7 +19,7 @@
 
 #include "client_opcode.hxx"
 
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 
 template<>
 struct fmt::formatter<couchbase::core::protocol::client_opcode> {
@@ -254,7 +254,7 @@ struct fmt::formatter<couchbase::core::protocol::client_opcode> {
         name = "range_scan_cancel (0xdc)";
         break;
     }
-    return format_to(ctx.out(), "{}", name);
+    return fmt::format_to(ctx.out(), "{}", name);
   }
 };
 
@@ -320,6 +320,6 @@ struct fmt::formatter<couchbase::core::protocol::subdoc_opcode> {
         name = "remove_doc (0x04)";
         break;
     }
-    return format_to(ctx.out(), "{}", name);
+    return fmt::format_to(ctx.out(), "{}", name);
   }
 };

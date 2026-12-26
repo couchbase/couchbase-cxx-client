@@ -21,7 +21,7 @@
 #include "core/platform/base64.h"
 #include "core/websocket_codec.hxx"
 
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 
 #include <cstddef>
 #include <cstdint>

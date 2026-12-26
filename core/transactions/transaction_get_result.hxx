@@ -17,6 +17,7 @@
 #pragma once
 
 #include "core/document_id.hxx"
+#include "core/document_id_fmt.hxx"
 #include "core/operations_fwd.hxx"
 #include "core/utils/json.hxx"
 #include "document_metadata.hxx"
@@ -131,8 +132,8 @@ public:
   }
 
   /** @internal */
-  static auto create_from(const transaction_get_result& document,
-                          codec::encoded_value content) -> transaction_get_result;
+  static auto create_from(const transaction_get_result& document, codec::encoded_value content)
+    -> transaction_get_result;
 
   /** @internal */
   static auto create_from(const core::operations::lookup_in_response& resp)
@@ -257,10 +258,10 @@ public:
   constexpr auto format(const couchbase::core::transactions::transaction_get_result& r,
                         FormatContext& ctx) const
   {
-    return format_to(ctx.out(),
-                     "transaction_get_result:{{ id: {}, cas: {}, links: }}",
-                     r.id(),
-                     r.cas(),
-                     r.links());
+    return fmt::format_to(ctx.out(),
+                          "transaction_get_result:{{ id: {}, cas: {}, links: {} }}",
+                          r.id(),
+                          r.cas(),
+                          r.links());
   }
 };

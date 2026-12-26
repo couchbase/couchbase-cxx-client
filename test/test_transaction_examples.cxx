@@ -21,7 +21,7 @@
 #include <couchbase/codec/codec_flags.hxx>
 #include <couchbase/codec/tao_json_serializer.hxx>
 
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 #include <tao/json.hpp>
 #include <tao/json/to_string.hpp>
 

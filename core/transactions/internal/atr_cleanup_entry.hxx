@@ -21,7 +21,7 @@
 #include "core/transactions/transaction_get_result.hxx"
 #include "logging.hxx"
 
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 
 #include <chrono>
 #include <memory>
@@ -165,7 +165,7 @@ public:
   template<typename FormatContext>
   auto format(const couchbase::core::transactions::atr_cleanup_entry& e, FormatContext& ctx) const
   {
-    return format_to(
+    return fmt::format_to(
       ctx.out(),
       "atr_cleanup_entry{{ atr_id: {}, attempt_id: {}, check_if_expired: {}, min_start_time: {} }}",
       e.atr_id(),

@@ -28,6 +28,10 @@ namespace couchbase
 {
 /**
  * Date range for @ref date_range_facet.
+ *
+ * `std::tm` bounds are interpreted as UTC (`+0000`). Pass a
+ * `std::chrono::system_clock::time_point` or an ISO-8601 `std::string` when an explicit timezone
+ * offset is required.
  */
 class date_range
 {

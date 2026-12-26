@@ -24,7 +24,7 @@
 
 #include <couchbase/error_codes.hxx>
 
-#include <spdlog/fmt/bundled/format.h>
+#include <spdlog/fmt/fmt.h>
 #include <tao/json/value.hpp>
 
 #include <string_view>

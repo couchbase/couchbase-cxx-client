@@ -43,7 +43,7 @@
 #include <couchbase/error_codes.hxx>
 #include <couchbase/error_context.hxx>
 
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 #include <tao/json/value.hpp>
 
 #include "core/transactions/internal/exceptions_internal_fmt.hxx"

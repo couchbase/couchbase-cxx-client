@@ -16,7 +16,7 @@
 
 #pragma once
 
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 
 template<>
 struct fmt::formatter<couchbase::core::transactions::error_class> {
@@ -68,7 +68,7 @@ struct fmt::formatter<couchbase::core::transactions::error_class> {
         name = "FAIL_EXPIRY";
         break;
     }
-    return format_to(ctx.out(), "{}", name);
+    return fmt::format_to(ctx.out(), "{}", name);
   }
 };
 
@@ -98,6 +98,6 @@ struct fmt::formatter<couchbase::core::transactions::final_error> {
         name = "AMBIGUOUS";
         break;
     }
-    return format_to(ctx.out(), "{}", name);
+    return fmt::format_to(ctx.out(), "{}", name);
   }
 };

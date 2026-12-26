@@ -25,8 +25,9 @@
 #include <couchbase/cluster.hxx>
 #include <couchbase/codec/tao_json_serializer.hxx>
 
-#include <spdlog/fmt/bundled/chrono.h>
-#include <spdlog/fmt/bundled/ranges.h>
+#include <spdlog/details/os.h>
+#include <spdlog/fmt/chrono.h>
+#include <spdlog/fmt/ranges.h>
 
 #include <couchbase/fmt/cas.hxx>
 #include <couchbase/fmt/error.hxx>
@@ -55,9 +56,10 @@ timestamp()
   auto currentTime = std::chrono::system_clock::now();
   auto ms =
     std::chrono::duration_cast<std::chrono::milliseconds>(currentTime.time_since_epoch()) % 1000;
-  return fmt::format("[{:%T}.{:03}] ",
-                     fmt::localtime(std::chrono::system_clock::to_time_t(currentTime)),
-                     ms.count());
+  return fmt::format(
+    "[{:%T}.{:03}] ",
+    spdlog::details::os::localtime(std::chrono::system_clock::to_time_t(currentTime)),
+    ms.count());
 }
 
 class beam_app : public CLI::App
@@ -205,7 +207,7 @@ public:
 
         if (err.ec()) {
           fmt::print(stderr,
-                     "{} failed to {} value for key {:?}: {}, {}\n",
+                     "{} failed to {} value for key {:?}: {}\n",
                      timestamp(),
                      use_upsert_ ? "upsert" : "get",
                      id,

@@ -43,7 +43,7 @@
 #include <gsl/span_ext>
 #include <gsl/util>
 #include <snappy.h>
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 #include <tao/json/value.hpp>
 #include <tl/expected.hpp>
 

@@ -18,7 +18,7 @@
 
 #include "result.hxx"
 
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 
 template<>
 struct fmt::formatter<couchbase::core::transactions::result> {
@@ -32,16 +32,16 @@ public:
   template<typename FormatContext>
   constexpr auto format(const couchbase::core::transactions::result& r, FormatContext& ctx) const
   {
-    return format_to(ctx.out(),
-                     "result:{{ rc: {}, strerror: {}, cas: {}, is_deleted: {}, datatype: {}, "
-                     "flags: {}, raw_value: {:.{}} }}",
-                     r.rc,
-                     r.strerror(),
-                     r.cas,
-                     r.is_deleted,
-                     r.datatype,
-                     r.flags,
-                     couchbase::core::utils::to_string(r.raw_value),
-                     r.raw_value.size() > 1024 ? 1024 : r.raw_value.size());
+    return fmt::format_to(ctx.out(),
+                          "result:{{ rc: {}, strerror: {}, cas: {}, is_deleted: {}, datatype: {}, "
+                          "flags: {}, raw_value: {:.{}} }}",
+                          r.rc,
+                          r.strerror(),
+                          r.cas,
+                          r.is_deleted,
+                          r.datatype,
+                          r.flags,
+                          couchbase::core::utils::to_string(r.raw_value),
+                          r.raw_value.size() > 1024 ? 1024 : r.raw_value.size());
   }
 };

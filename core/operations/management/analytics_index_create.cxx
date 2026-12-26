@@ -24,7 +24,7 @@
 
 #include <algorithm>
 
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 #include <tao/json/value.hpp>
 
 namespace couchbase::core::operations::management

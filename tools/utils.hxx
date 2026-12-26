@@ -26,8 +26,8 @@
 
 #include <CLI/CLI.hpp>
 
-#include <spdlog/fmt/bundled/chrono.h>
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/chrono.h>
+#include <spdlog/fmt/fmt.h>
 
 #include <chrono>
 #include <cstdint>

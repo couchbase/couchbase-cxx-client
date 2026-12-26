@@ -19,7 +19,7 @@
 
 #include "core/error_context/key_value_status_code.hxx"
 
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 
 /**
  * Helper for fmtlib to format @ref couchbase::core::key_value_status_code objects.
@@ -264,6 +264,6 @@ struct fmt::formatter<couchbase::core::key_value_status_code> {
         name = "unknown (0xffff)";
         break;
     }
-    return format_to(ctx.out(), "{}", name);
+    return fmt::format_to(ctx.out(), "{}", name);
   }
 };

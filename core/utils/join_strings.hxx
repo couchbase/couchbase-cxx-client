@@ -17,7 +17,7 @@
 
 #pragma once
 
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 
 #include <sstream>
 

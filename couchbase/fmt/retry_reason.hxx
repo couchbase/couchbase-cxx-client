@@ -108,6 +108,6 @@ struct fmt::formatter<couchbase::retry_reason> {
         name = "views_no_active_partition";
         break;
     }
-    return format_to(ctx.out(), "{}", name);
+    return fmt::format_to(ctx.out(), "{}", name);
   }
 };

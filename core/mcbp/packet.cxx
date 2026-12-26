@@ -23,7 +23,7 @@
 #include "core/fmt/key_value_status_code.hxx"
 
 #include <spdlog/fmt/bin_to_hex.h>
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 
 #include <iterator>
 

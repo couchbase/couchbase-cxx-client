@@ -18,6 +18,7 @@
 #include <asio/fwd.hpp>
 
 #include <memory>
+#include <mutex>
 
 namespace couchbase::core
 {
@@ -33,6 +34,7 @@ public:
   [[nodiscard]] auto get_ctx() const -> std::shared_ptr<asio::ssl::context>;
 
 private:
+  mutable std::mutex mutex_{};
   std::shared_ptr<asio::ssl::context> ctx_;
 };
 } // namespace couchbase::core

@@ -17,8 +17,8 @@
 
 #include <couchbase/date_range.hxx>
 
-#include <spdlog/fmt/bundled/chrono.h>
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/chrono.h>
+#include <spdlog/fmt/fmt.h>
 
 #include <chrono>
 #include <ctime>
@@ -29,6 +29,8 @@
 namespace couchbase
 {
 static constexpr const char* iso_8601_format = "{:%Y-%m-%dT%H:%M:%S%z}";
+// Standard std::tm carries no portable UTC offset; interpret broken-down bounds as UTC.
+static constexpr const char* tm_iso_8601_format = "{:%Y-%m-%dT%H:%M:%S}+0000";
 
 date_range::date_range(std::string name, std::string start, std::string end)
   : name_{ std::move(name) }
@@ -48,8 +50,8 @@ date_range::date_range(std::string name,
 
 date_range::date_range(std::string name, std::tm start, std::tm end)
   : name_{ std::move(name) }
-  , start_{ fmt::format(iso_8601_format, start) }
-  , end_{ fmt::format(iso_8601_format, end) }
+  , start_{ fmt::format(tm_iso_8601_format, start) }
+  , end_{ fmt::format(tm_iso_8601_format, end) }
 {
 }
 
@@ -65,36 +67,36 @@ date_range::date_range(std::string name,
 auto
 date_range::with_start(std::string name, std::string start) -> date_range
 {
-  return { std::move(name), std::move(start), {} };
+  return { std::move(name), std::optional<std::string>{ std::move(start) }, std::nullopt };
 }
 
 auto
 date_range::with_start(std::string name, std::chrono::system_clock::time_point start) -> date_range
 {
-  return { std::move(name), fmt::format(iso_8601_format, start), {} };
+  return { std::move(name), fmt::format(iso_8601_format, start), std::nullopt };
 }
 
 auto
 date_range::with_start(std::string name, std::tm start) -> date_range
 {
-  return { std::move(name), fmt::format(iso_8601_format, start), {} };
+  return { std::move(name), fmt::format(tm_iso_8601_format, start), std::nullopt };
 }
 
 auto
 date_range::with_end(std::string name, std::string end) -> date_range
 {
-  return { std::move(name), {}, std::move(end) };
+  return { std::move(name), std::nullopt, std::optional<std::string>{ std::move(end) } };
 }
 
 auto
 date_range::with_end(std::string name, std::chrono::system_clock::time_point end) -> date_range
 {
-  return { std::move(name), {}, fmt::format(iso_8601_format, end) };
+  return { std::move(name), std::nullopt, fmt::format(iso_8601_format, end) };
 }
 
 auto
 date_range::with_end(std::string name, std::tm end) -> date_range
 {
-  return { std::move(name), {}, fmt::format(iso_8601_format, end) };
+  return { std::move(name), std::nullopt, fmt::format(tm_iso_8601_format, end) };
 }
 } // namespace couchbase

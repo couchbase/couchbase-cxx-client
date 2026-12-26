@@ -15,7 +15,7 @@
 
 #include "cluster_agent_config.hxx"
 
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 
 #include <string>
 

@@ -17,7 +17,7 @@
 
 #include <core/logger/logger.hxx>
 
-#include <spdlog/fmt/bundled/format.h>
+#include <spdlog/fmt/fmt.h>
 
 namespace couchbase::core::transactions
 {

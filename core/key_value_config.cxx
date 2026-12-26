@@ -15,8 +15,8 @@
 
 #include "key_value_config.hxx"
 
-#include <spdlog/fmt/bundled/chrono.h>
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/chrono.h>
+#include <spdlog/fmt/fmt.h>
 
 namespace couchbase::core
 {

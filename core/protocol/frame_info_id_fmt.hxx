@@ -19,7 +19,7 @@
 
 #include "frame_info_id.hxx"
 
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 
 template<>
 struct fmt::formatter<couchbase::core::protocol::request_frame_info_id> {
@@ -53,7 +53,7 @@ struct fmt::formatter<couchbase::core::protocol::request_frame_info_id> {
         name = "preserve_ttl";
         break;
     }
-    return format_to(ctx.out(), "{}", name);
+    return fmt::format_to(ctx.out(), "{}", name);
   }
 };
 
@@ -74,6 +74,6 @@ struct fmt::formatter<couchbase::core::protocol::response_frame_info_id> {
         name = "server_duration";
         break;
     }
-    return format_to(ctx.out(), "{}", name);
+    return fmt::format_to(ctx.out(), "{}", name);
   }
 };

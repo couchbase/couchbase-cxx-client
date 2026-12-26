@@ -19,7 +19,7 @@
 
 #include "error.h"
 
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 
 template<>
 struct fmt::formatter<couchbase::core::sasl::error> {
@@ -65,6 +65,6 @@ struct fmt::formatter<couchbase::core::sasl::error> {
         name = "auth_provider_died";
         break;
     }
-    return format_to(ctx.out(), "{}", name);
+    return fmt::format_to(ctx.out(), "{}", name);
   }
 };

@@ -15,7 +15,7 @@
  */
 #pragma once
 
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 
 #include <string>
 #include <vector>
@@ -72,7 +72,7 @@ public:
   auto format(const couchbase::core::transactions::client_record_details& r,
               FormatContext& ctx) const
   {
-    return format_to(
+    return fmt::format_to(
       ctx.out(),
       "client_record:{{ client_uuid:: {}, active_clients: {}, index_of_this_client: {}, "
       "existing_clients: {}, "

@@ -42,6 +42,6 @@ struct fmt::formatter<couchbase::cas> {
   template<typename FormatContext>
   auto format(const couchbase::cas& cas, FormatContext& ctx) const
   {
-    return format_to(ctx.out(), "{:016x}", cas.value());
+    return fmt::format_to(ctx.out(), "{:016x}", cas.value());
   }
 };

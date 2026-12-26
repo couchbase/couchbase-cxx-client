@@ -19,7 +19,7 @@
 
 #include "server_opcode.hxx"
 
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 
 template<>
 struct fmt::formatter<couchbase::core::protocol::server_opcode> {
@@ -41,6 +41,6 @@ struct fmt::formatter<couchbase::core::protocol::server_opcode> {
         name = "invalid (0xff)";
         break;
     }
-    return format_to(ctx.out(), "{}", name);
+    return fmt::format_to(ctx.out(), "{}", name);
   }
 };

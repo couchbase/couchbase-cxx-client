@@ -21,7 +21,7 @@
 
 #include "core/utils/join_strings.hxx"
 
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 
 #include <vector>
 
@@ -45,11 +45,11 @@ struct fmt::formatter<couchbase::core::topology::collections_manifest> {
       }
     }
 
-    return format_to(ctx.out(),
-                     R"(#<manifest:{} uid={}, collections({})=[{}]>)",
-                     couchbase::core::uuid::to_string(manifest.id),
-                     manifest.uid,
-                     collections.size(),
-                     couchbase::core::utils::join_strings(collections, ", "));
+    return fmt::format_to(ctx.out(),
+                          R"(#<manifest:{} uid={}, collections({})=[{}]>)",
+                          couchbase::core::uuid::to_string(manifest.id),
+                          manifest.uid,
+                          collections.size(),
+                          couchbase::core::utils::join_strings(collections, ", "));
   }
 };

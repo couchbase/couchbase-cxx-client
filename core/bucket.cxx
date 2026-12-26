@@ -66,7 +66,7 @@
 #include <asio/post.hpp>
 #include <asio/ssl/context.hpp>
 #include <gsl/span>
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 
 #include <algorithm>
 #include <chrono>

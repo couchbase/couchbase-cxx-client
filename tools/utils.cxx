@@ -87,7 +87,7 @@
 #endif
 
 #include <spdlog/details/os.h>
-#include <spdlog/fmt/bundled/chrono.h>
+#include <spdlog/fmt/chrono.h>
 #include <spdlog/spdlog.h>
 #include <tao/json/value.hpp>
 

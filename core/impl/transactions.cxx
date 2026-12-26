@@ -23,7 +23,7 @@
 #include "core/transactions/attempt_context_impl.hxx"
 #include "core/transactions/exceptions.hxx"
 
-#include <spdlog/fmt/bundled/format.h>
+#include <spdlog/fmt/fmt.h>
 
 #include <couchbase/fmt/error.hxx>
 

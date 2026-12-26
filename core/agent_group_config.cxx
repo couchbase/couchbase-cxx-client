@@ -15,7 +15,7 @@
 
 #include "agent_group_config.hxx"
 
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 
 #include <string>
 

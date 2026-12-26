@@ -17,7 +17,7 @@
 
 #include "doc_record.hxx"
 
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 
 template<>
 struct fmt::formatter<couchbase::core::transactions::doc_record> {
@@ -32,11 +32,11 @@ public:
   constexpr auto format(const couchbase::core::transactions::doc_record& r,
                         FormatContext& ctx) const
   {
-    return format_to(ctx.out(),
-                     "doc_record:{{ bucket: {}, scope: {}, collection: {}, key: {} }}",
-                     r.document_id().bucket(),
-                     r.document_id().scope(),
-                     r.document_id().collection(),
-                     r.document_id().key());
+    return fmt::format_to(ctx.out(),
+                          "doc_record:{{ bucket: {}, scope: {}, collection: {}, key: {} }}",
+                          r.document_id().bucket(),
+                          r.document_id().scope(),
+                          r.document_id().collection(),
+                          r.document_id().key());
   }
 };

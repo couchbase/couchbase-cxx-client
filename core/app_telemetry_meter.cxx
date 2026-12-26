@@ -22,7 +22,7 @@
 #include "utils/json.hxx"
 
 #include <spdlog/fmt/bin_to_hex.h>
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 #include <tao/json/to_string.hpp>
 #include <tao/json/value.hpp>
 

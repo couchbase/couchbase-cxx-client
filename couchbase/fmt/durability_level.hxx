@@ -51,6 +51,6 @@ struct fmt::formatter<couchbase::durability_level> {
         name = "persist_to_majority";
         break;
     }
-    return format_to(ctx.out(), "{}", name);
+    return fmt::format_to(ctx.out(), "{}", name);
   }
 };

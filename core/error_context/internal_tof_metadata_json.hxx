@@ -18,6 +18,7 @@
 #pragma once
 
 #include <core/transactions/internal/exceptions_internal.hxx>
+#include <core/transactions/internal/exceptions_internal_fmt.hxx>
 
 namespace tao::json
 {

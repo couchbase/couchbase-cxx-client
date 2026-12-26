@@ -37,7 +37,7 @@
 #include <optional>
 
 #include <gsl/assert>
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 
 #include <cmath>
 #include <cstring>

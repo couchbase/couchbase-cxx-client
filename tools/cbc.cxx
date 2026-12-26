@@ -29,7 +29,7 @@
 
 #include "core/meta/version.hxx"
 
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 
 auto
 main(int argc, const char** argv) -> int

@@ -19,7 +19,7 @@
 
 #include "diagnostics.hxx"
 
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 
 template<>
 struct fmt::formatter<couchbase::core::diag::cluster_state> {
@@ -46,7 +46,7 @@ struct fmt::formatter<couchbase::core::diag::cluster_state> {
         name = "offline";
         break;
     }
-    return format_to(ctx.out(), "{}", name);
+    return fmt::format_to(ctx.out(), "{}", name);
   }
 };
 
@@ -79,7 +79,7 @@ struct fmt::formatter<couchbase::core::diag::endpoint_state> {
         name = "disconnecting";
         break;
     }
-    return format_to(ctx.out(), "{}", name);
+    return fmt::format_to(ctx.out(), "{}", name);
   }
 };
 
@@ -108,6 +108,6 @@ struct fmt::formatter<couchbase::core::diag::ping_state> {
         name = "error";
         break;
     }
-    return format_to(ctx.out(), "{}", name);
+    return fmt::format_to(ctx.out(), "{}", name);
   }
 };

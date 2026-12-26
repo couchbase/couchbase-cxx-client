@@ -51,6 +51,6 @@ struct fmt::formatter<couchbase::replicate_to> {
         name = "three";
         break;
     }
-    return format_to(ctx.out(), "{}", name);
+    return fmt::format_to(ctx.out(), "{}", name);
   }
 };

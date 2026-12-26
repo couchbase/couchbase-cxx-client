@@ -19,7 +19,7 @@
 
 #include "capabilities.hxx"
 
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 
 template<>
 struct fmt::formatter<couchbase::core::bucket_capability> {
@@ -101,7 +101,7 @@ struct fmt::formatter<couchbase::core::bucket_capability> {
         name = "mobile_system_collection";
         break;
     }
-    return format_to(ctx.out(), "{}", name);
+    return fmt::format_to(ctx.out(), "{}", name);
   }
 };
 
@@ -152,6 +152,6 @@ struct fmt::formatter<couchbase::core::cluster_capability> {
         name = "search_udf_query";
         break;
     }
-    return format_to(ctx.out(), "{}", name);
+    return fmt::format_to(ctx.out(), "{}", name);
   }
 };

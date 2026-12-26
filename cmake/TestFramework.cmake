@@ -57,9 +57,6 @@ endif()
 # is a registration mistake, and skipping it would hide the mistake for as long as it existed.
 add_library(test_framework_null_probes OBJECT ${PROJECT_SOURCE_DIR}/test/framework/null_probes.cxx)
 target_include_directories(test_framework_null_probes PRIVATE ${PROJECT_SOURCE_DIR}/test)
-target_include_directories(
-  test_framework_null_probes SYSTEM BEFORE
-  PRIVATE $<BUILD_INTERFACE:$<TARGET_PROPERTY:spdlog::spdlog,INTERFACE_INCLUDE_DIRECTORIES>>)
 set_target_properties(test_framework_null_probes PROPERTIES POSITION_INDEPENDENT_CODE ON)
 set_project_options(test_framework_null_probes)
 set_project_warnings(test_framework_null_probes)
@@ -77,11 +74,12 @@ target_include_directories(
 target_include_directories(
   test_framework_cluster_probes SYSTEM BEFORE
   PRIVATE $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/third_party/expected/include>
-          $<BUILD_INTERFACE:$<TARGET_PROPERTY:spdlog::spdlog,INTERFACE_INCLUDE_DIRECTORIES>>
           $<BUILD_INTERFACE:$<TARGET_PROPERTY:asio,INTERFACE_INCLUDE_DIRECTORIES>>)
-propagate_public_compile_definitions(test_framework_cluster_probes spdlog::spdlog asio)
-target_link_libraries(test_framework_cluster_probes PRIVATE $<BUILD_INTERFACE:Microsoft.GSL::GSL>
-                                                            $<BUILD_INTERFACE:taocpp::json>)
+propagate_public_compile_definitions(test_framework_cluster_probes asio)
+target_link_libraries(
+  test_framework_cluster_probes
+  PRIVATE $<BUILD_INTERFACE:spdlog::spdlog> $<BUILD_INTERFACE:Microsoft.GSL::GSL>
+          $<BUILD_INTERFACE:taocpp::json>)
 set_target_properties(test_framework_cluster_probes PROPERTIES POSITION_INDEPENDENT_CODE ON)
 set_project_options(test_framework_cluster_probes)
 set_project_warnings(test_framework_cluster_probes)

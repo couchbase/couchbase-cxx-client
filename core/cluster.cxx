@@ -201,7 +201,7 @@
 #include <asio/post.hpp>
 #include <asio/ssl/verify_mode.hpp>
 
-#include <spdlog/fmt/bundled/chrono.h>
+#include <spdlog/fmt/chrono.h>
 
 #include <algorithm>
 #include <atomic>

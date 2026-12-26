@@ -20,7 +20,7 @@
 #include "core/platform/uuid.h"
 #include "core/protocol/client_opcode.hxx"
 
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 
 #include <cstdint>
 #include <string>

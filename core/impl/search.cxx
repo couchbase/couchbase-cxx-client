@@ -30,7 +30,7 @@
 #include <couchbase/match_none_query.hxx>
 #include <utility>
 
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 
 namespace couchbase::core::impl
 {

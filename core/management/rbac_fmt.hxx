@@ -19,7 +19,7 @@
 
 #include "rbac.hxx"
 
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 
 template<>
 struct fmt::formatter<couchbase::core::management::rbac::auth_domain> {
@@ -44,6 +44,6 @@ struct fmt::formatter<couchbase::core::management::rbac::auth_domain> {
         name = "external";
         break;
     }
-    return format_to(ctx.out(), "{}", name);
+    return fmt::format_to(ctx.out(), "{}", name);
   }
 };

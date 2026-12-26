@@ -17,7 +17,7 @@
 
 #include "core/error_context/key_value_error_context.hxx"
 
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 #include <tao/json/to_string.hpp>
 
 #include "core/fmt/key_value_error_map_attribute.hxx"

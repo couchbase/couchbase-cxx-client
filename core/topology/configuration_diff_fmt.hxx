@@ -19,7 +19,7 @@
 
 #include "configuration_diff.hxx"
 
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 
 template<>
 struct fmt::formatter<couchbase::core::topology::config_change> {
@@ -71,6 +71,6 @@ struct fmt::formatter<couchbase::core::topology::config_change> {
         name = "COLLECTIONS_MANIFEST";
         break;
     }
-    return format_to(ctx.out(), "{}", name);
+    return fmt::format_to(ctx.out(), "{}", name);
   }
 };

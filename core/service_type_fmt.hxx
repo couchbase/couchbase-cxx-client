@@ -19,7 +19,7 @@
 
 #include "service_type.hxx"
 
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 
 template<>
 struct fmt::formatter<couchbase::core::service_type> {
@@ -56,6 +56,6 @@ struct fmt::formatter<couchbase::core::service_type> {
         name = "eventing";
         break;
     }
-    return format_to(ctx.out(), "{}", name);
+    return fmt::format_to(ctx.out(), "{}", name);
   }
 };

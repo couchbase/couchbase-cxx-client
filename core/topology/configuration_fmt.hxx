@@ -22,7 +22,7 @@
 #include "core/service_type_fmt.hxx"
 #include "core/utils/join_strings.hxx"
 
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 
 template<>
 struct fmt::formatter<couchbase::core::topology::configuration::node> {
@@ -131,13 +131,13 @@ struct fmt::formatter<couchbase::core::topology::configuration::node> {
         alternate_addresses.emplace_back(network);
       }
     }
-    return format_to(ctx.out(),
-                     R"(#<node:{} hostname="{}", plain=({}), tls=({}), alt=[{}]>)",
-                     node.index,
-                     node.hostname,
-                     couchbase::core::utils::join_strings(plain, ", "),
-                     couchbase::core::utils::join_strings(tls, ", "),
-                     couchbase::core::utils::join_strings(alternate_addresses, ", "));
+    return fmt::format_to(ctx.out(),
+                          R"(#<node:{} hostname="{}", plain=({}), tls=({}), alt=[{}]>)",
+                          node.index,
+                          node.hostname,
+                          couchbase::core::utils::join_strings(plain, ", "),
+                          couchbase::core::utils::join_strings(tls, ", "),
+                          couchbase::core::utils::join_strings(alternate_addresses, ", "));
   }
 };
 
@@ -152,7 +152,7 @@ struct fmt::formatter<couchbase::core::topology::configuration> {
   template<typename FormatContext>
   auto format(const couchbase::core::topology::configuration& config, FormatContext& ctx) const
   {
-    return format_to(
+    return fmt::format_to(
       ctx.out(),
       R"(#<config:{} rev={}{}{}{}{}, nodes({})=[{}], bucket_caps=[{}], cluster_caps=[{}]>)",
       couchbase::core::uuid::to_string(config.id),

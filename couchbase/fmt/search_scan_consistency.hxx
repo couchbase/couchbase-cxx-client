@@ -42,6 +42,6 @@ struct fmt::formatter<couchbase::search_scan_consistency> {
         name = "not_bounded";
         break;
     }
-    return format_to(ctx.out(), "{}", name);
+    return fmt::format_to(ctx.out(), "{}", name);
   }
 };

@@ -32,7 +32,7 @@
 
 #include <asio/post.hpp>
 #include <asio/steady_timer.hpp>
-#include <spdlog/fmt/bundled/format.h>
+#include <spdlog/fmt/fmt.h>
 #include <tao/json/value.hpp>
 
 #include <algorithm>

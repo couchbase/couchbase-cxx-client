@@ -18,7 +18,7 @@
 
 #include <couchbase/codec/encoded_value.hxx>
 
-#include <spdlog/fmt/bundled/core.h>
+#include <spdlog/fmt/fmt.h>
 #include <tao/json/value.hpp>
 
 #include <optional>
@@ -222,16 +222,16 @@ public:
   constexpr auto format(const couchbase::core::transactions::transaction_links& r,
                         FormatContext& ctx) const
   {
-    return format_to(ctx.out(),
-                     "transaction_links:{{ atr: {}.{}.{}.{}, txn_id: {}, attempt_id: {}, "
-                     "operation_id: {}, crc32_of_staging: {} }}",
-                     r.atr_bucket_name().value_or("none"),
-                     r.atr_scope_name().value_or("none"),
-                     r.atr_collection_name().value_or("none"),
-                     r.atr_id().value_or("none"),
-                     r.staged_transaction_id().value_or("none"),
-                     r.staged_attempt_id().value_or("none"),
-                     r.staged_operation_id().value_or("none"),
-                     r.crc32_of_staging().value_or("none"));
+    return fmt::format_to(ctx.out(),
+                          "transaction_links:{{ atr: {}.{}.{}.{}, txn_id: {}, attempt_id: {}, "
+                          "operation_id: {}, crc32_of_staging: {} }}",
+                          r.atr_bucket_name().value_or("none"),
+                          r.atr_scope_name().value_or("none"),
+                          r.atr_collection_name().value_or("none"),
+                          r.atr_id().value_or("none"),
+                          r.staged_transaction_id().value_or("none"),
+                          r.staged_attempt_id().value_or("none"),
+                          r.staged_operation_id().value_or("none"),
+                          r.crc32_of_staging().value_or("none"));
   }
 };
