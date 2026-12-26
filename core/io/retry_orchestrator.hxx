@@ -25,8 +25,10 @@
 #include <couchbase/best_effort_retry_strategy.hxx>
 #include <couchbase/fmt/retry_reason.hxx>
 
+#include <algorithm>
 #include <chrono>
 #include <memory>
+#include <optional>
 #include <type_traits>
 #include <utility>
 
@@ -48,27 +50,32 @@ struct has_accept_retry<Command, std::void_t<decltype(std::declval<Command&>().a
 
 template<class Command>
 auto
-cap_duration(std::chrono::milliseconds uncapped, std::shared_ptr<Command> command)
+cap_duration(std::chrono::milliseconds uncapped, const std::shared_ptr<Command>& command)
   -> std::chrono::milliseconds
 {
-  auto theoretical_deadline = std::chrono::steady_clock::now() + uncapped;
-  auto absolute_deadline = [&command]() {
+  const auto absolute_deadline = [&command]() {
     if constexpr (has_accept_retry<Command>::value) {
       return command->deadline_expiry_;
     } else {
       return command->deadline.expiry();
     }
   }();
-  if (auto delta = std::chrono::duration_cast<std::chrono::milliseconds>(theoretical_deadline -
-                                                                         absolute_deadline);
-      delta.count() > 0) {
-    auto capped = uncapped - delta;
-    if (capped.count() < 0) {
-      return uncapped; // something went wrong, return the uncapped one as a safety net
-    }
-    return capped;
+  const auto remaining = absolute_deadline - std::chrono::steady_clock::now();
+  if (remaining <= std::chrono::steady_clock::duration::zero()) {
+    // Deadline already passed; a 1 ms wait keeps the timer ordered after the deadline without
+    // overflowing steady_clock::duration.
+    return std::chrono::milliseconds{ 1 };
   }
-  return uncapped;
+  if (uncapped <= std::chrono::milliseconds::zero()) {
+    return std::chrono::milliseconds::zero();
+  }
+  constexpr auto max_steady_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+    std::chrono::steady_clock::duration::max());
+  const auto clamped_uncapped = std::min(uncapped, max_steady_ms);
+  const auto remaining_ms = remaining >= max_steady_ms
+                              ? max_steady_ms
+                              : std::chrono::ceil<std::chrono::milliseconds>(remaining);
+  return std::min(clamped_uncapped, remaining_ms);
 }
 
 template<class Manager, class Command>
@@ -103,25 +110,39 @@ retry_with_duration(std::shared_ptr<Manager> manager,
 } // namespace priv
 
 template<class Manager, class Command>
-void
-maybe_retry(std::shared_ptr<Manager> manager,
-            std::shared_ptr<Command> command,
-            retry_reason reason,
-            std::error_code ec)
+[[nodiscard]] auto
+decide_retry(const std::shared_ptr<Manager>& manager,
+             const std::shared_ptr<Command>& command,
+             retry_reason reason) -> std::optional<std::chrono::milliseconds>
 {
   if (always_retry(reason)) {
-    return priv::retry_with_duration(
-      manager, command, reason, controlled_backoff(command->request.retries.retry_attempts()));
+    return priv::cap_duration(controlled_backoff(command->request.retries.retry_attempts()),
+                              command);
   }
 
   auto retry_strategy = command->request.retries.strategy();
   if (retry_strategy == nullptr) {
     retry_strategy = manager->default_retry_strategy();
   }
-  if (retry_action action = retry_strategy->retry_after(command->request.retries, reason);
+  if (retry_strategy == nullptr) {
+    return std::nullopt;
+  }
+  if (const retry_action action = retry_strategy->retry_after(command->request.retries, reason);
       action.need_to_retry()) {
-    return priv::retry_with_duration(
-      manager, command, reason, priv::cap_duration(action.duration(), command));
+    return priv::cap_duration(action.duration(), command);
+  }
+  return std::nullopt;
+}
+
+template<class Manager, class Command>
+void
+maybe_retry(std::shared_ptr<Manager> manager,
+            std::shared_ptr<Command> command,
+            retry_reason reason,
+            std::error_code ec)
+{
+  if (const auto backoff = decide_retry(manager, command, reason); backoff.has_value()) {
+    return priv::retry_with_duration(manager, command, reason, *backoff);
   }
 
   CB_LOG_TRACE(R"({} not retrying operation {} (id="{}", reason={}, attempts={}, ec={} ({})))",

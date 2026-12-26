@@ -903,7 +903,6 @@ a_first_lookup_answering_collection_not_found_at_the_deadline_is_unambiguous(
   command_fixture fixture{};
   upsert_request request{};
   request.id = { "default", "inventory", "route", "key" };
-  // Less than the 500 ms unknown-collection backoff, so the answer ends the command.
   request.timeout = std::chrono::milliseconds{ 100 };
   auto cmd = fixture.make_upsert(std::move(request), completions);
   cmd->send_to(fixture.session());
@@ -916,7 +915,10 @@ a_first_lookup_answering_collection_not_found_at_the_deadline_is_unambiguous(
                                        couchbase::retry_reason::do_not_retry),
               "the lookup receives its answer");
 
-  assert_eq(completions.count(), std::size_t{ 1 }, "the answer ends the command");
+  assert_eq(completions.count(), std::size_t{ 0 }, "a 100 ms budget schedules a retry");
+  cmd->cancel(couchbase::retry_reason::do_not_retry);
+
+  assert_eq(completions.count(), std::size_t{ 1 }, "the deadline ends the command");
   assert_eq(completions.first(),
             std::error_code{ couchbase::errc::common::unambiguous_timeout },
             "the upsert was never written");
@@ -1528,7 +1530,6 @@ an_unknown_collection_answer_that_loses_the_claim_near_the_deadline_is_one_orpha
   completion_log completions{};
   auto tracer = std::make_shared<blocking_end_tracer>();
   command_fixture fixture{ tracer };
-  // Less than the 500 ms unknown-collection backoff, so the answer tries to end the command.
   auto cmd =
     fixture.make_command(upsert_with(nullptr, std::chrono::milliseconds{ 300 }), completions);
   cmd->send_to(fixture.session());
@@ -1738,6 +1739,73 @@ a_server_answer_whose_retry_is_accepted_while_the_deadline_claims_is_one_orphan(
   assert_eq(completions.count(), std::size_t{ 1 }, "the timeout completes the command");
   assert_eq(cmd->retry_backoff.cancel(), std::size_t{ 0 }, "no retry is armed");
   assert_eq(fixture.orphan_count(), std::size_t{ 1 }, "the accepted answer is one orphan");
+}
+
+void
+an_unknown_collection_answer_declined_while_the_deadline_claims_is_one_orphan(
+  [[maybe_unused]] context& ctx)
+{
+  completion_log completions{};
+  command_fixture fixture{};
+  auto strategy = std::make_shared<blocking_declining_strategy>();
+  auto cmd = fixture.make_command(upsert_with(strategy), completions);
+  cmd->send_to(fixture.session());
+  static_cast<void>(fixture.orphan_count());
+
+  bool delivered{ false };
+  std::thread io([&cmd, &fixture, &delivered] {
+    delivered = fixture.session().unit_test_api().deliver_response(
+      couchbase::core::protocol::client_opcode::upsert,
+      static_cast<std::uint16_t>(couchbase::core::key_value_status_code::unknown_collection),
+      cmd->request.opaque);
+  });
+  const bool entered = strategy->gate->wait_until_entered();
+  if (entered) {
+    cmd->cancel(couchbase::retry_reason::do_not_retry);
+  }
+  strategy->gate->release();
+  io.join();
+  assert_true(entered, "the unknown_collection answer reached the strategy");
+  assert_true(delivered, "the subscription received the response");
+
+  assert_eq(completions.count(), std::size_t{ 1 }, "the timeout completes the command");
+  assert_true(cmd->request.retries.retry_reasons().empty(),
+              "a declined unknown_collection answer adds no retry reason");
+  assert_eq(fixture.orphan_count(), std::size_t{ 1 }, "the declined answer is one orphan");
+}
+
+void
+an_unknown_collection_answer_accepted_while_the_deadline_claims_is_one_orphan(
+  [[maybe_unused]] context& ctx)
+{
+  completion_log completions{};
+  command_fixture fixture{};
+  auto strategy = std::make_shared<blocking_accepting_strategy>();
+  auto cmd = fixture.make_command(upsert_with(strategy), completions);
+  cmd->send_to(fixture.session());
+  static_cast<void>(fixture.orphan_count());
+
+  bool delivered{ false };
+  std::thread io([&cmd, &fixture, &delivered] {
+    delivered = fixture.session().unit_test_api().deliver_response(
+      couchbase::core::protocol::client_opcode::upsert,
+      static_cast<std::uint16_t>(couchbase::core::key_value_status_code::unknown_collection),
+      cmd->request.opaque);
+  });
+  const bool entered = strategy->gate->wait_until_entered();
+  if (entered) {
+    cmd->cancel(couchbase::retry_reason::do_not_retry);
+  }
+  strategy->gate->release();
+  io.join();
+  assert_true(entered, "the unknown_collection answer reached the strategy");
+  assert_true(delivered, "the subscription received the response");
+
+  assert_eq(completions.count(), std::size_t{ 1 }, "the timeout completes the command");
+  assert_eq(cmd->retry_backoff.cancel(), std::size_t{ 0 }, "no retry is armed");
+  assert_true(cmd->request.retries.retry_reasons().empty(),
+              "an accepted answer that loses accept_retry adds no retry reason");
+  assert_eq(fixture.orphan_count(), std::size_t{ 1 }, "the refused retry answer is one orphan");
 }
 
 void
@@ -1973,6 +2041,11 @@ public:
     return bucket_->default_retry_strategy();
   }
 
+  [[nodiscard]] auto is_closed() const -> bool
+  {
+    return bucket_->is_closed();
+  }
+
   void fetch_config()
   {
   }
@@ -2110,8 +2183,9 @@ an_unknown_collection_answer_losing_the_claim_records_no_retry_reason([[maybe_un
   static_cast<void>(fixture.orphan_count());
   std::size_t not_delivered{ 0 };
   std::size_t not_completed_once{ 0 };
-  std::size_t canceled_with_retry_reason{ 0 };
-  std::size_t timed_out_without_retry_reason{ 0 };
+  std::size_t wrong_completion_error{ 0 };
+  std::size_t lost_claim_with_retry_reason{ 0 };
+  std::size_t accepted_retry_without_reason{ 0 };
   std::size_t wrong_orphan_count{ 0 };
 
   for (int round = 0; round < race_rounds; ++round) {
@@ -2132,6 +2206,8 @@ an_unknown_collection_answer_losing_the_claim_records_no_retry_reason([[maybe_un
       }
       outcome.record(ec, std::move(reasons));
     });
+    // Seed the cached collection UID on each round because unknown_collection evicts stale entries.
+    fixture.session().update_collection_uid(cmd->request.id.collection_path(), collection_uid);
     cmd->send_to(fixture.session());
 
     // Release cancel() from the dispatch span's end(), after the response handler's initial
@@ -2159,23 +2235,29 @@ an_unknown_collection_answer_losing_the_claim_records_no_retry_reason([[maybe_un
     recorder->on_dispatch_end = nullptr;
 
     const auto round_orphans = fixture.orphan_count();
-    const auto reasons_at_completion = outcome.reasons();
+    const auto final_attempts = cmd->request.retries.retry_attempts();
+    const auto final_reasons = cmd->request.retries.retry_reasons();
     if (!delivered) {
       ++not_delivered;
     }
     if (outcome.completions.count() != 1) {
       ++not_completed_once;
-    } else if (outcome.completions.first() == couchbase::errc::common::request_canceled) {
-      if (!reasons_at_completion.empty() || !cmd->request.retries.retry_reasons().empty()) {
-        ++canceled_with_retry_reason;
+    } else if (outcome.completions.first() != couchbase::errc::common::request_canceled) {
+      ++wrong_completion_error;
+    } else if (final_attempts == 0) {
+      // The answer lost the claim to cancel(): no retry was accepted, no reason was recorded, and
+      // the frame was reported as one orphan.
+      if (!outcome.reasons().empty() || !final_reasons.empty()) {
+        ++lost_claim_with_retry_reason;
       }
       if (round_orphans != 1) {
         ++wrong_orphan_count;
       }
     } else {
-      if (reasons_at_completion.count(couchbase::retry_reason::key_value_collection_outdated) !=
-          1) {
-        ++timed_out_without_retry_reason;
+      // accept_retry() succeeded before cancel() claimed completion.
+      if (final_attempts != 1 ||
+          final_reasons.count(couchbase::retry_reason::key_value_collection_outdated) != 1) {
+        ++accepted_retry_without_reason;
       }
       if (round_orphans != 0) {
         ++wrong_orphan_count;
@@ -2187,12 +2269,14 @@ an_unknown_collection_answer_losing_the_claim_records_no_retry_reason([[maybe_un
             std::size_t{ 0 },
             "every round delivers its unknown_collection answer to the handler");
   assert_eq(not_completed_once, std::size_t{ 0 }, "every round completes its command once");
-  assert_eq(canceled_with_retry_reason,
+  assert_eq(
+    wrong_completion_error, std::size_t{ 0 }, "every round completes with request_canceled");
+  assert_eq(lost_claim_with_retry_reason,
             std::size_t{ 0 },
             "an unknown_collection answer that loses the claim adds no retry reason");
-  assert_eq(timed_out_without_retry_reason,
+  assert_eq(accepted_retry_without_reason,
             std::size_t{ 0 },
-            "an unknown_collection answer that wins the claim records its retry reason");
+            "an unknown_collection answer whose retry is accepted records its retry reason");
   assert_eq(wrong_orphan_count,
             std::size_t{ 0 },
             "only an unknown_collection answer that loses the claim reports one orphan");
@@ -3061,6 +3145,12 @@ tests() -> test_suite
         {},
         timeout::fast },
       { CASE(an_unknown_collection_answer_that_loses_the_claim_near_the_deadline_is_one_orphan),
+        {},
+        timeout::fast },
+      { CASE(an_unknown_collection_answer_declined_while_the_deadline_claims_is_one_orphan),
+        {},
+        timeout::fast },
+      { CASE(an_unknown_collection_answer_accepted_while_the_deadline_claims_is_one_orphan),
         {},
         timeout::fast },
       { CASE(a_claim_after_the_unknown_collection_backoff_is_accepted_reports_no_orphan),

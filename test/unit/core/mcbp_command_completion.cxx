@@ -51,9 +51,12 @@
 #include "core/tracing/tracer_wrapper.hxx"
 #include "core/utils/connection_string.hxx"
 
+#include <couchbase/best_effort_retry_strategy.hxx>
 #include <couchbase/durability_level.hxx>
 #include <couchbase/error_codes.hxx>
+#include <couchbase/fail_fast_retry_strategy.hxx>
 #include <couchbase/retry_reason.hxx>
+#include <couchbase/retry_strategy.hxx>
 
 #include <asio/error.hpp>
 #include <asio/io_context.hpp>
@@ -104,7 +107,9 @@ public:
 class command_fixture
 {
 public:
-  explicit command_fixture(bool enable_orphan_reporting = true)
+  explicit command_fixture(bool enable_orphan_reporting = true,
+                           std::shared_ptr<couchbase::retry_strategy> default_strategy = nullptr,
+                           bool override_default_strategy = false)
     : bucket_{ std::make_shared<bucket>(
         "client-id",
         io_,
@@ -121,7 +126,7 @@ public:
                                 : nullptr,
         std::make_shared<couchbase::core::app_telemetry_meter>(),
         "default",
-        couchbase::core::origin{},
+        make_origin(std::move(default_strategy), override_default_strategy),
         std::vector<couchbase::core::protocol::hello_feature>{},
         nullptr) }
     , session_{ "client-id",
@@ -167,6 +172,11 @@ public:
     return io_;
   }
 
+  [[nodiscard]] auto manager() -> std::shared_ptr<bucket>
+  {
+    return bucket_;
+  }
+
   [[nodiscard]] auto session() -> mcbp_session&
   {
     return session_;
@@ -187,6 +197,16 @@ public:
   }
 
 private:
+  static auto make_origin(std::shared_ptr<couchbase::retry_strategy> default_strategy,
+                          bool override_default_strategy) -> couchbase::core::origin
+  {
+    couchbase::core::origin origin{};
+    if (override_default_strategy) {
+      origin.options().default_retry_strategy_ = std::move(default_strategy);
+    }
+    return origin;
+  }
+
   asio::io_context io_{};
   couchbase::core::tls_context_provider tls_{};
   std::shared_ptr<bucket> bucket_;
@@ -277,8 +297,7 @@ an_unknown_collection_response_after_completion_arms_no_retry([[maybe_unused]] c
     completions.push_back(ec);
   });
   cmd->session_ = fixture.session();
-  // A cancellation that leaves the deadline far off, as a closed bucket's does. After the deadline
-  // itself no backoff is armed, because less than its 500 ms remain.
+  // A cancellation that leaves the deadline far off, as a closed bucket's does.
   cmd->cancel(couchbase::retry_reason::do_not_retry);
   assert_eq(completions.size(), std::size_t{ 1 }, "the cancellation completes the command");
 
@@ -348,8 +367,6 @@ a_mutation_whose_collection_stays_unknown_until_its_deadline_is_unambiguous(
   command_fixture fixture{};
   couchbase::core::operations::upsert_request request{};
   request.id = named_collection_key();
-  // Less than the 500 ms unknown-collection backoff, so the next unknown-collection answer ends the
-  // command instead of retrying.
   request.timeout = std::chrono::milliseconds{ 100 };
   auto cmd = fixture.make_command(std::move(request));
 
@@ -360,8 +377,13 @@ a_mutation_whose_collection_stays_unknown_until_its_deadline_is_unambiguous(
 
   // What GetCollectionID's collection_not_found answer does; the upsert itself was never written.
   cmd->handle_unknown_collection();
+  assert_eq(completions.size(), std::size_t{ 0 }, "a 100 ms budget schedules a retry");
+  assert_eq(cmd->request.retries.retry_attempts(), std::size_t{ 1 }, "retry attempt recorded");
 
-  assert_eq(completions.size(), std::size_t{ 1 }, "the remaining time cannot cover a retry");
+  // The deadline expires before the collection appears.
+  cmd->cancel(couchbase::retry_reason::do_not_retry);
+
+  assert_eq(completions.size(), std::size_t{ 1 }, "the deadline completes the command");
   assert_eq(completions.front(),
             std::error_code{ couchbase::errc::common::unambiguous_timeout },
             "a mutation the server never received");
@@ -629,6 +651,616 @@ retried_command_constructs_and_cancels_retry_backoff_lazily([[maybe_unused]] con
   fixture.io().poll();
   assert_true(wait_aborted, "cancelled retry wait completes with operation_aborted");
 }
+
+class recording_retry_strategy : public couchbase::retry_strategy
+{
+public:
+  explicit recording_retry_strategy(std::vector<std::chrono::milliseconds> delays)
+    : delays_{ std::move(delays) }
+  {
+  }
+
+  auto retry_after(const couchbase::retry_request& request, couchbase::retry_reason reason)
+    -> couchbase::retry_action override
+  {
+    const auto attempt = request.retry_attempts();
+    observed_.emplace_back(attempt, reason);
+    if (attempt < delays_.size()) {
+      return couchbase::retry_action{ delays_[attempt] };
+    }
+    return couchbase::retry_action::do_not_retry();
+  }
+
+  [[nodiscard]] auto to_string() const -> std::string override
+  {
+    return "recording_retry_strategy";
+  }
+
+  [[nodiscard]] auto observed() const
+    -> const std::vector<std::pair<std::size_t, couchbase::retry_reason>>&
+  {
+    return observed_;
+  }
+
+private:
+  std::vector<std::chrono::milliseconds> delays_;
+  std::vector<std::pair<std::size_t, couchbase::retry_reason>> observed_{};
+};
+
+void
+unknown_collection_retries_follow_default_controlled_backoff([[maybe_unused]] context& ctx)
+{
+  std::vector<std::error_code> completions{};
+  command_fixture fixture{};
+  couchbase::core::operations::upsert_request request{};
+  request.id = named_collection_key();
+  auto cmd = fixture.make_command(std::move(request));
+
+  cmd->start([&completions](std::error_code ec, std::optional<mcbp_message>&& /* msg */) {
+    completions.push_back(ec);
+  });
+  cmd->session_ = fixture.session();
+
+  // controlled_backoff: 1, 10, 50, 100, 500 ms.
+  const std::vector<std::chrono::milliseconds> expected{
+    std::chrono::milliseconds{ 1 },   std::chrono::milliseconds{ 10 },
+    std::chrono::milliseconds{ 50 },  std::chrono::milliseconds{ 100 },
+    std::chrono::milliseconds{ 500 },
+  };
+  for (std::size_t i = 0; i < expected.size(); ++i) {
+    const auto before = std::chrono::steady_clock::now();
+    cmd->handle_unknown_collection();
+    const auto after = std::chrono::steady_clock::now();
+    const auto expiry = cmd->retry_backoff.expiry();
+
+    assert_eq(cmd->request.retries.retry_attempts(), i + 1, "each retry increments attempts");
+    assert_true(expiry >= before + expected[i] &&
+                  expiry <= after + expected[i] + std::chrono::milliseconds{ 5 },
+                "scheduled delay matches controlled_backoff for attempt");
+  }
+
+  assert_eq(completions.size(), std::size_t{ 0 }, "command remains pending across retries");
+  assert_eq(
+    cmd->request.retries.retry_reasons(),
+    std::set<couchbase::retry_reason>{ couchbase::retry_reason::key_value_collection_outdated },
+    "collection_outdated retry reason is recorded");
+  cmd->cancel(couchbase::retry_reason::do_not_retry);
+}
+
+void
+unknown_collection_honours_custom_retry_strategy([[maybe_unused]] context& ctx)
+{
+  std::vector<std::error_code> completions{};
+  command_fixture fixture{};
+  auto strategy = std::make_shared<recording_retry_strategy>(std::vector<std::chrono::milliseconds>{
+    std::chrono::milliseconds{ 25 },
+    std::chrono::milliseconds{ 75 },
+  });
+  couchbase::core::operations::upsert_request request{
+    named_collection_key(), {}, {}, {}, {}, {}, couchbase::durability_level::none, {}, { strategy }
+  };
+  auto cmd = fixture.make_command(std::move(request));
+
+  cmd->start([&completions](std::error_code ec, std::optional<mcbp_message>&& /* msg */) {
+    completions.push_back(ec);
+  });
+  cmd->session_ = fixture.session();
+
+  auto before = std::chrono::steady_clock::now();
+  cmd->handle_unknown_collection();
+  auto after = std::chrono::steady_clock::now();
+  assert_true(cmd->retry_backoff.expiry() >= before + std::chrono::milliseconds{ 25 } &&
+                cmd->retry_backoff.expiry() <= after + std::chrono::milliseconds{ 30 },
+              "first retry uses strategy delay (25 ms)");
+
+  before = std::chrono::steady_clock::now();
+  cmd->handle_unknown_collection();
+  after = std::chrono::steady_clock::now();
+  assert_true(cmd->retry_backoff.expiry() >= before + std::chrono::milliseconds{ 75 } &&
+                cmd->retry_backoff.expiry() <= after + std::chrono::milliseconds{ 80 },
+              "second retry uses strategy delay (75 ms)");
+
+  // Third call exceeds delays_, so the strategy declines and completes the command.
+  cmd->handle_unknown_collection();
+  assert_eq(completions.size(), std::size_t{ 1 }, "declined strategy completes command");
+  assert_eq(completions.front(),
+            std::error_code{ couchbase::errc::common::collection_not_found },
+            "declined unknown_collection reports collection_not_found");
+  assert_eq(strategy->observed().size(), std::size_t{ 3 }, "strategy consulted on every response");
+  for (std::size_t i = 0; i < 3; ++i) {
+    assert_eq(strategy->observed()[i].first, i, "attempt count passed to strategy");
+    assert_eq(strategy->observed()[i].second,
+              couchbase::retry_reason::key_value_collection_outdated,
+              "collection_outdated reason passed to strategy");
+  }
+}
+
+void
+unknown_collection_with_fail_fast_strategy_completes_with_collection_not_found(
+  [[maybe_unused]] context& ctx)
+{
+  // Path 1: GetCollectionID returns collection_not_found.
+  {
+    std::vector<std::error_code> completions{};
+    command_fixture fixture{};
+    couchbase::core::operations::upsert_request request{
+      named_collection_key(),
+      {},
+      {},
+      {},
+      {},
+      {},
+      couchbase::durability_level::none,
+      {},
+      { couchbase::make_fail_fast_retry_strategy() },
+    };
+    auto cmd = fixture.make_command(std::move(request));
+
+    cmd->start([&completions](std::error_code ec, std::optional<mcbp_message>&& /* msg */) {
+      completions.push_back(ec);
+    });
+    cmd->send_to(fixture.session());
+
+    assert_true(
+      fixture.session().unit_test_api().deliver_response(
+        couchbase::core::protocol::client_opcode::get_collection_id,
+        static_cast<std::uint16_t>(couchbase::core::key_value_status_code::unknown_collection),
+        cmd->opaque_.value()),
+      "GetCollectionID response delivered");
+    assert_eq(completions.size(), std::size_t{ 1 }, "command completes immediately");
+    assert_eq(completions.front(),
+              std::error_code{ couchbase::errc::common::collection_not_found },
+              "fail_fast surfaces collection_not_found");
+    assert_false(cmd->retry_backoff.is_constructed(), "no retry timer constructed");
+    assert_eq(cmd->request.retries.retry_attempts(), std::size_t{ 0 }, "zero retries recorded");
+    assert_true(cmd->request.retries.retry_reasons().empty(), "no retry reasons recorded");
+  }
+
+  // Path 2: document command with cached stale UID receives unknown_collection (0x88).
+  {
+    std::vector<std::error_code> completions{};
+    std::optional<std::uint16_t> observed_status{};
+    command_fixture fixture{};
+    couchbase::core::operations::upsert_request request{
+      named_collection_key(),
+      {},
+      {},
+      {},
+      {},
+      {},
+      couchbase::durability_level::none,
+      {},
+      { couchbase::make_fail_fast_retry_strategy() },
+    };
+    auto cmd = fixture.make_command(std::move(request));
+
+    cmd->start(
+      [&completions, &observed_status](std::error_code ec, std::optional<mcbp_message>&& msg) {
+        completions.push_back(ec);
+        if (msg) {
+          observed_status = msg->header.status();
+        }
+      });
+    fixture.session().update_collection_uid(cmd->request.id.collection_path(),
+                                            resolved_collection_uid);
+    cmd->send_to(fixture.session());
+
+    assert_true(
+      fixture.session().unit_test_api().deliver_response(
+        couchbase::core::protocol::client_opcode::upsert,
+        static_cast<std::uint16_t>(couchbase::core::key_value_status_code::unknown_collection),
+        cmd->request.opaque),
+      "upsert unknown_collection response delivered");
+    assert_eq(completions.size(), std::size_t{ 1 }, "command completes immediately");
+    assert_eq(completions.front(),
+              std::error_code{ couchbase::errc::common::collection_not_found },
+              "fail_fast surfaces collection_not_found");
+    assert_true(observed_status.has_value(), "server response preserved for error context");
+    assert_eq(
+      *observed_status,
+      static_cast<std::uint16_t>(couchbase::core::key_value_status_code::unknown_collection),
+      "status code matches unknown_collection");
+    assert_false(cmd->retry_backoff.is_constructed(), "no retry timer constructed");
+  }
+}
+
+void
+unknown_collection_with_short_timeout_retries_and_caps_backoff([[maybe_unused]] context& ctx)
+{
+  // Sub-500 ms timeout with default strategy schedules progressive short retries.
+  {
+    std::vector<std::error_code> completions{};
+    command_fixture fixture{};
+    couchbase::core::operations::upsert_request request{};
+    request.id = named_collection_key();
+    request.timeout = std::chrono::milliseconds{ 200 };
+    auto cmd = fixture.make_command(std::move(request));
+
+    cmd->start([&completions](std::error_code ec, std::optional<mcbp_message>&& /* msg */) {
+      completions.push_back(ec);
+    });
+    cmd->session_ = fixture.session();
+
+    const auto before = std::chrono::steady_clock::now();
+    cmd->handle_unknown_collection();
+    const auto after = std::chrono::steady_clock::now();
+
+    assert_eq(completions.size(), std::size_t{ 0 }, "short timeout schedules a retry");
+    assert_true(cmd->retry_backoff.expiry() >= before + std::chrono::milliseconds{ 1 } &&
+                  cmd->retry_backoff.expiry() <= after + std::chrono::milliseconds{ 10 },
+                "first retry scheduled with 1 ms backoff");
+    cmd->cancel(couchbase::retry_reason::do_not_retry);
+  }
+
+  // Backoff exceeding remaining budget (including milliseconds::max()) is capped without overflow.
+  for (const auto requested :
+       { std::chrono::milliseconds{ 60'000 }, std::chrono::milliseconds::max() }) {
+    std::vector<std::error_code> completions{};
+    command_fixture fixture{};
+    auto strategy = std::make_shared<recording_retry_strategy>(
+      std::vector<std::chrono::milliseconds>{ requested });
+    couchbase::core::operations::upsert_request request{
+      named_collection_key(),
+      {},
+      {},
+      {},
+      {},
+      {},
+      couchbase::durability_level::none,
+      std::chrono::milliseconds{ 5'000 },
+      { strategy },
+    };
+    auto cmd = fixture.make_command(std::move(request));
+
+    cmd->start([&completions](std::error_code ec, std::optional<mcbp_message>&& /* msg */) {
+      completions.push_back(ec);
+    });
+    cmd->session_ = fixture.session();
+
+    const auto before = std::chrono::steady_clock::now();
+    cmd->handle_unknown_collection();
+    const auto after = std::chrono::steady_clock::now();
+    assert_eq(completions.size(), std::size_t{ 0 }, "command waits for its deadline");
+    const auto margin = cmd->retry_backoff.expiry() - cmd->deadline_expiry_;
+    assert_true(margin >= std::chrono::milliseconds{ 0 } &&
+                  margin <= (after - before) + std::chrono::milliseconds{ 5 },
+                "backoff capped at deadline without overflow");
+    cmd->cancel(couchbase::retry_reason::do_not_retry);
+  }
+
+  // Expired deadline (remaining <= 0) with milliseconds::max() schedules a 1 ms wait.
+  {
+    std::vector<std::error_code> completions{};
+    command_fixture fixture{};
+    auto strategy = std::make_shared<recording_retry_strategy>(
+      std::vector<std::chrono::milliseconds>{ std::chrono::milliseconds::max() });
+    couchbase::core::operations::upsert_request request{
+      named_collection_key(),
+      {},
+      {},
+      {},
+      {},
+      {},
+      couchbase::durability_level::none,
+      std::chrono::milliseconds{ 5'000 },
+      { strategy },
+    };
+    auto cmd = fixture.make_command(std::move(request));
+
+    cmd->start([&completions](std::error_code ec, std::optional<mcbp_message>&& /* msg */) {
+      completions.push_back(ec);
+    });
+    cmd->session_ = fixture.session();
+    cmd->deadline_expiry_ = std::chrono::steady_clock::now() - std::chrono::milliseconds{ 10 };
+
+    const auto before = std::chrono::steady_clock::now();
+    cmd->handle_unknown_collection();
+    const auto after = std::chrono::steady_clock::now();
+    const auto expiry = cmd->retry_backoff.expiry();
+    assert_true(expiry >= before + std::chrono::milliseconds{ 1 } &&
+                  expiry <= after + std::chrono::milliseconds{ 10 },
+                "expired deadline schedules a bounded 1 ms wait without overflow");
+    cmd->cancel(couchbase::retry_reason::do_not_retry);
+  }
+
+  // Negative strategy duration clamps to 0 ms while deadline remains in the future.
+  {
+    std::vector<std::error_code> completions{};
+    command_fixture fixture{};
+    auto strategy = std::make_shared<recording_retry_strategy>(
+      std::vector<std::chrono::milliseconds>{ std::chrono::milliseconds{ -50 } });
+    couchbase::core::operations::upsert_request request{
+      named_collection_key(),
+      {},
+      {},
+      {},
+      {},
+      {},
+      couchbase::durability_level::none,
+      std::chrono::milliseconds{ 5'000 },
+      { strategy },
+    };
+    auto cmd = fixture.make_command(std::move(request));
+
+    cmd->start([&completions](std::error_code ec, std::optional<mcbp_message>&& /* msg */) {
+      completions.push_back(ec);
+    });
+    cmd->session_ = fixture.session();
+
+    const auto before = std::chrono::steady_clock::now();
+    cmd->handle_unknown_collection();
+    const auto after = std::chrono::steady_clock::now();
+    assert_true(cmd->retry_backoff.expiry() >= before &&
+                  cmd->retry_backoff.expiry() <= after + std::chrono::milliseconds{ 5 },
+                "negative duration clamps to zero");
+    cmd->cancel(couchbase::retry_reason::do_not_retry);
+  }
+}
+
+void
+unknown_collection_on_closed_bucket_cancels_without_arming_timer([[maybe_unused]] context& ctx)
+{
+  std::vector<std::error_code> completions{};
+  command_fixture fixture{};
+  couchbase::core::operations::upsert_request request{};
+  request.id = named_collection_key();
+  auto cmd = fixture.make_command(std::move(request));
+
+  fixture.close_bucket();
+  cmd->start([&completions](std::error_code ec, std::optional<mcbp_message>&& /* msg */) {
+    completions.push_back(ec);
+  });
+  cmd->session_ = fixture.session();
+
+  cmd->handle_unknown_collection();
+
+  assert_eq(completions.size(), std::size_t{ 1 }, "closed bucket cancels the command");
+  assert_eq(completions.front(),
+            std::error_code{ couchbase::errc::common::request_canceled },
+            "closed bucket reports request_canceled");
+  assert_eq(cmd->request.retries.retry_attempts(),
+            std::size_t{ 0 },
+            "closed bucket records no retry attempt");
+  assert_false(cmd->retry_backoff.is_constructed(), "no retry timer armed on closed bucket");
+}
+
+void
+unknown_collection_uses_bucket_default_retry_strategy_and_handles_null(
+  [[maybe_unused]] context& ctx)
+{
+  // Cluster default fail_fast is consulted when request strategy is null.
+  {
+    std::vector<std::error_code> completions{};
+    command_fixture fixture{ true, couchbase::make_fail_fast_retry_strategy(), true };
+    couchbase::core::operations::upsert_request request{};
+    request.id = named_collection_key();
+    auto cmd = fixture.make_command(std::move(request));
+    cmd->start([&completions](std::error_code ec, std::optional<mcbp_message>&& /* msg */) {
+      completions.push_back(ec);
+    });
+    cmd->session_ = fixture.session();
+
+    cmd->handle_unknown_collection();
+    assert_eq(completions.size(), std::size_t{ 1 }, "cluster fail_fast default completes command");
+    assert_eq(completions.front(),
+              std::error_code{ couchbase::errc::common::collection_not_found },
+              "cluster fail_fast default returns collection_not_found");
+  }
+
+  // Per-operation strategy overrides cluster default fail_fast.
+  {
+    std::vector<std::error_code> completions{};
+    command_fixture fixture{ true, couchbase::make_fail_fast_retry_strategy(), true };
+    auto op_strategy = std::make_shared<recording_retry_strategy>(
+      std::vector<std::chrono::milliseconds>{ std::chrono::milliseconds{ 15 } });
+    couchbase::core::operations::upsert_request request{
+      named_collection_key(), {}, {}, {}, {}, {}, couchbase::durability_level::none, {},
+      { op_strategy },
+    };
+    auto cmd = fixture.make_command(std::move(request));
+    cmd->start([&completions](std::error_code ec, std::optional<mcbp_message>&& /* msg */) {
+      completions.push_back(ec);
+    });
+    cmd->session_ = fixture.session();
+
+    cmd->handle_unknown_collection();
+    assert_eq(completions.size(), std::size_t{ 0 }, "per-op strategy overrides cluster default");
+    assert_eq(op_strategy->observed().size(), std::size_t{ 1 }, "per-op strategy consulted");
+    cmd->cancel(couchbase::retry_reason::do_not_retry);
+  }
+
+  // Both request and default strategies null returns collection_not_found without retrying.
+  {
+    std::vector<std::error_code> completions{};
+    command_fixture fixture{ true, nullptr, true };
+    couchbase::core::operations::upsert_request request{};
+    request.id = named_collection_key();
+    auto cmd = fixture.make_command(std::move(request));
+    cmd->start([&completions](std::error_code ec, std::optional<mcbp_message>&& /* msg */) {
+      completions.push_back(ec);
+    });
+    cmd->session_ = fixture.session();
+
+    cmd->handle_unknown_collection();
+    assert_eq(completions.size(), std::size_t{ 1 }, "null strategies complete immediately");
+    assert_eq(completions.front(),
+              std::error_code{ couchbase::errc::common::collection_not_found },
+              "null strategies return collection_not_found");
+  }
+}
+
+void
+always_retry_reason_caps_backoff_at_deadline([[maybe_unused]] context& ctx)
+{
+  std::vector<std::error_code> completions{};
+  command_fixture fixture{};
+  couchbase::core::operations::upsert_request request{};
+  request.id = named_collection_key();
+  request.timeout = std::chrono::milliseconds{ 150 };
+  auto cmd = fixture.make_command(std::move(request));
+  cmd->start([&completions](std::error_code ec, std::optional<mcbp_message>&& /* msg */) {
+    completions.push_back(ec);
+  });
+  // Advance to attempt 5 so controlled_backoff returns 1000 ms (> 150 ms timeout).
+  for (int i = 0; i < 5; ++i) {
+    cmd->request.retries.record_retry_attempt(couchbase::retry_reason::key_value_not_my_vbucket);
+  }
+
+  const auto before = std::chrono::steady_clock::now();
+  const auto backoff = couchbase::core::io::retry_orchestrator::decide_retry(
+    fixture.manager(), cmd, couchbase::retry_reason::key_value_not_my_vbucket);
+  const auto after = std::chrono::steady_clock::now();
+
+  assert_true(backoff.has_value(), "always_retry reason schedules a retry");
+  assert_true(*backoff <= std::chrono::milliseconds{ 155 },
+              "always_retry backoff is capped to the remaining deadline");
+  assert_true(before + *backoff >= cmd->deadline_expiry_ - std::chrono::milliseconds{ 5 } &&
+                before + *backoff <=
+                  cmd->deadline_expiry_ + (after - before) + std::chrono::milliseconds{ 5 },
+              "capped expiry aligns with deadline");
+  cmd->cancel(couchbase::retry_reason::do_not_retry);
+}
+
+void
+unknown_collection_on_cancellable_replica_command_honours_strategy([[maybe_unused]] context& ctx)
+{
+  // Retrying replica read runs retry timer callback on strand and re-issues GetCollectionID.
+  {
+    std::vector<std::error_code> completions{};
+    command_fixture fixture{};
+    auto strategy = std::make_shared<recording_retry_strategy>(
+      std::vector<std::chrono::milliseconds>{ std::chrono::milliseconds{ 1 } });
+    couchbase::core::impl::with_cancellation<couchbase::core::operations::get_replica_request>
+      request{
+        { named_collection_key(), std::chrono::milliseconds{ 5'000 }, 0, 0, { strategy } },
+      };
+    auto cmd = fixture.make_command(std::move(request));
+    cmd->start([&completions](std::error_code ec, std::optional<mcbp_message>&& /* msg */) {
+      completions.push_back(ec);
+    });
+    cmd->send_to(fixture.session());
+    fixture.io().poll();
+
+    const auto first_lookup = cmd->opaque_.value();
+    assert_true(
+      fixture.session().unit_test_api().deliver_response(
+        couchbase::core::protocol::client_opcode::get_collection_id,
+        static_cast<std::uint16_t>(couchbase::core::key_value_status_code::unknown_collection),
+        first_lookup),
+      "first GetCollectionID answer delivered");
+    // Run until the 1 ms backoff fires and dispatches the second GetCollectionID on the strand.
+    while (cmd->opaque_.value() == first_lookup &&
+           fixture.io().run_one_for(std::chrono::seconds{ 1 }) > 0) {
+    }
+    assert_true(cmd->opaque_.value() != first_lookup,
+                "replica command re-issued GetCollectionID after strategy backoff");
+    assert_eq(strategy->observed().size(), std::size_t{ 1 }, "replica strategy consulted");
+    cmd->cancel(couchbase::retry_reason::do_not_retry, false);
+    fixture.io().run();
+  }
+
+  // fail_fast replica read completes immediately with collection_not_found.
+  {
+    std::vector<std::error_code> completions{};
+    command_fixture fixture{};
+    couchbase::core::impl::with_cancellation<couchbase::core::operations::get_replica_request>
+      request{
+        {
+          named_collection_key(),
+          std::chrono::milliseconds{ 5'000 },
+          0,
+          0,
+          { couchbase::make_fail_fast_retry_strategy() },
+        },
+      };
+    auto cmd = fixture.make_command(std::move(request));
+    cmd->start([&completions](std::error_code ec, std::optional<mcbp_message>&& /* msg */) {
+      completions.push_back(ec);
+    });
+    cmd->send_to(fixture.session());
+    fixture.io().poll();
+
+    assert_true(
+      fixture.session().unit_test_api().deliver_response(
+        couchbase::core::protocol::client_opcode::get_collection_id,
+        static_cast<std::uint16_t>(couchbase::core::key_value_status_code::unknown_collection),
+        cmd->opaque_.value()),
+      "GetCollectionID answer delivered");
+    fixture.io().poll();
+    assert_eq(completions.size(), std::size_t{ 1 }, "fail_fast replica completes immediately");
+    assert_eq(completions.front(),
+              std::error_code{ couchbase::errc::common::collection_not_found },
+              "fail_fast replica reports collection_not_found");
+  }
+}
+
+void
+unknown_collection_evicts_stale_cached_uid_and_retries_through_manifest_lag(
+  [[maybe_unused]] context& ctx)
+{
+  // Part A: stale cached UID is evicted and a subsequent GetCollectionID 0x88 still retries.
+  {
+    std::vector<std::error_code> completions{};
+    command_fixture fixture{};
+    auto strategy =
+      std::make_shared<recording_retry_strategy>(std::vector<std::chrono::milliseconds>{
+        std::chrono::milliseconds{ 1 }, std::chrono::milliseconds{ 1 } });
+    couchbase::core::operations::upsert_request request{
+      named_collection_key(), {}, {}, {}, {}, {}, couchbase::durability_level::none, {},
+      { strategy },
+    };
+    auto cmd = fixture.make_command(std::move(request));
+    cmd->start([&completions](std::error_code ec, std::optional<mcbp_message>&& /* msg */) {
+      completions.push_back(ec);
+    });
+
+    const auto path = cmd->request.id.collection_path();
+    fixture.session().update_collection_uid(path, resolved_collection_uid);
+    cmd->send_to(fixture.session());
+    assert_true(cmd->request.id.is_collection_resolved(), "initial send used cached UID");
+
+    // Stale UID rejected with unknown_collection (0x88).
+    assert_true(
+      fixture.session().unit_test_api().deliver_response(
+        couchbase::core::protocol::client_opcode::upsert,
+        static_cast<std::uint16_t>(couchbase::core::key_value_status_code::unknown_collection),
+        cmd->request.opaque),
+      "stale UID upsert answer delivered");
+    assert_false(cmd->request.id.is_collection_resolved(),
+                 "stale UID cleared from request on unknown_collection");
+    assert_false(fixture.session().get_collection_uid(path).has_value(),
+                 "stale UID evicted from session cache");
+
+    // Backoff fires -> GetCollectionID sent -> server still lags and answers unknown_collection.
+    const auto stale_opaque = cmd->opaque_.value();
+    while (cmd->opaque_.value() == stale_opaque &&
+           fixture.io().run_one_for(std::chrono::seconds{ 1 }) > 0) {
+    }
+    const auto lookup_opaque = cmd->opaque_.value();
+    assert_true(
+      fixture.session().unit_test_api().deliver_response(
+        couchbase::core::protocol::client_opcode::get_collection_id,
+        static_cast<std::uint16_t>(couchbase::core::key_value_status_code::unknown_collection),
+        lookup_opaque),
+      "lagging GetCollectionID answer delivered");
+    assert_eq(
+      completions.size(), std::size_t{ 0 }, "lagging GetCollectionID retries after drop+recreate");
+    assert_eq(
+      cmd->request.retries.retry_attempts(), std::size_t{ 2 }, "second retry attempt recorded");
+    cmd->cancel(couchbase::retry_reason::do_not_retry);
+  }
+
+  // Part B: conditional eviction preserves a newer UID stored by a concurrent lookup.
+  {
+    command_fixture fixture{};
+    const auto path = named_collection_key().collection_path();
+    fixture.session().update_collection_uid(path, resolved_collection_uid + 1);
+    fixture.session().erase_collection_uid(path, resolved_collection_uid);
+    const auto current = fixture.session().get_collection_uid(path);
+    assert_true(current.has_value(), "newer UID remains cached");
+    assert_eq(*current, resolved_collection_uid + 1, "conditional erase keeps newer UID");
+  }
+}
 } // namespace
 
 auto
@@ -668,6 +1300,23 @@ tests() -> test_suite
         timeout::fast },
       { CASE(non_retried_command_never_constructs_retry_backoff_timer), {}, timeout::fast },
       { CASE(retried_command_constructs_and_cancels_retry_backoff_lazily), {}, timeout::fast },
+      { CASE(unknown_collection_retries_follow_default_controlled_backoff), {}, timeout::fast },
+      { CASE(unknown_collection_honours_custom_retry_strategy), {}, timeout::fast },
+      { CASE(unknown_collection_with_fail_fast_strategy_completes_with_collection_not_found),
+        {},
+        timeout::fast },
+      { CASE(unknown_collection_with_short_timeout_retries_and_caps_backoff), {}, timeout::fast },
+      { CASE(unknown_collection_on_closed_bucket_cancels_without_arming_timer), {}, timeout::fast },
+      { CASE(unknown_collection_uses_bucket_default_retry_strategy_and_handles_null),
+        {},
+        timeout::fast },
+      { CASE(always_retry_reason_caps_backoff_at_deadline), {}, timeout::fast },
+      { CASE(unknown_collection_on_cancellable_replica_command_honours_strategy),
+        {},
+        timeout::fast },
+      { CASE(unknown_collection_evicts_stale_cached_uid_and_retries_through_manifest_lag),
+        {},
+        timeout::fast },
     },
   };
 }

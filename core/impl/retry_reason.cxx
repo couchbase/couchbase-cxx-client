@@ -74,10 +74,10 @@ always_retry(retry_reason reason) -> bool
     case retry_reason::search_too_many_requests:
     case retry_reason::do_not_retry:
     case retry_reason::views_temporary_failure:
+    case retry_reason::key_value_collection_outdated:
       return false;
 
     case retry_reason::key_value_not_my_vbucket:
-    case retry_reason::key_value_collection_outdated:
     case retry_reason::views_no_active_partition:
       return true;
   }

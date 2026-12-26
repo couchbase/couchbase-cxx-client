@@ -48,6 +48,7 @@
 #include <tao/pegtl/parse_error.hpp>
 #include <tl/expected.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -214,31 +215,37 @@ public:
                                                                         id));
   }
 
-  auto handle_collection_unknown(const std::shared_ptr<mcbp::queue_request>& request) -> bool
+  auto handle_collection_unknown(const std::shared_ptr<mcbp::queue_request>& request)
+    -> mcbp::unknown_collection_outcome
   {
     /*
      * We cannot retry requests with no collection information.
      * This also prevents the GetCollectionID requests from being automatically retried.
      */
     if (request->scope_name_.empty() || request->collection_name_.empty()) {
-      return false;
+      return mcbp::unknown_collection_outcome::not_applicable;
     }
 
-    auto action =
-      retry_orchestrator::should_retry(request, retry_reason::key_value_collection_outdated);
-    auto retried = action.need_to_retry();
-    if (retried) {
-      auto timer = std::make_shared<asio::steady_timer>(io_);
-      timer->expires_after(action.duration());
-      timer->async_wait([self = shared_from_this(), request](auto error) {
-        if (error == asio::error::operation_aborted) {
-          return;
-        }
-        self->re_queue(request);
-      });
-      request->set_retry_backoff(timer);
+    auto action = retry_orchestrator::should_retry(
+      request, retry_reason::key_value_collection_outdated, default_retry_strategy_);
+    if (!action.need_to_retry()) {
+      reset_id(request->scope_name_, request->collection_name_);
+      return mcbp::unknown_collection_outcome::declined;
     }
-    return retried;
+    constexpr auto max_steady_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::duration::max());
+    const auto backoff =
+      std::clamp(action.duration(), std::chrono::milliseconds::zero(), max_steady_ms);
+    auto timer = std::make_shared<asio::steady_timer>(io_);
+    timer->expires_after(backoff);
+    timer->async_wait([self = shared_from_this(), request](auto error) {
+      if (error == asio::error::operation_aborted) {
+        return;
+      }
+      self->re_queue(request);
+    });
+    request->set_retry_backoff(timer);
+    return mcbp::unknown_collection_outcome::retried;
   }
 
   void re_queue(const std::shared_ptr<mcbp::queue_request>& request)
@@ -332,11 +339,12 @@ public:
     // and leak it. GetCollectionID resolution requests do not pass through here, so they never get
     // the hook and cannot recurse.
     request->on_unknown_collection_ = [weak_mgr = weak_from_this(),
-                                       weak_req =
-                                         std::weak_ptr<mcbp::queue_request>(request)]() -> bool {
+                                       weak_req = std::weak_ptr<mcbp::queue_request>(
+                                         request)]() -> mcbp::unknown_collection_outcome {
       auto mgr = weak_mgr.lock();
       auto req = weak_req.lock();
-      return (mgr && req) ? mgr->handle_collection_unknown(req) : false;
+      return (mgr && req) ? mgr->handle_collection_unknown(req)
+                          : mcbp::unknown_collection_outcome::not_applicable;
     };
 
     bool bypass_cache = (request->collection_id_ > 0) ||
@@ -467,7 +475,8 @@ collection_id_cache_entry_impl::refresh_collection_id(
           auto queue = self->swap_queue();
           queue->close();
           return queue->drain([self, ec](const auto& r) {
-            if (!self->manager_.lock()->handle_collection_unknown(r)) {
+            if (self->manager_.lock()->handle_collection_unknown(r) !=
+                mcbp::unknown_collection_outcome::retried) {
               r->try_callback({}, ec);
             }
           });

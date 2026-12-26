@@ -263,8 +263,18 @@ public:
            * back to a bounded collection-outdated retry with the same id, which still recovers
            * case 2.
            */
-          if (req->on_unknown_collection_ && req->on_unknown_collection_()) {
-            return;
+          if (req->on_unknown_collection_) {
+            switch (req->on_unknown_collection_()) {
+              case mcbp::unknown_collection_outcome::retried:
+                return;
+              case mcbp::unknown_collection_outcome::declined:
+                reason = retry_reason::do_not_retry;
+                break;
+              case mcbp::unknown_collection_outcome::not_applicable:
+                reason = retry_reason::key_value_collection_outdated;
+                break;
+            }
+            break;
           }
           reason = retry_reason::key_value_collection_outdated;
           break;
@@ -512,8 +522,12 @@ public:
       return true;
     }
 
+    constexpr auto max_steady_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::duration::max());
+    const auto backoff =
+      std::clamp(action.duration(), std::chrono::milliseconds::zero(), max_steady_ms);
     auto timer = std::make_shared<asio::steady_timer>(ctx_);
-    timer->expires_after(action.duration());
+    timer->expires_after(backoff);
     timer->async_wait([self = shared_from_this(), request](auto error) {
       if (!self->retry_backoff_queue_.remove(request)) {
         // close() completed it, or it was cancelled: either way it is done.

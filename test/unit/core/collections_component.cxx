@@ -30,8 +30,10 @@
 #include "core/utils/binary.hxx"
 #include "core/utils/json.hxx"
 
+#include <couchbase/best_effort_retry_strategy.hxx>
 #include <couchbase/collection.hxx>
 #include <couchbase/error_codes.hxx>
+#include <couchbase/fail_fast_retry_strategy.hxx>
 #include <couchbase/scope.hxx>
 
 #include <asio/io_context.hpp>
@@ -155,7 +157,8 @@ make_component(asio::io_context& io, const couchbase::core::cluster& cluster)
 {
   return { io,
            couchbase::core::dispatcher{ "a-bucket", couchbase::core::core_sdk_shim{ cluster } },
-           couchbase::core::collections_component_options{ 1024, nullptr } };
+           couchbase::core::collections_component_options{
+             1024, couchbase::make_best_effort_retry_strategy() } };
 }
 
 void
@@ -374,7 +377,9 @@ empty_scope_and_collection_names_bypass_cache_without_mutation([[maybe_unused]] 
   assert_eq(lookups, std::size_t{ 0 }, "no GetCollectionID lookup is started");
   assert_true(request->scope_name_.empty(), "scope_name_ remains empty");
   assert_true(request->collection_name_.empty(), "collection_name_ remains empty");
-  assert_false(request->on_unknown_collection_(), "no-collection requests are not retried");
+  assert_true(request->on_unknown_collection_() ==
+                couchbase::core::mcbp::unknown_collection_outcome::not_applicable,
+              "no-collection requests are not retried");
 }
 
 void
@@ -635,7 +640,9 @@ a_retry_after_unknown_collection_resolves_a_new_id([[maybe_unused]] context& ctx
   });
   assert_false(component.dispatch(request).has_value(), "the closed cluster rejects the request");
   assert_eq(request->collection_id_, std::uint32_t{ 0x42 }, "initial dispatch uses cached id");
-  assert_true(request->on_unknown_collection_(), "a retry is scheduled");
+  assert_true(request->on_unknown_collection_() ==
+                couchbase::core::mcbp::unknown_collection_outcome::retried,
+              "a retry is scheduled");
   while (calls == 0 && io.run_one_for(std::chrono::seconds{ 1 }) > 0) {
   }
   assert_eq(request->collection_id_, std::uint32_t{ 0x43 }, "the retry carries the new id");
@@ -762,6 +769,98 @@ every_drained_request_is_completed_with_its_own_error([[maybe_unused]] context& 
             couchbase::errc::network::cluster_closed,
             "the request behind the malformed scan gets the re-queue error");
 }
+
+void
+unknown_collection_retry_honours_request_retry_strategy([[maybe_unused]] context& ctx)
+{
+  asio::io_context io;
+  auto cluster = make_closed_cluster(io);
+  auto component = make_component(io, cluster);
+
+  std::shared_ptr<queue_request> lookup;
+  component.unit_test_api().intercept_collection_id_lookups(
+    [&lookup](std::shared_ptr<queue_request> request) {
+      lookup = std::move(request);
+    });
+
+  std::error_code observed{};
+  auto request = make_request([&observed](auto /* response */, auto /* req */, std::error_code ec) {
+    observed = ec;
+  });
+  request->retry_strategy_ = couchbase::make_fail_fast_retry_strategy();
+
+  assert_true(component.dispatch(request).has_value(), "the request starts a lookup");
+  assert_true(static_cast<bool>(lookup), "the lookup was handed to the interceptor");
+  lookup->cancel(couchbase::errc::common::collection_not_found);
+
+  assert_eq(observed,
+            couchbase::errc::common::collection_not_found,
+            "fail_fast strategy completes immediately with collection_not_found");
+  assert_eq(request->retry_attempts(), std::size_t{ 0 }, "no retry recorded");
+
+  // Component default_retry_strategy is used when request->retry_strategy_ is null.
+  couchbase::core::collections_component fail_fast_component{
+    io,
+    couchbase::core::dispatcher{ "a-bucket", couchbase::core::core_sdk_shim{ cluster } },
+    couchbase::core::collections_component_options{ 1024,
+                                                    couchbase::make_fail_fast_retry_strategy() },
+  };
+  std::shared_ptr<queue_request> default_lookup;
+  fail_fast_component.unit_test_api().intercept_collection_id_lookups(
+    [&default_lookup](std::shared_ptr<queue_request> req) {
+      default_lookup = std::move(req);
+    });
+  std::error_code default_observed{};
+  auto default_req =
+    make_request([&default_observed](auto /* response */, auto /* req */, std::error_code ec) {
+      default_observed = ec;
+    });
+  assert_true(fail_fast_component.dispatch(default_req).has_value(),
+              "request with null strategy starts lookup");
+  assert_true(static_cast<bool>(default_lookup), "lookup intercepted");
+  default_lookup->cancel(couchbase::errc::common::collection_not_found);
+  assert_eq(default_observed,
+            couchbase::errc::common::collection_not_found,
+            "component default fail_fast strategy completes with collection_not_found");
+  assert_eq(default_req->retry_attempts(), std::size_t{ 0 }, "no retry recorded for default");
+}
+
+void
+declined_unknown_collection_resets_cached_collection_id([[maybe_unused]] context& ctx)
+{
+  asio::io_context io;
+  auto cluster = make_closed_cluster(io);
+  auto component = make_component(io, cluster);
+
+  std::size_t lookups{ 0 };
+  std::uint32_t next_id{ 0x42U };
+  component.unit_test_api().intercept_collection_id_lookups(
+    [&](const std::shared_ptr<queue_request>& lookup) {
+      ++lookups;
+      lookup->try_callback(make_get_collection_id_response(next_id++), {});
+    });
+
+  assert_true(component.dispatch(make_request()).has_value(), "initial request caches 0x42");
+  assert_eq(lookups, std::size_t{ 1 }, "one lookup performed to seed cache");
+
+  auto fail_fast_req = make_request();
+  fail_fast_req->retry_strategy_ = couchbase::make_fail_fast_retry_strategy();
+  assert_false(component.dispatch(fail_fast_req).has_value(),
+               "closed cluster rejects cached dispatch");
+  assert_eq(fail_fast_req->collection_id_, std::uint32_t{ 0x42 }, "request carried stale 0x42");
+  assert_true(fail_fast_req->on_unknown_collection_() ==
+                couchbase::core::mcbp::unknown_collection_outcome::declined,
+              "fail_fast strategy declines unknown_collection retry");
+  assert_eq(
+    fail_fast_req->retry_attempts(), std::size_t{ 0 }, "declined request records 0 retries");
+
+  auto fresh_req = make_request();
+  fresh_req->retry_strategy_ = couchbase::make_fail_fast_retry_strategy();
+  assert_true(component.dispatch(fresh_req).has_value(),
+              "fresh request re-resolves invalidated cache entry");
+  assert_eq(lookups, std::size_t{ 2 }, "cache invalidation triggered a second lookup");
+  assert_eq(fresh_req->collection_id_, std::uint32_t{ 0x43 }, "fresh request receives 0x43");
+}
 } // namespace
 
 auto
@@ -794,6 +893,8 @@ tests() -> test_suite
       { CASE(drained_request_is_completed_when_direct_re_queue_fails), {}, timeout::fast },
       { CASE(drained_request_is_completed_when_assign_collection_id_fails), {}, timeout::fast },
       { CASE(every_drained_request_is_completed_with_its_own_error), {}, timeout::fast },
+      { CASE(unknown_collection_retry_honours_request_retry_strategy), {}, timeout::fast },
+      { CASE(declined_unknown_collection_resets_cached_collection_id), {}, timeout::fast },
     },
   };
 }

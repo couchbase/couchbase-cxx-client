@@ -35,6 +35,7 @@
 #include "core/protocol/hello_feature.hxx"
 #include "core/tls_context_provider.hxx"
 
+#include <couchbase/best_effort_retry_strategy.hxx>
 #include <couchbase/error_codes.hxx>
 #include <couchbase/retry_reason.hxx>
 #include <couchbase/retry_strategy.hxx>
@@ -208,8 +209,8 @@ get_collection_id_answered_unknown_collection_is_completed([[maybe_unused]] cont
       observed = ec;
       invoked.store(true);
     });
-  // key_value_collection_outdated is retried without consulting the strategy, so only the
-  // exclusion keeps the request from being parked.
+  // Even with a strategy that accepts every retry, the GetCollectionID exclusion keeps the request
+  // from being parked.
   request->retry_strategy_ = std::make_shared<retry_everything>();
 
   bucket->unit_test_api().resolve_response(
@@ -241,6 +242,7 @@ data_request_answered_unknown_collection_is_retried([[maybe_unused]] context& ct
     [&invoked](auto /* response */, auto /* request */, auto /* error */) {
       invoked.store(true);
     });
+  request->retry_strategy_ = couchbase::make_best_effort_retry_strategy();
 
   bucket->unit_test_api().resolve_response(
     request,
@@ -255,6 +257,72 @@ data_request_answered_unknown_collection_is_retried([[maybe_unused]] context& ct
     "the retry is recorded as collection outdated");
 
   request->cancel(couchbase::errc::common::request_canceled);
+}
+
+class counting_declining_strategy : public couchbase::retry_strategy
+{
+public:
+  auto retry_after(const couchbase::retry_request& /* request */,
+                   couchbase::retry_reason /* reason */) -> couchbase::retry_action override
+  {
+    calls_.fetch_add(1, std::memory_order_relaxed);
+    return couchbase::retry_action::do_not_retry();
+  }
+
+  [[nodiscard]] auto to_string() const -> std::string override
+  {
+    return "counting_declining_strategy";
+  }
+
+  [[nodiscard]] auto calls() const -> std::size_t
+  {
+    return calls_.load(std::memory_order_relaxed);
+  }
+
+private:
+  std::atomic<std::size_t> calls_{ 0 };
+};
+
+void
+declined_unknown_collection_hook_completes_without_reconsulting_strategy(
+  [[maybe_unused]] context& ctx)
+{
+  asio::io_context io;
+  couchbase::core::tls_context_provider tls{};
+  auto bucket = make_detached_bucket(io, tls);
+
+  std::atomic_bool invoked{ false };
+  std::error_code observed{};
+  auto strategy = std::make_shared<counting_declining_strategy>();
+  auto request = std::make_shared<queue_request>(
+    couchbase::core::protocol::magic::client_request,
+    couchbase::core::protocol::client_opcode::range_scan_create,
+    [&invoked, &observed](auto /* response */, auto /* request */, std::error_code ec) {
+      observed = ec;
+      invoked.store(true);
+    });
+  request->retry_strategy_ = strategy;
+  std::size_t hook_calls{ 0 };
+  request->on_unknown_collection_ = [&hook_calls]() {
+    ++hook_calls;
+    return couchbase::core::mcbp::unknown_collection_outcome::declined;
+  };
+
+  bucket->unit_test_api().resolve_response(
+    request,
+    make_response(couchbase::core::key_value_status_code::unknown_collection),
+    couchbase::errc::common::collection_not_found,
+    couchbase::retry_reason::do_not_retry,
+    {});
+
+  assert_eq(hook_calls, std::size_t{ 1 }, "unknown_collection hook invoked once");
+  assert_eq(strategy->calls(),
+            std::size_t{ 0 },
+            "fallback retry_orchestrator does not re-consult strategy after hook declines");
+  assert_true(invoked.load(), "declined hook completes the request");
+  assert_eq(observed,
+            couchbase::errc::common::collection_not_found,
+            "declined hook surfaces collection_not_found");
 }
 } // namespace
 
@@ -271,6 +339,9 @@ tests() -> test_suite
         timeout::fast },
       { CASE(get_collection_id_answered_unknown_collection_is_completed), {}, timeout::fast },
       { CASE(data_request_answered_unknown_collection_is_retried), {}, timeout::fast },
+      { CASE(declined_unknown_collection_hook_completes_without_reconsulting_strategy),
+        {},
+        timeout::fast },
     },
   };
 }

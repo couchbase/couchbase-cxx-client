@@ -29,9 +29,14 @@
 #include "core/operations/document_upsert.hxx"
 #include "core/operations/management/collections.hxx"
 
+#include <couchbase/fail_fast_retry_strategy.hxx>
+#include <couchbase/retry_strategy.hxx>
+
 #include <tao/json/value.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <stdexcept>
 
 TEST_CASE("integration: missing scope and collection", "[integration]")
@@ -269,4 +274,145 @@ TEST_CASE("integration: drop_guard drops its resource when an exception unwinds 
   REQUIRE(test::utils::wait_until([&]() {
     return !scope_exists();
   }));
+}
+
+namespace
+{
+class bounded_collection_retry_strategy : public couchbase::retry_strategy
+{
+public:
+  bounded_collection_retry_strategy(std::size_t max_retries, std::chrono::milliseconds delay)
+    : max_retries_{ max_retries }
+    , delay_{ delay }
+  {
+  }
+
+  auto retry_after(const couchbase::retry_request& request, couchbase::retry_reason reason)
+    -> couchbase::retry_action override
+  {
+    if (reason == couchbase::retry_reason::key_value_collection_outdated) {
+      outdated_calls_.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (request.retry_attempts() < max_retries_) {
+      return couchbase::retry_action{ delay_ };
+    }
+    return couchbase::retry_action::do_not_retry();
+  }
+
+  [[nodiscard]] auto to_string() const -> std::string override
+  {
+    return "bounded_collection_retry_strategy";
+  }
+
+  [[nodiscard]] auto outdated_calls() const -> std::size_t
+  {
+    return outdated_calls_.load(std::memory_order_relaxed);
+  }
+
+private:
+  std::size_t max_retries_;
+  std::chrono::milliseconds delay_;
+  std::atomic<std::size_t> outdated_calls_{ 0 };
+};
+} // namespace
+
+TEST_CASE("integration: immediate write to newly created collection succeeds without manifest wait",
+          "[integration]")
+{
+  test::utils::integration_test_guard integration;
+  test::utils::open_bucket(integration.cluster, integration.ctx.bucket);
+
+  if (!integration.cluster_version().supports_collections()) {
+    SKIP("cluster does not support collections");
+  }
+
+  const auto scope_name = test::utils::uniq_id("scope");
+  const test::utils::drop_guard drop_scope{
+    integration.cluster,
+    "scope " + scope_name,
+    couchbase::core::operations::management::scope_drop_request{ integration.ctx.bucket,
+                                                                 scope_name },
+  };
+
+  {
+    couchbase::core::operations::management::scope_create_request req{ integration.ctx.bucket,
+                                                                       scope_name };
+    auto resp = test::utils::execute(integration.cluster, req);
+    REQUIRE_SUCCESS(resp.ctx.ec);
+    // unknown_scope is terminal, so wait for the scope manifest before creating collections.
+    REQUIRE(test::utils::wait_until_collection_manifest_propagated(
+      integration.cluster, integration.ctx.bucket, resp.uid));
+  }
+
+  for (int i = 0; i < 3; ++i) {
+    const auto collection_name = test::utils::uniq_id("coll_" + std::to_string(i));
+    couchbase::core::operations::management::collection_create_request create_req{
+      integration.ctx.bucket, scope_name, collection_name
+    };
+    auto create_resp = test::utils::execute(integration.cluster, create_req);
+    REQUIRE_SUCCESS(create_resp.ctx.ec);
+
+    couchbase::core::operations::upsert_request upsert_req{
+      couchbase::core::document_id{ integration.ctx.bucket, scope_name, collection_name, "a" },
+      couchbase::core::utils::to_binary(R"({"v":1})"),
+    };
+    auto upsert_resp = test::utils::execute(integration.cluster, upsert_req);
+    REQUIRE_SUCCESS(upsert_resp.ctx.ec());
+  }
+}
+
+TEST_CASE("integration: missing collection honours custom and fail-fast retry strategies",
+          "[integration]")
+{
+  test::utils::integration_test_guard integration;
+  test::utils::open_bucket(integration.cluster, integration.ctx.bucket);
+
+  if (!integration.cluster_version().supports_collections()) {
+    SKIP("cluster does not support collections");
+  }
+
+  const couchbase::core::document_id missing_id{
+    integration.ctx.bucket, "_default", "missing_collection_cxxcbc936", "key"
+  };
+
+  SECTION("bounded custom retry strategy controls retry count and backoff")
+  {
+    auto strategy =
+      std::make_shared<bounded_collection_retry_strategy>(2, std::chrono::milliseconds{ 5 });
+    couchbase::core::operations::upsert_request req{
+      missing_id,
+      couchbase::core::utils::to_binary(R"({"v":1})"),
+      {},
+      {},
+      {},
+      {},
+      couchbase::durability_level::none,
+      {},
+      { strategy },
+    };
+    auto resp = test::utils::execute(integration.cluster, req);
+
+    REQUIRE(resp.ctx.ec() == couchbase::errc::common::collection_not_found);
+    REQUIRE(resp.ctx.retry_attempts() == 2);
+    REQUIRE(resp.ctx.retried_because_of(couchbase::retry_reason::key_value_collection_outdated));
+    REQUIRE(strategy->outdated_calls() == 3);
+  }
+
+  SECTION("fail-fast retry strategy returns collection_not_found without retrying")
+  {
+    couchbase::core::operations::upsert_request req{
+      missing_id,
+      couchbase::core::utils::to_binary(R"({"v":1})"),
+      {},
+      {},
+      {},
+      {},
+      couchbase::durability_level::none,
+      {},
+      { couchbase::make_fail_fast_retry_strategy() },
+    };
+    auto resp = test::utils::execute(integration.cluster, req);
+    REQUIRE(resp.ctx.ec() == couchbase::errc::common::collection_not_found);
+    REQUIRE(resp.ctx.retry_attempts() == 0);
+  }
 }

@@ -511,9 +511,6 @@ struct mcbp_command
           return;
         }
         if (ec == errc::common::collection_not_found) {
-          if (self->request.id.is_collection_resolved()) {
-            return self->invoke_handler(ec);
-          }
           return self->handle_unknown_collection();
         }
         if (ec) {
@@ -529,52 +526,61 @@ struct mcbp_command
   }
 
   void handle_unknown_collection(
-    std::shared_ptr<app_telemetry_value_recorder> telemetry_recorder = nullptr)
+    std::shared_ptr<app_telemetry_value_recorder> telemetry_recorder = nullptr,
+    std::optional<io::mcbp_message>&& msg = {})
   {
     // The server rejected the attempt in flight, which is then not applied. Reached from
     // GetCollectionID only before any attempt was written, when there is nothing to clear.
     state_.fetch_and(~state_written, std::memory_order_relaxed);
-    const auto backoff = std::chrono::milliseconds(500);
-    const auto time_left = deadline_expiry_ - std::chrono::steady_clock::now();
-    if (time_left < backoff) {
-      // Classified from the state the claim observed: without state_in_doubt no attempt may have
-      // been applied, so the timeout is unambiguous.
-      const auto observed = claim_completion();
-      if ((observed & state_completed) != 0) {
-        // An unknown_collection answer that lost the claim is still an answer from the server.
-        report_wire_response_orphan();
-        return;
-      }
-      CB_LOG_DEBUG(R"({} unknown collection response for "{}", time_left={}ms, id="{}")",
-                   session_->log_prefix(),
-                   logger::document(request.id),
-                   std::chrono::duration_cast<std::chrono::milliseconds>(time_left).count(),
-                   id());
-      request.retries.add_reason(retry_reason::key_value_collection_outdated);
-      return complete(
-        make_error_code(request.retries.idempotent() || (observed & state_in_doubt) == 0
-                          ? errc::common::unambiguous_timeout
-                          : errc::common::ambiguous_timeout),
-        {},
-        true,
-        std::move(telemetry_recorder));
+    if (completed_before_retry()) {
+      return;
     }
+
+    if (request.id.is_collection_resolved()) {
+      if (session_) {
+        session_->erase_collection_uid(request.id.collection_path(), request.id.collection_uid());
+      }
+      request.id.clear_collection_uid();
+    }
+
+    const auto reason = retry_reason::key_value_collection_outdated;
+    const auto backoff =
+      io::retry_orchestrator::decide_retry(manager_, this->shared_from_this(), reason);
+    if (!backoff.has_value()) {
+      CB_LOG_TRACE(R"({} not retrying unknown collection for "{}", attempts={}, id="{}")",
+                   session_ ? session_->log_prefix() : manager_->log_prefix(),
+                   logger::document(request.id),
+                   request.retries.retry_attempts(),
+                   id());
+      return invoke_handler(
+        errc::common::collection_not_found, std::move(msg), std::move(telemetry_recorder));
+    }
+
     if (!accept_retry()) {
       // The claim came first: nothing is armed, and a document answer is reported. A collection
       // lookup's answer has no wire-response scope, so it is not.
       report_wire_response_orphan();
       return;
     }
-    CB_LOG_DEBUG(R"({} unknown collection response for "{}", time_left={}ms, id="{}")",
-                 session_->log_prefix(),
-                 logger::document(request.id),
-                 std::chrono::duration_cast<std::chrono::milliseconds>(time_left).count(),
-                 id());
-    request.retries.add_reason(retry_reason::key_value_collection_outdated);
-    if (auto* collector = manager_->stats_collector(); collector != nullptr) {
-      collector->count_retry(retry_reason::key_value_collection_outdated);
+
+    if (manager_->is_closed()) {
+      return cancel(retry_reason::do_not_retry, /* is_timeout = */ false);
     }
-    retry_backoff.schedule(backoff, [self = this->shared_from_this()](std::error_code ec) mutable {
+
+    request.retries.record_retry_attempt(reason);
+    if (auto* collector = manager_->stats_collector(); collector != nullptr) {
+      collector->count_retry(reason);
+    }
+    const auto time_left = deadline_expiry_ - std::chrono::steady_clock::now();
+    CB_LOG_DEBUG(
+      R"({} unknown collection response for "{}", backoff={}ms, time_left={}ms, attempts={}, id="{}")",
+      session_ ? session_->log_prefix() : manager_->log_prefix(),
+      logger::document(request.id),
+      backoff->count(),
+      std::chrono::duration_cast<std::chrono::milliseconds>(time_left).count(),
+      request.retries.retry_attempts(),
+      id());
+    retry_backoff.schedule(*backoff, [self = this->shared_from_this()](std::error_code ec) mutable {
       if (ec == asio::error::operation_aborted) {
         return;
       }
@@ -775,7 +781,7 @@ struct mcbp_command
             retry_reason::key_value_not_my_vbucket, ec, msg.header.magic != 0);
         }
         if (status == key_value_status_code::unknown_collection) {
-          return self->handle_unknown_collection(std::move(telemetry_recorder));
+          return self->handle_unknown_collection(std::move(telemetry_recorder), std::move(msg));
         }
         if (status == key_value_status_code::config_only) {
           CB_LOG_DEBUG("{} server returned status 0x{:02x} ({}) meaning that the node does not "
