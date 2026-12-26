@@ -57,6 +57,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -101,6 +102,14 @@ public:
     }
   }
 
+  void reset_id(std::uint32_t expected_id) override
+  {
+    const std::scoped_lock lock(mutex_);
+    if (id_ == expected_id && id_ != unknown_collection_id && id_ != pending_collection_id) {
+      id_ = unknown_collection_id;
+    }
+  }
+
   void set_id(std::uint32_t id)
   {
     const std::scoped_lock lock(mutex_);
@@ -119,9 +128,11 @@ public:
       }
       body["collection"] = fmt::format("{:x}", collection_id);
       req->value_ = utils::json::generate_binary(body);
+      req->resolved_collection_id_ = collection_id;
       return {};
     }
     req->collection_id_ = collection_id;
+    req->resolved_collection_id_ = collection_id;
     return {};
   }
 
@@ -182,7 +193,9 @@ public:
     cache_.erase(build_key(scope_name, collection_name));
   }
 
-  void reset_id(std::string_view scope_name, std::string_view collection_name)
+  void reset_id(std::string_view scope_name,
+                std::string_view collection_name,
+                std::optional<std::uint32_t> expected_id = std::nullopt)
   {
     std::shared_ptr<collection_id_cache_entry_impl> entry;
     {
@@ -192,7 +205,11 @@ public:
       }
     }
     if (entry) {
-      entry->reset_id();
+      if (expected_id.has_value()) {
+        entry->reset_id(*expected_id);
+      } else {
+        entry->reset_id();
+      }
     }
   }
 
@@ -237,7 +254,10 @@ public:
     auto action = retry_orchestrator::should_retry(
       request, retry_reason::key_value_collection_outdated, default_retry_strategy_);
     if (!action.need_to_retry()) {
-      reset_id(request->scope_name_, request->collection_name_);
+      if (const auto rejected_id = request->resolved_collection_id_; rejected_id.has_value()) {
+        request->resolved_collection_id_.reset();
+        reset_id(request->scope_name_, request->collection_name_, rejected_id);
+      }
       return mcbp::unknown_collection_outcome::declined;
     }
     constexpr auto max_steady_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -264,7 +284,10 @@ public:
     auto cache_entry =
       get_and_maybe_insert(request->scope_name_, request->collection_name_, unknown_collection_id);
 
-    cache_entry->reset_id();
+    if (const auto rejected_id = request->resolved_collection_id_; rejected_id.has_value()) {
+      request->resolved_collection_id_.reset();
+      cache_entry->reset_id(*rejected_id);
+    }
 
     if (auto ec = cache_entry->dispatch(request); ec) {
       request->try_callback({}, ec);
