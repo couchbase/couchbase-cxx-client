@@ -19,6 +19,8 @@
 #include "framework/errors.hxx"
 #include "framework/test_registry.hxx"
 
+#include "utils/loopback_ports.hxx"
+
 #include "core/impl/dns_srv_tracker.hxx"
 #include "core/io/dns_client.hxx"
 #include "core/io/dns_codec.hxx"
@@ -28,7 +30,6 @@
 #include <couchbase/error_codes.hxx>
 
 #include <asio/buffer.hpp>
-#include <asio/error.hpp>
 #include <asio/executor_work_guard.hpp>
 #include <asio/io_context.hpp>
 #include <asio/ip/address.hpp>
@@ -197,38 +198,6 @@ extract_query_id(const std::uint8_t* data, std::size_t len) -> std::uint16_t
 {
   assert_true(len >= 2, "DNS query carries 2-byte transaction ID");
   return static_cast<std::uint16_t>((static_cast<std::uint16_t>(data[0]) << 8U) | data[1]);
-}
-
-auto
-bind_matched_tcp_and_udp_loopback(asio::io_context& io)
-  -> std::pair<asio::ip::tcp::acceptor, asio::ip::udp::socket>
-{
-  std::vector<asio::ip::tcp::acceptor> rejected_acceptors;
-  std::error_code last_ec;
-  constexpr int max_attempts = 32;
-
-  for (int attempt = 0; attempt < max_attempts; ++attempt) {
-    asio::ip::tcp::acceptor tcp_acceptor(
-      io, asio::ip::tcp::endpoint(asio::ip::address_v4::loopback(), 0));
-    const auto port = tcp_acceptor.local_endpoint().port();
-
-    asio::ip::udp::socket udp_server(io);
-    std::error_code ec;
-    udp_server.open(asio::ip::udp::v4(), ec);
-    if (!ec) {
-      udp_server.bind(asio::ip::udp::endpoint(asio::ip::address_v4::loopback(), port), ec);
-    }
-    if (!ec) {
-      return { std::move(tcp_acceptor), std::move(udp_server) };
-    }
-    last_ec = ec;
-    if (ec != asio::error::address_in_use && ec != asio::error::access_denied) {
-      break;
-    }
-    rejected_acceptors.push_back(std::move(tcp_acceptor));
-  }
-
-  throw std::system_error(last_ec, "bind matched TCP/UDP loopback port");
 }
 
 void
@@ -638,12 +607,12 @@ void
 udp_mismatched_truncated_packet_does_not_trigger_tcp_fallback([[maybe_unused]] context& ctx)
 {
   asio::io_context io;
-  auto matched = bind_matched_tcp_and_udp_loopback(io);
-  auto tcp_acceptor = std::move(matched.first);
-  auto udp_server = std::move(matched.second);
+  auto pair = utils::bind_loopback_udp_tcp_pair(io);
+  auto& udp_server = pair.udp;
+  auto& tcp_acceptor = pair.tcp;
+  const auto port = pair.port;
   asio::ip::udp::socket spoof_server(io,
                                      asio::ip::udp::endpoint(asio::ip::address_v4::loopback(), 0));
-  const auto port = tcp_acceptor.local_endpoint().port();
 
   std::size_t tcp_connections = 0;
   asio::ip::tcp::socket tcp_peer(io);
@@ -719,12 +688,12 @@ void
 udp_spoofed_burst_preserves_udp_deadline_and_falls_back_to_tcp([[maybe_unused]] context& ctx)
 {
   asio::io_context io;
-  auto matched = bind_matched_tcp_and_udp_loopback(io);
-  auto tcp_acceptor = std::move(matched.first);
-  auto udp_server = std::move(matched.second);
+  auto pair = utils::bind_loopback_udp_tcp_pair(io);
+  auto& udp_server = pair.udp;
+  auto& tcp_acceptor = pair.tcp;
+  const auto port = pair.port;
   asio::ip::udp::socket spoof_server(io,
                                      asio::ip::udp::endpoint(asio::ip::address_v4::loopback(), 0));
-  const auto port = tcp_acceptor.local_endpoint().port();
 
   std::array<std::uint8_t, 512> udp_buf{};
   asio::ip::udp::endpoint udp_peer{};
@@ -841,10 +810,10 @@ tcp_rejects_mismatched_id_question_and_owner_with_protocol_error([[maybe_unused]
 {
   auto run_tcp_case = [&](const std::function<dns_reply_spec(std::uint16_t)>& make_tcp_reply) {
     asio::io_context io;
-    auto matched = bind_matched_tcp_and_udp_loopback(io);
-    auto tcp_acceptor = std::move(matched.first);
-    auto udp_server = std::move(matched.second);
-    const auto port = tcp_acceptor.local_endpoint().port();
+    auto pair = utils::bind_loopback_udp_tcp_pair(io);
+    auto& udp_server = pair.udp;
+    auto& tcp_acceptor = pair.tcp;
+    const auto port = pair.port;
 
     std::array<std::uint8_t, 512> udp_buf{};
     asio::ip::udp::endpoint udp_peer{};
@@ -1061,10 +1030,10 @@ void
 tracker_delivers_no_nodes_when_srv_replies_fail_correlation([[maybe_unused]] context& ctx)
 {
   asio::io_context io;
-  auto matched = bind_matched_tcp_and_udp_loopback(io);
-  auto tcp_acceptor = std::move(matched.first);
-  auto udp_server = std::move(matched.second);
-  const auto port = tcp_acceptor.local_endpoint().port();
+  auto pair = utils::bind_loopback_udp_tcp_pair(io);
+  auto& udp_server = pair.udp;
+  auto& tcp_acceptor = pair.tcp;
+  const auto port = pair.port;
 
   std::array<std::uint8_t, 512> udp_buf{};
   asio::ip::udp::endpoint udp_peer{};

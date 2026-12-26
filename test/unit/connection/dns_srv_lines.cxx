@@ -20,6 +20,7 @@
 #include "framework/test_registry.hxx"
 
 #include "utils/fake_kv_node.hxx"
+#include "utils/loopback_ports.hxx"
 
 #include "core/cluster.hxx"
 #include "core/cluster_credentials.hxx"
@@ -32,10 +33,8 @@
 
 #include <couchbase/error_codes.hxx>
 
-#include <asio/error.hpp>
 #include <asio/executor_work_guard.hpp>
 #include <asio/io_context.hpp>
-#include <asio/ip/address_v4.hpp>
 #include <asio/ip/tcp.hpp>
 #include <asio/ip/udp.hpp>
 #include <asio/post.hpp>
@@ -53,8 +52,6 @@
 #include <initializer_list>
 #include <memory>
 #include <mutex>
-#include <random>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -67,76 +64,6 @@ namespace couchbase::test
 namespace
 {
 using namespace std::chrono_literals;
-
-// Binds both sockets to the same loopback port by probing random ports in the dynamic range,
-// avoiding contiguous OS-excluded port blocks on either protocol.
-auto
-bind_loopback_udp_tcp_pair(asio::ip::udp::socket& udp, asio::ip::tcp::acceptor& tcp)
-  -> std::uint16_t
-{
-  constexpr int max_attempts = 128;
-  constexpr std::uint32_t min_port = 49152;
-  constexpr std::uint32_t max_port = 65535;
-  thread_local std::mt19937 rng = [] {
-    std::random_device rd;
-    const auto now =
-      static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
-    std::seed_seq seed{
-      rd(),
-      rd(),
-      static_cast<std::uint32_t>(now),
-      static_cast<std::uint32_t>(now >> 32U),
-    };
-    return std::mt19937{ seed };
-  }();
-  std::uniform_int_distribution<std::uint32_t> dist{ min_port, max_port };
-
-  const auto loopback = asio::ip::address_v4::loopback();
-  std::uint16_t last_port = 0;
-  std::error_code last_ec{};
-  int attempts = 0;
-
-  for (int attempt = 1; attempt <= max_attempts; ++attempt) {
-    attempts = attempt;
-    const auto port = static_cast<std::uint16_t>(dist(rng));
-    last_port = port;
-    last_ec.clear();
-
-    std::error_code ec;
-    tcp.open(asio::ip::tcp::v4(), ec);
-    if (!ec) {
-      tcp.bind({ loopback, port }, ec);
-    }
-    if (!ec) {
-      tcp.listen(asio::socket_base::max_listen_connections, ec);
-    }
-    if (!ec) {
-      udp.open(asio::ip::udp::v4(), ec);
-    }
-    if (!ec) {
-      udp.bind({ loopback, port }, ec);
-    }
-    if (!ec) {
-      return port;
-    }
-
-    last_ec = ec;
-    std::error_code ignored;
-    udp.close(ignored);
-    tcp.close(ignored);
-
-    if (ec != asio::error::address_in_use && ec != asio::error::access_denied &&
-        ec != std::errc::address_in_use && ec != std::errc::permission_denied) {
-      break;
-    }
-  }
-
-  throw std::runtime_error("no free loopback UDP/TCP port for fake_nameserver after " +
-                           std::to_string(attempts) +
-                           " attempts (last port=" + std::to_string(last_port) +
-                           ", error=" + std::to_string(last_ec.value()) + " [" +
-                           last_ec.category().name() + "]: " + last_ec.message() + ")");
-}
 
 // A DNS server on loopback, reachable over UDP and TCP on one port number. In silent mode it reads
 // queries and never answers; the TCP side accepts and holds the connection, so a lookup runs into
@@ -157,7 +84,7 @@ public:
 
   fake_nameserver()
   {
-    port_ = bind_loopback_udp_tcp_pair(udp_, tcp_);
+    port_ = utils::bind_loopback_udp_tcp_pair(udp_, tcp_);
     receive();
     accept();
     thread_ = std::thread([this] {
