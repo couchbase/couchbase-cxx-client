@@ -27,7 +27,9 @@ namespace couchbase::core
 {
 auto
 retry_orchestrator::should_retry(const std::shared_ptr<mcbp::queue_request>& request,
-                                 retry_reason reason) -> retry_action
+                                 retry_reason reason,
+                                 const std::shared_ptr<retry_strategy>& default_strategy)
+  -> retry_action
 {
   if (always_retry(reason)) {
     auto duration = controlled_backoff(request->retry_attempts());
@@ -40,6 +42,9 @@ retry_orchestrator::should_retry(const std::shared_ptr<mcbp::queue_request>& req
   }
 
   auto strategy = request->retry_strategy();
+  if (strategy == nullptr) {
+    strategy = default_strategy;
+  }
   if (strategy == nullptr) {
     return retry_action::do_not_retry();
   }

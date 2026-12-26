@@ -56,7 +56,7 @@ recorded_attempts_are_counted_and_their_reasons_kept([[maybe_unused]] context& c
   assert_eq(reasons.count(retry_reason::key_value_locked), std::size_t{ 1 }, "locked");
 }
 
-// add_reason records a reason without an attempt, as a collection-outdated resend does.
+// add_reason records a reason without incrementing retry_attempts.
 void
 a_reason_added_without_an_attempt_is_reported([[maybe_unused]] context& ctx)
 {

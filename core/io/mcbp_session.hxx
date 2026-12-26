@@ -188,6 +188,7 @@ public:
     -> std::optional<key_value_error_map_info>;
   void handle_not_my_vbucket(const io::mcbp_message& msg) const;
   void update_collection_uid(const std::string& path, std::uint32_t uid);
+  void erase_collection_uid(const std::string& path, std::uint32_t expected_uid);
 
 private:
   std::shared_ptr<mcbp_session_impl> impl_{ nullptr };
