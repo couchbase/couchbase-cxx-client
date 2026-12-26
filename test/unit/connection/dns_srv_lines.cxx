@@ -458,19 +458,16 @@ lower(std::string text) -> std::string
   return text;
 }
 
-// A port on loopback whose TCP connections are refused: the TCP socket is bound and never listens.
-class refusing_port
+// A loopback port with nothing listening on it, so TCP connects are refused.
+auto
+refusing_port() -> std::uint16_t
 {
-public:
-  [[nodiscard]] auto port() const -> std::uint16_t
-  {
-    return socket_.local_endpoint().port();
-  }
-
-private:
-  asio::io_context io_{};
-  asio::ip::tcp::socket socket_{ io_, { asio::ip::make_address("127.0.0.1"), 0 } };
-};
+  asio::io_context io{};
+  asio::ip::tcp::acceptor acceptor{
+    io, asio::ip::tcp::endpoint{ asio::ip::make_address("127.0.0.1"), 0 }
+  };
+  return acceptor.local_endpoint().port();
+}
 
 // One lookup against a nameserver answering with `m`; returns the lines it logged.
 auto
@@ -849,9 +846,9 @@ a_timed_out_lookup_continues_with_the_hostname_as_the_seed_node([[maybe_unused]]
 void
 a_re_resolution_during_the_open_compares_with_the_given_hostname([[maybe_unused]] context& ctx)
 {
-  const refusing_port kv;
+  const auto kv_port = refusing_port();
   fake_nameserver dns;
-  dns.answer(fake_nameserver::mode::found, "127.0.0.1", kv.port());
+  dns.answer(fake_nameserver::mode::found, "127.0.0.1", kv_port);
   dns.answer_next(fake_nameserver::mode::nxdomain);
   const dns_log log;
 
@@ -866,7 +863,7 @@ a_re_resolution_during_the_open_compares_with_the_given_hostname([[maybe_unused]
   options.dns_config = core::io::dns::dns_config{ "127.0.0.1", dns.port(), scaled_budget(2s) };
   options.bootstrap_timeout = scaled_budget(10s);
   options.connect_timeout = scaled_budget(5s);
-  cluster.open(core::origin{ make_credentials(), "127.0.0.1", kv.port(), options },
+  cluster.open(core::origin{ make_credentials(), "127.0.0.1", kv_port, options },
                [](std::error_code) {
                });
   log.wait_for(2);
