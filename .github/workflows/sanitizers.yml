@@ -131,13 +131,14 @@ jobs:
           - tsan
           - ubsan
         # valgrind starts a new memcheck process per unit test, which puts the full suite past the
-        # 90-minute step budget below. Shard it four ways via ctest -I stride; the compile-time
+        # 90-minute step budget below. Shard it five ways via ctest -I stride; the compile-time
         # sanitizers finish in minutes and run unsharded.
         include:
-          - { sanitizer: valgrind, shard_index: 1, shard_total: 4 }
-          - { sanitizer: valgrind, shard_index: 2, shard_total: 4 }
-          - { sanitizer: valgrind, shard_index: 3, shard_total: 4 }
-          - { sanitizer: valgrind, shard_index: 4, shard_total: 4 }
+          - { sanitizer: valgrind, shard_index: 1, shard_total: 5 }
+          - { sanitizer: valgrind, shard_index: 2, shard_total: 5 }
+          - { sanitizer: valgrind, shard_index: 3, shard_total: 5 }
+          - { sanitizer: valgrind, shard_index: 4, shard_total: 5 }
+          - { sanitizer: valgrind, shard_index: 5, shard_total: 5 }
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
