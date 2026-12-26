@@ -198,21 +198,26 @@ public:
 
   void upsert(std::string scope_name, std::string collection_name, std::uint32_t id)
   {
-    const std::scoped_lock lock(cache_mutex_);
+    std::shared_ptr<collection_id_cache_entry_impl> entry;
+    {
+      const std::scoped_lock lock(cache_mutex_);
 
-    auto key = build_key(scope_name, collection_name);
+      auto key = build_key(scope_name, collection_name);
 
-    if (auto it = cache_.find(key); it != cache_.end()) {
-      it->second->set_id(id);
-      return;
+      if (auto it = cache_.find(key); it != cache_.end()) {
+        entry = it->second;
+      } else {
+        cache_.try_emplace(
+          key,
+          std::make_shared<collection_id_cache_entry_impl>(shared_from_this(),
+                                                           std::move(scope_name),
+                                                           std::move(collection_name),
+                                                           max_queue_size_,
+                                                           id));
+        return;
+      }
     }
-
-    cache_.try_emplace(key,
-                       std::make_shared<collection_id_cache_entry_impl>(shared_from_this(),
-                                                                        std::move(scope_name),
-                                                                        std::move(collection_name),
-                                                                        max_queue_size_,
-                                                                        id));
+    entry->set_id(id);
   }
 
   [[nodiscard]] auto handle_collection_unknown(const std::shared_ptr<mcbp::queue_request>& request)
@@ -224,6 +229,9 @@ public:
      */
     if (request->scope_name_.empty() || request->collection_name_.empty()) {
       return mcbp::unknown_collection_outcome::not_applicable;
+    }
+    if (request->is_cancelled()) {
+      return mcbp::unknown_collection_outcome::declined;
     }
 
     auto action = retry_orchestrator::should_retry(
@@ -250,6 +258,9 @@ public:
 
   void re_queue(const std::shared_ptr<mcbp::queue_request>& request)
   {
+    if (request->is_cancelled()) {
+      return;
+    }
     auto cache_entry =
       get_and_maybe_insert(request->scope_name_, request->collection_name_, unknown_collection_id);
 
@@ -344,7 +355,7 @@ public:
       auto mgr = weak_mgr.lock();
       auto req = weak_req.lock();
       return (mgr && req) ? mgr->handle_collection_unknown(req)
-                          : mcbp::unknown_collection_outcome::not_applicable;
+                          : mcbp::unknown_collection_outcome::declined;
     };
 
     bool bypass_cache = (request->collection_id_ > 0) ||

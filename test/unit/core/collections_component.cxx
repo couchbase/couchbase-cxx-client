@@ -879,6 +879,116 @@ declined_unknown_collection_resets_cached_collection_id([[maybe_unused]] context
   assert_eq(lookups, std::size_t{ 2 }, "cache invalidation triggered a second lookup");
   assert_eq(fresh_req->collection_id_, std::uint32_t{ 0x43 }, "fresh request receives 0x43");
 }
+
+void
+cancelled_request_cancels_huge_backoff_timer_and_preserves_cache([[maybe_unused]] context& ctx)
+{
+  class cancelling_max_backoff_strategy : public couchbase::retry_strategy
+  {
+  public:
+    explicit cancelling_max_backoff_strategy(std::weak_ptr<queue_request> target)
+      : target_{ std::move(target) }
+    {
+    }
+
+    auto retry_after(const couchbase::retry_request& /* request */,
+                     couchbase::retry_reason /* reason */) -> couchbase::retry_action override
+    {
+      if (auto req = target_.lock()) {
+        req->cancel(couchbase::errc::common::request_canceled);
+      }
+      return couchbase::retry_action{ std::chrono::milliseconds::max() };
+    }
+
+    [[nodiscard]] auto to_string() const -> std::string override
+    {
+      return "cancelling_max_backoff_strategy";
+    }
+
+  private:
+    std::weak_ptr<queue_request> target_;
+  };
+
+  asio::io_context io;
+  auto cluster = make_closed_cluster(io);
+  auto component = make_component(io, cluster);
+
+  std::size_t lookups{ 0 };
+  component.unit_test_api().intercept_collection_id_lookups(
+    [&lookups](const std::shared_ptr<queue_request>& lookup) {
+      ++lookups;
+      lookup->try_callback(make_get_collection_id_response(0x42U), {});
+    });
+
+  assert_true(component.dispatch(make_request()).has_value(), "initial request caches 0x42");
+  assert_eq(lookups, std::size_t{ 1 }, "one lookup performed");
+
+  std::weak_ptr<queue_request> observer;
+  {
+    auto req = make_request();
+    observer = req;
+    req->retry_strategy_ = std::make_shared<cancelling_max_backoff_strategy>(req);
+    assert_false(component.dispatch(req).has_value(), "closed cluster rejects cached dispatch");
+    assert_true(req->on_unknown_collection_() ==
+                  couchbase::core::mcbp::unknown_collection_outcome::retried,
+                "hook ran with clamped max backoff");
+  }
+
+  io.run();
+  assert_true(observer.expired(), "cancelled backoff timer released completed request immediately");
+
+  auto probe = make_request();
+  assert_false(component.dispatch(probe).has_value(), "cache entry remained populated");
+  assert_eq(probe->collection_id_, std::uint32_t{ 0x42 }, "cached 0x42 preserved");
+  assert_eq(lookups, std::size_t{ 1 }, "no spurious re-lookup triggered");
+}
+
+void
+concurrent_upsert_and_synchronous_dispatch_failure_do_not_deadlock([[maybe_unused]] context& ctx)
+{
+  asio::io_context io;
+  auto cluster = make_closed_cluster(io);
+  auto component = make_component(io, cluster);
+
+  std::atomic<std::uint32_t> counter{ 0x10U };
+  component.unit_test_api().intercept_collection_id_lookups(
+    [&counter](const std::shared_ptr<queue_request>& lookup) {
+      const auto id = counter.fetch_add(1, std::memory_order_relaxed);
+      if ((id % 2U) == 0U) {
+        // Succeed synchronously to exercise upsert() (`cache_mutex_` -> `entry->set_id`).
+        lookup->try_callback(make_get_collection_id_response(id), {});
+      } else {
+        // Fail synchronously while dispatch() holds `entry->mutex_` to exercise
+        // remove()/reset_id().
+        lookup->cancel(couchbase::errc::common::collection_not_found);
+      }
+    });
+
+  std::thread t1([&]() {
+    for (int i = 0; i < 200; ++i) {
+      component.unit_test_api().reset_collection_id("a-scope", "a-collection");
+      auto req = make_request();
+      req->retry_strategy_ = couchbase::make_fail_fast_retry_strategy();
+      static_cast<void>(component.dispatch(req));
+    }
+  });
+
+  std::thread t2([&]() {
+    for (int i = 0; i < 200; ++i) {
+      auto op = component.get_collection_id(
+        "a-scope",
+        "a-collection",
+        {},
+        [](couchbase::core::get_collection_id_result /* res */, std::error_code /* ec */) {
+        });
+      static_cast<void>(op);
+    }
+  });
+
+  t1.join();
+  t2.join();
+  assert_true(true, "concurrent upsert() and synchronous dispatch failures do not deadlock");
+}
 } // namespace
 
 auto
@@ -913,6 +1023,10 @@ tests() -> test_suite
       { CASE(every_drained_request_is_completed_with_its_own_error), {}, timeout::fast },
       { CASE(unknown_collection_retry_honours_request_retry_strategy), {}, timeout::fast },
       { CASE(declined_unknown_collection_resets_cached_collection_id), {}, timeout::fast },
+      { CASE(cancelled_request_cancels_huge_backoff_timer_and_preserves_cache), {}, timeout::fast },
+      { CASE(concurrent_upsert_and_synchronous_dispatch_failure_do_not_deadlock),
+        {},
+        timeout::slow },
     },
   };
 }
