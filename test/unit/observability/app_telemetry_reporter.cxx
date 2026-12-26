@@ -20,6 +20,7 @@
 #include "core/cluster_credentials.hxx"
 #include "core/cluster_options.hxx"
 #include "core/crypto/cbcrypto.h"
+#include "core/logger/logger.hxx"
 #include "core/origin.hxx"
 #include "core/platform/base64.h"
 #include "core/tls_context_provider.hxx"
@@ -43,6 +44,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -680,6 +682,305 @@ rejected_external_network_config_leaves_telemetry_meter_enabled(context& /* ctx 
   reporter.stop();
   io.run();
 }
+
+// Records the SDK log lines of one test.
+class log_capture
+{
+public:
+  log_capture()
+  {
+    couchbase::core::logger::register_log_callback(
+      [this](std::string_view message,
+             couchbase::core::logger::level level,
+             const couchbase::core::logger::log_location& /* location */) {
+        const std::scoped_lock lock(mutex_);
+        lines_.emplace_back(level, std::string{ message });
+      });
+  }
+  log_capture(const log_capture&) = delete;
+  log_capture(log_capture&&) = delete;
+  auto operator=(const log_capture&) -> log_capture& = delete;
+  auto operator=(log_capture&&) -> log_capture& = delete;
+  ~log_capture()
+  {
+    couchbase::core::logger::unregister_log_callback();
+  }
+
+  // The lines at `level` that contain `needle`.
+  [[nodiscard]] auto at(couchbase::core::logger::level level, std::string_view needle) const
+    -> std::vector<std::string>
+  {
+    const std::scoped_lock lock(mutex_);
+    std::vector<std::string> out;
+    for (const auto& [line_level, text] : lines_) {
+      if (line_level == level && text.find(needle) != std::string::npos) {
+        out.push_back(text);
+      }
+    }
+    return out;
+  }
+
+private:
+  mutable std::mutex mutex_{};
+  std::vector<std::pair<couchbase::core::logger::level, std::string>> lines_{};
+};
+
+auto
+user_endpoint_origin(std::uint16_t port) -> couchbase::core::origin
+{
+  couchbase::core::cluster_options options{};
+  options.enable_app_telemetry = true;
+  options.app_telemetry_endpoint = fmt::format("ws://127.0.0.1:{}/collect", port);
+  return couchbase::core::origin{ password_credentials(), "127.0.0.1", 11210, options };
+}
+
+void
+app_telemetry_disabled_by_the_user_is_logged_once(context& /* ctx */)
+{
+  const log_capture logs;
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  couchbase::core::cluster_options options{};
+  options.enable_app_telemetry = false;
+  couchbase::core::origin origin{ password_credentials(), "127.0.0.1", 11210, options };
+  couchbase::core::app_telemetry_reporter reporter{
+    std::make_shared<couchbase::core::app_telemetry_meter>(), origin, io, tls
+  };
+
+  auto config = cluster_config_with_collector(18091, "/_p/appTelemetry");
+  config.rev = 1;
+  reporter.update_config(config);
+  config.rev = 2;
+  reporter.update_config(config);
+  reporter.stop();
+
+  const auto lines = logs.at(couchbase::core::logger::level::info, "App telemetry is off");
+  assert_eq(lines.size(), std::size_t{ 1 }, "the reason is logged once at INFO");
+  assert_contains(lines[0], "disabled by the user", "the line gives the reason");
+}
+
+void
+app_telemetry_without_an_advertised_endpoint_is_logged_once(context& /* ctx */)
+{
+  const log_capture logs;
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  couchbase::core::cluster_options options{};
+  options.enable_app_telemetry = true;
+  couchbase::core::origin origin{ password_credentials(), "127.0.0.1", 11210, options };
+  couchbase::core::app_telemetry_reporter reporter{
+    std::make_shared<couchbase::core::app_telemetry_meter>(), origin, io, tls
+  };
+
+  auto config = cluster_config_with_collector(18091, "/_p/appTelemetry");
+  config.nodes[0].app_telemetry_path.reset();
+  config.rev = 1;
+  reporter.update_config(config);
+  config.rev = 2;
+  reporter.update_config(config);
+  reporter.stop();
+
+  const auto lines = logs.at(couchbase::core::logger::level::info, "App telemetry is off");
+  assert_eq(lines.size(), std::size_t{ 1 }, "the reason is logged once across two configs");
+  assert_contains(lines[0], "does not advertise a telemetry endpoint", "the line gives the reason");
+}
+
+void
+connecting_to_a_user_set_endpoint_is_logged_with_its_source(context& /* ctx */)
+{
+  const log_capture logs;
+  const auto result = collect_telemetry(user_endpoint_origin, [](std::uint16_t /* port */) {
+    return cluster_config_with_collector(18091, "/_p/appTelemetry");
+  });
+
+  assert_eq(result.telemetry_status, std::optional<std::uint8_t>{ 0 }, "the session was served");
+  const auto lines = logs.at(couchbase::core::logger::level::info, "Connected to app telemetry");
+  assert_eq(lines.size(), std::size_t{ 1 }, "one line at INFO");
+  assert_contains(lines[0], "ws://127.0.0.1:", "the line names the endpoint");
+  assert_contains(lines[0], "/collect", "the line names the endpoint path");
+  assert_contains(lines[0], "(from app_telemetry_endpoint setting)", "the line names the source");
+}
+
+void
+stopping_the_reporter_logs_one_disconnect(context& /* ctx */)
+{
+  const log_capture logs;
+  const auto result = collect_telemetry(user_endpoint_origin, [](std::uint16_t /* port */) {
+    return cluster_config_with_collector(18091, "/_p/appTelemetry");
+  });
+
+  assert_eq(result.telemetry_status, std::optional<std::uint8_t>{ 0 }, "the session was served");
+  const auto lines =
+    logs.at(couchbase::core::logger::level::info, "Disconnected from app telemetry");
+  assert_eq(lines.size(), std::size_t{ 1 }, "one connection, one line at INFO");
+  assert_contains(lines[0], "ws://127.0.0.1:", "the endpoint");
+  assert_contains(lines[0], " after ", "the uptime");
+  assert_contains(lines[0], "reporter stopped; not reconnecting", "the reason");
+}
+
+void
+connecting_to_a_cluster_advertised_endpoint_is_logged_with_its_source(context& /* ctx */)
+{
+  const log_capture logs;
+  const auto result = collect_telemetry(
+    [](std::uint16_t /* port */) {
+      couchbase::core::cluster_options options{};
+      options.enable_app_telemetry = true;
+      return couchbase::core::origin{ password_credentials(), "127.0.0.1", 11210, options };
+    },
+    [](std::uint16_t port) {
+      return cluster_config_with_collector(port, "/_p/appTelemetry");
+    });
+
+  assert_eq(result.telemetry_status, std::optional<std::uint8_t>{ 0 }, "the session was served");
+  const auto lines = logs.at(couchbase::core::logger::level::info, "Connected to app telemetry");
+  assert_eq(lines.size(), std::size_t{ 1 }, "one line at INFO");
+  assert_contains(lines[0], "/_p/appTelemetry", "the line names the endpoint path");
+  assert_contains(lines[0], "(from cluster config)", "the line names the source");
+}
+
+#ifdef __linux__
+// Linux drops a SYN to a listener whose accept queue is full, so a connect to it stays pending
+// until the connect deadline ends it.
+void
+an_expired_connect_deadline_is_logged_as_a_timeout(context& /* ctx */)
+{
+  const log_capture logs;
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  asio::ip::tcp::acceptor full{ io };
+  full.open(asio::ip::tcp::v4());
+  full.bind(asio::ip::tcp::endpoint{ asio::ip::make_address("127.0.0.1"), 0 });
+  full.listen(0);
+  const auto port = full.local_endpoint().port();
+
+  // Queue connections until one stays pending: the queue is then full.
+  std::vector<std::unique_ptr<asio::ip::tcp::socket>> queued{};
+  bool pending = false;
+  while (!pending && queued.size() < 16) {
+    auto& socket = queued.emplace_back(std::make_unique<asio::ip::tcp::socket>(io));
+    auto done = std::make_shared<bool>(false);
+    socket->async_connect(full.local_endpoint(), [done](std::error_code) {
+      *done = true;
+    });
+    io.restart();
+    io.run_for(scaled_budget(200ms));
+    pending = !*done;
+  }
+  assert_true(pending, "a connect to the listener stays pending");
+
+  couchbase::core::cluster_options options{};
+  options.enable_app_telemetry = true;
+  options.app_telemetry_endpoint = fmt::format("ws://127.0.0.1:{}/collect", port);
+  options.connect_timeout = 100ms;
+  couchbase::core::origin origin{ password_credentials(), "127.0.0.1", 11210, options };
+  couchbase::core::app_telemetry_reporter reporter{
+    std::make_shared<couchbase::core::app_telemetry_meter>(), origin, io, tls
+  };
+  reporter.update_config(cluster_config_with_collector(18091, "/_p/appTelemetry"));
+  io.restart();
+  const auto give_up = std::chrono::steady_clock::now() + scaled_budget(5s);
+  while (
+    logs.at(couchbase::core::logger::level::warn, "Failed to connect to app telemetry").empty() &&
+    std::chrono::steady_clock::now() < give_up) {
+    io.run_one_for(10ms);
+  }
+  reporter.stop();
+
+  const auto lines =
+    logs.at(couchbase::core::logger::level::warn, "Failed to connect to app telemetry");
+  assert_eq(lines.size(), std::size_t{ 1 }, "one failed attempt, one line at WARN");
+  assert_contains(lines[0], "unambiguous_timeout", "the deadline is reported as a timeout");
+}
+#endif
+
+void
+a_refused_connection_is_logged_as_a_warning_with_the_retry_delay(context& /* ctx */)
+{
+  const log_capture logs;
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  std::uint16_t port{};
+  {
+    // A port that was listening a moment ago and is not any more.
+    const asio::ip::tcp::acceptor probe{
+      io, asio::ip::tcp::endpoint{ asio::ip::make_address("127.0.0.1"), 0 }
+    };
+    port = probe.local_endpoint().port();
+  }
+  couchbase::core::cluster_options options{};
+  options.enable_app_telemetry = true;
+  options.app_telemetry_endpoint = fmt::format("ws://127.0.0.1:{}/collect", port);
+  // Windows reports a refused loopback connect only after about 2 s, the default connect timeout,
+  // so the connect deadline must not be able to end the attempt first.
+  options.connect_timeout = 20s;
+  couchbase::core::origin origin{ password_credentials(), "127.0.0.1", 11210, options };
+  couchbase::core::app_telemetry_reporter reporter{
+    std::make_shared<couchbase::core::app_telemetry_meter>(), origin, io, tls
+  };
+  reporter.update_config(cluster_config_with_collector(18091, "/_p/appTelemetry"));
+  // The first retry is at least 100 ms after the failure, so stopping at the first WARN sees one.
+  const auto give_up = std::chrono::steady_clock::now() + 15s;
+  while (
+    logs.at(couchbase::core::logger::level::warn, "Failed to connect to app telemetry").empty() &&
+    std::chrono::steady_clock::now() < give_up) {
+    io.run_one_for(10ms);
+  }
+  reporter.stop();
+
+  const auto lines =
+    logs.at(couchbase::core::logger::level::warn, "Failed to connect to app telemetry");
+  assert_eq(lines.size(), std::size_t{ 1 }, "one failed attempt, one line at WARN");
+  assert_contains(lines[0], fmt::format("ws://127.0.0.1:{}/collect", port), "the endpoint");
+  assert_contains(lines[0], "refused", "the underlying error");
+  assert_contains(lines[0], "; retrying in ", "the delay to the next attempt");
+  assert_eq(logs.at(couchbase::core::logger::level::info, "Disconnected from app telemetry").size(),
+            std::size_t{ 0 },
+            "a connection that never came up has no disconnect line");
+}
+
+void
+a_dropped_connection_is_logged_with_its_uptime_and_reason(context& /* ctx */)
+{
+  const log_capture logs;
+  captured_exchange result{};
+  asio::io_context io{};
+  asio::steady_timer give_up{ io };
+  asio::steady_timer after_drop{ io };
+  couchbase::core::tls_context_provider tls{};
+  std::unique_ptr<couchbase::core::app_telemetry_reporter> reporter{};
+  // The collector drops the connection once it has the report, and the reporter is left running.
+  telemetry_collector collector{ io, result, [&]() {
+                                  collector.close();
+                                  after_drop.expires_after(100ms);
+                                  after_drop.async_wait([&](std::error_code /* ec */) {
+                                    io.stop();
+                                  });
+                                } };
+  collector.accept();
+  const auto port = collector.port();
+  auto origin = user_endpoint_origin(port);
+  reporter = std::make_unique<couchbase::core::app_telemetry_reporter>(
+    std::make_shared<couchbase::core::app_telemetry_meter>(), origin, io, tls);
+  reporter->update_config(cluster_config_with_collector(18091, "/_p/appTelemetry"));
+  give_up.expires_after(4s);
+  give_up.async_wait([&](std::error_code ec) {
+    if (ec != asio::error::operation_aborted) {
+      io.stop();
+    }
+  });
+  io.run();
+  reporter->stop();
+
+  assert_eq(result.telemetry_status, std::optional<std::uint8_t>{ 0 }, "the session was served");
+  const auto lines =
+    logs.at(couchbase::core::logger::level::info, "Disconnected from app telemetry");
+  assert_eq(lines.size(), std::size_t{ 1 }, "one connection, one line at INFO");
+  assert_contains(lines[0], fmt::format("ws://127.0.0.1:{}/collect", port), "endpoint");
+  assert_contains(lines[0], " after ", "the uptime");
+  assert_contains(lines[0], "unable to read from the app telemetry socket", "the reason");
+  assert_contains(lines[0], "; reconnecting in ", "the delay to the next attempt");
+}
 } // namespace
 
 auto
@@ -698,6 +999,19 @@ tests() -> test_suite
       { CASE(a_connect_deadline_expiring_with_the_connect_does_not_end_the_session) },
 #endif
       { CASE(rejected_external_network_config_leaves_telemetry_meter_enabled) },
+      { CASE(app_telemetry_disabled_by_the_user_is_logged_once) },
+      { CASE(app_telemetry_without_an_advertised_endpoint_is_logged_once) },
+      { CASE(connecting_to_a_user_set_endpoint_is_logged_with_its_source) },
+      { CASE(stopping_the_reporter_logs_one_disconnect) },
+      { CASE(connecting_to_a_cluster_advertised_endpoint_is_logged_with_its_source) },
+      // Both wait longer for the WARN than the default budget allows.
+      { CASE(a_refused_connection_is_logged_as_a_warning_with_the_retry_delay),
+        {},
+        timeout::integration },
+#ifdef __linux__
+      { CASE(an_expired_connect_deadline_is_logged_as_a_timeout), {}, timeout::integration },
+#endif
+      { CASE(a_dropped_connection_is_logged_with_its_uptime_and_reason) },
     },
   };
 }
