@@ -19,6 +19,7 @@
 
 #include "core/io/streams.hxx"
 #include "core/utils/connection_string.hxx"
+#include "core/utils/url_codec.hxx"
 #include "topology/configuration.hxx"
 
 #include <spdlog/fmt/chrono.h>
@@ -26,10 +27,13 @@
 
 #include <tao/json.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <iterator>
 #include <mutex>
 #include <random>
+#include <string>
+#include <string_view>
 #include <utility>
 
 namespace tao::json
@@ -255,6 +259,20 @@ struct traits<couchbase::transactions::transactions_config::built> {
 
 namespace couchbase::core
 {
+namespace
+{
+// Credentials must not reach a log, even tagged for redaction. url_parse() accepts no URL with user
+// information, a query or a fragment.
+auto
+app_telemetry_endpoint_for_log(const std::string& endpoint) -> std::string
+{
+  if (endpoint.empty() || !utils::string_codec::url_parse(endpoint).host.empty()) {
+    return endpoint;
+  }
+  return "<invalid>";
+}
+} // namespace
+
 auto
 origin::to_json() const -> std::string
 {
@@ -320,7 +338,8 @@ origin::to_json() const -> std::string
             ? tao::json::value(options_.compression_min_ratio)
             : tao::json::value(fmt::format("{}", options_.compression_min_ratio)) },
         { "enable_app_telemetry", options_.enable_app_telemetry },
-        { "app_telemetry_endpoint", options_.app_telemetry_endpoint },
+        { "app_telemetry_endpoint",
+          app_telemetry_endpoint_for_log(options_.app_telemetry_endpoint) },
         { "app_telemetry_ping_interval", options_.app_telemetry_ping_interval },
         { "app_telemetry_ping_timeout", options_.app_telemetry_ping_timeout },
         { "app_telemetry_backoff_interval", options_.app_telemetry_backoff_interval },
@@ -470,6 +489,34 @@ auto
 couchbase::core::origin::connection_string() const -> const std::string&
 {
   return connection_string_;
+}
+
+auto
+couchbase::core::origin::connection_string_for_log() const -> std::string
+{
+  static constexpr std::string_view name{ "app_telemetry_endpoint=" };
+  std::string result{ connection_string_ };
+  if (const auto pos = result.find(name);
+      pos != std::string::npos && utils::parse_connection_string(result).error.has_value()) {
+    // The value can hold an unescaped '&', so its end is not known.
+    return result.replace(pos + name.size(), std::string::npos, "<invalid>");
+  }
+  for (auto pos = result.find(name); pos != std::string::npos; pos = result.find(name, pos)) {
+    const bool is_whole_name = pos > 0 && (result[pos - 1] == '?' || result[pos - 1] == '&');
+    pos += name.size();
+    if (!is_whole_name) {
+      continue;
+    }
+    const auto length = std::min(result.find('&', pos), result.size()) - pos;
+    const auto value = result.substr(pos, length);
+    const auto endpoint = utils::string_codec::url_decode(value);
+    // url_decode() pads the part it could decode with NULs when the value is malformed.
+    if (endpoint.find('\0') != std::string::npos ||
+        app_telemetry_endpoint_for_log(endpoint) != endpoint) {
+      result.replace(pos, length, "<invalid>");
+    }
+  }
+  return result;
 }
 auto
 couchbase::core::origin::uses_protostellar() const -> bool

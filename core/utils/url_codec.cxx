@@ -22,6 +22,7 @@
 #include <cctype>
 #include <climits>
 #include <cstdint>
+#include <limits>
 #include <regex>
 
 namespace couchbase::core::utils::string_codec
@@ -118,7 +119,6 @@ url_decode(Ti first, Ti last, To out, std::size_t& nout) -> bool
       char nextbuf[3] = { 0 };
       std::size_t jj = 0;
       ++first;
-      nextbuf[0] = *first;
       for (; first != last && jj < 2; ++jj) {
         // TODO(CXXCBC-549)
         nextbuf[jj] = *first; // NOLINT(cppcoreguidelines-pro-bounds-constant-array-index)
@@ -374,19 +374,26 @@ escape(const std::string& s, encoding mode) -> std::string
 auto
 url_parse(const std::string& src) -> url
 {
-  // very basic URL parser, only cares about scheme://host[:port][/path]
+  // very basic URL parser, only cares about scheme://host[:port][/path]. A URL with user
+  // information, even encoded, a query or a fragment does not match, so no part of the result holds
+  // credentials. Control characters do not match either: the host and the path go into the HTTP
+  // request.
   static const std::regex url_regexp{
-    R"(^([a-zA-Z][a-zA-Z\d+\-.]+):\/\/([^\/:]+)(?::(\d+))?(\/[^?#]*)?$)"
+    R"(^([a-zA-Z][a-zA-Z\d+\-.]+):\/\/([^\/:@?#%[:cntrl:]]+)(?::(\d{1,5}))?(\/[^?#[:cntrl:]]*)?$)"
   };
 
   url u{};
 
   std::smatch matches;
   if (std::regex_match(src, matches, url_regexp)) {
+    const auto port = matches[3].length() > 0 ? std::stoul(matches[3].str()) : 0;
+    if (port > std::numeric_limits<std::uint16_t>::max()) {
+      return u;
+    }
     u.scheme = matches[1].str();
     u.host = matches[2].str();
     if (matches[3].length() > 0) {
-      u.port = static_cast<std::uint16_t>(std::stoul(matches[3].str()));
+      u.port = static_cast<std::uint16_t>(port);
     } else {
       u.port = (u.scheme == "https" || u.scheme == "wss") ? 443 : 80;
     }

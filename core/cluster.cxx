@@ -869,7 +869,7 @@ public:
                 cpus == 0 ? std::string{ "unknown" } : std::to_string(cpus),
                 id_,
                 open_clusters.value(),
-                logger::user_data(origin_.connection_string()),
+                logger::user_data(origin_.connection_string_for_log()),
                 logger::user_data(origin_.to_json()));
     if (const auto limit = origin_.options().max_allowed_instances;
         limit > 0 && open_clusters.value() > limit) {
@@ -896,7 +896,7 @@ public:
         "(COUCHBASE_CXX_CLIENT_BUILD_COUCHBASE2 is off), so the couchbase2:// scheme cannot be "
         "served.",
         id_,
-        logger::user_data(origin_.connection_string()));
+        logger::user_data(origin_.connection_string_for_log()));
       stopped_ = true;
       release_open_count();
       work_.reset();

@@ -736,14 +736,11 @@ app_telemetry_meter::app_telemetry_meter()
 void
 app_telemetry_meter::disable()
 {
-  const std::scoped_lock lock{ impl_mutex_ };
+  std::unique_lock lock{ impl_mutex_ };
   if (!impl_->enabled()) {
     return;
   }
-  CB_LOG_DEBUG("Disable app telemetry meter.  {}",
-               tao::json::to_string(tao::json::value{
-                 { "nothing_to_report", impl_->nothing_to_report() },
-               }));
+  const bool nothing_to_report = impl_->nothing_to_report();
   // Bump the generation before swapping impl_: a per-connection cache
   // (app_telemetry_recorder_cache) reads the generation without this lock, so if the bump followed
   // the swap there would be a window in which the cache still observes the old generation while the
@@ -754,20 +751,34 @@ app_telemetry_meter::disable()
   // that has since moved.
   generation_.fetch_add(1, std::memory_order_relaxed);
   impl_ = std::make_unique<null_app_telemetry_meter_impl>();
+  lock.unlock();
+  // A logging failure must not reach the caller: it still has to stop or reconnect.
+  try {
+    CB_LOG_DEBUG("Disable app telemetry meter.  {}",
+                 tao::json::to_string(tao::json::value{
+                   { "nothing_to_report", nothing_to_report },
+                 }));
+  } catch (...) { // NOLINT(bugprone-empty-catch)
+  }
 }
 
 void
 app_telemetry_meter::enable()
 {
-  const std::scoped_lock lock{ impl_mutex_ };
+  std::unique_lock lock{ impl_mutex_ };
   if (impl_->enabled()) {
     return;
   }
-  CB_LOG_DEBUG("Enable app telemetry meter.");
   // Bump the generation before swapping impl_ (see disable() for the tolerated race): keep the same
   // bump-before-swap ordering so the cache's generation re-read reliably retires old recorders.
   generation_.fetch_add(1, std::memory_order_relaxed);
   impl_ = std::make_unique<default_app_telemetry_meter_impl>();
+  lock.unlock();
+  // See disable().
+  try {
+    CB_LOG_DEBUG("Enable app telemetry meter.");
+  } catch (...) { // NOLINT(bugprone-empty-catch)
+  }
 }
 
 void

@@ -799,6 +799,95 @@ no_line_holds_the_password([[maybe_unused]] context& ctx)
   }
 }
 
+void
+the_startup_line_omits_a_telemetry_endpoint_that_can_hold_credentials([[maybe_unused]] context& ctx)
+{
+  for (const std::string endpoint : {
+         "ws://alice:endpoint-secret@127.0.0.1:1/collect",
+         "ws://endpoint-secret@127.0.0.1:1/collect",
+         "ws://127.0.0.1:1/collect%3Ftoken%3Dendpoint-secret",
+         "ws://127.0.0.1%3Ftoken%3Dendpoint-secret",
+         "ws://alice%253Aendpoint-secret%2540127.0.0.1",
+       }) {
+    fake_kv_node node;
+    const captured_log log;
+    core_cluster cluster;
+    open_and_wait(cluster,
+                  node.connection_string() + "?app_telemetry_endpoint=" + endpoint +
+                    "&query_timeout=12345");
+    cluster.close();
+
+    const auto lines = startup_lines(log);
+    assert_eq(lines.size(), std::size_t{ 1 }, "the startup line was captured");
+    assert_contains(
+      lines.front(), R"("app_telemetry_endpoint":"<invalid>")", "the setting is marked");
+    for (const auto& entry : log.entries()) {
+      assert_true(entry.message.find("endpoint-secret") == std::string::npos,
+                  "no line holds the secret of " + endpoint + ": " + entry.message);
+    }
+  }
+}
+
+// An unescaped '&', '?', '=' or '%' in the value can make the connection string malformed, and
+// open() does not refuse such a string.
+void
+the_startup_line_omits_the_rest_of_a_malformed_connection_string([[maybe_unused]] context& ctx)
+{
+  for (const std::string endpoint : {
+         "ws://127.0.0.1:1/collect?a=1&token=endpoint-secret",
+         "ws://alice:pa&endpoint-secret@127.0.0.1:1",
+         "ws://alice:12&endpoint-secret@127.0.0.1:1",
+         "ws://127.0.0.1:1/endpoint-secret%",
+         "ws://127.0.0.1:1/app_telemetry_endpoint=endpoint-secret",
+       }) {
+    const captured_log log;
+    const auto input = "couchbase://127.0.0.1:1?app_telemetry_endpoint=" + endpoint;
+    const auto parsed = core::utils::parse_connection_string(input);
+    assert_true(parsed.error.has_value(), "malformed: " + input);
+    const core::origin origin{ credentials_for(password), parsed };
+    assert_eq(origin.connection_string_for_log(),
+              std::string{ "couchbase://127.0.0.1:1?app_telemetry_endpoint=<invalid>" },
+              "the value and what follows it are omitted");
+    assert_true(origin.to_json().find("endpoint-secret") == std::string::npos,
+                "the settings do not hold the secret of " + endpoint);
+  }
+}
+
+void
+the_startup_line_keeps_a_parameter_whose_name_ends_like_the_telemetry_endpoint(
+  [[maybe_unused]] context& ctx)
+{
+  const std::string input{ "couchbase://127.0.0.1:1?x_app_telemetry_endpoint=foo"
+                           "&app_telemetry_endpoint=not-a-url&query_timeout=12345" };
+  const auto parsed = core::utils::parse_connection_string(input);
+  assert_true(!parsed.error.has_value(), "well-formed: " + input);
+  const core::origin origin{ credentials_for(password), parsed };
+  assert_eq(origin.connection_string_for_log(),
+            std::string{ "couchbase://127.0.0.1:1?x_app_telemetry_endpoint=foo"
+                         "&app_telemetry_endpoint=<invalid>&query_timeout=12345" },
+            "only the value of app_telemetry_endpoint is replaced");
+}
+
+void
+the_startup_line_holds_a_usable_telemetry_endpoint([[maybe_unused]] context& ctx)
+{
+  fake_kv_node node;
+  const captured_log log;
+  const auto connection_string =
+    node.connection_string() +
+    "?app_telemetry_endpoint=ws%3A%2F%2F127.0.0.1:1/collect&query_timeout=12345";
+
+  core_cluster cluster;
+  open_and_wait(cluster, connection_string);
+
+  const auto lines = startup_lines(log);
+  assert_eq(lines.size(), std::size_t{ 1 }, "the startup line was captured");
+  assert_contains(lines.front(), connection_string, "the connection string is unchanged");
+  assert_contains(lines.front(),
+                  R"("app_telemetry_endpoint":"ws://127.0.0.1:1/collect")",
+                  "the setting is unchanged");
+}
+
 auto
 credential_update_lines(const captured_log& log) -> std::vector<std::string>
 {
@@ -997,6 +1086,10 @@ tests() -> test_suite
 #ifdef COUCHBASE_CXX_CLIENT_BUILD_COUCHBASE2
       { CASE(couchbase2_warns_about_the_endpoint_it_connects_to), {}, timeout::fast },
 #endif
+      { CASE(the_startup_line_omits_a_telemetry_endpoint_that_can_hold_credentials) },
+      { CASE(the_startup_line_omits_the_rest_of_a_malformed_connection_string) },
+      { CASE(the_startup_line_keeps_a_parameter_whose_name_ends_like_the_telemetry_endpoint) },
+      { CASE(the_startup_line_holds_a_usable_telemetry_endpoint) },
       { CASE(no_line_holds_the_password), {}, timeout::fast },
       { CASE(an_accepted_password_update_logs_one_line_with_the_username), {}, timeout::fast },
       { CASE(an_accepted_jwt_update_logs_the_expiry_and_no_part_of_the_token), {}, timeout::fast },

@@ -60,6 +60,9 @@ struct origin {
   auto operator=(const origin& other) -> origin&;
 
   [[nodiscard]] auto connection_string() const -> const std::string&;
+  // connection_string() without an app_telemetry_endpoint value that is not a plain URL, as such a
+  // value can hold credentials.
+  [[nodiscard]] auto connection_string_for_log() const -> std::string;
   // True when built from a couchbase2:// connection string (Protostellar transport). Lets the
   // connect path branch to the gRPC client without re-parsing the connection string.
   [[nodiscard]] auto uses_protostellar() const -> bool;
