@@ -115,6 +115,10 @@ public:
 
   std::string collection_name_{};
   std::string scope_name_{};
+  // Collection ID assigned by collections_component for the last dispatch attempt, including
+  // commands such as range_scan_create that encode the ID in JSON rather than
+  // packet::collection_id_.
+  std::optional<std::uint32_t> resolved_collection_id_{};
   std::size_t replica_index_{ 0 };
   std::uint32_t dispatched_config_generation_{ 0 };
   std::uint32_t refused_config_generation_{ 0 };

@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <system_error>
 
@@ -34,5 +35,6 @@ public:
   [[nodiscard]] virtual auto dispatch(std::shared_ptr<mcbp::queue_request> req)
     -> std::error_code = 0;
   virtual void reset_id() = 0;
+  virtual void reset_id(std::uint32_t expected_id) = 0;
 };
 } // namespace couchbase::core

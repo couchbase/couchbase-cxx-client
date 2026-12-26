@@ -85,18 +85,25 @@ make_request_for(std::string scope_name, std::string collection_name)
   return request;
 }
 
+template<typename Callback>
 auto
-make_range_scan_request() -> std::shared_ptr<queue_request>
+make_range_scan_request(Callback&& callback) -> std::shared_ptr<queue_request>
 {
   auto request =
     std::make_shared<queue_request>(couchbase::core::protocol::magic::client_request,
                                     couchbase::core::protocol::client_opcode::range_scan_create,
-                                    [](auto /* response */, auto /* request */, auto /* error */) {
-                                    });
+                                    std::forward<Callback>(callback));
   request->scope_name_ = "a-scope";
   request->collection_name_ = "a-collection";
   request->value_ = couchbase::core::utils::to_binary("{}");
   return request;
+}
+
+auto
+make_range_scan_request() -> std::shared_ptr<queue_request>
+{
+  return make_range_scan_request([](auto /* response */, auto /* request */, auto /* error */) {
+  });
 }
 
 auto
@@ -878,6 +885,153 @@ declined_unknown_collection_resets_cached_collection_id([[maybe_unused]] context
               "fresh request re-resolves invalidated cache entry");
   assert_eq(lookups, std::size_t{ 2 }, "cache invalidation triggered a second lookup");
   assert_eq(fresh_req->collection_id_, std::uint32_t{ 0x43 }, "fresh request receives 0x43");
+
+  // Same matching-ID invalidation for range_scan_create (ID encoded in JSON, collection_id_ == 0).
+  auto fail_fast_scan = make_range_scan_request();
+  fail_fast_scan->retry_strategy_ = couchbase::make_fail_fast_retry_strategy();
+  assert_false(component.dispatch(fail_fast_scan).has_value(),
+               "closed cluster rejects cached range_scan_create dispatch");
+  assert_eq(fail_fast_scan->collection_id_,
+            std::uint32_t{ 0 },
+            "range_scan_create keeps wire packet::collection_id_ at zero");
+  assert_eq(range_scan_collection_field(*fail_fast_scan),
+            std::string{ "43" },
+            "range_scan_create carries 0x43 in JSON");
+  assert_true(fail_fast_scan->on_unknown_collection_() ==
+                couchbase::core::mcbp::unknown_collection_outcome::declined,
+              "fail_fast strategy declines range_scan_create unknown_collection");
+  assert_eq(
+    fail_fast_scan->retry_attempts(), std::size_t{ 0 }, "declined range_scan_create has 0 retries");
+
+  auto fresh_scan = make_range_scan_request();
+  fresh_scan->retry_strategy_ = couchbase::make_fail_fast_retry_strategy();
+  assert_true(component.dispatch(fresh_scan).has_value(),
+              "fresh range_scan_create re-resolves invalidated cache entry");
+  assert_eq(lookups, std::size_t{ 3 }, "matching range_scan_create decline triggered lookup");
+  assert_eq(fresh_scan->collection_id_,
+            std::uint32_t{ 0 },
+            "fresh range_scan_create keeps packet::collection_id_ at zero");
+  assert_eq(range_scan_collection_field(*fresh_scan),
+            std::string{ "44" },
+            "fresh range_scan_create receives 0x44 in JSON");
+}
+
+void
+stale_unknown_collection_preserves_newer_cached_id([[maybe_unused]] context& ctx)
+{
+  for (const bool is_range_scan : { false, true }) {
+    auto make_op = [is_range_scan](auto&& cb) {
+      if (is_range_scan) {
+        return make_range_scan_request(std::forward<decltype(cb)>(cb));
+      }
+      return make_request(std::forward<decltype(cb)>(cb));
+    };
+
+    // Part A: declined stale 0x88 preserves newer cached 0x43.
+    {
+      asio::io_context io;
+      auto cluster = make_closed_cluster(io);
+      auto component = make_component(io, cluster);
+
+      std::size_t lookups{ 0 };
+      std::uint32_t next_id{ 0x42U };
+      component.unit_test_api().intercept_collection_id_lookups(
+        [&](const std::shared_ptr<queue_request>& lookup) {
+          ++lookups;
+          lookup->try_callback(make_get_collection_id_response(next_id++), {});
+        });
+
+      assert_true(component.dispatch(make_request()).has_value(), "initial lookup caches 0x42");
+      assert_eq(lookups, std::size_t{ 1 }, "one initial lookup");
+
+      auto stale_req = make_op([](auto, auto, auto) {
+      });
+      stale_req->retry_strategy_ = couchbase::make_fail_fast_retry_strategy();
+      assert_false(component.dispatch(stale_req).has_value(), "stale request dispatched with 0x42");
+
+      // Concurrent lookup updates the cached entry to 0x43.
+      auto refresh_op =
+        component.get_collection_id("a-scope",
+                                    "a-collection",
+                                    {},
+                                    [](couchbase::core::get_collection_id_result, std::error_code) {
+                                    });
+      assert_true(refresh_op.has_value(), "concurrent lookup succeeds");
+      assert_eq(lookups, std::size_t{ 2 }, "concurrent lookup ran");
+
+      // Stale 0x42 request now receives unknown_collection and declines.
+      assert_true(stale_req->on_unknown_collection_() ==
+                    couchbase::core::mcbp::unknown_collection_outcome::declined,
+                  "fail_fast declines stale unknown_collection");
+      assert_eq(stale_req->retry_attempts(), std::size_t{ 0 }, "zero retries recorded");
+
+      // Fresh request must hit cached 0x43 without triggering another GetCollectionID lookup.
+      auto fresh_req = make_op([](auto, auto, auto) {
+      });
+      assert_false(component.dispatch(fresh_req).has_value(),
+                   "fresh request hits preserved 0x43 cache entry");
+      assert_eq(lookups, std::size_t{ 2 }, "newer 0x43 was not invalidated");
+      if (is_range_scan) {
+        assert_eq(fresh_req->collection_id_, std::uint32_t{ 0 }, "range_scan packet cid stays 0");
+        assert_eq(range_scan_collection_field(*fresh_req),
+                  std::string{ "43" },
+                  "fresh range_scan_create uses preserved 0x43");
+      } else {
+        assert_eq(fresh_req->collection_id_, std::uint32_t{ 0x43 }, "fresh KV uses preserved 0x43");
+      }
+    }
+
+    // Part B: retried stale 0x88 preserves newer cached 0x43 and re-dispatches without extra
+    // lookup.
+    {
+      asio::io_context io;
+      auto cluster = make_closed_cluster(io);
+      auto component = make_component(io, cluster);
+
+      std::size_t lookups{ 0 };
+      std::uint32_t next_id{ 0x42U };
+      component.unit_test_api().intercept_collection_id_lookups(
+        [&](const std::shared_ptr<queue_request>& lookup) {
+          ++lookups;
+          lookup->try_callback(make_get_collection_id_response(next_id++), {});
+        });
+
+      assert_true(component.dispatch(make_request()).has_value(), "initial lookup caches 0x42");
+      assert_eq(lookups, std::size_t{ 1 }, "one initial lookup");
+
+      std::size_t callbacks{ 0 };
+      auto stale_req = make_op([&callbacks](auto, auto, auto) {
+        ++callbacks;
+      });
+      assert_false(component.dispatch(stale_req).has_value(), "stale request dispatched with 0x42");
+
+      auto refresh_op =
+        component.get_collection_id("a-scope",
+                                    "a-collection",
+                                    {},
+                                    [](couchbase::core::get_collection_id_result, std::error_code) {
+                                    });
+      assert_true(refresh_op.has_value(), "concurrent lookup updates cache to 0x43");
+      assert_eq(lookups, std::size_t{ 2 }, "concurrent lookup ran");
+
+      assert_true(stale_req->on_unknown_collection_() ==
+                    couchbase::core::mcbp::unknown_collection_outcome::retried,
+                  "best-effort retries stale unknown_collection");
+      while (callbacks == 0 && io.run_one_for(std::chrono::seconds{ 1 }) > 0) {
+      }
+      assert_eq(callbacks, std::size_t{ 1 }, "retried request completed via closed cluster");
+      assert_eq(lookups, std::size_t{ 2 }, "retry reused preserved 0x43 without extra lookup");
+      if (is_range_scan) {
+        assert_eq(stale_req->collection_id_, std::uint32_t{ 0 }, "range_scan packet cid stays 0");
+        assert_eq(range_scan_collection_field(*stale_req),
+                  std::string{ "43" },
+                  "retried range_scan_create carries preserved 0x43");
+      } else {
+        assert_eq(
+          stale_req->collection_id_, std::uint32_t{ 0x43 }, "retried KV carries preserved 0x43");
+      }
+    }
+  }
 }
 
 void
@@ -1023,6 +1177,7 @@ tests() -> test_suite
       { CASE(every_drained_request_is_completed_with_its_own_error), {}, timeout::fast },
       { CASE(unknown_collection_retry_honours_request_retry_strategy), {}, timeout::fast },
       { CASE(declined_unknown_collection_resets_cached_collection_id), {}, timeout::fast },
+      { CASE(stale_unknown_collection_preserves_newer_cached_id), {}, timeout::fast },
       { CASE(cancelled_request_cancels_huge_backoff_timer_and_preserves_cache), {}, timeout::fast },
       { CASE(concurrent_upsert_and_synchronous_dispatch_failure_do_not_deadlock),
         {},
