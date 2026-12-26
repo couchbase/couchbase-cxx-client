@@ -60,7 +60,7 @@ transaction_context::transaction_context(transactions& txns,
   , cluster_(txns.cluster_ref())
   , config_(config.apply(txns.config()))
   , deferred_elapsed_(0)
-  , cleanup_(txns.cleanup())
+  , cleanup_(txns.cleanup_ptr())
   , shutdown_registry_(txns.shutdown_registry_ptr())
   , delay_(std::make_unique<async_timed_exp_delay>(
       std::make_shared<asio::steady_timer>(cluster_.io_context()),
@@ -535,7 +535,7 @@ transaction_context::config() const -> const couchbase::transactions::transactio
 auto
 transaction_context::cleanup() -> transactions_cleanup&
 {
-  return cleanup_;
+  return *cleanup_;
 }
 
 auto
