@@ -19,7 +19,8 @@
 # test build tree and verifies every archive before upload.
 #
 # Each archive bundles:
-#   - `libcouchbase_cxx_client.so.<SOVERSION>` (symlink) and `.so.<VERSION>`
+#   - on Linux: `libcouchbase_cxx_client.so.<SOVERSION>` (symlink) and `.so.<VERSION>`
+#     (Windows test executables link `couchbase_cxx_client_static` statically)
 #   - `DartConfiguration.tcl` (required by `ctest --test-action memcheck`)
 #   - all `CTestTestfile.cmake`, `*_include*.cmake`, and `*_tests*.cmake` files
 #     across the build tree so `subdirs()` traversal stays valid, no
@@ -31,8 +32,9 @@
 # Before returning, the script moves the original build directory aside so
 # absolute paths embedded in `*_include*.cmake` cannot silently read from the
 # untrimmed tree, extracts each archive into a clean build directory at the
-# original path, and verifies CTest count parity, executable bits, and `ldd`
-# resolution.
+# original path, and verifies CTest count parity, executable bits, and shared
+# library resolution (`ldd` on Linux, `dumpbin`/`objdump` DLL import check on
+# Windows).
 #
 #   bin/package-test-artifacts.rb \
 #     --build-dir ./cmake-build-tests \
@@ -41,6 +43,7 @@
 #     --suite build-cng.tar.zst=cng \
 #     --suite build-integration.tar.zst=integration \
 #     --suite build-transaction.tar.zst=transaction
+#   bin/package-test-artifacts.rb --extract ARCHIVE.tar.zst --dest-dir DIR
 #   bin/package-test-artifacts.rb --self-test
 
 require "fileutils"
@@ -48,6 +51,7 @@ require "find"
 require "json"
 require "open3"
 require "optparse"
+require "rbconfig"
 require "set"
 require "tempfile"
 require "tmpdir"
@@ -60,6 +64,7 @@ module PackageTestArtifacts
   CTEST_METADATA_PATTERN = /\A(?:CTestTestfile\.cmake|DartConfiguration\.tcl|.+_(?:include|tests)(?:-[0-9a-f]+|_[^\/]+)?\.cmake)\z/.freeze
   CLIENT_SO_VERSIONED_PATTERN = /\Alibcouchbase_cxx_client\.so\.\d+/.freeze
   ANY_SO_PATTERN = /\.so(?:\.\d+)*\z/.freeze
+  ANY_DLL_PATTERN = /\.dll\z/i.freeze
   SKIP_WALK_DIRS = /\A(?:CMakeFiles|.*-src|.*-subbuild)\z/.freeze
 
   SuiteSpec = Struct.new(:archive_name, :labels)
@@ -67,10 +72,55 @@ module PackageTestArtifacts
 
   module_function
 
+  def default_platform
+    RbConfig::CONFIG["host_os"] =~ /mswin|mingw|cygwin/ ? :windows : :linux
+  end
+
+  def normalize_path(path)
+    File.expand_path(path.tr("\\", "/")).tr("\\", "/")
+  end
+
+  def path_within?(path, dir, platform: default_platform)
+    prefix = "#{dir}/"
+    if platform == :windows
+      path.downcase.start_with?(prefix.downcase)
+    else
+      path.start_with?(prefix)
+    end
+  end
+
+  def relative_to(path, dir)
+    path[(dir.length + 1)..]
+  end
+
+  def which(name)
+    exts = default_platform == :windows ? %w[.exe .cmd .bat] + [""] : [""]
+    ENV.fetch("PATH", "").split(File::PATH_SEPARATOR).each do |dir|
+      next unless File.directory?(dir)
+
+      exts.each do |ext|
+        candidate = File.join(dir, "#{name}#{ext}")
+        return candidate if File.file?(candidate) && File.executable?(candidate)
+      end
+    end
+    nil
+  end
+
+  def zstd_available?
+    !which("zstd").nil?
+  end
+
+  def bsdtar_with_zstd?
+    out, _err, st = Open3.capture3("tar", "--version")
+    st.success? && out.include?("bsdtar") && out.include?("libzstd")
+  rescue SystemCallError
+    false
+  end
+
   def parse_suite_spec(raw)
     name, labels_str = raw.split("=", 2)
     raise Error, "invalid --suite #{raw.inspect}: expected ARCHIVE=LABEL[,LABEL...]" if name.nil? || name.empty? || labels_str.nil? || labels_str.empty?
-    raise Error, "invalid archive name #{name.inspect}: must be a basename without '/'" if name.include?("/")
+    raise Error, "invalid archive name #{name.inspect}: must be a basename without path separator" if name.include?("/") || name.include?("\\")
 
     labels = labels_str.split(",").map(&:strip).reject(&:empty?).uniq
     raise Error, "suite #{name.inspect} specifies no labels" if labels.empty?
@@ -81,8 +131,9 @@ module PackageTestArtifacts
     SuiteSpec.new(name, labels)
   end
 
-  def query_ctest_json(build_dir, label_regex: nil, ctest_bin: "ctest")
-    cmd = [ctest_bin, "--test-dir", build_dir, "--show-only=json-v1"]
+  def query_ctest_json(build_dir, label_regex: nil, config: nil, ctest_bin: "ctest")
+    cmd = Array(ctest_bin) + ["--test-dir", build_dir, "--show-only=json-v1"]
+    cmd += ["-C", config] if config && !config.empty?
     cmd += ["--label-regex", label_regex] if label_regex
     out, err, status = Open3.capture3(*cmd)
     raise Error, "#{cmd.join(' ')} failed (exit #{status.exitstatus}): #{err.strip}" unless status.success?
@@ -92,12 +143,12 @@ module PackageTestArtifacts
     raise Error, "failed to parse ctest JSON output: #{e.message}"
   end
 
-  def parse_ctest_discovery(json, build_dir)
+  def parse_ctest_discovery(json, build_dir, platform: default_platform)
     tests = json["tests"]
     raise Error, "ctest JSON missing 'tests' array" unless tests.is_a?(Array)
     raise Error, "ctest reported zero tests in #{build_dir}" if tests.empty?
 
-    prefix = "#{build_dir}/"
+    norm_build_dir = normalize_path(build_dir)
     counts = Hash.new(0)
     executables = Hash.new { |h, k| h[k] = Set.new }
 
@@ -117,11 +168,11 @@ module PackageTestArtifacts
       command = entry["command"]
       raise Error, "test #{name.inspect} has empty command" unless command.is_a?(Array) && !command.empty?
 
-      exe = File.expand_path(command[0].to_s)
-      raise Error, "test #{name.inspect} executable #{exe} is outside build dir #{build_dir}" unless exe.start_with?(prefix)
+      exe = normalize_path(command[0].to_s)
+      raise Error, "test #{name.inspect} executable #{exe} is outside build dir #{norm_build_dir}" unless path_within?(exe, norm_build_dir, platform: platform)
       raise Error, "test #{name.inspect} executable is missing or not executable: #{exe}" unless File.file?(exe) && File.executable?(exe)
 
-      rel = exe.delete_prefix(prefix)
+      rel = relative_to(exe, norm_build_dir)
       executables[label].add(rel)
       counts[label] += 1
     end
@@ -129,23 +180,41 @@ module PackageTestArtifacts
     DiscoveryResult.new(counts, executables)
   end
 
-  def collect_shared_runtime_files(build_dir)
-    prefix = "#{build_dir}/"
+  def collect_build_dll_basenames(build_dir)
+    dlls = Set.new
+    Find.find(build_dir) do |path|
+      next if path == build_dir
+
+      base = File.basename(path)
+      if File.directory?(path) && !File.symlink?(path)
+        Find.prune if base.match?(SKIP_WALK_DIRS)
+        next
+      end
+
+      dlls.add(base.downcase) if base.match?(ANY_DLL_PATTERN)
+    end
+    dlls
+  end
+
+  def collect_shared_runtime_files(build_dir, platform: default_platform)
+    norm_build_dir = normalize_path(build_dir)
     runtime = Set.new
     versioned_so_files = []
     stray_so_files = []
 
-    Dir.children(build_dir).sort.each do |entry|
-      full = File.join(build_dir, entry)
-      if entry.match?(CLIENT_SO_VERSIONED_PATTERN) && (File.file?(full) || File.symlink?(full))
-        versioned_so_files << entry
-        runtime.add(entry)
+    if platform == :linux
+      Dir.children(build_dir).sort.each do |entry|
+        full = File.join(build_dir, entry)
+        if entry.match?(CLIENT_SO_VERSIONED_PATTERN) && (File.file?(full) || File.symlink?(full))
+          versioned_so_files << entry
+          runtime.add(entry)
+        end
       end
-    end
 
-    raise Error, "no versioned libcouchbase_cxx_client.so.* found in #{build_dir}" if versioned_so_files.empty?
-    unless versioned_so_files.any? { |f| File.file?(File.join(build_dir, f)) && !File.symlink?(File.join(build_dir, f)) }
-      raise Error, "versioned libcouchbase_cxx_client.so.* entries in #{build_dir} contain no regular file"
+      raise Error, "no versioned libcouchbase_cxx_client.so.* found in #{build_dir}" if versioned_so_files.empty?
+      unless versioned_so_files.any? { |f| File.file?(File.join(build_dir, f)) && !File.symlink?(File.join(build_dir, f)) }
+        raise Error, "versioned libcouchbase_cxx_client.so.* entries in #{build_dir} contain no regular file"
+      end
     end
 
     dart_cfg = File.join(build_dir, "DartConfiguration.tcl")
@@ -162,8 +231,9 @@ module PackageTestArtifacts
         next
       end
 
-      rel = path.delete_prefix(prefix)
-      if base.match?(ANY_SO_PATTERN)
+      norm_path = normalize_path(path)
+      rel = relative_to(norm_path, norm_build_dir)
+      if platform == :linux && base.match?(ANY_SO_PATTERN)
         unless !rel.include?("/") && base.start_with?("libcouchbase_cxx_client.so")
           stray_so_files << rel
         end
@@ -182,31 +252,66 @@ module PackageTestArtifacts
   end
 
   def create_tar_zst(build_dir, rel_paths, archive_path)
+    archive_path = File.expand_path(archive_path)
     FileUtils.mkdir_p(File.dirname(archive_path))
     Tempfile.create(["artifact-files-", ".txt"]) do |list|
-      rel_paths.each { |p| list.puts(p) }
+      # Write LF-only relative paths in binary mode: MSYS2 GNU tar does not
+      # strip CR from -T lists and interprets drive letters in -T/-C as hosts.
+      list.binmode
+      rel_paths.each { |p| list.write("#{p}\n") }
       list.flush
 
-      statuses = Open3.pipeline(
-        ["tar", "-C", build_dir, "-T", list.path, "-cf", "-"],
-        ["zstd", "-T0", "-3", "-q", "-f", "-o", archive_path]
-      )
-      statuses.each_with_index do |st, idx|
-        tool = idx == 0 ? "tar" : "zstd"
-        raise Error, "#{tool} failed while creating #{archive_path} (exit #{st.exitstatus})" unless st.success?
+      if zstd_available?
+        statuses = Open3.pipeline(
+          ["tar", "-T", "-", "-cf", "-"],
+          ["zstd", "-T0", "-3", "-q", "-f", "-o", archive_path],
+          chdir: build_dir,
+          in: [list.path, "rb"]
+        )
+        statuses.each_with_index do |st, idx|
+          tool = idx == 0 ? "tar" : "zstd"
+          raise Error, "#{tool} failed while creating #{archive_path} (exit #{st.exitstatus})" unless st.success?
+        end
+      elsif bsdtar_with_zstd?
+        # Windows bsdtar opens stdout in text mode for "-cf -", corrupting zstd frames;
+        # passing archive_path to -cf is safe because bsdtar handles drive letters natively.
+        statuses = Open3.pipeline(
+          ["tar", "--zstd", "-T", "-", "-cf", archive_path],
+          chdir: build_dir,
+          in: [list.path, "rb"]
+        )
+        unless statuses.all?(&:success?)
+          raise Error, "tar --zstd failed while creating #{archive_path} (exit #{statuses.map(&:exitstatus).join(',')})"
+        end
+      else
+        raise Error, "zstd not found on PATH and tar does not support --zstd"
       end
     end
   end
 
   def extract_tar_zst(archive_path, dest_dir)
+    archive_path = File.expand_path(archive_path)
     FileUtils.mkdir_p(dest_dir)
-    statuses = Open3.pipeline(
-      ["zstd", "-d", "-T0", "-q", "-c", archive_path],
-      ["tar", "-C", dest_dir, "-xf", "-"]
-    )
-    statuses.each_with_index do |st, idx|
-      tool = idx == 0 ? "zstd" : "tar"
-      raise Error, "#{tool} failed while extracting #{archive_path} (exit #{st.exitstatus})" unless st.success?
+    if zstd_available?
+      statuses = Open3.pipeline(
+        ["zstd", "-d", "-T0", "-q", "-c", archive_path],
+        ["tar", "-xf", "-"],
+        chdir: dest_dir
+      )
+      statuses.each_with_index do |st, idx|
+        tool = idx == 0 ? "zstd" : "tar"
+        raise Error, "#{tool} failed while extracting #{archive_path} (exit #{st.exitstatus})" unless st.success?
+      end
+    elsif bsdtar_with_zstd?
+      statuses = Open3.pipeline(
+        ["tar", "--zstd", "-xf", archive_path],
+        chdir: dest_dir
+      )
+      unless statuses.all?(&:success?)
+        raise Error, "tar --zstd failed while extracting #{archive_path} (exit #{statuses.map(&:exitstatus).join(',')})"
+      end
+    else
+      raise Error, "zstd not found on PATH and tar does not support --zstd"
     end
   end
 
@@ -248,9 +353,71 @@ module PackageTestArtifacts
     validate_ldd_output(binary_path, out, build_dir, forbidden_dir: forbidden_dir)
   end
 
-  def verify_archive(archive_path, spec, build_dir, expected_discovery, forbidden_dir:, ctest_bin: "ctest", ldd_bin: "ldd", run_ldd: true)
+  def parse_dumpbin_dependents(output)
+    dlls = []
+    in_deps = false
+    output.gsub("\r\n", "\n").each_line(chomp: true) do |line|
+      stripped = line.strip
+      if stripped == "Image has the following dependencies:" ||
+         stripped == "Image has the following delay load dependencies:"
+        in_deps = true
+        next
+      end
+      next unless in_deps
+
+      if stripped == "Summary"
+        break
+      elsif stripped.match?(/\A[^\s]+\.dll\z/i)
+        dlls << stripped
+      end
+    end
+    dlls
+  end
+
+  def parse_objdump_dll_names(output)
+    dlls = []
+    output.gsub("\r\n", "\n").each_line(chomp: true) do |line|
+      match = line.strip.match(/\ADLL Name:\s+(\S+\.dll)\z/i)
+      dlls << match[1] if match
+    end
+    dlls
+  end
+
+  def validate_windows_dll_imports(binary_path, imported_dlls, unpackaged_build_dlls)
+    forbidden = imported_dlls.select { |dll| unpackaged_build_dlls.include?(dll.downcase) }
+    return if forbidden.empty?
+
+    raise Error, "#{binary_path} imports unpackaged build-tree DLL(s): #{forbidden.uniq.sort.join(', ')}"
+  end
+
+  def check_binary_windows_deps(binary_path, unpackaged_build_dlls, dumpbin_bin: :auto, objdump_bin: :auto)
+    return if unpackaged_build_dlls.empty?
+
+    dumpbin_bin = which("dumpbin") if dumpbin_bin == :auto
+    objdump_bin = which("objdump") if objdump_bin == :auto
+
+    if dumpbin_bin
+      out, err, status = Open3.capture3(dumpbin_bin, "/nologo", "/dependents", binary_path)
+      raise Error, "dumpbin /dependents #{binary_path} failed (exit #{status.exitstatus}): #{(out + err).strip}" unless status.success?
+
+      validate_windows_dll_imports(binary_path, parse_dumpbin_dependents(out), unpackaged_build_dlls)
+    elsif objdump_bin
+      out, err, status = Open3.capture3(objdump_bin, "-p", binary_path)
+      raise Error, "objdump -p #{binary_path} failed (exit #{status.exitstatus}): #{(out + err).strip}" unless status.success?
+
+      validate_windows_dll_imports(binary_path, parse_objdump_dll_names(out), unpackaged_build_dlls)
+    else
+      raise Error, "neither dumpbin nor objdump found on PATH to verify Windows PE imports for #{binary_path}"
+    end
+  end
+
+  def verify_archive(archive_path, spec, build_dir, expected_discovery, forbidden_dir:,
+                     ctest_bin: "ctest", ldd_bin: "ldd", run_ldd: true, config: nil,
+                     platform: default_platform, unpackaged_build_dlls: Set.new)
+    t_extract = Process.clock_gettime(Process::CLOCK_MONOTONIC)
     FileUtils.rm_rf(build_dir)
     extract_tar_zst(archive_path, build_dir)
+    extract_s = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t_extract
 
     unless File.file?(File.join(build_dir, "DartConfiguration.tcl"))
       raise Error, "#{spec.archive_name}: DartConfiguration.tcl missing after extraction"
@@ -258,7 +425,8 @@ module PackageTestArtifacts
 
     # Confirm the full CTest metadata table across all suites survived intact with
     # zero _NOT_BUILT placeholders, keeping global -I sharding indices unchanged.
-    full_json = query_ctest_json(build_dir, ctest_bin: ctest_bin)
+    t_ctest = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    full_json = query_ctest_json(build_dir, config: config, ctest_bin: ctest_bin)
     full_tests = full_json["tests"]
     expected_total = expected_discovery.counts_by_label.values.sum
     unless full_tests.is_a?(Array) && full_tests.length == expected_total
@@ -270,8 +438,8 @@ module PackageTestArtifacts
 
     checked_binaries = Set.new
     spec.labels.each do |label|
-      json = query_ctest_json(build_dir, label_regex: "^#{label}$", ctest_bin: ctest_bin)
-      actual = parse_ctest_discovery(json, build_dir)
+      json = query_ctest_json(build_dir, label_regex: "^#{label}$", config: config, ctest_bin: ctest_bin)
+      actual = parse_ctest_discovery(json, build_dir, platform: platform)
 
       expected_count = expected_discovery.counts_by_label[label]
       actual_count = actual.counts_by_label[label]
@@ -287,31 +455,51 @@ module PackageTestArtifacts
 
       actual_exes.each { |rel| checked_binaries.add(File.join(build_dir, rel)) }
     end
+    ctest_s = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t_ctest
 
+    t_deps = Process.clock_gettime(Process::CLOCK_MONOTONIC)
     if run_ldd
-      Dir.children(build_dir).each do |entry|
-        full = File.join(build_dir, entry)
-        checked_binaries.add(full) if entry.match?(CLIENT_SO_VERSIONED_PATTERN) && File.file?(full) && !File.symlink?(full)
-      end
-      checked_binaries.sort.each do |bin_path|
-        check_binary_ldd(bin_path, build_dir, forbidden_dir: forbidden_dir, ldd_bin: ldd_bin)
+      if platform == :linux
+        Dir.children(build_dir).each do |entry|
+          full = File.join(build_dir, entry)
+          checked_binaries.add(full) if entry.match?(CLIENT_SO_VERSIONED_PATTERN) && File.file?(full) && !File.symlink?(full)
+        end
+        checked_binaries.sort.each do |bin_path|
+          check_binary_ldd(bin_path, build_dir, forbidden_dir: forbidden_dir, ldd_bin: ldd_bin)
+        end
+      elsif platform == :windows
+        checked_binaries.sort.each do |bin_path|
+          check_binary_windows_deps(bin_path, unpackaged_build_dlls)
+        end
       end
     end
+    deps_s = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t_deps
+
+    t_cleanup = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    FileUtils.rm_rf(build_dir)
+    cleanup_s = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t_cleanup
+    { extract_s: extract_s, ctest_s: ctest_s, deps_s: deps_s, cleanup_s: cleanup_s }
   ensure
     FileUtils.rm_rf(build_dir)
   end
 
-  def package!(build_dir:, out_dir:, suites:, keep_build_dir: false, ctest_bin: "ctest", ldd_bin: "ldd", run_ldd: true)
+  def package!(build_dir:, out_dir:, suites:, keep_build_dir: false, ctest_bin: "ctest",
+               ldd_bin: "ldd", run_ldd: true, config: nil, platform: default_platform)
     raise Error, "at least one --suite is required" if suites.empty?
 
-    build_dir = File.expand_path(build_dir)
-    out_dir = File.expand_path(out_dir)
+    build_dir = normalize_path(build_dir)
+    out_dir = normalize_path(out_dir)
     raise Error, "build directory does not exist: #{build_dir}" unless File.directory?(build_dir)
 
     archive_names = suites.map(&:archive_name)
     raise Error, "duplicate archive names in --suite" unless archive_names.uniq.length == archive_names.length
 
-    discovery = parse_ctest_discovery(query_ctest_json(build_dir, ctest_bin: ctest_bin), build_dir)
+    t_discover = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    discovery = parse_ctest_discovery(
+      query_ctest_json(build_dir, config: config, ctest_bin: ctest_bin),
+      build_dir,
+      platform: platform
+    )
     suites.each do |spec|
       spec.labels.each do |label|
         if discovery.counts_by_label[label] <= 0
@@ -320,7 +508,11 @@ module PackageTestArtifacts
       end
     end
 
-    shared_runtime = collect_shared_runtime_files(build_dir)
+    shared_runtime = collect_shared_runtime_files(build_dir, platform: platform)
+    build_dlls = platform == :windows ? collect_build_dll_basenames(build_dir) : Set.new
+    discover_s = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t_discover
+    puts format("discover: %d tests, %d runtime files (%.1fs)",
+                discovery.counts_by_label.values.sum, shared_runtime.size, discover_s)
     FileUtils.mkdir_p(out_dir)
 
     produced = []
@@ -330,10 +522,12 @@ module PackageTestArtifacts
         discovery.executables_by_label[label].each { |rel| suite_files.add(rel) }
       end
       archive_path = File.join(out_dir, spec.archive_name)
+      t_create = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       create_tar_zst(build_dir, suite_files.to_a.sort, archive_path)
+      create_s = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t_create
       size_mib = File.size(archive_path) / (1024.0 * 1024.0)
-      puts format("packaged %s: %d files, %.1f MiB (labels: %s)",
-                  spec.archive_name, suite_files.size, size_mib, spec.labels.join(","))
+      puts format("packaged %s: %d files, %.1f MiB (labels: %s) in %.1fs",
+                  spec.archive_name, suite_files.size, size_mib, spec.labels.join(","), create_s)
       produced << [archive_path, spec]
     end
 
@@ -346,9 +540,14 @@ module PackageTestArtifacts
     verified = false
     begin
       produced.each do |archive_path, spec|
-        verify_archive(archive_path, spec, build_dir, discovery,
-                       forbidden_dir: orig_dir, ctest_bin: ctest_bin, ldd_bin: ldd_bin, run_ldd: run_ldd)
-        puts "verified #{spec.archive_name}"
+        timings = verify_archive(archive_path, spec, build_dir, discovery,
+                                 forbidden_dir: orig_dir, ctest_bin: ctest_bin, ldd_bin: ldd_bin,
+                                 run_ldd: run_ldd, config: config, platform: platform,
+                                 unpackaged_build_dlls: build_dlls)
+        deps_label = platform == :windows ? "pe-deps" : "ldd"
+        puts format("verified %s (extract %.1fs, ctest %.1fs, %s %.1fs, cleanup %.1fs)",
+                    spec.archive_name, timings[:extract_s], timings[:ctest_s], deps_label,
+                    timings[:deps_s], timings[:cleanup_s])
       end
       verified = true
     ensure
@@ -359,6 +558,19 @@ module PackageTestArtifacts
         FileUtils.mv(orig_dir, build_dir)
       end
     end
+  end
+
+  def symlinks_supported?(dir)
+    target = File.join(dir, ".symlink-target")
+    link = File.join(dir, ".symlink-test")
+    File.write(target, "")
+    File.symlink(target, link)
+    true
+  rescue SystemCallError, NotImplementedError
+    false
+  ensure
+    FileUtils.rm_f(link) if link
+    FileUtils.rm_f(target) if target
   end
 
   def self_test!
@@ -381,9 +593,10 @@ module PackageTestArtifacts
     spec = parse_suite_spec("build-unit-cng.tar.zst=unit,cng")
     assert.call(spec.archive_name == "build-unit-cng.tar.zst" && spec.labels == %w[unit cng], "parse valid spec")
     assert_raises_error.call(/unknown label/, "reject unknown label") { parse_suite_spec("x.tar.zst=bogus") }
-    assert_raises_error.call(/basename/, "reject path separator") { parse_suite_spec("a/b.tar.zst=unit") }
+    assert_raises_error.call(/basename/, "reject forward slash") { parse_suite_spec("a/b.tar.zst=unit") }
+    assert_raises_error.call(/basename/, "reject backslash") { parse_suite_spec("a\\b.tar.zst=unit") }
 
-    # 2. ldd output validation
+    # 2. Linux ldd output validation
     validate_ldd_output(
       "/w/build/test/t",
       "\tlinux-vdso.so.1 (0x1)\n\tlibcouchbase_cxx_client.so.1.6 => /w/build/libcouchbase_cxx_client.so.1.6 (0x2)\n\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x3)\n",
@@ -400,8 +613,49 @@ module PackageTestArtifacts
       validate_ldd_output("/w/build/test/t", "\tlibx.so => /w/build.orig/libx.so (0x1)\n", "/w/build", forbidden_dir: "/w/build.orig")
     end
 
-    # 3. End-to-end packaging and verification on a realistic fixture build tree
-    Dir.mktmpdir("package-test-artifacts-") do |tmp|
+    # 3. Windows dumpbin / objdump DLL import validation
+    dumpbin_out = <<~OUT
+      Dump of file test_unit.exe
+
+      File Type: EXECUTABLE IMAGE
+
+        Image has the following dependencies:
+
+          KERNEL32.dll
+          WS2_32.dll
+          VCRUNTIME140.dll
+
+        Image has the following delay load dependencies:
+
+          CRYPT32.dll
+
+        Summary
+    OUT
+    assert.call(parse_dumpbin_dependents(dumpbin_out) == %w[KERNEL32.dll WS2_32.dll VCRUNTIME140.dll CRYPT32.dll],
+                "parse dumpbin dependents and delay-load dependents")
+    validate_windows_dll_imports("test_unit.exe", parse_dumpbin_dependents(dumpbin_out), Set.new(%w[couchbase_cxx_client.dll zlib.dll]))
+
+    objdump_out = <<~OUT
+      There is an import table in .idata at 0x140050000
+      \tDLL Name: KERNEL32.dll
+      \tDLL Name: libstdc++-6.dll
+      \tDLL Name: zlib1.dll
+    OUT
+    assert.call(parse_objdump_dll_names(objdump_out) == %w[KERNEL32.dll libstdc++-6.dll zlib1.dll],
+                "parse objdump DLL names")
+    validate_windows_dll_imports("test_unit.exe", parse_objdump_dll_names(objdump_out), Set.new(%w[libcouchbase_cxx_client.dll]))
+
+    assert_raises_error.call(/unpackaged build-tree DLL/, "reject unpackaged build-tree DLL import") do
+      validate_windows_dll_imports("test_unit.exe", %w[KERNEL32.dll COUCHBASE_CXX_CLIENT.DLL], Set.new(%w[couchbase_cxx_client.dll]))
+    end
+
+    assert_raises_error.call(/neither dumpbin nor objdump/, "fail closed when neither dumpbin nor objdump is available") do
+      check_binary_windows_deps("test_unit.exe", Set.new(%w[couchbase_cxx_client.dll]), dumpbin_bin: nil, objdump_bin: nil)
+    end
+
+    # 4. End-to-end Linux fixture packaging and verification
+    Dir.mktmpdir("package-test-artifacts-linux-") do |tmp|
+      has_symlinks = symlinks_supported?(tmp)
       build_dir = File.join(tmp, "cmake-build-tests")
       out_dir = File.join(tmp, "out")
       FileUtils.mkdir_p(File.join(build_dir, "test/unit/transactions"))
@@ -415,8 +669,12 @@ module PackageTestArtifacts
       so_real = File.join(build_dir, "libcouchbase_cxx_client.so.1.6.0")
       File.write(so_real, "ELF-SO")
       File.chmod(0o755, so_real)
-      File.symlink("libcouchbase_cxx_client.so.1.6.0", File.join(build_dir, "libcouchbase_cxx_client.so.1.6"))
-      File.symlink("libcouchbase_cxx_client.so.1.6", File.join(build_dir, "libcouchbase_cxx_client.so"))
+      if has_symlinks
+        File.symlink("libcouchbase_cxx_client.so.1.6.0", File.join(build_dir, "libcouchbase_cxx_client.so.1.6"))
+        File.symlink("libcouchbase_cxx_client.so.1.6", File.join(build_dir, "libcouchbase_cxx_client.so"))
+      else
+        File.write(File.join(build_dir, "libcouchbase_cxx_client.so"), "UNVERSIONED")
+      end
 
       # Metadata files (framework + Catch2 hash forms + _deps subdirs skeleton + DartConfiguration.tcl)
       File.write(File.join(build_dir, "DartConfiguration.tcl"), "MemoryCheckCommand: /usr/bin/valgrind\n")
@@ -440,12 +698,13 @@ module PackageTestArtifacts
       File.write(File.join(build_dir, "examples/start_using"), "EXAMPLE")
       File.write(File.join(build_dir, "test/benchmark_kv_fake"), "BENCH")
 
-      # Test executables across all 4 labels, including root-level CNG and test/unit/transactions/
+      # Test executables across all 4 labels (use .exe suffix on Windows host so File.executable? holds)
+      exe_ext = default_platform == :windows ? ".exe" : ""
       exes = {
-        "unit" => "test/unit/transactions/unit_transactions_async_callbacks",
-        "cng" => "framework_selftest",
-        "integration" => "test/test_integration_crud",
-        "transaction" => "test/test_transaction_simple"
+        "unit" => "test/unit/transactions/unit_transactions_async_callbacks#{exe_ext}",
+        "cng" => "framework_selftest#{exe_ext}",
+        "integration" => "test/test_integration_crud#{exe_ext}",
+        "transaction" => "test/test_transaction_simple#{exe_ext}"
       }
       exes.each_value do |rel|
         full = File.join(build_dir, rel)
@@ -453,10 +712,8 @@ module PackageTestArtifacts
         File.chmod(0o755, full)
       end
 
-      # Mock ctest that verifies required CTest metadata files exist in dir and honors --label-regex
-      mock_ctest = File.join(tmp, "mock-ctest")
-      File.write(mock_ctest, <<~RUBY)
-        #!/usr/bin/env ruby
+      mock_ctest_script = File.join(tmp, "mock-ctest.rb")
+      File.write(mock_ctest_script, <<~RUBY)
         require "json"
         dir = ARGV[ARGV.index("--test-dir") + 1]
         regex = ARGV.include?("--label-regex") ? Regexp.new(ARGV[ARGV.index("--label-regex") + 1]) : nil
@@ -467,16 +724,16 @@ module PackageTestArtifacts
           end
         end
         entries = [
-          ["unit_transactions.a", "test/unit/transactions/unit_transactions_async_callbacks", "unit",
+          ["unit_transactions.a", "#{exes['unit']}", "unit",
            "test/unit/transactions/unit_transactions_async_callbacks_include.cmake",
            "test/unit/transactions/unit_transactions_async_callbacks_tests.cmake"],
-          ["framework_selftest.a", "framework_selftest", "cng",
+          ["framework_selftest.a", "#{exes['cng']}", "cng",
            "framework_selftest_include.cmake",
            "framework_selftest_tests.cmake"],
-          ["crud.a", "test/test_integration_crud", "integration",
+          ["crud.a", "#{exes['integration']}", "integration",
            "test/test_integration_crud_include-deadbeef.cmake",
            "test/test_integration_crud_tests-deadbeef.cmake"],
-          ["txn.a", "test/test_transaction_simple", "transaction",
+          ["txn.a", "#{exes['transaction']}", "transaction",
            "test/test_transaction_simple_include-cafebabe.cmake",
            "test/test_transaction_simple_tests-cafebabe.cmake"]
         ]
@@ -490,14 +747,15 @@ module PackageTestArtifacts
         selected = regex ? all.select { |t| t["properties"][0]["value"].any? { |l| l.match?(regex) } } : all
         puts JSON.generate({ "tests" => selected })
       RUBY
-      File.chmod(0o755, mock_ctest)
+      mock_ctest = [RbConfig.ruby, mock_ctest_script]
 
       # Negative control: _NOT_BUILT placeholder fails discovery
       assert_raises_error.call(/unbuilt test placeholder/, "reject _NOT_BUILT") do
         parse_ctest_discovery(
-          { "tests" => [{ "name" => "foo_NOT_BUILT", "command" => ["#{build_dir}/framework_selftest"],
+          { "tests" => [{ "name" => "foo_NOT_BUILT", "command" => ["#{build_dir}/#{exes['cng']}"],
                           "properties" => [{ "name" => "LABELS", "value" => ["cng"] }] }] },
-          build_dir
+          build_dir,
+          platform: :linux
         )
       end
 
@@ -505,7 +763,7 @@ module PackageTestArtifacts
       stray_so = File.join(build_dir, "_deps/catch2-build/libstray.so.1")
       File.write(stray_so, "SO")
       assert_raises_error.call(/unexpected shared libraries/, "reject stray _deps .so") do
-        collect_shared_runtime_files(build_dir)
+        collect_shared_runtime_files(build_dir, platform: :linux)
       end
       File.delete(stray_so)
 
@@ -521,21 +779,24 @@ module PackageTestArtifacts
         ],
         keep_build_dir: false,
         ctest_bin: mock_ctest,
-        run_ldd: false
+        run_ldd: false,
+        platform: :linux
       )
 
-      assert.call(!File.exist?(build_dir) && !File.exist?("#{build_dir}.orig"), "cleaned up build dirs")
+      assert.call(!File.exist?(build_dir) && !File.exist?("#{build_dir}.orig"), "cleaned up Linux build dirs")
 
       # Inspect extracted build-integration.tar.zst contents
       check_dir = File.join(tmp, "inspect")
       extract_tar_zst(File.join(out_dir, "build-integration.tar.zst"), check_dir)
-      assert.call(File.symlink?(File.join(check_dir, "libcouchbase_cxx_client.so.1.6")), "preserved .so.1.6 symlink")
+      if has_symlinks
+        assert.call(File.symlink?(File.join(check_dir, "libcouchbase_cxx_client.so.1.6")), "preserved .so.1.6 symlink")
+      end
       assert.call(!File.exist?(File.join(check_dir, "libcouchbase_cxx_client.so")), "omitted unversioned .so")
       assert.call(File.file?(File.join(check_dir, "DartConfiguration.tcl")), "kept DartConfiguration.tcl")
       assert.call(File.file?(File.join(check_dir, "test/test_integration_crud_include-deadbeef.cmake")), "kept Catch2 include")
-      assert.call(File.executable?(File.join(check_dir, "test/test_integration_crud")), "preserved +x on integration exe")
-      assert.call(!File.exist?(File.join(check_dir, "test/unit/transactions/unit_transactions_async_callbacks")), "excluded unit exe")
-      assert.call(!File.exist?(File.join(check_dir, "framework_selftest")), "excluded cng exe")
+      assert.call(File.executable?(File.join(check_dir, exes["integration"])), "preserved executable bit on integration exe")
+      assert.call(!File.exist?(File.join(check_dir, exes["unit"])), "excluded unit exe")
+      assert.call(!File.exist?(File.join(check_dir, exes["cng"])), "excluded cng exe")
       assert.call(!File.exist?(File.join(check_dir, "test/benchmark_kv_fake")), "excluded benchmark exe")
       assert.call(!File.exist?(File.join(check_dir, "tools/cbc")), "excluded tools")
       assert.call(!File.exist?(File.join(check_dir, "examples/start_using")), "excluded examples")
@@ -554,13 +815,100 @@ module PackageTestArtifacts
       create_tar_zst(broken_dir, broken_files.sort, broken_archive)
       expected_disc = DiscoveryResult.new(
         { "unit" => 1, "cng" => 1, "integration" => 1, "transaction" => 1 },
-        { "integration" => Set.new(["test/test_integration_crud"]) }
+        { "integration" => Set.new([exes["integration"]]) }
       )
       assert_raises_error.call(/unbuilt placeholder/, "reject archive missing CTest metadata") do
         verify_archive(broken_archive, parse_suite_spec("broken.tar.zst=integration"),
                        File.join(tmp, "broken-verify"), expected_disc,
-                       forbidden_dir: nil, ctest_bin: mock_ctest, run_ldd: false)
+                       forbidden_dir: nil, ctest_bin: mock_ctest, run_ldd: false, platform: :linux)
       end
+    end
+
+    # 5. End-to-end Windows fixture packaging and verification (static test linkage, .exe binaries,
+    #    unused build-tree DLLs like couchbase_cxx_client.dll and vendored zlib.dll)
+    Dir.mktmpdir("package-test-artifacts-win-") do |tmp|
+      build_dir = File.join(tmp, "cmake-build-tests")
+      out_dir = File.join(tmp, "out")
+      FileUtils.mkdir_p(File.join(build_dir, "test/unit/core"))
+      FileUtils.mkdir_p(File.join(build_dir, "_deps/grpc-build/third_party/zlib"))
+      FileUtils.mkdir_p(File.join(build_dir, "CMakeFiles/obj.dir"))
+      FileUtils.mkdir_p(File.join(build_dir, "tools"))
+
+      # Unused DLLs built by default on Windows (tests link couchbase_cxx_client_static)
+      File.binwrite(File.join(build_dir, "couchbase_cxx_client.dll"), "PE-DLL")
+      File.binwrite(File.join(build_dir, "_deps/grpc-build/third_party/zlib/zlib.dll"), "PE-ZLIB-DLL")
+      File.binwrite(File.join(build_dir, "couchbase_cxx_client_static_intermediate.lib"), "COFF-LIB")
+      File.binwrite(File.join(build_dir, "tools/cbc.exe"), "PE-CBC")
+
+      # CTest metadata
+      File.write(File.join(build_dir, "DartConfiguration.tcl"), "# dart\n")
+      File.write(File.join(build_dir, "CTestTestfile.cmake"), "subdirs(\"test\")\n")
+      File.write(File.join(build_dir, "test/CTestTestfile.cmake"), "subdirs(\"unit/core\")\n")
+      File.write(File.join(build_dir, "test/unit/core/CTestTestfile.cmake"), "# unit\n")
+      File.write(File.join(build_dir, "test/unit/core/unit_core_dns_include.cmake"), "# fw\n")
+      File.write(File.join(build_dir, "test/unit/core/unit_core_dns_tests.cmake"), "# fw\n")
+      File.write(File.join(build_dir, "test/test_integration_crud_include-1234abcd.cmake"), "# catch2\n")
+      File.write(File.join(build_dir, "test/test_integration_crud_tests-1234abcd.cmake"), "# catch2\n")
+
+      unit_exe = File.join(build_dir, "test/unit/core/unit_core_dns.exe")
+      integ_exe = File.join(build_dir, "test/test_integration_crud.exe")
+      payload = (0..255).to_a.pack("C*") * 16
+      File.binwrite(unit_exe, payload)
+      File.chmod(0o755, unit_exe)
+      File.binwrite(integ_exe, "PE-INTEG")
+      File.chmod(0o755, integ_exe)
+
+      mock_win_ctest_script = File.join(tmp, "mock-win-ctest.rb")
+      File.write(mock_win_ctest_script, <<~RUBY)
+        require "json"
+        dir = ARGV[ARGV.index("--test-dir") + 1]
+        regex = ARGV.include?("--label-regex") ? Regexp.new(ARGV[ARGV.index("--label-regex") + 1]) : nil
+        entries = [
+          ["unit_core_dns.a", "test/unit/core/unit_core_dns.exe", "unit",
+           "test/unit/core/unit_core_dns_include.cmake",
+           "test/unit/core/unit_core_dns_tests.cmake"],
+          ["crud.a", "test/test_integration_crud.exe", "integration",
+           "test/test_integration_crud_include-1234abcd.cmake",
+           "test/test_integration_crud_tests-1234abcd.cmake"]
+        ]
+        all = entries.map do |name, exe, label, inc_file, tests_file|
+          if File.file?(File.join(dir, inc_file)) && File.file?(File.join(dir, tests_file))
+            # Emit backslashes to exercise Windows path normalization in parse_ctest_discovery.
+            cmd_path = File.join(dir, exe).tr("/", "\\\\")
+            { "name" => name, "command" => [cmd_path], "properties" => [{ "name" => "LABELS", "value" => [label] }] }
+          else
+            { "name" => "\#{name.split('.').first}_NOT_BUILT", "command" => ["cmake", "-E", "false"], "properties" => [{ "name" => "LABELS", "value" => [label] }] }
+          end
+        end
+        selected = regex ? all.select { |t| t["properties"][0]["value"].any? { |l| l.match?(regex) } } : all
+        puts JSON.generate({ "tests" => selected })
+      RUBY
+      mock_win_ctest = [RbConfig.ruby, mock_win_ctest_script]
+
+      assert.call(collect_build_dll_basenames(build_dir) == Set.new(%w[couchbase_cxx_client.dll zlib.dll]),
+                  "collected build-tree DLL basenames")
+
+      package!(
+        build_dir: build_dir,
+        out_dir: out_dir,
+        suites: [parse_suite_spec("build-windows-unit.tar.zst=unit")],
+        keep_build_dir: false,
+        ctest_bin: mock_win_ctest,
+        run_ldd: false,
+        platform: :windows
+      )
+
+      assert.call(!File.exist?(build_dir) && !File.exist?("#{build_dir}.orig"), "cleaned up Windows build dirs")
+
+      win_check = File.join(tmp, "win-inspect")
+      extract_tar_zst(File.join(out_dir, "build-windows-unit.tar.zst"), win_check)
+      assert.call(File.binread(File.join(win_check, "test/unit/core/unit_core_dns.exe")) == payload,
+                  "Windows unit exe survived tar.zst round-trip byte-for-byte")
+      assert.call(File.file?(File.join(win_check, "test/test_integration_crud_tests-1234abcd.cmake")),
+                  "preserved full CTest metadata for non-unit suites")
+      assert.call(!File.exist?(File.join(win_check, "test/test_integration_crud.exe")), "excluded integration exe")
+      assert.call(!File.exist?(File.join(win_check, "couchbase_cxx_client.dll")), "excluded unused client DLL")
+      assert.call(!File.exist?(File.join(win_check, "tools/cbc.exe")), "excluded tools")
     end
 
     puts "package-test-artifacts.rb self-test: OK"
@@ -568,21 +916,29 @@ module PackageTestArtifacts
 end
 
 if $PROGRAM_NAME == __FILE__
+  $stdout.sync = true
+  $stderr.sync = true
   options = {
     build_dir: nil,
     out_dir: nil,
     suites: [],
+    config: nil,
+    extract: nil,
+    dest_dir: nil,
     keep_build_dir: false,
     self_test: false
   }
 
   OptionParser.new do |opts|
-    opts.banner = "Usage: #{$PROGRAM_NAME} --build-dir DIR --out-dir DIR --suite ARCHIVE=LABELS..."
+    opts.banner = "Usage: #{$PROGRAM_NAME} --build-dir DIR --out-dir DIR --suite ARCHIVE=LABELS... | --extract ARCHIVE --dest-dir DIR"
     opts.on("--build-dir DIR", "CMake build directory to package") { |v| options[:build_dir] = v }
     opts.on("--out-dir DIR", "Output directory for .tar.zst archives") { |v| options[:out_dir] = v }
     opts.on("--suite SPEC", "Archive spec ARCHIVE=LABEL[,LABEL...] (repeatable)") do |v|
       options[:suites] << PackageTestArtifacts.parse_suite_spec(v)
     end
+    opts.on("--config CONFIG", "CTest configuration for multi-config generators (e.g. Release)") { |v| options[:config] = v }
+    opts.on("--extract ARCHIVE", "Extract a .tar.zst archive into --dest-dir") { |v| options[:extract] = v }
+    opts.on("--dest-dir DIR", "Destination directory for --extract") { |v| options[:dest_dir] = v }
     opts.on("--keep-build-dir", "Restore the original build directory after verification") do
       options[:keep_build_dir] = true
     end
@@ -592,6 +948,10 @@ if $PROGRAM_NAME == __FILE__
   begin
     if options[:self_test]
       PackageTestArtifacts.self_test!
+    elsif options[:extract]
+      raise PackageTestArtifacts::Error, "--dest-dir is required with --extract" unless options[:dest_dir]
+
+      PackageTestArtifacts.extract_tar_zst(options[:extract], options[:dest_dir])
     else
       raise PackageTestArtifacts::Error, "--build-dir and --out-dir are required" unless options[:build_dir] && options[:out_dir]
 
@@ -599,6 +959,7 @@ if $PROGRAM_NAME == __FILE__
         build_dir: options[:build_dir],
         out_dir: options[:out_dir],
         suites: options[:suites],
+        config: options[:config],
         keep_build_dir: options[:keep_build_dir]
       )
     end
