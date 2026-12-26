@@ -106,14 +106,15 @@ jobs:
           path: .ccache
           key: ccache-perf-cluster-${{ github.run_id }}
           restore-keys: ccache-perf-cluster-
-      # The newest released patch of 8.0, resolved on every run. A new patch release changes the
-      # server behind the history without a change to the SDK.
+      # Resolved from couchbaselabs/cb-alias on every run. Stick to the latest *-stable server alias
+      # so cluster benchmarks catch issues earlier; each new build changes the server behind the
+      # history without a change to the SDK.
       - name: Resolve server version
         id: resolve-server
         timeout-minutes: 5
         uses: ./.github/actions/resolve-cb-alias
         with:
-          alias: 8.0-release
+          alias: 8.6-stable
       - name: Create Couchbase cluster with cbdinocluster
         # cbdinocluster sets no deadline; without one a hung allocation holds the job for the
         # 360-minute default and ends it cancelled, which re-running failed jobs skips.

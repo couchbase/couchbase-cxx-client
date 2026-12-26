@@ -202,6 +202,10 @@ jobs:
   integration:
     timeout-minutes: 225
     needs: build
+    # packages: read lets create-cluster pull pre-release images from ghcr.io, as in tests.yml.
+    permissions:
+      contents: read
+      packages: read
     strategy:
       fail-fast: false
       matrix:
@@ -210,9 +214,10 @@ jobs:
           - lsan
           - tsan
           - ubsan
-        # Aliases from couchbaselabs/cb-alias, resolved to a server version at run time.
+        # Resolved from couchbaselabs/cb-alias at run time. Stick to the latest *-stable server
+        # alias so sanitizer runs catch server and SDK issues earlier.
         server:
-          - 8.0-release
+          - 8.6-stable
         tls:
           - plain
           - tls
@@ -224,16 +229,16 @@ jobs:
         # below. The union of the shards is the whole suite with no overlap. The
         # other sanitizers are fast and run unsharded.
         include:
-          - { sanitizer: valgrind, server: 8.0-release, tls: plain, shard_index: 1, shard_total: 5 }
-          - { sanitizer: valgrind, server: 8.0-release, tls: plain, shard_index: 2, shard_total: 5 }
-          - { sanitizer: valgrind, server: 8.0-release, tls: plain, shard_index: 3, shard_total: 5 }
-          - { sanitizer: valgrind, server: 8.0-release, tls: plain, shard_index: 4, shard_total: 5 }
-          - { sanitizer: valgrind, server: 8.0-release, tls: plain, shard_index: 5, shard_total: 5 }
-          - { sanitizer: valgrind, server: 8.0-release, tls: tls, shard_index: 1, shard_total: 5 }
-          - { sanitizer: valgrind, server: 8.0-release, tls: tls, shard_index: 2, shard_total: 5 }
-          - { sanitizer: valgrind, server: 8.0-release, tls: tls, shard_index: 3, shard_total: 5 }
-          - { sanitizer: valgrind, server: 8.0-release, tls: tls, shard_index: 4, shard_total: 5 }
-          - { sanitizer: valgrind, server: 8.0-release, tls: tls, shard_index: 5, shard_total: 5 }
+          - { sanitizer: valgrind, server: 8.6-stable, tls: plain, shard_index: 1, shard_total: 5 }
+          - { sanitizer: valgrind, server: 8.6-stable, tls: plain, shard_index: 2, shard_total: 5 }
+          - { sanitizer: valgrind, server: 8.6-stable, tls: plain, shard_index: 3, shard_total: 5 }
+          - { sanitizer: valgrind, server: 8.6-stable, tls: plain, shard_index: 4, shard_total: 5 }
+          - { sanitizer: valgrind, server: 8.6-stable, tls: plain, shard_index: 5, shard_total: 5 }
+          - { sanitizer: valgrind, server: 8.6-stable, tls: tls, shard_index: 1, shard_total: 5 }
+          - { sanitizer: valgrind, server: 8.6-stable, tls: tls, shard_index: 2, shard_total: 5 }
+          - { sanitizer: valgrind, server: 8.6-stable, tls: tls, shard_index: 3, shard_total: 5 }
+          - { sanitizer: valgrind, server: 8.6-stable, tls: tls, shard_index: 4, shard_total: 5 }
+          - { sanitizer: valgrind, server: 8.6-stable, tls: tls, shard_index: 5, shard_total: 5 }
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
