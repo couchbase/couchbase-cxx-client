@@ -56,6 +56,12 @@ namespace couchbase::core::mcbp
 {
 class operation_queue;
 
+enum class unknown_collection_outcome {
+  not_applicable,
+  retried,
+  declined,
+};
+
 class queue_request
   : public std::enable_shared_from_this<queue_request>
   , public packet
@@ -115,10 +121,11 @@ public:
 
   // Set by collections_component when a request is dispatched through the collection-id cache.
   // Invoked by the KV response path on an unknown_collection status to invalidate the cached id,
-  // re-resolve it (GetCollectionID) and retry the request. Returns true if a retry was scheduled.
-  // Left empty for requests that bypass the cache (e.g. the GetCollectionID resolution requests
-  // themselves), which must not recurse.
-  std::function<bool()> on_unknown_collection_{};
+  // re-resolve it (GetCollectionID), and retry the request. Returns retried if a retry was
+  // scheduled, declined if the retry strategy refused, or not_applicable when the request carries
+  // no collection names. Left empty for requests that bypass the cache (e.g. GetCollectionID
+  // lookups), which must not recurse.
+  std::function<unknown_collection_outcome()> on_unknown_collection_{};
   // This tracks when the request was dispatched so that we can properly prioritize older requests
   // to try and meet timeout requirements.
   std::chrono::steady_clock::time_point dispatched_time_{};

@@ -71,6 +71,11 @@ struct document_id {
     collection_uid_ = value;
   }
 
+  void clear_collection_uid()
+  {
+    collection_uid_.reset();
+  }
+
   [[nodiscard]] bool use_collections() const
   {
     return use_collections_;

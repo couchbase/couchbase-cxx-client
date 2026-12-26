@@ -311,6 +311,18 @@ public:
     cid_map_.insert_or_assign(path, id);
   }
 
+  void erase(const std::string& path, std::uint32_t expected_id)
+  {
+    Expects(!path.empty());
+    if (path == "_default._default") {
+      return;
+    }
+    const std::scoped_lock lock(mutex_);
+    if (auto it = cid_map_.find(path); it != cid_map_.end() && it->second == expected_id) {
+      cid_map_.erase(it);
+    }
+  }
+
   void reset()
   {
     const std::scoped_lock lock(mutex_);
@@ -2611,6 +2623,14 @@ public:
     collection_cache_.update(path, uid);
   }
 
+  void erase_collection_uid(const std::string& path, std::uint32_t expected_uid)
+  {
+    if (stopped_) {
+      return;
+    }
+    collection_cache_.erase(path, expected_uid);
+  }
+
 private:
   [[nodiscard]] auto has_usable_network_address_locked(const topology::configuration& config) const
     -> bool
@@ -3765,6 +3785,12 @@ void
 mcbp_session::update_collection_uid(const std::string& path, std::uint32_t uid)
 {
   return impl_->update_collection_uid(path, uid);
+}
+
+void
+mcbp_session::erase_collection_uid(const std::string& path, std::uint32_t expected_uid)
+{
+  return impl_->erase_collection_uid(path, expected_uid);
 }
 
 void

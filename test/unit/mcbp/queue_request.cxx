@@ -219,12 +219,11 @@ span_fields_default_to_null([[maybe_unused]] context& ctx)
 }
 
 // The three cases below cover the seam itself: the KV response path in bucket_impl::
-// resolve_response consults req->on_unknown_collection_ and, when it is set and returns true,
-// treats the unknown_collection status as handled (re-resolution scheduled by
-// collections_component). The wiring of the hook to handle_collection_unknown, and the actual cid
-// invalidation and re-resolution, require a network-bound dispatcher and are covered by
-// "integration: range scan re-resolves recreated collection id" in
-// test_integration_range_scan.cxx.
+// resolve_response consults req->on_unknown_collection_ and acts on its unknown_collection_outcome
+// verdict (retried, declined, or not_applicable). The wiring of the hook to
+// handle_collection_unknown, and the actual cid invalidation and re-resolution, require a
+// network-bound dispatcher and are covered by "integration: range scan re-resolves recreated
+// collection id" in test_integration_range_scan.cxx.
 
 void
 the_unknown_collection_hook_defaults_to_empty([[maybe_unused]] context& ctx)
@@ -243,9 +242,10 @@ a_set_unknown_collection_hook_is_held_and_forwards_its_verdict([[maybe_unused]] 
   });
 
   int invocations = 0;
-  req->on_unknown_collection_ = [&invocations]() -> bool {
+  req->on_unknown_collection_ =
+    [&invocations]() -> couchbase::core::mcbp::unknown_collection_outcome {
     ++invocations;
-    return true;
+    return couchbase::core::mcbp::unknown_collection_outcome::retried;
   };
 
   assert_true(static_cast<bool>(req->on_unknown_collection_), "the hook is held by the request");
@@ -253,8 +253,9 @@ a_set_unknown_collection_hook_is_held_and_forwards_its_verdict([[maybe_unused]] 
   // bucket_impl::resolve_response, so these two cases hold the seam -- the field is carried on the
   // request and returns the verdict it was given -- and not that anything consults it. That the
   // KV response path does is held end to end by the range-scan integration test named above.
-  const bool handled = req->on_unknown_collection_ && req->on_unknown_collection_();
-  assert_true(handled, "a hook that accepts marks the status handled");
+  const auto outcome = req->on_unknown_collection_();
+  assert_true(outcome == couchbase::core::mcbp::unknown_collection_outcome::retried,
+              "a hook that accepts marks the status retried");
   assert_eq(invocations, 1, "the hook is invoked once per consultation");
 }
 
@@ -264,11 +265,12 @@ an_unknown_collection_hook_that_declines_reports_false([[maybe_unused]] context&
   auto req = make_get_request([](auto /*resp*/, auto /*req*/, auto /*ec*/) {
   });
 
-  req->on_unknown_collection_ = []() -> bool {
-    return false;
+  req->on_unknown_collection_ = []() -> couchbase::core::mcbp::unknown_collection_outcome {
+    return couchbase::core::mcbp::unknown_collection_outcome::declined;
   };
-  const bool handled = req->on_unknown_collection_ && req->on_unknown_collection_();
-  assert_false(handled, "a hook that declines leaves the status for the fallback path");
+  const auto outcome = req->on_unknown_collection_();
+  assert_true(outcome == couchbase::core::mcbp::unknown_collection_outcome::declined,
+              "a hook that declines reports declined");
 }
 
 void
