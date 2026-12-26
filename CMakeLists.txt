@@ -38,7 +38,7 @@ if(MSVC AND (CMAKE_SYSTEM_PROCESSOR MATCHES "ARM64" OR CMAKE_GENERATOR_PLATFORM 
   add_compile_definitions(MICROSOFT_WINDOWS_WINBASE_H_DEFINE_INTERLOCKED_CPLUSPLUS_OVERLOADS=0)
 endif()
 
-# Multi-process compile for MSVC. With the Visual Studio generator each
+# Multi-process compile for MSVC under Visual Studio generators. Each
 # .vcxproj invokes a single cl.exe that processes its source files
 # serially; /MP turns each invocation into a parallel batch driven by
 # NUMBER_OF_PROCESSORS. Combined with MSBuild's /m:N (project-level
@@ -47,10 +47,14 @@ endif()
 # the FetchContent-built dependencies (gRPC, protobuf, abseil, curl,
 # boringssl, ...) inherit it — they are the bulk of the Windows build.
 #
+# Restricted to Visual Studio generators: Ninja invokes one cl.exe per
+# translation unit and drives parallelism across the whole build graph
+# itself, so /MP is unnecessary there.
+#
 # Scoped to C and CXX via COMPILE_LANGUAGE: NASM (used by BoringSSL's
 # x86 assembly) and other ASM dialects do not understand /MP and would
 # abort with `nasm.exe ... /MP ... exited with code 1`.
-if(MSVC)
+if(MSVC AND CMAKE_GENERATOR MATCHES "Visual Studio")
   add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/MP>)
 endif()
 

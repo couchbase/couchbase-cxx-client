@@ -20,6 +20,9 @@ require "fileutils"
 require "rbconfig"
 require "English"
 
+$stdout.sync = true
+$stderr.sync = true
+
 class Object
   def to_b
     ![nil, false, 0, "", "0", "f", "F", "false", "FALSE", "off", "OFF", "no", "NO"].include?(self)
@@ -76,12 +79,16 @@ CB_CACHE_OPTION = ENV.fetch("CB_CACHE_OPTION", "ccache")
 
 puts "RUBY_PLATFORM=#{RUBY_PLATFORM}"
 puts "CB_CMAKE=#{CB_CMAKE}"
+puts "CMAKE_GENERATOR=#{ENV.fetch('CMAKE_GENERATOR', '')}"
 puts "CB_CMAKE_BUILD_TYPE=#{CB_CMAKE_BUILD_TYPE}"
 puts "CB_NUMBER_OF_JOBS=#{CB_NUMBER_OF_JOBS}"
 puts "CB_SANITIZER=#{CB_SANITIZER}"
 if RUBY_PLATFORM !~ /mswin|mingw/
   puts "CB_CC=#{CB_CC}"
   puts "CB_CXX=#{CB_CXX}"
+else
+  puts "CB_CC=#{ENV.fetch('CB_CC', '')}" unless ENV.fetch("CB_CC", "").empty?
+  puts "CB_CXX=#{ENV.fetch('CB_CXX', '')}" unless ENV.fetch("CB_CXX", "").empty?
 end
 puts "CB_CACHE_OPTION=#{CB_CACHE_OPTION}"
 
@@ -138,6 +145,8 @@ Dir.chdir(BUILD_DIR) do
     # https://github.com/actions/runner-images/blob/main/images/win/Windows2019-Readme.md#installed-windows-sdks
     # https://github.com/actions/runner-images/blob/main/images/win/Windows2022-Readme.md#installed-windows-sdks
     CB_CMAKE_EXTRAS << "-DCOUCHBASE_CXX_CLIENT_STATIC_BORINGSSL=ON" << "-DCMAKE_SYSTEM_VERSION=10.0.20348.0"
+    CB_CMAKE_EXTRAS << "-DCMAKE_C_COMPILER=#{ENV['CB_CC']}" unless ENV.fetch("CB_CC", "").empty?
+    CB_CMAKE_EXTRAS << "-DCMAKE_CXX_COMPILER=#{ENV['CB_CXX']}" unless ENV.fetch("CB_CXX", "").empty?
   else
     CB_CMAKE_EXTRAS << "-DCMAKE_C_COMPILER=#{CB_CC}" << "-DCMAKE_CXX_COMPILER=#{CB_CXX}"
   end
