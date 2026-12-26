@@ -29,13 +29,16 @@ namespace couchbase::core::io::dns
 class dns_codec
 {
 public:
-  static auto decode(const std::vector<std::uint8_t>& payload) -> dns_message
+  static constexpr std::size_t header_size = 6 * sizeof(std::uint16_t);
+
+  [[nodiscard]] static auto decode(const std::vector<std::uint8_t>& payload,
+                                   bool allow_truncated_answers = false)
+    -> std::optional<dns_message>
   {
-    constexpr std::size_t header_size = 6 * sizeof(std::uint16_t);
-    dns_message message{};
     if (payload.size() < header_size) {
-      return message;
+      return std::nullopt;
     }
+    dns_message message{};
     std::size_t offset = 0;
 
     std::memcpy(&message.header.id, payload.data() + offset, sizeof(std::uint16_t));
@@ -67,8 +70,7 @@ public:
       question_record qr;
       if (!read_name(payload, offset, qr.name) ||
           payload.size() - offset < 2 * sizeof(std::uint16_t)) {
-        message.questions.clear();
-        return message;
+        return std::nullopt;
       }
 
       std::uint16_t val = 0;
@@ -85,14 +87,18 @@ public:
       message.questions.emplace_back(std::move(qr));
     }
 
+    // Truncated UDP replies retry over TCP after header and question correlation, so the answer
+    // section may end mid-record.
+    if (allow_truncated_answers && message.header.flags.tc == truncation::yes) {
+      return message;
+    }
+
     constexpr std::size_t rr_fixed_header_size =
       2 * sizeof(std::uint16_t) + sizeof(std::uint32_t) + sizeof(std::uint16_t);
     for (std::uint16_t idx = 0; idx < message.header.answer_records; ++idx) {
       srv_record ar;
       if (!read_name(payload, offset, ar.name) || payload.size() - offset < rr_fixed_header_size) {
-        message.answers.clear();
-        message.cnames.clear();
-        return message;
+        return std::nullopt;
       }
 
       std::uint16_t val = 0;
@@ -115,9 +121,7 @@ public:
       offset += sizeof(std::uint16_t);
       size = utils::network_to_host(size);
       if (payload.size() - offset < size) {
-        message.answers.clear();
-        message.cnames.clear();
-        return message;
+        return std::nullopt;
       }
       const std::size_t rdata_end = offset + size;
 
@@ -128,9 +132,7 @@ public:
         cr.klass = ar.klass;
         cr.ttl = ar.ttl;
         if (!read_name(payload, offset, cr.target) || offset != rdata_end) {
-          message.answers.clear();
-          message.cnames.clear();
-          return message;
+          return std::nullopt;
         }
         message.cnames.emplace_back(std::move(cr));
         continue;
@@ -143,9 +145,7 @@ public:
       }
 
       if (size < 3 * sizeof(std::uint16_t) + 1) {
-        message.answers.clear();
-        message.cnames.clear();
-        return message;
+        return std::nullopt;
       }
 
       std::memcpy(&val, payload.data() + offset, sizeof(std::uint16_t));
@@ -161,9 +161,7 @@ public:
       ar.port = utils::network_to_host(val);
 
       if (!read_name(payload, offset, ar.target) || offset != rdata_end) {
-        message.answers.clear();
-        message.cnames.clear();
-        return message;
+        return std::nullopt;
       }
 
       message.answers.emplace_back(std::move(ar));
@@ -224,7 +222,6 @@ private:
                         std::size_t& offset,
                         resource_name& name) -> bool
   {
-    constexpr std::size_t header_size = 6 * sizeof(std::uint16_t);
     constexpr std::size_t max_domain_name_wire_size = 255;
     name = {};
     std::optional<std::size_t> save_offset{};
