@@ -54,11 +54,24 @@ else()
   message(STATUS "Compiler cache '${CACHE_OPTION}' found at: ${CACHE_BINARY}")
   set(CMAKE_CXX_COMPILER_LAUNCHER ${CACHE_BINARY})
   set(CMAKE_C_COMPILER_LAUNCHER ${CACHE_BINARY})
-  if(MSVC AND CMAKE_GENERATOR STREQUAL "Ninja")
-    set(CMAKE_C_FLAGS_DEBUG "/Z7 /Od /RTC1 /FS")
-    set(CMAKE_CXX_FLAGS_DEBUG "/Z7 /Od /RTC1 /FS")
-    set(CMAKE_C_FLAGS_RELWITHDEBINFO "/Z7 /O2 /FS")
-    set(CMAKE_CXX_FLAGS_RELWITHDEBINFO "/Z7 /O2 /FS")
-    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+  if(MSVC AND CMAKE_GENERATOR MATCHES "Ninja")
+    # sccache cannot cache /Zi (shared PDB); use /Z7 (embedded debug info) in
+    # Debug and RelWithDebInfo, and cover CMake 3.25+ CMP0141 NEW as well.
+    # Rewrite /Zi and /ZI to /Z7 in place to preserve /DNDEBUG, /Ob1, /RTC1,
+    # and caller-supplied definitions.
+    if(NOT DEFINED CMAKE_MSVC_DEBUG_INFORMATION_FORMAT)
+      set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT "$<$<CONFIG:Debug,RelWithDebInfo>:Embedded>")
+    endif()
+    foreach(_lang C CXX)
+      foreach(_cfg DEBUG RELWITHDEBINFO)
+        string(REGEX REPLACE "(^|[ \t])[/-]Z[iI]([ \t]|$)" "\\1/Z7\\2"
+          CMAKE_${_lang}_FLAGS_${_cfg} "${CMAKE_${_lang}_FLAGS_${_cfg}}")
+        string(REGEX REPLACE "(^|[ \t])[/-]Z[iI]([ \t]|$)" "\\1/Z7\\2"
+          CMAKE_${_lang}_FLAGS_${_cfg} "${CMAKE_${_lang}_FLAGS_${_cfg}}")
+      endforeach()
+    endforeach()
+    if(NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
+      set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+    endif()
   endif()
 endif()

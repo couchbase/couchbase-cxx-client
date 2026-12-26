@@ -71,6 +71,10 @@ jobs:
           persist-credentials: false
       - name: Verify test artifact packager against fixture build tree
         run: ruby bin/package-test-artifacts.rb --self-test
+      - name: Verify Windows CI helpers against fixtures
+        run: |
+          ruby bin/msvc-env.rb --self-test
+          ruby bin/install-sccache.rb --self-test
 
   clang_format:
     if: ${{ github.ref_type != 'tag' }}
