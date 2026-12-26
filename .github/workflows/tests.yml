@@ -204,6 +204,7 @@ jobs:
       matrix:
         # Aliases from couchbaselabs/cb-alias, resolved to a server version at run time.
         server:
+          - 8.6-stable
           - 8.5-stable
           - 8.0-stable
           - 8.0-release
