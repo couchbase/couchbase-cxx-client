@@ -119,6 +119,10 @@ push_u32(std::vector<std::uint8_t>& out, std::uint32_t v)
 void
 push_name(std::vector<std::uint8_t>& out, std::string_view name)
 {
+  if (name == ".") {
+    out.push_back(0);
+    return;
+  }
   std::size_t pos = 0;
   while (pos < name.size()) {
     auto dot = name.find('.', pos);
@@ -270,16 +274,18 @@ correlation_helpers_validate_questions_senders_and_replies([[maybe_unused]] cont
   query_echo.id = 0x4242;
   query_echo.is_response = false;
   query_echo.truncated = true;
-  assert_eq(
-    correlate_srv_reply(dns_codec::decode(build_dns_reply(query_echo)), 0x4242, *q_plain, true),
-    srv_reply_status::unexpected_header,
-    "QR=0 reflected query is rejected before truncation");
+  const auto decoded_query_echo = dns_codec::decode(build_dns_reply(query_echo));
+  assert_true(decoded_query_echo.has_value(), "QR=0 reply decodes");
+  assert_eq(correlate_srv_reply(*decoded_query_echo, 0x4242, *q_plain, true),
+            srv_reply_status::unexpected_header,
+            "QR=0 reflected query is rejected before truncation");
 
   dns_reply_spec non_query_opcode{};
   non_query_opcode.id = 0x4242;
   non_query_opcode.opcode = 2; // STATUS
-  assert_eq(correlate_srv_reply(
-              dns_codec::decode(build_dns_reply(non_query_opcode)), 0x4242, *q_plain, true),
+  const auto decoded_non_query_opcode = dns_codec::decode(build_dns_reply(non_query_opcode));
+  assert_true(decoded_non_query_opcode.has_value(), "non-standard OPCODE reply decodes");
+  assert_eq(correlate_srv_reply(*decoded_non_query_opcode, 0x4242, *q_plain, true),
             srv_reply_status::unexpected_header,
             "non-standard OPCODE is rejected");
 
@@ -287,7 +293,8 @@ correlation_helpers_validate_questions_senders_and_replies([[maybe_unused]] cont
   two_questions.id = 0x4242;
   two_questions.question_count = 2;
   const auto decoded_two_q = dns_codec::decode(build_dns_reply(two_questions));
-  assert_eq(correlate_srv_reply(decoded_two_q, 0x4242, *q_plain, true),
+  assert_true(decoded_two_q.has_value(), "QDCOUNT=2 reply decodes");
+  assert_eq(correlate_srv_reply(*decoded_two_q, 0x4242, *q_plain, true),
             srv_reply_status::mismatched_question,
             "QDCOUNT=2 is rejected as mismatched question");
 
@@ -296,7 +303,8 @@ correlation_helpers_validate_questions_senders_and_replies([[maybe_unused]] cont
   tc_wrong_q.truncated = true;
   tc_wrong_q.question_name = "_couchbase._tcp.other.test";
   const auto decoded_tc_wrong_q = dns_codec::decode(build_dns_reply(tc_wrong_q));
-  assert_eq(correlate_srv_reply(decoded_tc_wrong_q, 0x4242, *q_plain, true),
+  assert_true(decoded_tc_wrong_q.has_value(), "TC=1 mismatched question reply decodes");
+  assert_eq(correlate_srv_reply(*decoded_tc_wrong_q, 0x4242, *q_plain, true),
             srv_reply_status::mismatched_question,
             "TC=1 with mismatched question fails question check before truncation");
 
@@ -309,18 +317,20 @@ correlation_helpers_validate_questions_senders_and_replies([[maybe_unused]] cont
     { "_couchbase._tcp.MID.example.test", "_couchbase._tcp.canon.example.test" });
   cname_chain.answers.push_back(
     { "_couchbase._tcp.CANON.example.test", "node1.example.test", 11210 });
-  assert_eq(
-    correlate_srv_reply(dns_codec::decode(build_dns_reply(cname_chain)), 0x4242, *q_plain, true),
-    srv_reply_status::accepted,
-    "valid multi-hop CNAME chain to SRV owner is accepted");
+  const auto decoded_cname_chain = dns_codec::decode(build_dns_reply(cname_chain));
+  assert_true(decoded_cname_chain.has_value(), "multi-hop CNAME reply decodes");
+  assert_eq(correlate_srv_reply(*decoded_cname_chain, 0x4242, *q_plain, true),
+            srv_reply_status::accepted,
+            "valid multi-hop CNAME chain to SRV owner is accepted");
 
   dns_reply_spec unchained_cname{};
   unchained_cname.id = 0x4242;
   unchained_cname.cnames.push_back(
     { "_couchbase._tcp.unrelated.test", "_couchbase._tcp.evil.test" });
   unchained_cname.answers.push_back({ "_couchbase._tcp.evil.test", "evil.test", 11210 });
-  assert_eq(correlate_srv_reply(
-              dns_codec::decode(build_dns_reply(unchained_cname)), 0x4242, *q_plain, true),
+  const auto decoded_unchained_cname = dns_codec::decode(build_dns_reply(unchained_cname));
+  assert_true(decoded_unchained_cname.has_value(), "unchained CNAME reply decodes");
+  assert_eq(correlate_srv_reply(*decoded_unchained_cname, 0x4242, *q_plain, true),
             srv_reply_status::mismatched_owner,
             "unchained CNAME cannot authorize unrelated SRV owner");
 
@@ -329,10 +339,11 @@ correlation_helpers_validate_questions_senders_and_replies([[maybe_unused]] cont
   cyclic_cname.cnames.push_back({ "_couchbase._tcp.example.test", "_couchbase._tcp.loop.test" });
   cyclic_cname.cnames.push_back({ "_couchbase._tcp.loop.test", "_couchbase._tcp.example.test" });
   cyclic_cname.answers.push_back({ "_couchbase._tcp.loop.test", "evil.test", 11210 });
-  assert_eq(
-    correlate_srv_reply(dns_codec::decode(build_dns_reply(cyclic_cname)), 0x4242, *q_plain, true),
-    srv_reply_status::mismatched_owner,
-    "cyclic CNAME chain is rejected");
+  const auto decoded_cyclic_cname = dns_codec::decode(build_dns_reply(cyclic_cname));
+  assert_true(decoded_cyclic_cname.has_value(), "cyclic CNAME reply decodes");
+  assert_eq(correlate_srv_reply(*decoded_cyclic_cname, 0x4242, *q_plain, true),
+            srv_reply_status::mismatched_owner,
+            "cyclic CNAME chain is rejected");
 }
 
 void
@@ -1223,6 +1234,355 @@ udp_rearm_under_spoofed_burst_on_multithreaded_io_completes_once([[maybe_unused]
   assert_eq(resp.targets[0].hostname, std::string{ "good-mt.example.test" }, "real host accepted");
   assert_eq(resp.targets[0].port, std::uint16_t{ 11214 }, "real port accepted");
 }
+
+auto
+frame_tcp_dns(const std::vector<std::uint8_t>& body) -> std::vector<std::uint8_t>
+{
+  std::vector<std::uint8_t> framed;
+  framed.reserve(2 + body.size());
+  framed.push_back(static_cast<std::uint8_t>((body.size() >> 8U) & 0xffU));
+  framed.push_back(static_cast<std::uint8_t>(body.size() & 0xffU));
+  framed.insert(framed.end(), body.begin(), body.end());
+  return framed;
+}
+
+auto
+build_truncated_answer_reply(std::uint16_t id, bool truncated_flag) -> std::vector<std::uint8_t>
+{
+  dns_reply_spec spec{};
+  spec.id = id;
+  spec.truncated = truncated_flag;
+  spec.answers.push_back({ "_couchbase._tcp.example.test", "node1.example.test", 11210 });
+  auto pkt = build_dns_reply(spec);
+  // Cut 6 bytes off the SRV RDATA; header and question stay valid.
+  pkt.resize(pkt.size() - 6);
+  return pkt;
+}
+
+auto
+run_udp_packets_case(
+  const std::function<std::vector<std::vector<std::uint8_t>>(std::uint16_t)>& make_packets,
+  std::chrono::milliseconds timeout = 1s) -> dns_srv_response
+{
+  asio::io_context io;
+  asio::ip::udp::socket server(io, asio::ip::udp::endpoint(asio::ip::address_v4::loopback(), 0));
+  const auto port = server.local_endpoint().port();
+
+  std::array<std::uint8_t, 512> buf{};
+  asio::ip::udp::endpoint peer{};
+  server.async_receive_from(asio::buffer(buf), peer, [&](std::error_code ec, std::size_t n) {
+    if (ec || n < 12) {
+      return;
+    }
+    const auto id = extract_query_id(buf.data(), n);
+    std::error_code send_ec;
+    for (const auto& pkt : make_packets(id)) {
+      server.send_to(asio::buffer(pkt), peer, 0, send_ec);
+    }
+  });
+
+  dns_client client(io);
+  const dns_config cfg("127.0.0.1", port, scaled_budget(timeout));
+  bool done = false;
+  dns_srv_response got{};
+  client.query_srv("example.test", "_couchbase", cfg, [&](dns_srv_response&& resp) {
+    got = std::move(resp);
+    done = true;
+    std::error_code ignore_ec;
+    server.close(ignore_ec);
+  });
+
+  io.run_for(scaled_budget(3s));
+  assert_true(done, "UDP lookup completed");
+  return got;
+}
+
+auto
+run_udp_tcp_case(const std::function<std::vector<std::uint8_t>(std::uint16_t)>& make_udp_pkt,
+                 const std::function<std::vector<std::uint8_t>(std::uint16_t)>& make_tcp_frame,
+                 std::chrono::milliseconds timeout = 200ms) -> dns_srv_response
+{
+  asio::io_context io;
+  auto pair = utils::bind_loopback_udp_tcp_pair(io);
+  auto& udp_server = pair.udp;
+  auto& tcp_acceptor = pair.tcp;
+  const auto port = pair.port;
+
+  std::array<std::uint8_t, 512> udp_buf{};
+  asio::ip::udp::endpoint udp_peer{};
+  udp_server.async_receive_from(
+    asio::buffer(udp_buf), udp_peer, [&](std::error_code ec, std::size_t n) {
+      if (ec || n < 12) {
+        return;
+      }
+      const auto pkt = make_udp_pkt(extract_query_id(udp_buf.data(), n));
+      std::error_code send_ec;
+      udp_server.send_to(asio::buffer(pkt), udp_peer, 0, send_ec);
+    });
+
+  if (make_tcp_frame) {
+    auto tcp_peer = std::make_shared<asio::ip::tcp::socket>(io);
+    tcp_acceptor.async_accept(*tcp_peer, [&, tcp_peer](std::error_code ec) {
+      if (ec) {
+        return;
+      }
+      auto len_buf = std::make_shared<std::array<std::uint8_t, 2>>();
+      asio::async_read(*tcp_peer,
+                       asio::buffer(*len_buf),
+                       [&, tcp_peer, len_buf](std::error_code ec2, std::size_t) {
+                         if (ec2) {
+                           return;
+                         }
+                         const auto req_len = static_cast<std::size_t>(
+                           (static_cast<std::uint16_t>((*len_buf)[0]) << 8U) | (*len_buf)[1]);
+                         auto req_body = std::make_shared<std::vector<std::uint8_t>>(req_len);
+                         asio::async_read(
+                           *tcp_peer,
+                           asio::buffer(*req_body),
+                           [&, tcp_peer, req_body](std::error_code ec3, std::size_t n) {
+                             if (ec3 || n < 12) {
+                               return;
+                             }
+                             auto framed = std::make_shared<std::vector<std::uint8_t>>(
+                               make_tcp_frame(extract_query_id(req_body->data(), n)));
+                             asio::async_write(*tcp_peer,
+                                               asio::buffer(*framed),
+                                               [tcp_peer, framed](std::error_code, std::size_t) {
+                                               });
+                           });
+                       });
+    });
+  } else {
+    std::error_code ignore_ec;
+    tcp_acceptor.close(ignore_ec);
+  }
+
+  dns_client client(io);
+  const dns_config cfg("127.0.0.1", port, scaled_budget(timeout));
+  bool done = false;
+  dns_srv_response got{};
+  client.query_srv("example.test", "_couchbase", cfg, [&](dns_srv_response&& resp) {
+    got = std::move(resp);
+    done = true;
+    std::error_code ignore_ec;
+    tcp_acceptor.close(ignore_ec);
+    udp_server.close(ignore_ec);
+  });
+
+  io.run_for(scaled_budget(3s));
+  assert_true(done, "lookup finished");
+  return got;
+}
+
+void
+udp_ignores_malformed_packets_and_accepts_real_reply([[maybe_unused]] context& ctx)
+{
+  const auto got = run_udp_packets_case([](std::uint16_t id) {
+    dns_reply_spec good{};
+    good.id = id;
+    good.answers.push_back({ "_couchbase._tcp.example.test", "valid-after-bad.test", 11210 });
+    return std::vector<std::vector<std::uint8_t>>{
+      { 0x01, 0x02, 0x03 },
+      build_truncated_answer_reply(id, /* truncated_flag */ false),
+      build_dns_reply(good),
+    };
+  });
+
+  assert_success(got.ec, "valid reply succeeded after malformed UDP datagrams");
+  assert_eq(got.outcome, dns_srv_outcome::found, "valid reply sets found outcome");
+  assert_eq(got.targets.size(), std::size_t{ 1 }, "single valid target returned");
+  assert_eq(got.targets[0].hostname, std::string{ "valid-after-bad.test" }, "valid host matches");
+}
+
+void
+malformed_replies_fail_instead_of_returning_no_record([[maybe_unused]] context& ctx)
+{
+  // Sub-12-byte UDP followed by zero-length TCP frame (0x00, 0x00).
+  {
+    const auto resp = run_udp_tcp_case(
+      [](std::uint16_t) {
+        return std::vector<std::uint8_t>{ 0x01, 0x02, 0x03 };
+      },
+      [](std::uint16_t) {
+        return std::vector<std::uint8_t>{ 0x00, 0x00 };
+      });
+    assert_eq(
+      resp.ec, couchbase::errc::network::protocol_error, "zero-length TCP returns protocol_error");
+    assert_false(resp.rcode.has_value(), "zero-length TCP carries no RCODE");
+    assert_eq(resp.outcome, dns_srv_outcome::error, "zero-length TCP sets error outcome");
+    assert_true(resp.targets.empty(), "zero-length TCP yields no targets");
+  }
+
+  // Sub-12-byte TCP length prefix (length = 4) with no body bytes sent.
+  {
+    const auto resp = run_udp_tcp_case(
+      [](std::uint16_t id) {
+        dns_reply_spec tc{};
+        tc.id = id;
+        tc.truncated = true;
+        return build_dns_reply(tc);
+      },
+      [](std::uint16_t) {
+        return std::vector<std::uint8_t>{ 0x00, 0x04 };
+      });
+    assert_eq(
+      resp.ec, couchbase::errc::network::protocol_error, "sub-12-byte TCP returns protocol_error");
+    assert_false(resp.rcode.has_value(), "sub-12-byte TCP carries no RCODE");
+    assert_eq(resp.outcome, dns_srv_outcome::error, "sub-12-byte TCP sets error outcome");
+    assert_true(resp.targets.empty(), "sub-12-byte TCP yields no targets");
+  }
+
+  // Truncated SRV answer (TC=0) over UDP and TCP.
+  {
+    const auto resp = run_udp_tcp_case(
+      [](std::uint16_t id) {
+        return build_truncated_answer_reply(id, /* truncated_flag */ false);
+      },
+      [](std::uint16_t id) {
+        return frame_tcp_dns(build_truncated_answer_reply(id, /* truncated_flag */ false));
+      });
+    assert_eq(resp.ec,
+              couchbase::errc::network::protocol_error,
+              "truncated DNS answer returns protocol_error");
+    assert_false(resp.rcode.has_value(), "truncated DNS answer carries no RCODE");
+    assert_eq(resp.outcome, dns_srv_outcome::error, "truncated DNS answer sets error outcome");
+    assert_true(resp.targets.empty(), "truncated DNS answer yields no targets");
+  }
+
+  // UDP-only sub-12-byte reply (no TCP listener).
+  {
+    const auto resp = run_udp_tcp_case(
+      [](std::uint16_t) {
+        return std::vector<std::uint8_t>{ 0xaa, 0xbb, 0xcc };
+      },
+      {});
+    assert_true(static_cast<bool>(resp.ec), "UDP-only sub-12-byte reply fails with error code");
+    assert_false(resp.rcode.has_value(), "UDP-only sub-12-byte reply carries no RCODE");
+    assert_true(resp.outcome == dns_srv_outcome::error || resp.outcome == dns_srv_outcome::timeout,
+                "UDP-only sub-12-byte reply reports error or timeout");
+    assert_true(resp.targets.empty(), "UDP-only sub-12-byte reply yields no targets");
+  }
+
+  // Correlated UDP TC=1 with cut answer retries over TCP before udp_deadline_ (5s > 3s run window).
+  {
+    const auto resp = run_udp_tcp_case(
+      [](std::uint16_t id) {
+        return build_truncated_answer_reply(id, /* truncated_flag */ true);
+      },
+      [](std::uint16_t id) {
+        dns_reply_spec ok{};
+        ok.id = id;
+        ok.answers.push_back(
+          { "_couchbase._tcp.example.test", "tcp-after-tc.example.test", 11215 });
+        return frame_tcp_dns(build_dns_reply(ok));
+      },
+      10s);
+    assert_success(resp.ec, "correlated UDP TC=1 with cut answer falls back to TCP");
+    assert_eq(resp.outcome, dns_srv_outcome::found, "TCP fallback sets found outcome");
+    assert_eq(resp.targets.size(), std::size_t{ 1 }, "TCP fallback returns one target");
+    assert_eq(resp.targets[0].hostname,
+              std::string{ "tcp-after-tc.example.test" },
+              "TCP fallback target hostname matches");
+    assert_eq(resp.targets[0].port, std::uint16_t{ 11215 }, "TCP fallback target port matches");
+  }
+}
+
+void
+rfc2782_root_target_yields_no_targets([[maybe_unused]] context& ctx)
+{
+  auto make_root_reply = [](std::uint16_t id) {
+    dns_reply_spec spec{};
+    spec.id = id;
+    spec.answers.push_back({ "_couchbase._tcp.example.test", ".", 0 });
+    return build_dns_reply(spec);
+  };
+
+  // UDP target "." (RDLENGTH=7, root label 0x00).
+  {
+    const auto got = run_udp_packets_case([&](std::uint16_t id) {
+      return std::vector<std::vector<std::uint8_t>>{ make_root_reply(id) };
+    });
+    assert_success(got.ec, "UDP root-target reply succeeds");
+    assert_true(got.rcode.has_value() && *got.rcode == response_code::no_error,
+                "UDP root-target reply carries NOERROR");
+    assert_eq(got.outcome, dns_srv_outcome::no_record, "UDP root-target reply sets no_record");
+    assert_true(got.targets.empty(), "UDP root-target reply yields zero targets");
+  }
+
+  // TCP target "." after UDP TC=1.
+  {
+    const auto got = run_udp_tcp_case(
+      [](std::uint16_t id) {
+        dns_reply_spec tc{};
+        tc.id = id;
+        tc.truncated = true;
+        return build_dns_reply(tc);
+      },
+      [&](std::uint16_t id) {
+        return frame_tcp_dns(make_root_reply(id));
+      },
+      1s);
+    assert_success(got.ec, "TCP root-target reply succeeds");
+    assert_true(got.rcode.has_value() && *got.rcode == response_code::no_error,
+                "TCP root-target reply carries NOERROR");
+    assert_eq(got.outcome, dns_srv_outcome::no_record, "TCP root-target reply sets no_record");
+    assert_true(got.targets.empty(), "TCP root-target reply yields zero targets");
+  }
+
+  // Mixed target "." and a real target: skip "." and keep the real target.
+  {
+    const auto got = run_udp_packets_case([](std::uint16_t id) {
+      dns_reply_spec spec{};
+      spec.id = id;
+      spec.answers.push_back({ "_couchbase._tcp.example.test", ".", 0 });
+      spec.answers.push_back({ "_couchbase._tcp.example.test", "node1.example.test", 11210 });
+      return std::vector<std::vector<std::uint8_t>>{ build_dns_reply(spec) };
+    });
+    assert_success(got.ec, "mixed reply succeeds");
+    assert_eq(got.outcome, dns_srv_outcome::found, "mixed reply sets found outcome");
+    assert_eq(got.targets.size(), std::size_t{ 1 }, "only non-root target kept");
+    assert_eq(got.targets[0].hostname, std::string{ "node1.example.test" }, "real host kept");
+    assert_eq(got.targets[0].port, std::uint16_t{ 11210 }, "real port kept");
+  }
+
+  // dns_srv_tracker delivers an empty node list for target "." (never {"", "0"}).
+  {
+    asio::io_context io;
+    asio::ip::udp::socket server(io, asio::ip::udp::endpoint(asio::ip::address_v4::loopback(), 0));
+    const auto port = server.local_endpoint().port();
+
+    std::array<std::uint8_t, 512> buf{};
+    asio::ip::udp::endpoint peer{};
+    server.async_receive_from(asio::buffer(buf), peer, [&](std::error_code ec, std::size_t n) {
+      if (ec || n < 12) {
+        return;
+      }
+      const auto pkt = make_root_reply(extract_query_id(buf.data(), n));
+      std::error_code send_ec;
+      server.send_to(asio::buffer(pkt), peer, 0, send_ec);
+    });
+
+    const dns_config cfg("127.0.0.1", port, scaled_budget(1s));
+    auto tracker = std::make_shared<couchbase::core::impl::dns_srv_tracker>(
+      io, "example.test", cfg, /* use_tls */ false);
+
+    bool done = false;
+    couchbase::core::origin::node_list resolved{};
+    std::error_code resolved_ec{};
+    tracker->get_srv_nodes([&](couchbase::core::origin::node_list nodes, std::error_code ec) {
+      resolved = std::move(nodes);
+      resolved_ec = ec;
+      done = true;
+      std::error_code ignore_ec;
+      server.close(ignore_ec);
+    });
+
+    io.run_for(scaled_budget(3s));
+    assert_true(done, "tracker lookup completed");
+    assert_success(resolved_ec, "tracker root-target reply has no error");
+    assert_true(resolved.empty(), "tracker delivers no seed nodes for target '.'");
+  }
+}
 } // namespace
 
 auto
@@ -1241,6 +1601,9 @@ tests() -> test_suite
       { CASE(tcp_rejects_mismatched_id_question_and_owner_with_protocol_error) },
       { CASE(tracker_delivers_no_nodes_when_srv_replies_fail_correlation) },
       { CASE(udp_rearm_under_spoofed_burst_on_multithreaded_io_completes_once) },
+      { CASE(udp_ignores_malformed_packets_and_accepts_real_reply) },
+      { CASE(malformed_replies_fail_instead_of_returning_no_record) },
+      { CASE(rfc2782_root_target_yields_no_targets) },
     },
   };
 }

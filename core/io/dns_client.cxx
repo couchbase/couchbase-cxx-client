@@ -100,7 +100,7 @@ classify(const dns_srv_response& resp) -> dns_srv_outcome
 }
 
 // The caller installs the targets as seed nodes, so the records of a reply with an error RCODE are
-// left out.
+// left out. Per RFC 2782, target "." (empty labels) means no service is available.
 auto
 make_response(const dns_message& message) -> dns_srv_response
 {
@@ -109,6 +109,9 @@ make_response(const dns_message& message) -> dns_srv_response
   if (resp.rcode == response_code::no_error) {
     resp.targets.reserve(message.answers.size());
     for (const auto& answer : message.answers) {
+      if (answer.target.labels.empty()) {
+        continue;
+      }
       resp.targets.emplace_back(
         dns_srv_response::address{ utils::join_strings(answer.target.labels, "."), answer.port });
     }
@@ -327,21 +330,28 @@ private:
     }
 
     udp_recv_buf_.resize(bytes_transferred);
-    const dns_message message = dns_codec::decode(udp_recv_buf_);
-    switch (correlate_srv_reply(message, query_id_, query_question_, /* allow_truncation */ true)) {
+    const auto message = dns_codec::decode(udp_recv_buf_, /* allow_truncated_answers */ true);
+    if (!message) {
+      CB_LOG_DEBUG("ignoring malformed DNS UDP response from \"{}\" ({} bytes)",
+                   logger::system_data(nameserver_address()),
+                   bytes_transferred);
+      return receive_udp();
+    }
+    switch (
+      correlate_srv_reply(*message, query_id_, query_question_, /* allow_truncation */ true)) {
       case srv_reply_status::mismatched_id:
         CB_LOG_DEBUG(
           "ignoring DNS UDP response from \"{}\" with mismatched transaction id {} (expected {})",
           logger::system_data(nameserver_address()),
-          logger::not_sensitive(message.header.id),
+          logger::not_sensitive(message->header.id),
           query_id_);
         return receive_udp();
       case srv_reply_status::unexpected_header:
         CB_LOG_DEBUG("ignoring DNS UDP message from \"{}\" with unexpected header flags "
                      "(qr={}, opcode={})",
                      logger::system_data(nameserver_address()),
-                     static_cast<int>(message.header.flags.qr),
-                     static_cast<int>(message.header.flags.opcode));
+                     static_cast<int>(message->header.flags.qr),
+                     static_cast<int>(message->header.flags.opcode));
         return receive_udp();
       case srv_reply_status::mismatched_question:
         CB_LOG_DEBUG("ignoring DNS UDP response from \"{}\" with mismatched question section",
@@ -356,7 +366,7 @@ private:
                      logger::system_data(nameserver_address()));
         return receive_udp();
       case srv_reply_status::accepted:
-        return complete_with_message(message, "UDP");
+        return complete_with_message(*message, "UDP");
     }
   }
 
@@ -527,6 +537,14 @@ private:
       return complete({ ec });
     }
     tcp_recv_size_ = utils::network_to_host(tcp_recv_size_);
+    if (tcp_recv_size_ < dns_codec::header_size) {
+      CB_LOG_DEBUG("rejecting DNS TCP response from \"{}\" with invalid frame length {} "
+                   "(minimum {})",
+                   logger::system_data(nameserver_address()),
+                   tcp_recv_size_,
+                   dns_codec::header_size);
+      return complete({ errc::network::protocol_error });
+    }
     tcp_recv_buf_.resize(tcp_recv_size_);
     CB_LOG_DEBUG("DNS TCP schedule read of {} bytes", tcp_recv_size_);
     asio::async_read(tcp_,
@@ -557,22 +575,28 @@ private:
       return complete({ ec });
     }
     tcp_recv_buf_.resize(bytes_transferred);
-    const dns_message message = dns_codec::decode(tcp_recv_buf_);
+    const auto message = dns_codec::decode(tcp_recv_buf_);
+    if (!message) {
+      CB_LOG_DEBUG("rejecting malformed DNS TCP response from \"{}\" ({} bytes)",
+                   logger::system_data(nameserver_address()),
+                   bytes_transferred);
+      return complete({ errc::network::protocol_error });
+    }
     switch (
-      correlate_srv_reply(message, query_id_, query_question_, /* allow_truncation */ false)) {
+      correlate_srv_reply(*message, query_id_, query_question_, /* allow_truncation */ false)) {
       case srv_reply_status::mismatched_id:
         CB_LOG_DEBUG(
           "rejecting DNS TCP response from \"{}\" with mismatched transaction id {} (expected {})",
           logger::system_data(nameserver_address()),
-          logger::not_sensitive(message.header.id),
+          logger::not_sensitive(message->header.id),
           query_id_);
         return complete({ errc::network::protocol_error });
       case srv_reply_status::unexpected_header:
         CB_LOG_DEBUG("rejecting DNS TCP message from \"{}\" with unexpected header flags "
                      "(qr={}, opcode={})",
                      logger::system_data(nameserver_address()),
-                     static_cast<int>(message.header.flags.qr),
-                     static_cast<int>(message.header.flags.opcode));
+                     static_cast<int>(message->header.flags.qr),
+                     static_cast<int>(message->header.flags.opcode));
         return complete({ errc::network::protocol_error });
       case srv_reply_status::mismatched_question:
         CB_LOG_DEBUG("rejecting DNS TCP response from \"{}\" with mismatched question section",
@@ -584,7 +608,7 @@ private:
         return complete({ errc::network::protocol_error });
       case srv_reply_status::truncated:
       case srv_reply_status::accepted:
-        return complete_with_message(message, "TCP");
+        return complete_with_message(*message, "TCP");
     }
   }
 

@@ -129,17 +129,18 @@ multi_hop_compression_pointers_preserve_the_outer_record_offset([[maybe_unused]]
   append_pointer(packet, svc_offset);
 
   const auto msg = dns_codec::decode(packet);
-  assert_eq(msg.answers.size(), std::size_t{ 3 }, "all three SRV answers are decoded");
-  assert_eq(msg.answers[0].port, std::uint16_t{ 11210 }, "first SRV port");
-  assert_eq(msg.answers[0].target.labels,
+  assert_true(msg.has_value(), "valid multi-hop SRV reply decodes");
+  assert_eq(msg->answers.size(), std::size_t{ 3 }, "all three SRV answers are decoded");
+  assert_eq(msg->answers[0].port, std::uint16_t{ 11210 }, "first SRV port");
+  assert_eq(msg->answers[0].target.labels,
             (std::vector<std::string>{ "node1", "svc", "example", "com" }),
             "first SRV target");
-  assert_eq(msg.answers[1].port, std::uint16_t{ 11211 }, "second SRV port");
-  assert_eq(msg.answers[1].target.labels,
+  assert_eq(msg->answers[1].port, std::uint16_t{ 11211 }, "second SRV port");
+  assert_eq(msg->answers[1].target.labels,
             (std::vector<std::string>{ "node2", "svc", "example", "com" }),
             "second SRV target resolved across two compression hops");
-  assert_eq(msg.answers[2].port, std::uint16_t{ 11212 }, "third SRV port after multi-hop target");
-  assert_eq(msg.answers[2].target.labels,
+  assert_eq(msg->answers[2].port, std::uint16_t{ 11212 }, "third SRV port after multi-hop target");
+  assert_eq(msg->answers[2].target.labels,
             (std::vector<std::string>{ "node3", "svc", "example", "com" }),
             "third SRV target");
 }
@@ -161,17 +162,16 @@ cyclic_compression_pointers_terminate_without_hanging([[maybe_unused]] context& 
   append_uint16(packet, 1);
 
   const auto msg = dns_codec::decode(packet);
-  assert_true(msg.questions.empty(), "cyclic question name is rejected");
-  assert_true(msg.answers.empty(), "no answers decoded");
+  assert_false(msg.has_value(), "cyclic question name fails decode");
 }
 
 void
 truncated_dns_packets_are_rejected_without_reading_past_the_buffer([[maybe_unused]] context& ctx)
 {
   // Empty and sub-header packets
-  assert_true(dns_codec::decode({}).answers.empty(), "empty buffer returns empty message");
-  assert_true(dns_codec::decode({ 0x01, 0x02, 0x03 }).answers.empty(),
-              "truncated header returns empty message");
+  assert_false(dns_codec::decode({}).has_value(), "empty buffer fails decode");
+  assert_false(dns_codec::decode({ 0x01, 0x02, 0x03 }).has_value(),
+               "truncated header fails decode");
 
   // Header claiming 2 questions and 2 answers with no body bytes
   std::vector<std::uint8_t> header_only{};
@@ -182,8 +182,7 @@ truncated_dns_packets_are_rejected_without_reading_past_the_buffer([[maybe_unuse
   append_uint16(header_only, 0);
   append_uint16(header_only, 0);
   const auto msg1 = dns_codec::decode(header_only);
-  assert_true(msg1.questions.empty(), "missing question records are not fabricated");
-  assert_true(msg1.answers.empty(), "missing answer records are not fabricated");
+  assert_false(msg1.has_value(), "missing question records fail decode");
 
   // Answer with label length exceeding the buffer
   std::vector<std::uint8_t> truncated_label{};
@@ -197,7 +196,7 @@ truncated_dns_packets_are_rejected_without_reading_past_the_buffer([[maybe_unuse
   truncated_label.push_back('a');
   truncated_label.push_back('b');
   const auto msg2 = dns_codec::decode(truncated_label);
-  assert_true(msg2.answers.empty(), "truncated label in answer is rejected");
+  assert_false(msg2.has_value(), "truncated label in answer fails decode");
 
   // 1. Valid question QNAME (terminating in 0x00) followed by 0..3 footer bytes instead of the
   // 4-byte question footer (QTYPE + QCLASS), exercising dns_codec.hxx line 69.
@@ -216,7 +215,7 @@ truncated_dns_packets_are_rejected_without_reading_past_the_buffer([[maybe_unuse
       pkt.push_back(0x01);
     }
     const auto msg = dns_codec::decode(pkt);
-    assert_true(msg.questions.empty(), "question with truncated 0..3 byte footer is rejected");
+    assert_false(msg.has_value(), "question with truncated 0..3 byte footer fails decode");
   }
 
   // 2. Valid question section + valid answer RR NAME followed by 0..9 bytes instead of the 10-byte
@@ -257,7 +256,7 @@ truncated_dns_packets_are_rejected_without_reading_past_the_buffer([[maybe_unuse
     }
 
     const auto msg = dns_codec::decode(pkt);
-    assert_true(msg.answers.empty(), "answer with truncated 0..9 byte RR header is rejected");
+    assert_false(msg.has_value(), "answer with truncated 0..9 byte RR header fails decode");
   }
 
   // 3. Valid answer RR header declaring rdlength = 20 (for A, AAAA, and SRV) while only 4 bytes
@@ -299,7 +298,7 @@ truncated_dns_packets_are_rejected_without_reading_past_the_buffer([[maybe_unuse
     pkt.insert(pkt.end(), { 0x01, 0x02, 0x03, 0x04 });
 
     const auto msg = dns_codec::decode(pkt);
-    assert_true(msg.answers.empty(), "answer with RDATA shorter than rdlength is rejected");
+    assert_false(msg.has_value(), "answer with RDATA shorter than rdlength fails decode");
   }
 
   // 4. Valid SRV answer RR header declaring rdlength < 7 (0..6 bytes, with rdlength bytes present
@@ -330,7 +329,7 @@ truncated_dns_packets_are_rejected_without_reading_past_the_buffer([[maybe_unuse
     }
 
     const auto msg = dns_codec::decode(pkt);
-    assert_true(msg.answers.empty(), "SRV answer with rdlength < 7 is rejected");
+    assert_false(msg.has_value(), "SRV answer with rdlength < 7 fails decode");
   }
 }
 
@@ -352,7 +351,7 @@ pointers_into_header_forward_pointers_and_overlong_names_are_rejected([[maybe_un
     append_uint16(pkt, 1);
 
     const auto msg = dns_codec::decode(pkt);
-    assert_true(msg.questions.empty(), "compression pointer into 12-byte DNS header is rejected");
+    assert_false(msg.has_value(), "compression pointer into 12-byte DNS header fails decode");
   }
 
   // 2. Forward compression pointer (pointing to offset 18 from offset 12).
@@ -371,7 +370,7 @@ pointers_into_header_forward_pointers_and_overlong_names_are_rejected([[maybe_un
     pkt.push_back(0x00);     // offset 21
 
     const auto msg = dns_codec::decode(pkt);
-    assert_true(msg.questions.empty(), "forward compression pointer is rejected");
+    assert_false(msg.has_value(), "forward compression pointer fails decode");
   }
 
   // 3. Domain name exceeding 255 octets (5 labels of 52 bytes = 266 wire octets).
@@ -392,7 +391,7 @@ pointers_into_header_forward_pointers_and_overlong_names_are_rejected([[maybe_un
     append_uint16(pkt, 1);
 
     const auto msg = dns_codec::decode(pkt);
-    assert_true(msg.questions.empty(), "domain name exceeding 255 wire octets is rejected");
+    assert_false(msg.has_value(), "domain name exceeding 255 wire octets fails decode");
   }
 }
 
@@ -425,7 +424,7 @@ srv_records_with_trailing_rdata_bytes_are_rejected_and_non_srv_records_are_skipp
     pkt.push_back(0xff);
 
     const auto msg = dns_codec::decode(pkt);
-    assert_true(msg.answers.empty(), "SRV record with trailing bytes in RDATA is rejected");
+    assert_false(msg.has_value(), "SRV record with trailing bytes in RDATA fails decode");
   }
 
   // 2. Non-SRV answer (A record) followed by a valid SRV answer.
@@ -461,8 +460,103 @@ srv_records_with_trailing_rdata_bytes_are_rejected_and_non_srv_records_are_skipp
     pkt.push_back(0x00);
 
     const auto msg = dns_codec::decode(pkt);
-    assert_eq(msg.answers.size(), std::size_t{ 1 }, "non-SRV answer skipped and SRV answer kept");
-    assert_eq(msg.answers[0].port, std::uint16_t{ 11210 }, "SRV port");
+    assert_true(msg.has_value(), "valid mixed A and SRV answers decode");
+    assert_eq(msg->answers.size(), std::size_t{ 1 }, "non-SRV answer skipped and SRV answer kept");
+    assert_eq(msg->answers[0].port, std::uint16_t{ 11210 }, "SRV port");
+  }
+}
+
+void
+rfc2782_root_target_decodes_with_empty_labels([[maybe_unused]] context& ctx)
+{
+  std::vector<std::uint8_t> pkt{};
+  append_uint16(pkt, 0x7777);
+  append_uint16(pkt, 0x8180);
+  append_uint16(pkt, 1); // qdcount = 1
+  append_uint16(pkt, 1); // ancount = 1
+  append_uint16(pkt, 0);
+  append_uint16(pkt, 0);
+
+  const auto q_off = static_cast<std::uint16_t>(pkt.size());
+  append_label(pkt, "_couchbase");
+  append_label(pkt, "_tcp");
+  append_label(pkt, "example");
+  append_label(pkt, "test");
+  pkt.push_back(0x00);
+  append_uint16(pkt, 33); // SRV
+  append_uint16(pkt, 1);  // IN
+
+  append_pointer(pkt, q_off);
+  append_uint16(pkt, 33); // SRV
+  append_uint16(pkt, 1);  // IN
+  append_uint32(pkt, 60); // TTL
+  append_uint16(pkt, 7);  // priority(2) + weight(2) + port(2) + root(1)
+  append_uint16(pkt, 0);  // priority
+  append_uint16(pkt, 0);  // weight
+  append_uint16(pkt, 0);  // port
+  pkt.push_back(0x00);    // target "."
+
+  const auto msg = dns_codec::decode(pkt);
+  assert_true(msg.has_value(), "RFC 2782 target '.' SRV record decodes cleanly");
+  assert_eq(msg->answers.size(), std::size_t{ 1 }, "single SRV answer decoded");
+  assert_true(msg->answers[0].target.labels.empty(), "root target decodes to empty label list");
+  assert_eq(msg->answers[0].port, std::uint16_t{ 0 }, "root target port preserved");
+}
+
+void
+truncated_flag_allows_cut_answer_section_only_when_permitted([[maybe_unused]] context& ctx)
+{
+  // Reply with TC=1, valid question, and answer section cut off mid-RDATA.
+  {
+    std::vector<std::uint8_t> pkt{};
+    append_uint16(pkt, 0x8888);
+    append_uint16(pkt, 0x8380); // QR=1, TC=1, RD=1, RA=1, NOERROR
+    append_uint16(pkt, 1);      // qdcount = 1
+    append_uint16(pkt, 2);      // ancount = 2
+    append_uint16(pkt, 0);
+    append_uint16(pkt, 0);
+
+    const auto q_off = static_cast<std::uint16_t>(pkt.size());
+    append_label(pkt, "_couchbase");
+    append_label(pkt, "_tcp");
+    append_label(pkt, "example");
+    append_label(pkt, "test");
+    pkt.push_back(0x00);
+    append_uint16(pkt, 33);
+    append_uint16(pkt, 1);
+
+    // Truncated answer RR (only name pointer + partial header).
+    append_pointer(pkt, q_off);
+    append_uint16(pkt, 33);
+
+    assert_false(dns_codec::decode(pkt).has_value(),
+                 "strict decode rejects truncated answer even when TC=1");
+
+    const auto relaxed = dns_codec::decode(pkt, /* allow_truncated_answers */ true);
+    assert_true(relaxed.has_value(), "UDP decode preserves header and question when TC=1");
+    assert_eq(relaxed->header.id, std::uint16_t{ 0x8888 }, "transaction ID preserved");
+    assert_eq(
+      relaxed->header.flags.tc, couchbase::core::io::dns::truncation::yes, "TC flag preserved");
+    assert_eq(relaxed->questions.size(), std::size_t{ 1 }, "question section preserved");
+  }
+
+  // Reply with TC=1 and a truncated question section fails in both modes.
+  {
+    std::vector<std::uint8_t> pkt{};
+    append_uint16(pkt, 0x8889);
+    append_uint16(pkt, 0x8380); // QR=1, TC=1
+    append_uint16(pkt, 1);      // qdcount = 1
+    append_uint16(pkt, 0);
+    append_uint16(pkt, 0);
+    append_uint16(pkt, 0);
+    append_label(pkt, "_couchbase");
+    pkt.push_back(0x00);
+    pkt.push_back(0x00); // truncated QTYPE/QCLASS
+
+    assert_false(dns_codec::decode(pkt, /* allow_truncated_answers */ false).has_value(),
+                 "truncated question fails strict decode");
+    assert_false(dns_codec::decode(pkt, /* allow_truncated_answers */ true).has_value(),
+                 "truncated question fails relaxed UDP decode");
   }
 }
 } // namespace
@@ -478,6 +572,8 @@ tests() -> test_suite
       { CASE(truncated_dns_packets_are_rejected_without_reading_past_the_buffer) },
       { CASE(pointers_into_header_forward_pointers_and_overlong_names_are_rejected) },
       { CASE(srv_records_with_trailing_rdata_bytes_are_rejected_and_non_srv_records_are_skipped) },
+      { CASE(rfc2782_root_target_decodes_with_empty_labels) },
+      { CASE(truncated_flag_allows_cut_answer_section_only_when_permitted) },
     },
   };
 }
