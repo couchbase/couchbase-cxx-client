@@ -22,6 +22,10 @@
 
 #include <couchbase/error_codes.hxx>
 #include <couchbase/retry_reason.hxx>
+
+#include <asio/error.hpp>
+#include <asio/io_context.hpp>
+#include <asio/steady_timer.hpp>
 #include <couchbase/tracing/request_span.hxx>
 
 #include <atomic>
@@ -402,6 +406,51 @@ a_dispatch_span_without_a_response_ends_on_cancel_with_no_result([[maybe_unused]
   req->set_dispatch_span(late, "peer", 11210, "server", 11210);
   assert_eq(late->end_count, 1, "a span set after completion is ended at once");
 }
+
+void
+set_timers_on_completed_request_cancel_immediately([[maybe_unused]] context& ctx)
+{
+  asio::io_context io;
+  auto req = make_get_request([](auto /*resp*/, auto /*req*/, auto /*ec*/) {
+  });
+  req->cancel(couchbase::errc::common::request_canceled);
+
+  std::weak_ptr<int> backoff_observer;
+  std::weak_ptr<int> deadline_observer;
+  std::error_code backoff_ec{};
+  std::error_code deadline_ec{};
+
+  {
+    auto backoff_sentinel = std::make_shared<int>(1);
+    backoff_observer = backoff_sentinel;
+    auto backoff_timer = std::make_shared<asio::steady_timer>(io);
+    backoff_timer->expires_after(std::chrono::hours{ 24 });
+    backoff_timer->async_wait([s = std::move(backoff_sentinel), &backoff_ec](std::error_code ec) {
+      backoff_ec = ec;
+    });
+    req->set_retry_backoff(std::move(backoff_timer));
+
+    auto deadline_sentinel = std::make_shared<int>(2);
+    deadline_observer = deadline_sentinel;
+    auto deadline_timer = std::make_shared<asio::steady_timer>(io);
+    deadline_timer->expires_after(std::chrono::hours{ 24 });
+    deadline_timer->async_wait(
+      [s = std::move(deadline_sentinel), &deadline_ec](std::error_code ec) {
+        deadline_ec = ec;
+      });
+    req->set_deadline(std::move(deadline_timer));
+  }
+
+  io.run();
+  assert_eq(backoff_ec,
+            std::error_code{ asio::error::operation_aborted },
+            "retry backoff timer installed after completion is cancelled immediately");
+  assert_eq(deadline_ec,
+            std::error_code{ asio::error::operation_aborted },
+            "deadline timer installed after completion is cancelled immediately");
+  assert_true(backoff_observer.expired(), "cancelled backoff timer releases captured state");
+  assert_true(deadline_observer.expired(), "cancelled deadline timer releases captured state");
+}
 } // namespace
 
 auto
@@ -429,6 +478,7 @@ tests() -> test_suite
       { CASE(a_dispatch_span_ends_on_the_response) },
       { CASE(a_persistent_dispatch_span_sums_every_frame_and_ends_at_the_final_one) },
       { CASE(a_dispatch_span_without_a_response_ends_on_cancel_with_no_result) },
+      { CASE(set_timers_on_completed_request_cancel_immediately) },
     },
   };
 }

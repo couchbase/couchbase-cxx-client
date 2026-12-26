@@ -125,8 +125,8 @@ queue_request::internal_cancel(std::error_code reason) -> bool
       return false;
     }
 
-    cancel_timer(deadline_);
-    cancel_timer(retry_backoff_);
+    cancel_timer(std::move(deadline_));
+    cancel_timer(std::move(retry_backoff_));
 
     if (auto* queued_with = queued_with_.load(); queued_with) {
       queued_with->remove(shared_from_this());
@@ -156,6 +156,10 @@ void
 queue_request::set_deadline(std::shared_ptr<asio::steady_timer> timer)
 {
   const std::scoped_lock lock(processing_mutex_);
+  if (is_completed_.load()) {
+    cancel_timer(std::move(timer));
+    return;
+  }
   deadline_ = std::move(timer);
 }
 
@@ -163,6 +167,10 @@ void
 queue_request::set_retry_backoff(std::shared_ptr<asio::steady_timer> timer)
 {
   const std::scoped_lock lock(processing_mutex_);
+  if (is_completed_.load()) {
+    cancel_timer(std::move(timer));
+    return;
+  }
   retry_backoff_ = std::move(timer);
 }
 
@@ -303,13 +311,12 @@ queue_request::end_dispatch_span(dispatch_attempt attempt)
 void
 queue_request::try_callback(std::shared_ptr<queue_response> response, std::error_code error)
 {
-  {
-    const std::scoped_lock lock(processing_mutex_);
-    cancel_timer(deadline_);
-    cancel_timer(retry_backoff_);
-  }
-
   if (persistent_) {
+    {
+      const std::scoped_lock lock(processing_mutex_);
+      cancel_timer(std::move(deadline_));
+      cancel_timer(std::move(retry_backoff_));
+    }
     if (error) {
       if (internal_cancel(error)) {
         // Move callback_ before invoking to release any captured state (e.g. shared_ptr cycles).
@@ -321,14 +328,22 @@ queue_request::try_callback(std::shared_ptr<queue_response> response, std::error
     }
     return;
   }
-  if (bool expected_state{ false }; is_completed_.compare_exchange_strong(expected_state, true)) {
-    end_dispatch_span();
-    count_failure(error);
-    // Move callback_ before invoking to release any captured state (e.g. shared_ptr cycles)
-    // as soon as the callback returns.
-    auto cb = std::move(callback_);
-    return cb(std::move(response), shared_from_this(), error);
+
+  {
+    const std::scoped_lock lock(processing_mutex_);
+    if (bool expected_state{ false };
+        !is_completed_.compare_exchange_strong(expected_state, true)) {
+      return;
+    }
+    cancel_timer(std::move(deadline_));
+    cancel_timer(std::move(retry_backoff_));
   }
+  end_dispatch_span();
+  count_failure(error);
+  // Move callback_ before invoking to release any captured state (e.g. shared_ptr cycles)
+  // as soon as the callback returns.
+  auto cb = std::move(callback_);
+  return cb(std::move(response), shared_from_this(), error);
 }
 
 void
