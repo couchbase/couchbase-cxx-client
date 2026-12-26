@@ -1,0 +1,36 @@
+libcouchbase_cxx_client.so.1.6 against previous commit 51764e7: no ABI change
+
+Leaf changes summary: 0 artifact changed
+Changed leaf types summary: 0 leaf type changed
+Removed/Changed/Added functions summary: 0 Removed, 0 Changed, 0 Added function
+Removed/Changed/Added variables summary: 0 Removed, 0 Changed, 0 Added variable
+Unreachable types summary: 4 removed, 0 changed, 18 added types
+
+4 removed types unreachable from any public interface:
+
+  [D] 'struct std::__are_same<char,char>' at cpp_type_traits.h:111:1
+  [D] 'struct std::__is_byte<char>' at cpp_type_traits.h:397:1
+  [D] 'struct std::__is_integer<char>' at cpp_type_traits.h:137:1
+  [D] 'struct std::__memcpyable_integer<char>' at cpp_type_traits.h:494:1
+
+18 added types unreachable from any public interface:
+
+  [A] 'class std::bad_cast'
+  [A] 'enum fmt::v11::presentation_type' at base.h:2128:1
+  [A] 'struct _IO_codecvt'
+  [A] 'struct _IO_marker'
+  [A] 'struct _IO_wide_data'
+  [A] 'struct __gnu_cxx::__ops::_Iter_comp_iter<couchbase::core::topology::(anonymousnamespace)::same_nodes(conststd::vector<couchbase::core::topology::configuration::node>&,conststd::vector<couchbase::core::topology::configuration::node>&)::<lambda(constauto:32&,constauto:33&)>>' at predefined_ops.h:145:1
+  [A] 'struct __gnu_cxx::__ops::_Iter_comp_to_iter<couchbase::core::topology::(anonymousnamespace)::same_nodes(conststd::vector<couchbase::core::topology::configuration::node>&,conststd::vector<couchbase::core::topology::configuration::node>&)::<lambda(constauto:32&,constauto:33&)>,__gnu_cxx::__normal_iterator<constcouchbase::core::topology::configuration::node*,std::vector<couchbase::core::topology::configuration::node,std::allocator<couchbase::core::topology::configuration::node>>>>' at predefined_ops.h:354:1
+  [A] 'struct __gnu_cxx::__ops::_Iter_negate<couchbase::core::topology::(anonymousnamespace)::every_node_has_uuid(conststd::vector<couchbase::core::topology::configuration::node>&)::<lambda(constauto:31&)>>' at predefined_ops.h:381:1
+  [A] 'struct __gnu_cxx::__ops::_Iter_pred<couchbase::core::topology::(anonymousnamespace)::every_node_has_uuid(conststd::vector<couchbase::core::topology::configuration::node>&)::<lambda(constauto:31&)>>' at predefined_ops.h:304:1
+  [A] 'struct __gnu_cxx::__ops::_Iter_pred<couchbase::core::topology::is_meaningful(conststd::vector<config_change>&)::<lambda(couchbase::core::topology::config_change)>>' at predefined_ops.h:304:1
+  [A] 'struct __gnu_cxx::__ops::_Iter_pred<couchbase::core::topology::log_accepted_config(std::optional<std::basic_string_view<char>>,constconfiguration*,constconfiguration&)::<lambda(couchbase::core::topology::config_change)>>' at predefined_ops.h:304:1
+  [A] 'struct max_align_t' at stddef.h:440:1
+  [A] 'struct std::__allocator_traits_base::__rebind<std::allocator<void>,std::_Sp_counted_ptr_inplace<couchbase::core::topology::config_source,std::allocator<void>,(__gnu_cxx::_Lock_policy)2>,void>' at alloc_traits.h:77:1
+  [A] 'struct std::allocator<void>::rebind<std::_Sp_counted_ptr_inplace<couchbase::core::topology::config_source,std::allocator<void>,(__gnu_cxx::_Lock_policy)2>>' at allocator.h:89:1
+  [A] 'struct std::conditional<true,constcouchbase::core::logger::redacted_system_data<std::basic_string_view<char,std::char_traits<char>>>,couchbase::core::logger::redacted_system_data<std::basic_string_view<char,std::char_traits<char>>>>' at type_traits:2461:1
+  [A] 'struct std::conditional<true,constfmt::v11::join_view<__gnu_cxx::__normal_iterator<couchbase::core::topology::config_change*,std::vector<couchbase::core::topology::config_change,std::allocator<couchbase::core::topology::config_change>>>,__gnu_cxx::__normal_iterator<couchbase::core::topology::config_change*,std::vector<couchbase::core::topology::config_change,std::allocator<couchbase::core::topology::config_change>>>,char>,fmt::v11::join_view<__gnu_cxx::__normal_iterator<couchbase::core::topology::config_change*,std::vector<couchbase::core::topology::config_change,std::allocator<couchbase::core::topology::config_change>>>,__gnu_cxx::__normal_iterator<couchbase::core::topology::config_change*,std::vector<couchbase::core::topology::config_change,std::allocator<couchbase::core::topology::config_change>>>,char>>' at type_traits:2461:1
+  [A] 'struct std::enable_if<true,couchbase::core::topology::config_change*>' at type_traits:139:1
+  [A] 'struct tao::pegtl::type_list<>'
+
