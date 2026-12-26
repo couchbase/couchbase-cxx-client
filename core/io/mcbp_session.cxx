@@ -1315,22 +1315,6 @@ public:
              bucket_name_ };
   }
 
-  auto sasl_mechanisms() -> std::vector<std::string>
-  {
-    auto credentials = origin_.credentials();
-    if (const auto user_mechanisms = credentials.allowed_sasl_mechanisms;
-        user_mechanisms.has_value()) {
-      return user_mechanisms.value();
-    }
-    if (credentials.uses_jwt()) {
-      return { "OAUTHBEARER" };
-    }
-    if (is_tls_) {
-      return { "PLAIN" };
-    }
-    return { "SCRAM-SHA512", "SCRAM-SHA256", "SCRAM-SHA1" };
-  }
-
   auto new_sasl_context() -> sasl::ClientContext
   {
     return { [this] {
@@ -1343,7 +1327,7 @@ public:
                }
                return credentials.password;
              },
-             sasl_mechanisms() };
+             origin_.credentials().sasl_mechanisms(is_tls_) };
   }
 
   void ping(const std::shared_ptr<diag::ping_reporter>& handler,
@@ -2380,14 +2364,12 @@ public:
       CB_LOG_TRACE("{} ignoring pushed configuration without parsing it (bucket=\"{}\", rev={})",
                    log_prefix_,
                    logger::metadata(body.bucket()),
-                   rev ? fmt::format("{}:{}", rev->epoch.value_or(0), rev->rev.value_or(0))
-                       : std::string{ "(none)" });
+                   rev ? topology::revision_text(*rev) : "(none)");
     } else {
       CB_LOG_TRACE("{} parsing pushed configuration (bucket=\"{}\", rev={})",
                    log_prefix_,
                    logger::metadata(body.bucket()),
-                   rev ? fmt::format("{}:{}", rev->epoch.value_or(0), rev->rev.value_or(0))
-                       : std::string{ "(none)" });
+                   rev ? topology::revision_text(*rev) : "(none)");
     }
     return may_apply;
   }
@@ -2569,17 +2551,13 @@ public:
               const auto shared_rev = shared_covers ? applied->current() : std::nullopt;
               CB_LOG_TRACE(
                 "{} ignoring not_my_vbucket configuration without parsing it (opcode={}, "
-                "opaque={}, new={}:{}, current={}:{}, shared={})",
+                "opaque={}, new={}, current={}, shared={})",
                 log_prefix_,
                 protocol::client_opcode(msg.header.opcode),
                 utils::network_to_host(msg.header.opaque),
-                scanned->epoch.value_or(0),
-                scanned->rev.value_or(0),
-                current_revision->epoch.value_or(0),
-                current_revision->rev.value_or(0),
-                shared_rev
-                  ? fmt::format("{}:{}", shared_rev->epoch.value_or(0), shared_rev->rev.value_or(0))
-                  : std::string{ "none" });
+                topology::revision_text(*scanned),
+                topology::revision_text(*current_revision),
+                shared_rev ? topology::revision_text(*shared_rev) : "none");
               return;
             }
           }

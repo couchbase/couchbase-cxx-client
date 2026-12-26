@@ -142,7 +142,8 @@ format_latencies(service_type service, const service_stats& stats, const interva
   const auto& app = stats.attempts.app;
   // Server durations without a counted application latency belong to an attempt that the next
   // window counts.
-  const auto srv = app.count() == 0 ? latency_delta{} : stats.attempts.srv;
+  const latency_delta none{ {}, {} };
+  const auto& srv = app.count() == 0 ? none : stats.attempts.srv;
   const bool has_srv = service == service_type::key_value;
   const auto prefix = [&](const std::string& value) {
     return has_srv ? value + "/" : std::string{};

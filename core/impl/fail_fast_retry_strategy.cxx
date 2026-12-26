@@ -20,8 +20,6 @@
 #include <couchbase/retry_reason.hxx>
 #include <couchbase/retry_request.hxx>
 
-#include <spdlog/fmt/fmt.h>
-
 #include <memory>
 #include <string>
 
@@ -37,7 +35,7 @@ fail_fast_retry_strategy::retry_after(const retry_request& /* request */,
 auto
 fail_fast_retry_strategy::to_string() const -> std::string
 {
-  return fmt::format(R"(#<fail_fast_retry_strategy:{}>)", static_cast<const void*>(this));
+  return "fail_fast";
 }
 
 auto

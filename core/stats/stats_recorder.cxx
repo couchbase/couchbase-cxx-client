@@ -56,7 +56,8 @@ pack_maximum(std::chrono::microseconds value,
 
 // Restores the dropped high bits of the completion time from the current time.
 auto
-unpack_maximum(std::uint64_t packed, std::chrono::steady_clock::time_point now) -> latency_maximum
+unpack_maximum(std::uint64_t packed, std::chrono::steady_clock::time_point now) noexcept
+  -> latency_maximum
 {
   const auto now_ms = milliseconds_since_epoch(now);
   const auto age = static_cast<std::int32_t>(static_cast<std::uint32_t>(now_ms) -
@@ -107,12 +108,17 @@ latency_delta::merge(const latency_delta& other)
 {
   std::transform(
     buckets.begin(), buckets.end(), other.buckets.begin(), buckets.begin(), std::plus<>{});
-  if (!other.maximum) {
-    return;
+  if (other.maximum) {
+    merge_maximum(*other.maximum);
   }
-  if (!maximum || maximum->value < other.maximum->value ||
-      (maximum->value == other.maximum->value && other.maximum->completed < maximum->completed)) {
-    maximum = other.maximum;
+}
+
+void
+latency_delta::merge_maximum(const latency_maximum& other) noexcept
+{
+  if (!maximum || maximum->value < other.value ||
+      (maximum->value == other.value && other.completed < maximum->completed)) {
+    maximum = other;
   }
 }
 
@@ -137,21 +143,6 @@ recorder_delta::merge(const recorder_delta& other)
   untimed_attempts += other.untimed_attempts;
 }
 
-auto
-bucket_increments(const std::vector<std::uint32_t>& previous,
-                  const std::vector<std::uint32_t>& current) -> std::vector<std::uint64_t>
-{
-  std::vector<std::uint64_t> increments(current.size());
-  std::transform(current.begin(),
-                 current.end(),
-                 previous.begin(),
-                 increments.begin(),
-                 [](std::uint32_t now, std::uint32_t before) -> std::uint32_t {
-                   return now - before;
-                 });
-  return increments;
-}
-
 void
 stats_recorder::latency_series::record(std::chrono::microseconds value,
                                        std::chrono::steady_clock::time_point completed) noexcept
@@ -160,18 +151,14 @@ stats_recorder::latency_series::record(std::chrono::microseconds value,
   raise(maximum, pack_maximum(value, completed));
 }
 
-auto
-stats_recorder::latency_series::harvest(std::chrono::steady_clock::time_point now) -> latency_delta
+void
+stats_recorder::latency_series::harvest_into(latency_delta& total,
+                                             std::chrono::steady_clock::time_point now) noexcept
 {
-  std::vector<std::uint32_t> current{};
-  histogram.read(current);
-  latency_delta delta{};
-  delta.buckets = bucket_increments(harvested, current);
-  harvested = std::move(current);
+  histogram.read_increments(harvested, total.buckets);
   if (const auto packed = maximum.exchange(0, std::memory_order_relaxed); packed != 0) {
-    delta.maximum = unpack_maximum(packed, now);
+    total.merge_maximum(unpack_maximum(packed, now));
   }
-  return delta;
 }
 
 void
@@ -197,17 +184,25 @@ stats_recorder::record_phase(phase p, std::chrono::microseconds total) noexcept
   raise(phase_maxima_[static_cast<std::size_t>(p)], non_negative(total));
 }
 
+void
+stats_recorder::harvest_into(recorder_delta& total,
+                             std::chrono::steady_clock::time_point now) noexcept
+{
+  app_.harvest_into(total.app, now);
+  srv_.harvest_into(total.srv, now);
+  for (std::size_t index = 0; index < phase_count; ++index) {
+    const std::chrono::microseconds maximum{ phase_maxima_[index].exchange(
+      0, std::memory_order_relaxed) };
+    total.phase_maxima[index] = std::max(total.phase_maxima[index], maximum);
+  }
+  total.untimed_attempts += untimed_attempts_.exchange(0, std::memory_order_relaxed);
+}
+
 auto
 stats_recorder::harvest(std::chrono::steady_clock::time_point now) -> recorder_delta
 {
   recorder_delta delta{};
-  delta.app = app_.harvest(now);
-  delta.srv = srv_.harvest(now);
-  std::transform(
-    phase_maxima_.begin(), phase_maxima_.end(), delta.phase_maxima.begin(), [](auto& maximum) {
-      return std::chrono::microseconds{ maximum.exchange(0, std::memory_order_relaxed) };
-    });
-  delta.untimed_attempts = untimed_attempts_.exchange(0, std::memory_order_relaxed);
+  harvest_into(delta, now);
   return delta;
 }
 } // namespace couchbase::core::stats

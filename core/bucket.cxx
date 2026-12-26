@@ -2123,7 +2123,7 @@ public:
                      ? "bucket closed"
                      : fmt::format("{} in revision {}",
                                    node_removed ? "node removed" : "connection not needed",
-                                   config.rev_str()));
+                                   topology::revision_text(config.revision())));
     }
     if (superseded || missing_network) {
       return false;

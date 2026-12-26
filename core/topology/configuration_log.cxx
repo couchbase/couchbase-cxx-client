@@ -39,12 +39,6 @@ namespace
 constexpr std::size_t max_unparsable_size{ 4096 };
 
 auto
-revision_text(const configuration::revision_id& revision) -> std::string
-{
-  return fmt::format("{}.{}", revision.epoch.value_or(0), revision.rev.value_or(0));
-}
-
-auto
 subject(std::optional<std::string_view> bucket) -> std::string
 {
   if (bucket) {
@@ -95,6 +89,12 @@ is_cluster_category(config_change change) -> bool
          change == config_change::cluster_identity;
 }
 } // namespace
+
+auto
+revision_text(const configuration::revision_id& revision) -> std::string
+{
+  return fmt::format("{}.{}", revision.epoch.value_or(0), revision.rev.value_or(0));
+}
 
 void
 log_accepted_config(std::optional<std::string_view> bucket,

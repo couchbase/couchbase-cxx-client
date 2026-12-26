@@ -344,7 +344,16 @@ a_connection_closed_by_the_sdk_is_logged_with_the_reason([[maybe_unused]] contex
   f.expect_idle();
   f.remove_node();
   f.expect_lines(3);
-  f.expect(2, level::debug, { "Closed query connection to ", "s: node removed in revision 1:2" });
+  f.expect(2, level::debug, { "Closed query connection to ", "s: node removed in revision 1.2" });
+
+  connection_fixture busy{};
+  busy.on_request = [&busy, answer = busy.on_request](auto& socket) {
+    busy.remove_node();
+    answer(socket);
+  };
+  busy.request();
+  busy.expect_lines(3);
+  busy.expect(2, level::debug, { "Closed query connection to ", "s: node not in revision 1.2" });
 
   connection_fixture silent{};
   silent.on_request = [](auto&) {

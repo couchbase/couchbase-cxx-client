@@ -34,6 +34,14 @@ public:
 
   virtual ~retry_strategy() = default;
   virtual auto retry_after(const retry_request& request, retry_reason reason) -> retry_action = 0;
+  /**
+   * Returns a description of the strategy.
+   *
+   * The SDK logs the description of the default strategy when it opens a cluster object, so the
+   * returned string must not contain credentials.
+   *
+   * @return description of this retry strategy
+   */
   [[nodiscard]] virtual auto to_string() const -> std::string = 0;
 };
 } // namespace couchbase

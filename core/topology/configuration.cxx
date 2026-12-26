@@ -16,6 +16,7 @@
  */
 
 #include "configuration.hxx"
+#include "configuration_log.hxx"
 
 #include "core/impl/node_id.hxx"
 #include "core/logger/logger.hxx"
@@ -403,10 +404,7 @@ log_network_selection(std::string_view log_prefix, const network_selection& sele
 auto
 configuration::rev_str() const -> std::string
 {
-  if (epoch) {
-    return fmt::format("{}:{}", epoch.value(), rev.value_or(0));
-  }
-  return rev ? fmt::format("{}", *rev) : "(none)";
+  return epoch || rev ? revision_text(revision()) : "(none)";
 }
 
 auto

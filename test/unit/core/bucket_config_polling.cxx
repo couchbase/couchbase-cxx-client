@@ -1297,7 +1297,7 @@ external_network_leaves_unreachable_node_unconnected_preserves_vbucket_indexes_a
   bucket->fetch_config();
   assert_true(wait_on_io(
                 [&]() {
-                  return read_bucket_rev() == "1:4";
+                  return read_bucket_rev() == "1.4";
                 },
                 2s),
               "bucket advanced to rev 4 after polling");
@@ -1349,20 +1349,20 @@ external_network_leaves_unreachable_node_unconnected_preserves_vbucket_indexes_a
               "retried op on node 1 completed after rev 2 added external address");
   assert_success(op_vb1_recovered_ec, "retried op succeeded on ext_node_1 after rev 2");
   assert_true(ext_node_1.get_count() >= 1, "ext_node_1 served recovered vbucket 1 operation");
-  assert_eq(rev_before_bad_update, std::string{ "1:2" }, "rev 2 was active before rejected update");
+  assert_eq(rev_before_bad_update, std::string{ "1.2" }, "rev 2 was active before rejected update");
   assert_eq(rev_after_no_ext,
-            std::string{ "1:2" },
+            std::string{ "1.2" },
             "rev 3 with zero external nodes was rejected keeping rev 2 intact");
   assert_eq(rev_after_mgmt_only,
-            std::string{ "1:2" },
+            std::string{ "1.2" },
             "rev 3 with mgmt-only external ports was rejected keeping rev 2 intact");
   assert_true(slot0_kept && slot1_kept && slot2_kept,
               "all active sessions remained intact after rejecting unusable external configs");
   assert_true(polls_after_rev3 > polls_before, "bucket polled rev 3 mgmt-only config");
   assert_eq(rev_after_polled_mgmt_only,
-            std::string{ "1:2" },
+            std::string{ "1.2" },
             "polled rev 3 mgmt-only config was rejected keeping rev 2 intact");
-  assert_eq(rev_after_rev4, std::string{ "1:4" }, "bucket recovered to valid rev 4 via polling");
+  assert_eq(rev_after_rev4, std::string{ "1.4" }, "bucket recovered to valid rev 4 via polling");
   assert_true(op_after_rev4_done.load(std::memory_order_acquire),
               "GET completed after rejecting mgmt-only rev 3 and polling rev 4");
   assert_success(op_after_rev4_ec, "GET succeeded after rev 4");
@@ -1773,18 +1773,18 @@ repeated_unusable_network_polls_log_error_once_per_revision([[maybe_unused]] con
   };
 
   poll_times(3);
-  const auto older_errors = log.count_containing("ignoring configuration rev=1:1");
+  const auto older_errors = log.count_containing("ignoring configuration rev=1.1");
 
   // Newer revision (1:3) without external addresses logs ERROR once across repeated polls.
   log.clear();
   node_0.set_poll_response(poll_behavior::respond_ok, external_config_json(3, 0, none));
   poll_times(4);
-  const auto newer_rev3_errors = log.count_containing("ignoring configuration rev=1:3");
+  const auto newer_rev3_errors = log.count_containing("ignoring configuration rev=1.3");
 
   // Distinct newer revision (1:4) logs one new ERROR.
   node_0.set_poll_response(poll_behavior::respond_ok, external_config_json(4, 0, none));
   poll_times(2);
-  const auto newer_rev4_errors = log.count_containing("ignoring configuration rev=1:4");
+  const auto newer_rev4_errors = log.count_containing("ignoring configuration rev=1.4");
 
   bucket->close();
   io.restart();

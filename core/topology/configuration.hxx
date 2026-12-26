@@ -325,6 +325,7 @@ struct configuration {
     return other < *this;
   }
 
+  // revision_text() of the revision, or "(none)" when there is none.
   [[nodiscard]] auto rev_str() const -> std::string;
 
   [[nodiscard]] auto index_for_this_node() const -> std::size_t;

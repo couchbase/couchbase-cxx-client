@@ -620,7 +620,7 @@ second_session_skips_pushed_and_nmvb_config_already_applied([[maybe_unused]] con
   assert_eq(log.count(couchbase::logger::log_level::warn, "as it could not be parsed"),
             std::size_t{ 0 },
             "node1 skipped nmvb rev 1:11 without reaching parse_config()");
-  assert_eq(log.count(couchbase::logger::log_level::trace, "shared=1:11"),
+  assert_eq(log.count(couchbase::logger::log_level::trace, "shared=1.11"),
             std::size_t{ 1 },
             "nmvb skip log identifies the shared applied revision");
 

@@ -44,6 +44,21 @@ cluster_credentials::uses_password() const -> bool
 }
 
 auto
+cluster_credentials::sasl_mechanisms(bool is_tls) const -> std::vector<std::string>
+{
+  if (allowed_sasl_mechanisms.has_value()) {
+    return allowed_sasl_mechanisms.value();
+  }
+  if (uses_jwt()) {
+    return { "OAUTHBEARER" };
+  }
+  if (is_tls) {
+    return { "PLAIN" };
+  }
+  return { "SCRAM-SHA512", "SCRAM-SHA256", "SCRAM-SHA1" };
+}
+
+auto
 cluster_credentials::is_same_type(const cluster_credentials& other) const -> bool
 {
   return uses_certificate() == other.uses_certificate() && uses_jwt() == other.uses_jwt() &&
