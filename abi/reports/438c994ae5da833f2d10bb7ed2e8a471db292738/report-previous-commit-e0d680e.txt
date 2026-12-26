@@ -1,0 +1,110 @@
+libcouchbase_cxx_client.so.1.6 against previous commit e0d680e: 5 breaking changes
+
+Leaf changes summary: 5 artifacts changed
+Changed leaf types summary: 4 leaf types changed
+Removed/Changed/Added functions summary: 0 Removed, 1 Changed, 0 Added function
+Removed/Changed/Added variables summary: 0 Removed, 0 Changed, 0 Added variable
+Unreachable types summary: 1 removed, 9 changed, 18 added types
+
+1 function with incompatible sub-type changes: 
+
+  [C] 'method couchbase::cluster_options::built couchbase::cluster_options::build() const' at cluster_options.hxx:334:1 has some sub-type changes:
+    return type changed:
+      type size changed from 9600 to 9664 (in bits)
+      there are data member changes:
+        type 'struct couchbase::behavior_options::built' of 'couchbase::cluster_options::built::behavior' changed:
+          type size changed from 640 to 704 (in bits)
+          1 data member insertion:
+            'std::size_t max_allowed_instances', at offset 640 (in bits) at behavior_options.hxx:104:1
+        'couchbase::transactions::transactions_config::built transactions' offset changed from 7232 to 7296 (in bits) (by +64 bits)
+        'std::shared_ptr<couchbase::retry_strategy> default_retry_strategy' offset changed from 8832 to 8896 (in bits) (by +64 bits)
+        'couchbase::application_telemetry_options::built application_telemetry' offset changed from 8960 to 9024 (in bits) (by +64 bits)
+        'std::shared_ptr<couchbase::crypto::manager> crypto_manager' offset changed from 9472 to 9536 (in bits) (by +64 bits)
+
+'class couchbase::behavior_options at behavior_options.hxx:24:1' changed:
+  type size changed from 640 to 704 (in bits)
+  1 data member insertion:
+    'std::size_t max_allowed_instances_', at offset 640 (in bits) at behavior_options.hxx:131:1
+
+'class couchbase::cluster_options at cluster_options.hxx:53:1' changed:
+  type size changed from 9664 to 9728 (in bits)
+  there are data member changes:
+    type 'class couchbase::behavior_options' of 'couchbase::cluster_options::behavior_' changed, as reported earlier
+    'couchbase::transactions::transactions_config transactions_' offset changed from 7296 to 7360 (in bits) (by +64 bits)
+    'std::shared_ptr<couchbase::retry_strategy> default_retry_strategy_' offset changed from 8896 to 8960 (in bits) (by +64 bits)
+    'couchbase::application_telemetry_options application_telemetry_' offset changed from 9024 to 9088 (in bits) (by +64 bits)
+    'std::shared_ptr<couchbase::crypto::manager> crypto_manager_' offset changed from 9536 to 9600 (in bits) (by +64 bits)
+
+'struct couchbase::behavior_options::built at behavior_options.hxx:76:1' changed:
+  details were reported earlier
+
+'struct couchbase::cluster_options::built at cluster_options.hxx:311:1' changed:
+  details were reported earlier
+1 removed type unreachable from any public interface:
+
+  [D] 'struct {void (std::thread::*& ____f)(std::thread::_State_ptr, void (*)(void)); std::thread*& ____args#0;}' at mutex:910:1
+
+9 changed types unreachable from any public interface:
+
+  [C] 'class std::_Sp_counted_ptr_inplace<couchbase::core::(anonymousnamespace)::telemetry_dialer,std::allocator<void>,(__gnu_cxx::_Lock_policy)2>' changed:
+    type size changed from 12480 to 12544 (in bits)
+    there are data member changes:
+      type 'class std::_Sp_counted_ptr_inplace<couchbase::core::(anonymousnamespace)::telemetry_dialer,std::allocator<void>,(__gnu_cxx::_Lock_policy)2>::_Impl' of 'std::_Sp_counted_ptr_inplace<couchbase::core::(anonymousnamespace)::telemetry_dialer,std::allocator<void>,(__gnu_cxx::_Lock_policy)2>::_M_impl' changed:
+        type size changed from 12352 to 12416 (in bits)
+        there are data member changes:
+          type 'struct __gnu_cxx::__aligned_buffer<couchbase::core::(anonymousnamespace)::telemetry_dialer>' of 'std::_Sp_counted_ptr_inplace<couchbase::core::(anonymousnamespace)::telemetry_dialer,std::allocator<void>,(__gnu_cxx::_Lock_policy)2>::_Impl::_M_storage' changed:
+            type size changed from 12352 to 12416 (in bits)
+            there are data member changes:
+              type 'unsigned char[1544]' of '__gnu_cxx::__aligned_buffer<couchbase::core::(anonymousnamespace)::telemetry_dialer>::_M_storage' changed:
+                type name changed from 'unsigned char[1544]' to 'unsigned char[1552]'
+                array type size changed from 12352 to 12416
+                array type subrange 1 changed length from 1544 to 1552
+
+  [C] 'class std::_Sp_counted_ptr_inplace<couchbase::core::(anonymousnamespace)::telemetry_dialer,std::allocator<void>,(__gnu_cxx::_Lock_policy)2>::_Impl' changed:
+    details were reported earlier
+
+  [C] 'class std::tuple<couchbase::cluster::connect(conststd::string&,constcouchbase::cluster_options&,couchbase::cluster_connect_handler&&)::<lambda()>>' changed:
+    type size changed from 10176 to 10240 (in bits)
+
+  [C] 'struct __gnu_cxx::__aligned_buffer<couchbase::core::(anonymousnamespace)::telemetry_dialer>' changed:
+    details were reported earlier
+
+  [C] 'struct std::_Head_base<0,couchbase::cluster::connect(conststd::string&,constcouchbase::cluster_options&,couchbase::cluster_connect_handler&&)::<lambda()>,false>' changed:
+    type size changed from 10176 to 10240 (in bits)
+
+  [C] 'struct std::_Tuple_impl<0,couchbase::cluster::connect(conststd::string&,constcouchbase::cluster_options&,couchbase::cluster_connect_handler&&)::<lambda()>>' changed:
+    type size changed from 10176 to 10240 (in bits)
+
+  [C] 'struct std::__allocated_ptr<std::allocator<std::_Sp_counted_ptr_inplace<couchbase::core::(anonymousnamespace)::telemetry_dialer,std::allocator<void>,(__gnu_cxx::_Lock_policy)2>>>' changed:
+
+  [C] 'struct std::thread::_Invoker<std::tuple<couchbase::cluster::connect(conststd::string&,constcouchbase::cluster_options&,couchbase::cluster_connect_handler&&)::<lambda()>>>' changed:
+    type size changed from 10176 to 10240 (in bits)
+    there are data member changes:
+      type 'class std::tuple<couchbase::cluster::connect(conststd::string&,constcouchbase::cluster_options&,couchbase::cluster_connect_handler&&)::<lambda()>>' of 'std::thread::_Invoker<std::tuple<couchbase::cluster::connect(conststd::string&,constcouchbase::cluster_options&,couchbase::cluster_connect_handler&&)::<lambda()>>>::_M_t' changed, as reported earlier
+
+  [C] 'struct std::thread::_State_impl<std::thread::_Invoker<std::tuple<couchbase::cluster::connect(conststd::string&,constcouchbase::cluster_options&,couchbase::cluster_connect_handler&&)::<lambda()>>>>' changed:
+    type size changed from 10240 to 10304 (in bits)
+    there are data member changes:
+      type 'struct std::thread::_Invoker<std::tuple<couchbase::cluster::connect(conststd::string&,constcouchbase::cluster_options&,couchbase::cluster_connect_handler&&)::<lambda()>>>' of 'std::thread::_State_impl<std::thread::_Invoker<std::tuple<couchbase::cluster::connect(conststd::string&,constcouchbase::cluster_options&,couchbase::cluster_connect_handler&&)::<lambda()>>>>::_M_func' changed, as reported earlier
+
+18 added types unreachable from any public interface:
+
+  [A] 'struct _IO_codecvt'
+  [A] 'struct _IO_marker'
+  [A] 'struct _IO_wide_data'
+  [A] 'struct max_align_t' at stddef.h:440:1
+  [A] 'struct std::integer_sequence<longunsignedint,10>'
+  [A] 'struct std::integer_sequence<longunsignedint,11>'
+  [A] 'struct std::integer_sequence<longunsignedint,12>'
+  [A] 'struct std::integer_sequence<longunsignedint,13>'
+  [A] 'struct std::integer_sequence<longunsignedint,1>'
+  [A] 'struct std::integer_sequence<longunsignedint,2>'
+  [A] 'struct std::integer_sequence<longunsignedint,3>'
+  [A] 'struct std::integer_sequence<longunsignedint,4>'
+  [A] 'struct std::integer_sequence<longunsignedint,5>'
+  [A] 'struct std::integer_sequence<longunsignedint,6>'
+  [A] 'struct std::integer_sequence<longunsignedint,7>'
+  [A] 'struct std::integer_sequence<longunsignedint,8>'
+  [A] 'struct std::integer_sequence<longunsignedint,9>'
+  [A] 'struct tao::pegtl::type_list<>'
+
