@@ -46,7 +46,7 @@ transactions::transactions(core::cluster cluster,
                            couchbase::transactions::transactions_config::built config)
   : cluster_(std::move(cluster))
   , config_(std::move(config))
-  , cleanup_(new transactions_cleanup(cluster_, config_))
+  , cleanup_(std::make_shared<transactions_cleanup>(cluster_, config_))
   , shutdown_registry_(std::make_shared<shutdown_registry>())
 {
   const std::weak_ptr<shutdown_registry> weak_reg = shutdown_registry_;
@@ -59,7 +59,12 @@ transactions::transactions(core::cluster cluster,
   }
 }
 
-transactions::~transactions() = default;
+transactions::~transactions()
+{
+  if (cleanup_) {
+    cleanup_->close_on_destroy();
+  }
+}
 
 void
 transactions::create(

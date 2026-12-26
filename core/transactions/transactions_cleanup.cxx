@@ -875,6 +875,9 @@ transactions_cleanup::attempts_loop()
 void
 transactions_cleanup::add_attempt(const std::shared_ptr<attempt_context>& ctx)
 {
+  if (closed_.load(std::memory_order_acquire)) {
+    return;
+  }
   auto ctx_impl = std::dynamic_pointer_cast<attempt_context_impl>(ctx);
   Expects(ctx_impl != nullptr);
   if (ctx_impl->in_query_mode()) {
@@ -901,6 +904,9 @@ transactions_cleanup::add_attempt(const std::shared_ptr<attempt_context>& ctx)
 void
 transactions_cleanup::add_collection(const couchbase::transactions::transaction_keyspace& keyspace)
 {
+  if (closed_.load(std::memory_order_acquire)) {
+    return;
+  }
   if (keyspace.valid() && config_.cleanup_config.cleanup_lost_attempts) {
     std::unique_lock<std::mutex> lock(mutex_);
 
@@ -1076,7 +1082,8 @@ transactions_cleanup::close()
   closed_.store(true, std::memory_order_release);
 }
 
-transactions_cleanup::~transactions_cleanup()
+void
+transactions_cleanup::close_on_destroy()
 {
   if (!closed_.load(std::memory_order_acquire) &&
       cluster_.io_context().get_executor().running_in_this_thread()) {
@@ -1095,5 +1102,10 @@ transactions_cleanup::~transactions_cleanup()
     }
   }
   close();
+}
+
+transactions_cleanup::~transactions_cleanup()
+{
+  close_on_destroy();
 }
 } // namespace couchbase::core::transactions

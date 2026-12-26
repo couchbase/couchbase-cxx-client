@@ -253,6 +253,7 @@ public:
   void start();
   void stop();
   void close();
+  void close_on_destroy();
 
 private:
   core::cluster cluster_;

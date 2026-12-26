@@ -174,7 +174,7 @@ private:
   std::vector<transaction_attempt> attempts_;
   std::string atr_id_;
   std::string atr_collection_;
-  transactions_cleanup& cleanup_;
+  std::shared_ptr<transactions_cleanup> cleanup_;
   std::shared_ptr<shutdown_registry> shutdown_registry_;
   std::shared_ptr<attempt_context_impl> current_attempt_context_;
   mutable std::mutex mutex_;

@@ -1967,6 +1967,78 @@ staged_insert_exists_fail_hard_rolls_back_when_open_and_skips_when_closed(
   }
 }
 
+void
+transaction_context_outlives_transactions([[maybe_unused]] context& ctx)
+{
+  auto hooks = std::make_shared<txns::attempt_context_testing_hooks>();
+  auto saved_cb_p = std::make_shared<std::promise<hook_cb>>();
+  auto saved_cb_f = saved_cb_p->get_future();
+  hooks->before_atr_commit = pause_hook(saved_cb_p);
+  // Stop unstaging so finalize() stays in COMMITTED and add_attempt() accesses cleanup state.
+  hooks->before_doc_committed = fail_doc_hook(txns::FAIL_HARD);
+
+  close_io_stop_fixture env(std::make_shared<txns::attempt_context_testing_hooks>(),
+                            bench::fake_server::nodes::one,
+                            /*accept_subdoc_mutations=*/true);
+
+  couchbase::transactions::transactions_config cfg{};
+  cfg.timeout(long_txn_timeout);
+  cfg.durability_level(couchbase::durability_level::none);
+  cfg.cleanup_config().cleanup_lost_attempts(false);
+  cfg.cleanup_config().cleanup_client_attempts(true);
+  auto built = cfg.build();
+  built.attempt_context_hooks = hooks;
+
+  auto [ec, txn] = txns::transactions::create(env.cluster, built).get();
+  assert_success(ec, "transactions::create succeeds");
+  std::weak_ptr<txns::transactions> weak_txn = txn;
+
+  auto overall = txns::transaction_context::create(*txn, {});
+  auto attempt_p = std::make_shared<std::promise<std::exception_ptr>>();
+  auto attempt_f = attempt_p->get_future();
+  overall->new_attempt_context([attempt_p](const std::exception_ptr& err) {
+    attempt_p->set_value(err);
+  });
+  assert_false(static_cast<bool>(wait_ready(attempt_f, "new_attempt_context completes")),
+               "new_attempt_context succeeds");
+
+  auto insert_p = std::make_shared<std::promise<std::exception_ptr>>();
+  auto insert_f = insert_p->get_future();
+  overall->insert(make_doc_id("doc-ctx-outlives-txns"),
+                  make_encoded_json(),
+                  [insert_p](const std::exception_ptr& err, auto) {
+                    insert_p->set_value(err);
+                  });
+  assert_false(static_cast<bool>(wait_ready(insert_f, "insert completes")), "insert succeeds");
+
+  using finalize_outcome = std::pair<std::optional<txns::failure_type>,
+                                     std::optional<couchbase::transactions::transaction_result>>;
+  auto done_p = std::make_shared<std::promise<finalize_outcome>>();
+  auto done_f = done_p->get_future();
+  // Drop the last transaction_context handle inside the I/O-thread completion callback.
+  auto* raw_overall = overall.get();
+  raw_overall->finalize([overall = std::move(overall), done_p](
+                          std::optional<txns::transaction_exception> err,
+                          std::optional<couchbase::transactions::transaction_result> res) mutable {
+    overall.reset();
+    done_p->set_value({ err ? std::optional{ err->type() } : std::nullopt, std::move(res) });
+  });
+
+  auto resume_commit = wait_ready(saved_cb_f, "attempt paused at before_atr_commit");
+
+  txn.reset();
+  assert_true(weak_txn.expired(), "transactions destroyed while transaction_context is in flight");
+
+  asio::post(env.io, [cb = std::move(resume_commit)]() mutable {
+    cb(std::nullopt);
+  });
+
+  const auto [err, res] = wait_ready(done_f, "finalize completes after ~transactions()");
+  assert_false(err.has_value(), "attempt commits without error after ~transactions()");
+  assert_true(res.has_value(), "attempt produces a transaction_result");
+  assert_false(res->unstaging_complete, "aborted unstaging leaves unstaging_complete false");
+}
+
 } // namespace
 
 auto
@@ -2004,6 +2076,7 @@ tests() -> test_suite
       { CASE(staged_insert_exists_fail_hard_rolls_back_when_open_and_skips_when_closed),
         {},
         timeout::fast },
+      { CASE(transaction_context_outlives_transactions), {}, timeout::fast },
     },
   };
 }

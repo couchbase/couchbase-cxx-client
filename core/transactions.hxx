@@ -223,10 +223,16 @@ public:
   void notify_fork(fork_event event);
 
   /**
-   * @brief Shut down the transactions object
+   * @brief Shut down background transaction cleanup.
    *
-   * The transaction object cannot be used after this call.  Called in destructor, but
-   * available to call sooner if needed.
+   * Stops cleanup workers and removes this client's record from registered keyspaces.
+   * Idempotent and thread-safe; concurrent callers wait for teardown to finish.
+   *
+   * Safe after @ref core::cluster::close() or @c asio::io_context::stop(): I/O-dependent
+   * waits and client-record removals are skipped without blocking. Active transactions are
+   * cancelled by @ref core::cluster::close(), not by this call.
+   *
+   * Called by @ref ~transactions(). Call off the SDK I/O thread while cleanup is active.
    */
   void close();
 
@@ -256,6 +262,15 @@ public:
   [[nodiscard]] auto cleanup() -> transactions_cleanup&
   {
     return *cleanup_;
+  }
+
+  /**
+   * @internal
+   * Called internally
+   */
+  [[nodiscard]] auto cleanup_ptr() const -> const std::shared_ptr<transactions_cleanup>&
+  {
+    return cleanup_;
   }
 
   /**
@@ -296,7 +311,7 @@ public:
 private:
   core::cluster cluster_;
   couchbase::transactions::transactions_config::built config_;
-  std::unique_ptr<transactions_cleanup> cleanup_;
+  std::shared_ptr<transactions_cleanup> cleanup_;
   std::shared_ptr<shutdown_registry> shutdown_registry_;
   std::atomic<std::size_t> max_attempts_{ 1000 };
   const std::chrono::milliseconds min_retry_delay_{ 1 };
