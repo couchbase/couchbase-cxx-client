@@ -23,16 +23,20 @@
 #include "core/mozilla_ca_bundle.hxx"
 #include "core/platform/base64.h"
 #include "core/protostellar/dispatcher.hxx"
+#include "core/protostellar/tls_version.hxx"
 #include "core/tls_verify_mode.hxx"
 
+#include <grpc/grpc_security_constants.h>
 #include <grpcpp/create_channel.h>
 #include <grpcpp/security/tls_certificate_provider.h>
+#include <grpcpp/security/tls_certificate_verifier.h>
 #include <grpcpp/security/tls_credentials_options.h>
 
 #include <fstream>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -118,7 +122,35 @@ read_client_identity(const cluster_credentials& credentials)
   return std::pair{ read_required_file(credentials.key_path),
                     read_required_file(credentials.certificate_path) };
 }
+
+template<typename TlsOptions, typename = void>
+struct has_min_tls_version : std::false_type {
+};
+
+template<typename TlsOptions>
+struct has_min_tls_version<
+  TlsOptions,
+  std::void_t<decltype(std::declval<TlsOptions&>().set_min_tls_version(grpc_tls_version::TLS1_3))>>
+  : std::true_type {
+};
+
+// Templated because set_min_tls_version() is absent in gRPC older than 1.61.0. When absent,
+// require_tls_v1_3() is a no-op and can_disable_tls_v1_2() returns false.
+template<typename TlsOptions>
+void
+require_tls_v1_3([[maybe_unused]] TlsOptions& tls)
+{
+  if constexpr (has_min_tls_version<TlsOptions>::value) {
+    tls.set_min_tls_version(grpc_tls_version::TLS1_3);
+  }
+}
 } // namespace
+
+auto
+can_disable_tls_v1_2() -> bool
+{
+  return has_min_tls_version<grpc::experimental::TlsChannelCredentialsOptions>::value;
+}
 
 auto
 build_ssl_options(const cluster_options& options, const cluster_credentials& credentials)
@@ -208,9 +240,33 @@ make_channel_credentials(const cluster_options& options, const cluster_credentia
             { identity->first, identity->second } }));
       tls.watch_identity_key_cert_pairs();
     }
+    if (options.tls_disable_v1_2) {
+      require_tls_v1_3(tls);
+    }
     return grpc::experimental::TlsCredentials(tls);
   }
-  return grpc::SslCredentials(build_ssl_options(options, credentials));
+  const auto ssl = build_ssl_options(options, credentials);
+  if (options.tls_disable_v1_2 && can_disable_tls_v1_2()) {
+    // SslCredentials has no setting for the TLS version. The handshake checks the certificate
+    // chain, and the verifier checks the hostname.
+    grpc::experimental::TlsChannelCredentialsOptions tls;
+    tls.set_certificate_verifier(
+      std::make_shared<grpc::experimental::HostNameCertificateVerifier>());
+    std::vector<grpc::experimental::IdentityKeyCertPair> identity;
+    if (!ssl.pem_private_key.empty()) {
+      identity.push_back({ ssl.pem_private_key, ssl.pem_cert_chain });
+      // Watched only with an identity: gRPC cannot connect while a watched identity is absent.
+      tls.watch_identity_key_cert_pairs();
+    }
+    tls.set_certificate_provider(
+      std::make_shared<grpc::experimental::StaticDataCertificateProvider>(ssl.pem_root_certs,
+                                                                          identity));
+    // Subscribe to the provider's roots; by default gRPC ignores them and uses its default store.
+    tls.watch_root_certs();
+    require_tls_v1_3(tls);
+    return grpc::experimental::TlsCredentials(tls);
+  }
+  return grpc::SslCredentials(ssl);
 }
 
 auto

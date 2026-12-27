@@ -28,6 +28,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string_view>
 #include <system_error>
@@ -53,11 +54,17 @@ CCqGSM49BAMCA0kAMEYCIQDQfz5n2KEV2E0uGbkr3iivJuuWZNsX7LN6Bvg7Wljp
 -----END CERTIFICATE-----
 )" };
 
-  explicit tls_relay(std::uint16_t target_port)
+  // `configure` adjusts the TLS context before the first connection is accepted. It can replace the
+  // certificate.
+  explicit tls_relay(std::uint16_t target_port,
+                     const std::function<void(asio::ssl::context&)>& configure = {})
     : target_{ asio::ip::make_address("127.0.0.1"), target_port }
   {
     ssl_.use_certificate(asio::buffer(certificate), asio::ssl::context::pem);
     ssl_.use_private_key(asio::buffer(private_key), asio::ssl::context::pem);
+    if (configure) {
+      configure(ssl_);
+    }
     accept();
     thread_ = std::thread([this]() {
       io_.run();

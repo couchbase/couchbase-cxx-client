@@ -19,6 +19,7 @@
 
 #include "core/capella.hxx"
 #include "core/io/streams.hxx"
+#include "core/protostellar/tls_version.hxx"
 #include "core/utils/connection_string.hxx"
 #include "core/utils/url_codec.hxx"
 #include "topology/configuration.hxx"
@@ -387,12 +388,15 @@ origin::to_json() const -> std::string
         { "transactions_options", options_.transactions },
         { "server_group", options_.server_group },
         { "key_value_scan_timeout", options_.key_value_scan_timeout },
-        // The TLS stack of couchbase2 offers TLS 1.2 and later, whatever the two options say.
+        // couchbase2 never offers a version below TLS 1.2, whatever the option says.
         { "tls_disable_deprecated_protocols",
           (uses_protostellar_ && options_.enable_tls) ||
             options_.tls_disable_deprecated_protocols },
+        // A Capella host turns TLS 1.2 off for couchbases only.
         { "tls_disable_v1_2",
-          !uses_protostellar_ && (options_.tls_disable_v1_2 || enforces_tls_settings) },
+          (uses_protostellar_ && options_.enable_tls)
+            ? options_.tls_disable_v1_2 && protostellar::can_disable_tls_v1_2()
+            : options_.tls_disable_v1_2 || enforces_tls_settings },
         // The certificate itself is not logged, only whether one was passed by value.
         { "trust_certificate_value_set", !options_.trust_certificate_value.empty() },
         { "compression_min_size", options_.compression_min_size },

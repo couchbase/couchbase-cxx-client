@@ -73,7 +73,8 @@ tls_peer_verification_disabled(const cluster_options& options) -> bool;
 
 // Channel credentials for a couchbase2 endpoint: TLS (from build_ssl_options) when TLS is
 // enabled, otherwise insecure. When tls_peer_verification_disabled() holds, the channel is
-// encrypted but unverified, and taking that branch is logged at warning level.
+// encrypted but unverified (open_protostellar() logs a warning). When TLS is enabled and
+// tls_disable_v1_2 is set, the channel requires TLS 1.3 if can_disable_tls_v1_2() holds.
 [[nodiscard]] auto
 make_channel_credentials(const cluster_options& options, const cluster_credentials& credentials)
   -> std::shared_ptr<grpc::ChannelCredentials>;
