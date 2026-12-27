@@ -1,0 +1,19 @@
+libcouchbase_cxx_client.so.1.6 against previous commit d475ba2: no ABI change
+
+Leaf changes summary: 0 artifact changed
+Changed leaf types summary: 0 leaf type changed
+Removed/Changed/Added functions summary: 0 Removed, 0 Changed, 0 Added function
+Removed/Changed/Added variables summary: 0 Removed, 0 Changed, 0 Added variable
+Unreachable types summary: 0 removed, 0 changed, 8 added types
+
+8 added types unreachable from any public interface:
+
+  [A] 'struct fmt::v12::detail::format_arg_store<fmt::v12::context, 2, 0, 79>' at base.h:2399:1
+  [A] 'struct fmt::v12::detail::format_arg_store<fmt::v12::context, 3, 0, 1071>' at base.h:2399:1
+  [A] 'struct fmt::v12::detail::named_arg_store<fmt::v12::context,2,0,79>'
+  [A] 'struct fmt::v12::detail::named_arg_store<fmt::v12::context,3,0,1071>'
+  [A] 'struct std::_Enable_copy_move<true,true,true,true,std::optional<couchbase::core::io::dns::dns_message>>' at enable_special_members.h:89:1
+  [A] 'struct std::_Optional_payload_base<couchbase::core::io::dns::dns_message>::_Empty_byte' at optional:203:1
+  [A] 'struct std::conditional<true,fmt::v12::detail::value<fmt::v12::context>[2],fmt::v12::detail::named_arg_store<fmt::v12::context,2,0,79>>' at type_traits:2461:1
+  [A] 'struct std::conditional<true,fmt::v12::detail::value<fmt::v12::context>[3],fmt::v12::detail::named_arg_store<fmt::v12::context,3,0,1071>>' at type_traits:2461:1
+
