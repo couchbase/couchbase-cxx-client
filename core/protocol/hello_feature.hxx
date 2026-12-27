@@ -188,10 +188,24 @@ enum class hello_feature : std::uint16_t {
   subdoc_replica_read = 0x1c,
 
   /**
+   * Indicates that GET_CLUSTER_CONFIG accepts a 16-byte (epoch, rev) extras
+   * payload and returns an empty success response when the server has no newer
+   * configuration.
+   */
+  get_cluster_config_with_known_version = 0x1d,
+
+  /**
    * The server will not send configuration body to the connections, that
    * already has seen it.
    */
   deduplicate_not_my_vbucket_clustermap = 0x1e,
+
+  /**
+   * Requests brief clustermap change notifications carrying only the bucket key
+   * and (epoch, rev) extras without the JSON configuration body. Requires
+   * duplex.
+   */
+  clustermap_change_notification_brief = 0x1f,
 
   /**
    * The server allows:
@@ -231,7 +245,9 @@ is_valid_hello_feature(std::uint16_t code) -> bool
     case hello_feature::replace_body_with_xattr:
     case hello_feature::resource_units:
     case hello_feature::subdoc_replica_read:
+    case hello_feature::get_cluster_config_with_known_version:
     case hello_feature::deduplicate_not_my_vbucket_clustermap:
+    case hello_feature::clustermap_change_notification_brief:
     case hello_feature::subdoc_binary_xattr:
       return true;
   }

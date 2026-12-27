@@ -109,8 +109,14 @@ struct fmt::formatter<couchbase::core::protocol::hello_feature> {
       case couchbase::core::protocol::hello_feature::subdoc_replica_read:
         name = "subdoc_replica_read";
         break;
+      case couchbase::core::protocol::hello_feature::get_cluster_config_with_known_version:
+        name = "get_cluster_config_with_known_version";
+        break;
       case couchbase::core::protocol::hello_feature::deduplicate_not_my_vbucket_clustermap:
         name = "deduplicate_not_my_vbucket_clustermap";
+        break;
+      case couchbase::core::protocol::hello_feature::clustermap_change_notification_brief:
+        name = "clustermap_change_notification_brief";
         break;
       case couchbase::core::protocol::hello_feature::subdoc_binary_xattr:
         name = "subdoc_binary_xattr";

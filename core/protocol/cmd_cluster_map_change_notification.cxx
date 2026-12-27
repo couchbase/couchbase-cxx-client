@@ -42,31 +42,43 @@ cluster_map_change_notification_request_body::parse(const header_buffer& header,
   const std::size_t prefix_size =
     static_cast<std::size_t>(ext_size) + static_cast<std::size_t>(key_size);
   if (prefix_size > body.size()) {
+    valid_ = false;
     return false;
   }
 
   std::size_t offset = ext_size;
+  extras_size_ = ext_size;
+  revision_.reset();
   if (ext_size == 4) {
     memcpy(&protocol_revision_, body.data(), sizeof(protocol_revision_));
     protocol_revision_ = utils::network_to_host(protocol_revision_);
+    revision_ = topology::configuration::revision_id{
+      std::int64_t{ 0 },
+      static_cast<std::int64_t>(protocol_revision_),
+    };
   } else if (ext_size == 16) {
     std::uint64_t field = 0;
     memcpy(&field, body.data(), sizeof(field));
     const auto epoch = static_cast<std::int64_t>(utils::network_to_host(field));
     memcpy(&field, body.data() + sizeof(field), sizeof(field));
     const auto rev = static_cast<std::int64_t>(utils::network_to_host(field));
-    // A negative epoch is uninitialised: kept absent, as for a configuration without revEpoch.
-    revision_ =
-      topology::configuration::revision_id{ epoch < 0 ? std::nullopt : std::optional{ epoch },
-                                            rev };
+    if (rev >= 0) {
+      // A negative epoch is uninitialised: kept absent, as for a configuration without revEpoch.
+      revision_ =
+        topology::configuration::revision_id{ epoch < 0 ? std::nullopt : std::optional{ epoch },
+                                              rev };
+    }
   }
   const auto* data_ptr = reinterpret_cast<const char*>(body.data());
   bucket_.assign(data_ptr + offset, data_ptr + offset + key_size);
   offset += key_size;
   if (body.size() > offset) {
     config_text_.emplace(data_ptr + offset, body.size() - offset);
+  } else {
+    config_text_.reset();
   }
   info_ = info;
+  valid_ = true;
   return true;
 }
 

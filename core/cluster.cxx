@@ -45,6 +45,7 @@
 #include "core/app_telemetry_reporter.hxx"
 #include "core/config_listener.hxx"
 #include "core/config_poll_policy.hxx"
+#include "core/config_push_tracker.hxx"
 #include "core/conversational_query/component.hxx"
 #include "core/core_sdk_shim.hxx"
 #include "core/diagnostics.hxx"
@@ -52,6 +53,7 @@
 #include "core/http_component.hxx"
 #include "core/impl/lookup_in_replica.hxx"
 #include "core/impl/observe_seqno.hxx"
+#include "core/io/configuration_belongs_to_session.hxx"
 #include "core/io/http_command.hxx"
 #include "core/io/http_message.hxx"
 #include "core/io/http_session_manager.hxx"
@@ -663,6 +665,7 @@ public:
     : ctx_(ctx)
     , work_(asio::make_work_guard(ctx_))
     , session_manager_(std::make_shared<io::http_session_manager>(id_, ctx_, tls_, origin_))
+    , gcccp_push_coordinator_(ctx_)
   {
   }
 
@@ -1102,6 +1105,7 @@ public:
     new_bucket->on_configuration_update(app_telemetry_reporter_);
     new_bucket->on_configuration_update(std::make_shared<cluster_config_tracker>(weak_from_this()));
     new_bucket->on_configuration_update(session_manager_);
+    new_bucket->on_config_push_router(make_config_push_router());
 
     std::shared_ptr<bucket> b{};
     bool cluster_stopped{ false };
@@ -2180,6 +2184,7 @@ public:
         io::mcbp_session(id_, {}, ctx_, origin_, dns_srv_tracker_, {}, {}, stats_collector_);
       initial_session = session_;
     }
+    initial_session->on_config_push(make_config_push_router());
     initial_session->bootstrap(
       [self = shared_from_this(), initial_session = *initial_session, handler = std::move(handler)](
         std::error_code ec, const topology::configuration& config) mutable {
@@ -2274,6 +2279,7 @@ public:
     }
 
     auto new_session = std::move(*new_session_opt);
+    new_session.on_config_push(make_config_push_router());
     new_session.bootstrap(
       [self = shared_from_this(), new_session, generation, seeds = std::move(nodes)](
         std::error_code ec, topology::configuration config) mutable {
@@ -2436,6 +2442,88 @@ public:
     return { session_, gcccp_session_is_seed_ };
   }
 
+  [[nodiscard]] auto make_config_push_router() -> io::config_push_handler
+  {
+    return [weak_self = weak_from_this()](
+             std::string_view key, std::optional<topology::configuration::revision_id> revision) {
+      auto self = weak_self.lock();
+      if (!self || self->stopped_) {
+        return;
+      }
+      if (key.empty()) {
+        self->handle_gcccp_config_push(revision);
+        return;
+      }
+      if (auto b = self->find_bucket_by_name(std::string{ key }); b != nullptr) {
+        b->handle_config_push(revision);
+      }
+    };
+  }
+
+  void handle_gcccp_config_push(std::optional<topology::configuration::revision_id> revision)
+  {
+    if (stopped_) {
+      return;
+    }
+    bool start_now = false;
+    {
+      const std::scoped_lock lock(gcccp_poll_mutex_);
+      if (stopped_) {
+        return;
+      }
+      if (!gcccp_push_coordinator_.note_push_locked(revision,
+                                                    cluster_applied_revision_->current())) {
+        return;
+      }
+      start_now = !gcccp_poll_in_flight_;
+    }
+    if (start_now) {
+      start_gcccp_fetch(/*from_push=*/true);
+    }
+  }
+
+  [[nodiscard]] auto finish_gcccp_push_pass_locked(const config_push_tracker::pass_plan& plan,
+                                                   bool unversioned_succeeded) -> bool
+  {
+    if (stopped_) {
+      return false;
+    }
+    return gcccp_push_coordinator_.finish_pass_locked(
+      plan,
+      cluster_applied_revision_->current(),
+      unversioned_succeeded,
+      fmt::format("[{}]", id_),
+      [weak_self = weak_from_this()](std::uint64_t token) {
+        if (auto self = weak_self.lock(); self != nullptr && !self->stopped_) {
+          self->start_gcccp_fetch(/*from_push=*/true, token);
+        }
+      });
+  }
+
+  void post_gcccp_push_followup()
+  {
+    asio::post(ctx_, [weak_self = weak_from_this()]() {
+      if (auto self = weak_self.lock(); self != nullptr && !self->stopped_) {
+        self->start_gcccp_fetch(/*from_push=*/true);
+      }
+    });
+  }
+
+  void apply_fetched_gcccp_config(const topology::configuration& config)
+  {
+    update_cluster_config(config);
+    std::shared_ptr<io::http_session_manager> session_manager{};
+    {
+      const std::scoped_lock lock(update_credentials_mutex_);
+      session_manager = session_manager_;
+    }
+    if (session_manager) {
+      session_manager->update_config(config);
+    }
+    app_telemetry_reporter_->update_config(config);
+    cluster_label_listener_->update_config(config);
+  }
+
   void update_cluster_config(const topology::configuration& config)
   {
     bool accepted = false;
@@ -2453,6 +2541,16 @@ public:
         return;
       }
       accepted = cluster_config_revision_tracker_.accept(config);
+      if (!config.bucket.has_value() || config.bucket->empty()) {
+        auto config_ptr = std::make_shared<const topology::configuration>(config);
+        if (config.force) {
+          cluster_applied_revision_->reset(config.revision(), std::move(config_ptr));
+          const std::scoped_lock poll_lock(gcccp_poll_mutex_);
+          gcccp_push_coordinator_.forget_locked();
+        } else {
+          cluster_applied_revision_->advance(config.revision(), std::move(config_ptr));
+        }
+      }
       if (accepted) {
         previous = std::exchange(cluster_config_, config);
       } else if (cluster_config_) {
@@ -2508,6 +2606,8 @@ public:
     }
     if (supports_gcccp || is_initial) {
       update_cluster_config(config);
+    } else {
+      session.on_config_push({});
     }
     if (old_session) {
       old_session->stop(retry_reason::do_not_retry, "replaced by a new connection");
@@ -2517,6 +2617,7 @@ public:
     }
 
     if (supports_gcccp || is_initial) {
+      session.share_applied_revision(cluster_applied_revision_);
       session.on_configuration_update(std::make_shared<cluster_config_tracker>(weak_from_this()));
       if (session_manager) {
         if (is_initial) {
@@ -2647,12 +2748,48 @@ public:
         return;
       }
     }
+    start_gcccp_fetch(/*from_push=*/false);
+  }
+
+  void start_gcccp_fetch(bool from_push, std::optional<std::uint64_t> retry_token = std::nullopt)
+  {
+    if (stopped_) {
+      return;
+    }
+    config_push_tracker::pass_plan push_plan{};
+    {
+      const std::scoped_lock lock(gcccp_poll_mutex_);
+      if (stopped_ || gcccp_poll_in_flight_) {
+        return;
+      }
+      auto plan = gcccp_push_coordinator_.begin_pass_locked(
+        cluster_applied_revision_->current(), from_push, retry_token);
+      if (!plan.has_value()) {
+        return;
+      }
+      push_plan = *plan;
+    }
+
+    auto finish_without_session = [this, &push_plan]() {
+      if (!push_plan.should_run) {
+        return;
+      }
+      bool post_followup = false;
+      {
+        const std::scoped_lock lock(gcccp_poll_mutex_);
+        post_followup = finish_gcccp_push_pass_locked(push_plan, /*unversioned_succeeded=*/false);
+      }
+      if (post_followup) {
+        post_gcccp_push_followup();
+      }
+    };
 
     auto [session, is_non_config_seed] = current_gcccp_session();
     if (is_non_config_seed) {
       if (gcccp_enabled_.load(std::memory_order_acquire)) {
         ensure_gcccp_session({});
       }
+      finish_without_session();
       return;
     }
     if (!session || !session->is_bootstrapped() || session->is_stopped()) {
@@ -2675,21 +2812,26 @@ public:
       } else if (!session && gcccp_enabled_.load(std::memory_order_acquire)) {
         ensure_gcccp_session({});
       }
+      finish_without_session();
       return;
     }
     if (!session->supports_gcccp()) {
+      finish_without_session();
       return;
     }
 
-    protocol::client_request<protocol::get_cluster_config_request_body> req;
     const auto opaque = session->next_opaque();
-    req.opaque(opaque);
+    const auto known_version = cluster_applied_revision_->current();
 
     auto attempt_done = std::make_shared<std::atomic_bool>(false);
-    const auto fetch_timeout = config_fetch_timeout(interval);
+    const auto fetch_timeout = config_fetch_timeout(gcccp_poll_interval());
     {
       const std::scoped_lock lock(gcccp_poll_mutex_);
       if (stopped_ || gcccp_poll_in_flight_) {
+        if (push_plan.should_run && push_plan.unversioned) {
+          static_cast<void>(gcccp_push_coordinator_.note_push_locked(
+            std::nullopt, cluster_applied_revision_->current()));
+        }
         return;
       }
       gcccp_poll_in_flight_ = true;
@@ -2697,14 +2839,11 @@ public:
 
     // Subscribe before arming gcccp_fetch_timer_ so timeout or close() cannot discard before
     // the opaque is registered on the session.
-    session->write_priority_and_subscribe(
+    session->fetch_cluster_config(
       opaque,
-      req.data(),
-      [weak_self = weak_from_this(), session = *session, opaque, attempt_done](
-        std::error_code ec,
-        retry_reason /* reason */,
-        io::mcbp_message&& /* msg */,
-        const std::optional<key_value_error_map_info>& /* error_info */) mutable {
+      known_version,
+      [weak_self = weak_from_this(), session = *session, opaque, attempt_done, push_plan](
+        io::config_fetch_result result) mutable {
         if (attempt_done->exchange(true, std::memory_order_acq_rel)) {
           return;
         }
@@ -2712,6 +2851,10 @@ public:
         if (!self) {
           return;
         }
+        if (!result.ec && result.config.has_value() && !self->stopped_) {
+          self->apply_fetched_gcccp_config(*result.config);
+        }
+        bool post_followup = false;
         {
           const std::scoped_lock lock(self->gcccp_poll_mutex_);
           if (self->gcccp_fetch_timer_.has_value()) {
@@ -2720,14 +2863,18 @@ public:
           self->gcccp_poll_in_flight_ = false;
           self->gcccp_poll_session_.reset();
           self->gcccp_poll_opaque_ = 0;
+          post_followup = self->finish_gcccp_push_pass_locked(push_plan, !result.ec);
         }
-        if (ec && !self->stopped_) {
+        if (result.ec && !self->stopped_) {
           CB_LOG_DEBUG(R"({} cluster GCCCP config poll failed (opaque={}, ec={}), failing over)",
                        session.log_prefix(),
                        opaque,
-                       ec.message());
+                       result.ec.message());
           session.stop(retry_reason::node_not_available,
-                       fmt::format("config poll failed: {}", ec.message()));
+                       fmt::format("config poll failed: {}", result.ec.message()));
+        }
+        if (post_followup) {
+          self->post_gcccp_push_followup();
         }
       });
 
@@ -2748,7 +2895,7 @@ public:
         }
         gcccp_fetch_timer_->expires_after(fetch_timeout);
         gcccp_fetch_timer_->async_wait(
-          [weak_self = weak_from_this(), session = *session, opaque, attempt_done](
+          [weak_self = weak_from_this(), session = *session, opaque, attempt_done, push_plan](
             std::error_code timer_ec) mutable {
             if (timer_ec == asio::error::operation_aborted) {
               return;
@@ -2760,17 +2907,23 @@ public:
             if (!self || self->stopped_) {
               return;
             }
+            bool post_followup = false;
             {
               const std::scoped_lock lock(self->gcccp_poll_mutex_);
               self->gcccp_poll_in_flight_ = false;
               self->gcccp_poll_session_.reset();
               self->gcccp_poll_opaque_ = 0;
+              post_followup =
+                self->finish_gcccp_push_pass_locked(push_plan, /*unversioned_succeeded=*/false);
             }
             static_cast<void>(session.discard(opaque));
             CB_LOG_DEBUG(R"({} cluster GCCCP config poll timed out (opaque={}), failing over)",
                          session.log_prefix(),
                          opaque);
             session.stop(retry_reason::node_not_available, "config poll timed out");
+            if (post_followup) {
+              self->post_gcccp_push_followup();
+            }
           });
       }
     }
@@ -2890,6 +3043,7 @@ public:
     }
 
     auto replacement = std::move(*replacement_opt);
+    replacement.on_config_push(make_config_push_router());
     auto on_bootstrap = [weak_self = weak_from_this(), replacement, generation](
                           std::error_code ec, topology::configuration config) mutable {
       auto self = weak_self.lock();
@@ -3168,6 +3322,7 @@ public:
           self->gcccp_fetch_timer_->cancel();
           self->gcccp_fetch_timer_.reset();
         }
+        self->gcccp_push_coordinator_.close_locked();
         self->gcccp_poll_in_flight_ = false;
         if (self->gcccp_poll_session_.has_value()) {
           poll_to_cancel.emplace(*self->gcccp_poll_session_, self->gcccp_poll_opaque_);
@@ -3699,7 +3854,11 @@ private:
   std::optional<asio::steady_timer> gcccp_reconnect_timer_{};
   std::optional<topology::configuration> cluster_config_{};
   topology::configuration::revision_tracker cluster_config_revision_tracker_{};
+  std::shared_ptr<io::applied_revision> cluster_applied_revision_{
+    std::make_shared<io::applied_revision>()
+  };
   std::mutex gcccp_poll_mutex_{};
+  config_push_coordinator gcccp_push_coordinator_;
   std::optional<asio::steady_timer> gcccp_poll_timer_{};
   std::optional<asio::steady_timer> gcccp_fetch_timer_{};
   bool gcccp_poll_timer_armed_{ false };

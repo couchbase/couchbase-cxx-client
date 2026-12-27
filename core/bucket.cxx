@@ -24,6 +24,7 @@
 #include "core/cluster_options.hxx"
 #include "core/config_listener.hxx"
 #include "core/config_poll_policy.hxx"
+#include "core/config_push_tracker.hxx"
 #include "core/document_id.hxx"
 #include "core/error_context/key_value_error_map_info.hxx"
 #include "core/error_context/key_value_status_code.hxx"
@@ -167,6 +168,7 @@ public:
     , tls_{ tls }
     , stats_collector_{ std::move(stats_collector) }
     , heartbeat_timer_(ctx_)
+    , push_coordinator_(ctx_)
     , restart_timer_(ctx_)
   {
   }
@@ -744,6 +746,7 @@ public:
                  index,
                  session.id(),
                  logger::system_data(fmt::format("{}:{}", hostname, port)));
+    session.on_config_push(make_session_push_handler());
     session.bootstrap(
       [self = shared_from_this(), session](std::error_code err,
                                            topology::configuration cfg) mutable -> void {
@@ -892,6 +895,7 @@ public:
                    kv_node_index,
                    session.id(),
                    logger::system_data(fmt::format("{}:{}", hostname, port)));
+      session.on_config_push(make_session_push_handler());
       session.bootstrap(
         [self = shared_from_this(), session](std::error_code err,
                                              topology::configuration cfg) mutable {
@@ -993,6 +997,7 @@ public:
       }
       bootstrapping_session_ = new_session;
     }
+    new_session.on_config_push(make_session_push_handler());
     new_session.bootstrap([self = shared_from_this(), new_session, h = std::move(handler)](
                             std::error_code ec, topology::configuration cfg) mutable {
       if (ec) {
@@ -1140,6 +1145,7 @@ public:
       previous->stop(retry_reason::do_not_retry);
     }
     auto session = std::move(*session_opt);
+    session.on_config_push(make_session_push_handler());
     session.bootstrap([self = shared_from_this(), session, generation](
                         std::error_code ec, topology::configuration cfg) mutable {
       {
@@ -1308,7 +1314,9 @@ public:
     std::uint32_t active_opaque{ 0 };
     std::uint32_t config_generation{ 0 };
     std::uint64_t session_bootstrap_seq{ 0 };
+    config_push_tracker::pass_plan push_plan{};
     bool completed{ false };
+    bool saw_answer{ false };
     bool saw_invalid_config{ false };
     bool saw_missing_network{ false };
     bool saw_invalid_wire_config{ false };
@@ -1320,10 +1328,92 @@ public:
     }
   };
 
+  void on_config_push_router(io::config_push_handler router)
+  {
+    const std::scoped_lock lock(push_router_mutex_);
+    push_router_ = std::move(router);
+  }
+
+  [[nodiscard]] auto make_session_push_handler() -> io::config_push_handler
+  {
+    return [weak_self = weak_from_this()](
+             std::string_view key, std::optional<topology::configuration::revision_id> revision) {
+      auto self = weak_self.lock();
+      if (!self || self->closed_) {
+        return;
+      }
+      if (key == self->name_) {
+        self->handle_config_push(revision);
+        return;
+      }
+      io::config_push_handler router{};
+      {
+        const std::scoped_lock lock(self->push_router_mutex_);
+        router = self->push_router_;
+      }
+      if (router) {
+        router(key, revision);
+      } else {
+        CB_LOG_DEBUG(R"({} ignoring brief config push for key="{}" without cluster router)",
+                     self->log_prefix_,
+                     logger::metadata(key));
+      }
+    };
+  }
+
+  void handle_config_push(std::optional<topology::configuration::revision_id> revision)
+  {
+    if (closed_) {
+      return;
+    }
+    bool start_now = false;
+    {
+      const std::scoped_lock lock(poll_mutex_);
+      if (closed_) {
+        return;
+      }
+      if (!push_coordinator_.note_push_locked(revision, applied_revision_->current())) {
+        return;
+      }
+      start_now = (active_poll_ == nullptr);
+    }
+    if (start_now) {
+      start_config_poll_pass(/*request_followup=*/false, /*from_push=*/true);
+    }
+  }
+
+  [[nodiscard]] auto finish_push_pass_locked(const config_push_tracker::pass_plan& plan,
+                                             bool unversioned_succeeded) -> bool
+  {
+    if (closed_) {
+      return false;
+    }
+    return push_coordinator_.finish_pass_locked(
+      plan,
+      applied_revision_->current(),
+      unversioned_succeeded,
+      log_prefix_,
+      [weak_self = weak_from_this()](std::uint64_t token) {
+        if (auto self = weak_self.lock(); self != nullptr && !self->closed_) {
+          self->start_config_poll_pass(/*request_followup=*/false, /*from_push=*/true, token);
+        }
+      });
+  }
+
+  void post_push_fetch_followup()
+  {
+    asio::post(ctx_, [weak_self = weak_from_this()]() {
+      if (auto self = weak_self.lock(); self != nullptr && !self->closed_) {
+        self->start_config_poll_pass(/*request_followup=*/false, /*from_push=*/true);
+      }
+    });
+  }
+
   void try_next_config_poll_candidate(const std::shared_ptr<config_poll_state>& state)
   {
     std::optional<io::mcbp_session> session{};
     std::vector<failed_poll_attempt> exhausted_failures{};
+    bool post_push_followup = false;
     {
       const std::scoped_lock lock(poll_mutex_);
       if (closed_ || state->completed) {
@@ -1346,24 +1436,28 @@ public:
         state->active_opaque = 0;
         if (active_poll_ == state) {
           active_poll_.reset();
-          if (pending_followup_poll_ || state->saw_invalid_config) {
+          if (pending_followup_poll_ || (state->saw_invalid_config && !state->saw_answer)) {
             pending_followup_poll_ = false;
             schedule_followup = !closed_;
           }
         }
-        if (!closed_ && !state->saw_missing_network && !state->saw_invalid_wire_config) {
+        if (!closed_ && !state->saw_answer && !state->saw_missing_network &&
+            !state->saw_invalid_wire_config) {
           exhausted_failures = std::move(state->failed_attempts);
         }
         state->failed_attempts.clear();
-        const auto next_interval = current_poll_interval_locked();
-        if (next_interval.has_value()) {
-          CB_LOG_DEBUG(R"({} config poll exhausted all candidate sessions, retry in {})",
-                       log_prefix_,
-                       *next_interval);
-        } else {
-          CB_LOG_DEBUG(
-            R"({} config poll exhausted all candidate sessions, periodic polling disabled)",
-            log_prefix_);
+        post_push_followup = finish_push_pass_locked(state->push_plan, state->saw_answer);
+        if (!state->saw_answer) {
+          const auto next_interval = current_poll_interval_locked();
+          if (next_interval.has_value()) {
+            CB_LOG_DEBUG(R"({} config poll exhausted all candidate sessions, retry in {})",
+                         log_prefix_,
+                         *next_interval);
+          } else {
+            CB_LOG_DEBUG(
+              R"({} config poll exhausted all candidate sessions, periodic polling disabled)",
+              log_prefix_);
+          }
         }
         if (schedule_followup) {
           const auto target = std::chrono::steady_clock::now() +
@@ -1376,6 +1470,9 @@ public:
     }
 
     if (!session) {
+      if (post_push_followup) {
+        post_push_fetch_followup();
+      }
       if (state_listener_ != nullptr && !exhausted_failures.empty()) {
         auto is_eligible_poll_error = [](std::error_code ec) -> bool {
           return ec && ec != errc::common::request_canceled && ec != errc::common::bucket_not_found;
@@ -1455,72 +1552,92 @@ public:
       return;
     }
 
-    protocol::client_request<protocol::get_cluster_config_request_body> req;
     const auto opaque = session->next_opaque();
-    req.opaque(opaque);
+    const auto known_version = applied_revision_->current();
     const auto session_id = session->id();
     const auto endpoint = session->bootstrap_address();
 
     auto attempt_done = std::make_shared<std::atomic_bool>(false);
     // Subscribe before arming the fetch timer so timeout or close() cannot call discard()
     // before the opaque is registered on the session.
-    session->write_priority_and_subscribe(
+    session->fetch_cluster_config(
       opaque,
-      req.data(),
+      known_version,
       [self = shared_from_this(), state, opaque, attempt_done, session_id, endpoint](
-        std::error_code ec,
-        retry_reason /* reason */,
-        io::mcbp_message&& msg,
-        const std::optional<key_value_error_map_info>& /* error_info */) mutable {
+        io::config_fetch_result result) mutable {
         if (attempt_done->exchange(true, std::memory_order_acq_rel)) {
           return;
         }
+        if (!result.ec && result.config.has_value() && !self->closed_) {
+          self->update_config(std::move(*result.config));
+        }
         bool schedule_followup = false;
+        bool post_push_followup = false;
+        bool continue_pass = false;
         {
           const std::scoped_lock lock(self->poll_mutex_);
           state->timer.cancel();
           state->active_session.reset();
           state->active_opaque = 0;
-          if (!ec || self->closed_ || state->completed) {
-            state->completed = true;
-            if (self->active_poll_ == state) {
-              self->active_poll_.reset();
-              if (self->pending_followup_poll_) {
-                self->pending_followup_poll_ = false;
-                schedule_followup = !self->closed_;
+          if (!result.ec || self->closed_ || state->completed) {
+            if (!result.ec) {
+              state->saw_answer = true;
+            }
+            const auto current = self->applied_revision_->current();
+            const bool target_unsatisfied =
+              !result.ec && !self->closed_ && !state->completed && state->push_plan.should_run &&
+              state->push_plan.target.has_value() &&
+              (!current.has_value() || *current < *state->push_plan.target);
+            if (target_unsatisfied) {
+              continue_pass = true;
+            } else {
+              state->completed = true;
+              if (self->active_poll_ == state) {
+                self->active_poll_.reset();
+                if (self->pending_followup_poll_) {
+                  self->pending_followup_poll_ = false;
+                  schedule_followup = !self->closed_;
+                }
+              }
+              post_push_followup =
+                self->finish_push_pass_locked(state->push_plan, state->saw_answer);
+              if (schedule_followup) {
+                const auto target =
+                  std::chrono::steady_clock::now() +
+                  followup_config_poll_delay(self->origin_.options().config_poll_floor);
+                if (!self->heartbeat_timer_armed_ || self->heartbeat_timer_.expiry() > target) {
+                  self->arm_heartbeat_timer_locked(target, /*is_followup=*/true);
+                }
               }
             }
-            if (schedule_followup) {
-              const auto target =
-                std::chrono::steady_clock::now() +
-                followup_config_poll_delay(self->origin_.options().config_poll_floor);
-              if (!self->heartbeat_timer_armed_ || self->heartbeat_timer_.expiry() > target) {
-                self->arm_heartbeat_timer_locked(target, /*is_followup=*/true);
-              }
-            }
-            return;
-          }
-          // mcbp_session keeps msg.header on wire success when rejecting a config.
-          // It synthesizes temporary_failure (missing network) or not_found (unusable config).
-          const bool wire_success =
-            msg.header.magic != 0 &&
-            msg.header.status() == static_cast<std::uint16_t>(key_value_status_code::success);
-          if (wire_success && ec == errc::common::temporary_failure) {
-            state->saw_missing_network = true;
-          } else if (wire_success && ec == errc::key_value::document_not_found) {
-            state->saw_invalid_config = true;
-            state->saw_invalid_wire_config = true;
           } else {
-            if (ec == errc::key_value::document_not_found) {
+            if (result.wire_success && result.ec == errc::common::temporary_failure) {
+              state->saw_missing_network = true;
+            } else if (result.wire_success && result.ec == errc::key_value::document_not_found) {
               state->saw_invalid_config = true;
+              state->saw_invalid_wire_config = true;
+            } else {
+              if (result.ec == errc::key_value::document_not_found) {
+                state->saw_invalid_config = true;
+              }
+              state->failed_attempts.push_back(
+                failed_poll_attempt{ session_id, endpoint, result.ec });
             }
-            state->failed_attempts.push_back(failed_poll_attempt{ session_id, endpoint, ec });
+            continue_pass = true;
           }
         }
-        CB_LOG_DEBUG(R"({} config poll failed (opaque={}, ec={}), trying next session)",
-                     self->log_prefix_,
-                     opaque,
-                     ec.message());
+        if (post_push_followup) {
+          self->post_push_fetch_followup();
+        }
+        if (!continue_pass) {
+          return;
+        }
+        if (result.ec) {
+          CB_LOG_DEBUG(R"({} config poll failed (opaque={}, ec={}), trying next session)",
+                       self->log_prefix_,
+                       opaque,
+                       result.ec.message());
+        }
         self->try_next_config_poll_candidate(state);
       });
 
@@ -1573,6 +1690,14 @@ public:
 
   void fetch_config(bool request_followup = true)
   {
+    start_config_poll_pass(request_followup, /*from_push=*/false);
+  }
+
+  void start_config_poll_pass(bool request_followup,
+                              bool from_push,
+                              std::optional<std::uint64_t> retry_token = std::nullopt)
+  {
+    config_push_tracker::pass_plan push_plan{};
     {
       const std::scoped_lock lock(poll_mutex_);
       if (closed_) {
@@ -1584,6 +1709,12 @@ public:
         }
         return;
       }
+      auto plan =
+        push_coordinator_.begin_pass_locked(applied_revision_->current(), from_push, retry_token);
+      if (!plan.has_value()) {
+        return;
+      }
+      push_plan = *plan;
     }
     std::vector<io::mcbp_session> candidates{};
     std::uint32_t poll_config_generation{ 0 };
@@ -1611,16 +1742,36 @@ public:
       }
     }
     if (no_sessions) {
-      CB_LOG_DEBUG(R"({} unable to find connected session (sessions_ is empty), connecting a slot)",
-                   log_prefix_);
-      static_cast<void>(connect_session(next_session_index()));
+      if (configured_) {
+        CB_LOG_DEBUG(
+          R"({} unable to find connected session (sessions_ is empty), connecting a slot)",
+          log_prefix_);
+        static_cast<void>(connect_session(next_session_index()));
+      }
+      if (push_plan.should_run) {
+        bool post_followup = false;
+        {
+          const std::scoped_lock lock(poll_mutex_);
+          post_followup = finish_push_pass_locked(push_plan, /*unversioned_succeeded=*/false);
+        }
+        if (post_followup) {
+          post_push_fetch_followup();
+        }
+      }
       return;
     }
     if (candidates.empty()) {
       std::optional<std::chrono::milliseconds> next_interval{};
+      bool post_followup = false;
       {
         const std::scoped_lock lock(poll_mutex_);
         next_interval = current_poll_interval_locked();
+        if (push_plan.should_run) {
+          post_followup = finish_push_pass_locked(push_plan, /*unversioned_succeeded=*/false);
+        }
+      }
+      if (post_followup) {
+        post_push_fetch_followup();
       }
       if (next_interval.has_value()) {
         CB_LOG_DEBUG(R"({} unable to find bootstrapped session for config poll, retry in {})",
@@ -1638,6 +1789,7 @@ public:
     state->candidates = std::move(candidates);
     state->config_generation = poll_config_generation;
     state->session_bootstrap_seq = poll_session_bootstrap_seq;
+    state->push_plan = push_plan;
     {
       const std::scoped_lock lock(poll_mutex_);
       if (closed_) {
@@ -1646,6 +1798,10 @@ public:
       if (active_poll_ != nullptr) {
         if (request_followup) {
           pending_followup_poll_ = true;
+        }
+        if (push_plan.should_run && push_plan.unversioned) {
+          static_cast<void>(
+            push_coordinator_.note_push_locked(std::nullopt, applied_revision_->current()));
         }
         return;
       }
@@ -1703,11 +1859,13 @@ public:
     }
 
     std::optional<std::pair<io::mcbp_session, std::uint32_t>> poll_to_cancel{};
+    io::config_push_handler dropped_router{};
     {
       const std::scoped_lock lock(poll_mutex_);
       heartbeat_timer_armed_ = false;
       heartbeat_is_followup_ = false;
       heartbeat_timer_.cancel();
+      push_coordinator_.close_locked();
       if (active_poll_ != nullptr) {
         active_poll_->completed = true;
         active_poll_->timer.cancel();
@@ -1718,6 +1876,10 @@ public:
         }
         active_poll_.reset();
       }
+    }
+    {
+      const std::scoped_lock lock(push_router_mutex_);
+      dropped_router = std::move(push_router_);
     }
     if (poll_to_cancel.has_value()) {
       static_cast<void>(poll_to_cancel->first.discard(poll_to_cancel->second));
@@ -1917,6 +2079,8 @@ public:
           config_ = std::make_shared<topology::configuration>(config);
           if (config.force) {
             applied_revision_->reset(config.revision(), config_);
+            const std::scoped_lock poll_lock(poll_mutex_);
+            push_coordinator_.forget_locked();
           } else {
             applied_revision_->advance(config.revision(), config_);
           }
@@ -2041,6 +2205,7 @@ public:
                            session.id(),
                            logger::system_data(fmt::format("{}:{}", hostname, port)),
                            next_index);
+              session.on_config_push(make_session_push_handler());
               session.bootstrap(
                 [self = shared_from_this(), session, idx = next_index](
                   std::error_code err, topology::configuration cfg) mutable {
@@ -2498,7 +2663,10 @@ private:
   std::uint64_t poll_config_generation_{ 0 };
   bool pending_followup_poll_{ false };
   std::shared_ptr<config_poll_state> active_poll_{};
+  config_push_coordinator push_coordinator_;
   std::mutex poll_mutex_{};
+  std::mutex push_router_mutex_{};
+  io::config_push_handler push_router_{};
   // When each KV node, keyed by bootstrap address, may be connected to again. Guarded by
   // sessions_mutex_.
   io::reconnect_schedule reconnect_schedule_{ io::kv_reconnect_backoff, io::kv_stable_session_age };
@@ -2674,6 +2842,18 @@ void
 bucket::on_configuration_update(std::shared_ptr<config_listener> handler)
 {
   return impl_->on_configuration_update(std::move(handler));
+}
+
+void
+bucket::on_config_push_router(io::config_push_handler router)
+{
+  return impl_->on_config_push_router(std::move(router));
+}
+
+void
+bucket::handle_config_push(std::optional<topology::configuration::revision_id> revision)
+{
+  return impl_->handle_config_push(revision);
 }
 
 void

@@ -312,6 +312,8 @@ public:
   }
 
   void fetch_config();
+  void on_config_push_router(io::config_push_handler router);
+  void handle_config_push(std::optional<topology::configuration::revision_id> revision);
   void update_config(topology::configuration config) override;
   void update_credentials(cluster_credentials credentials);
   void bootstrap(utils::movable_function<void(std::error_code, topology::configuration)>&& handler);

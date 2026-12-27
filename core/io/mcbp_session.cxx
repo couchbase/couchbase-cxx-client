@@ -89,6 +89,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <unordered_map>
 #include <utility>
 
 namespace
@@ -380,9 +381,10 @@ class mcbp_session_impl
       if (session_->origin_.options().enable_unordered_execution) {
         hello_req.body().enable_unordered_execution();
       }
+      hello_req.body().enable_get_cluster_config_with_known_version();
+      hello_req.body().enable_deduplicate_not_my_vbucket_clustermap();
       if (session_->origin_.options().enable_clustermap_notification) {
-        hello_req.body().enable_clustermap_change_notification();
-        hello_req.body().enable_deduplicate_not_my_vbucket_clustermap();
+        hello_req.body().enable_clustermap_change_notification_brief();
       }
       if (session_->origin_.options().enable_compression) {
         hello_req.body().enable_compression();
@@ -841,53 +843,11 @@ class mcbp_session_impl
         case protocol::magic::server_request:
           Expects(protocol::is_valid_server_request_opcode(msg.header.opcode));
           switch (static_cast<protocol::server_opcode>(msg.header.opcode)) {
-            case protocol::server_opcode::cluster_map_change_notification: {
-              protocol::cmd_info info{ session_->bootstrap_hostname_,
-                                       session_->bootstrap_port_number_ };
-              protocol::server_request<protocol::cluster_map_change_notification_request_body> req(
-                std::move(msg), info);
-              if (session_->origin_.options().dump_configuration) {
-                if (const auto& text = req.body().config_text(); text.has_value()) {
-                  CB_LOG_TRACE("{} configuration from cluster_map_change_notification request "
-                               "(size={}, endpoint=\"{}\"), {}",
-                               session_->log_prefix_,
-                               text.value().size(),
-                               logger::system_data(
-                                 fmt::format("{}:{}", info.endpoint_address, info.endpoint_port)),
-                               // an opt-in dump, it exists to show the exact bytes. That is the
-                               // "none at all" case of the rule in redaction.hxx.
-                               logger::not_redacted(text.value()));
-                }
+            case protocol::server_opcode::cluster_map_change_notification:
+              if (session_ != nullptr) {
+                session_->handle_cluster_map_change_notification(std::move(msg));
               }
-              if (session_ != nullptr && session_->accepts_pushed_configuration(req.body())) {
-                std::optional<topology::configuration> config = req.body().config();
-                if (config.has_value() &&
-                    configuration_belongs_to_session(config->bucket, session_->bucket_name_)) {
-                  session_->update_configuration(
-                    with_source(std::move(config.value()),
-                                info,
-                                true,
-                                req.body().config_text().value_or(std::string_view{})));
-                } else if (config.has_value()) {
-                  session_->log_dropped_configuration(
-                    with_source(std::move(config.value()),
-                                info,
-                                true,
-                                req.body().config_text().value_or(std::string_view{})));
-                  CB_LOG_DEBUG("{} received a pushed configuration that does not name the bucket "
-                               "of its notification, ignoring",
-                               session_->log_prefix_);
-                } else if (const auto& error = req.body().parse_error(); error.has_value()) {
-                  topology::log_unparsable_config(
-                    session_->bucket_name_,
-                    info.endpoint_address,
-                    info.endpoint_port,
-                    true,
-                    error.value(),
-                    req.body().config_text().value_or(std::string_view{}));
-                }
-              }
-            } break;
+              break;
             default:
               CB_LOG_WARNING("{} unexpected server request: opcode={:x}, opaque={}{:a}",
                              session_->log_prefix_,
@@ -959,7 +919,15 @@ class mcbp_session_impl
               const std::uint32_t opaque = utils::network_to_host(msg.header.opaque);
               io::mcbp_message reply_msg{};
               reply_msg.header = msg.header;
-              reply_msg.body = msg.body;
+              std::shared_ptr<std::optional<topology::configuration>> fetch_slot{};
+              {
+                const std::scoped_lock lock(session_->command_handlers_mutex_);
+                if (auto it = session_->config_fetch_results_.find(opaque);
+                    it != session_->config_fetch_results_.end()) {
+                  fetch_slot = std::move(it->second);
+                  session_->config_fetch_results_.erase(it);
+                }
+              }
               protocol::cmd_info info{ session_->bootstrap_hostname_,
                                        session_->bootstrap_port_number_ };
               protocol::client_response<protocol::get_cluster_config_response_body> resp(
@@ -980,8 +948,12 @@ class mcbp_session_impl
               bool valid_config{ false };
               bool missing_network{ false };
               if (resp.status() == key_value_status_code::success) {
-                if (const auto& error = resp.body().parse_error();
-                    session_ != nullptr && error.has_value()) {
+                if (resp.body().empty_reply() &&
+                    session_->supports_feature(
+                      protocol::hello_feature::get_cluster_config_with_known_version)) {
+                  valid_config = true;
+                } else if (const auto& error = resp.body().parse_error();
+                           session_ != nullptr && error.has_value()) {
                   topology::log_unparsable_config(
                     session_->bucket_name_,
                     info.endpoint_address,
@@ -1003,8 +975,14 @@ class mcbp_session_impl
                     } else {
                       missing_network = true;
                     }
-                    session_->update_configuration(with_source(
-                      cfg, info, false, resp.body().config_text().value_or(std::string_view{})));
+                    auto accepted = session_->update_configuration(
+                      with_source(
+                        cfg, info, false, resp.body().config_text().value_or(std::string_view{})),
+                      /*allow_blank_network=*/false,
+                      /*notify_listeners=*/fetch_slot == nullptr);
+                    if (fetch_slot != nullptr && valid_config && accepted.has_value()) {
+                      *fetch_slot = std::move(accepted);
+                    }
                   } else {
                     session_->log_dropped_configuration(with_source(
                       cfg, info, false, resp.body().config_text().value_or(std::string_view{})));
@@ -1113,53 +1091,11 @@ class mcbp_session_impl
         case protocol::magic::server_request:
           Expects(protocol::is_valid_server_request_opcode(msg.header.opcode));
           switch (static_cast<protocol::server_opcode>(msg.header.opcode)) {
-            case protocol::server_opcode::cluster_map_change_notification: {
-              protocol::cmd_info info{ session_->bootstrap_hostname_,
-                                       session_->bootstrap_port_number_ };
-              protocol::server_request<protocol::cluster_map_change_notification_request_body> req(
-                std::move(msg), info);
-              if (session_->origin_.options().dump_configuration) {
-                if (const auto& text = req.body().config_text(); text.has_value()) {
-                  CB_LOG_TRACE("{} configuration from cluster_map_change_notification request "
-                               "(size={}, endpoint=\"{}\"), {}",
-                               session_->log_prefix_,
-                               text.value().size(),
-                               logger::system_data(
-                                 fmt::format("{}:{}", info.endpoint_address, info.endpoint_port)),
-                               // an opt-in dump, it exists to show the exact bytes. That is the
-                               // "none at all" case of the rule in redaction.hxx.
-                               logger::not_redacted(text.value()));
-                }
+            case protocol::server_opcode::cluster_map_change_notification:
+              if (session_ != nullptr) {
+                session_->handle_cluster_map_change_notification(std::move(msg));
               }
-              if (session_ != nullptr && session_->accepts_pushed_configuration(req.body())) {
-                std::optional<topology::configuration> config = req.body().config();
-                if (config.has_value() &&
-                    configuration_belongs_to_session(config->bucket, session_->bucket_name_)) {
-                  session_->update_configuration(
-                    with_source(std::move(config.value()),
-                                info,
-                                true,
-                                req.body().config_text().value_or(std::string_view{})));
-                } else if (config.has_value()) {
-                  session_->log_dropped_configuration(
-                    with_source(std::move(config.value()),
-                                info,
-                                true,
-                                req.body().config_text().value_or(std::string_view{})));
-                  CB_LOG_DEBUG("{} received a pushed configuration that does not name the bucket "
-                               "of its notification, ignoring",
-                               session_->log_prefix_);
-                } else if (const auto& error = req.body().parse_error(); error.has_value()) {
-                  topology::log_unparsable_config(
-                    session_->bucket_name_,
-                    info.endpoint_address,
-                    info.endpoint_port,
-                    true,
-                    error.value(),
-                    req.body().config_text().value_or(std::string_view{}));
-                }
-              }
-            } break;
+              break;
             default:
               CB_LOG_WARNING("{} unexpected server request: opcode={:x}, opaque={}{:a}",
                              session_->log_prefix_,
@@ -1849,6 +1785,7 @@ public:
       // command_handlers_mutex_ could deadlock during shutdown.
       auto cancelled = [this] {
         const std::scoped_lock lock(command_handlers_mutex_);
+        config_fetch_results_.clear();
         return command_handlers_.drain();
       }();
       for (auto& [opaque, handler] : cancelled) {
@@ -1887,9 +1824,11 @@ public:
     }
     utils::movable_function<void()> on_stop{};
     std::vector<std::weak_ptr<applied_revision::pending_claim>> pending_claims{};
+    config_push_handler dropped_push_handler{};
     {
       const std::scoped_lock lock(session_info_mutex_);
       config_listeners_.clear();
+      dropped_push_handler = std::move(config_push_handler_);
       pending_claims = std::move(pending_revision_claims_);
       on_stop = std::move(on_stop_handler_);
     }
@@ -2114,9 +2053,48 @@ public:
     }
   }
 
+  void fetch_cluster_config(std::uint32_t opaque,
+                            std::optional<topology::configuration::revision_id> known_version,
+                            config_fetch_handler&& handler)
+  {
+    protocol::client_request<protocol::get_cluster_config_request_body> req;
+    req.opaque(opaque);
+    if (known_version.has_value() &&
+        supports_feature(protocol::hello_feature::get_cluster_config_with_known_version)) {
+      req.body().known_version(*known_version);
+    }
+    if (stopped_) {
+      CB_LOG_WARNING("{} MCBP cancel operation, while trying to write to closed session, opaque={}",
+                     log_prefix_,
+                     opaque);
+      handler(config_fetch_result{ errc::common::request_canceled, false, std::nullopt });
+      return;
+    }
+    auto slot = std::make_shared<std::optional<topology::configuration>>();
+    {
+      const std::scoped_lock lock(command_handlers_mutex_);
+      config_fetch_results_.insert_or_assign(opaque, slot);
+    }
+    write_and_subscribe(
+      opaque,
+      req.data(),
+      [handler = std::move(handler), slot = std::move(slot)](
+        std::error_code ec,
+        retry_reason /* reason */,
+        io::mcbp_message&& msg,
+        const std::optional<key_value_error_map_info>& /* error_info */) mutable {
+        const bool wire_success =
+          msg.header.magic != 0 &&
+          msg.header.status() == static_cast<std::uint16_t>(key_value_status_code::success);
+        handler(config_fetch_result{ ec, wire_success, std::move(*slot) });
+      },
+      /*priority=*/true);
+  }
+
   [[nodiscard]] auto discard(std::uint32_t opaque) -> bool
   {
     std::unique_lock lock(command_handlers_mutex_);
+    config_fetch_results_.erase(opaque);
     auto fun = command_handlers_.take(opaque);
     // Destroyed after the lock is released: the handler's captures may re-enter the session.
     lock.unlock();
@@ -2129,6 +2107,7 @@ public:
       return false;
     }
     std::unique_lock lock(command_handlers_mutex_);
+    config_fetch_results_.erase(opaque);
     auto fun = command_handlers_.take(opaque);
     if (!fun) {
       return false;
@@ -2352,6 +2331,67 @@ public:
     config_listeners_.emplace_back(std::move(handler));
   }
 
+  void on_config_push(config_push_handler handler)
+  {
+    const std::scoped_lock lock(session_info_mutex_);
+    if (stopped_) {
+      return;
+    }
+    config_push_handler_ = std::move(handler);
+  }
+
+  void handle_cluster_map_change_notification(mcbp_message&& msg)
+  {
+    if (stopped_) {
+      return;
+    }
+    const protocol::cmd_info info{ bootstrap_hostname_, bootstrap_port_number_ };
+    protocol::server_request<protocol::cluster_map_change_notification_request_body> req(
+      std::move(msg), info);
+    if (!req.body().valid()) {
+      CB_LOG_DEBUG("{} ignoring malformed cluster_map_change_notification frame", log_prefix_);
+      return;
+    }
+    if (const auto& text = req.body().config_text(); text.has_value()) {
+      if (origin_.options().dump_configuration) {
+        CB_LOG_TRACE(
+          "{} configuration from cluster_map_change_notification request "
+          "(size={}, endpoint=\"{}\"), {}",
+          log_prefix_,
+          text->size(),
+          logger::system_data(fmt::format("{}:{}", info.endpoint_address, info.endpoint_port)),
+          // an opt-in dump, it exists to show the exact bytes. That is the
+          // "none at all" case of the rule in redaction.hxx.
+          logger::not_redacted(*text));
+      }
+      if (accepts_pushed_configuration(req.body())) {
+        std::optional<topology::configuration> config = req.body().config();
+        if (config.has_value() && configuration_belongs_to_session(config->bucket, bucket_name_)) {
+          static_cast<void>(
+            update_configuration(with_source(std::move(config.value()), info, true, *text)));
+        } else if (config.has_value()) {
+          log_dropped_configuration(with_source(std::move(config.value()), info, true, *text));
+          CB_LOG_DEBUG("{} received a pushed configuration that does not name the bucket "
+                       "of its notification, ignoring",
+                       log_prefix_);
+        } else if (const auto& error = req.body().parse_error(); error.has_value()) {
+          topology::log_unparsable_config(
+            bucket_name_, info.endpoint_address, info.endpoint_port, true, error.value(), *text);
+        }
+      }
+      return;
+    }
+
+    config_push_handler handler{};
+    {
+      const std::scoped_lock lock(session_info_mutex_);
+      handler = config_push_handler_;
+    }
+    if (handler) {
+      handler(req.body().bucket(), req.body().revision());
+    }
+  }
+
   void share_applied_revision(std::shared_ptr<applied_revision> revision)
   {
     const std::scoped_lock lock(config_mutex_);
@@ -2364,7 +2404,10 @@ public:
   [[nodiscard]] auto accepts_pushed_configuration(
     const protocol::cluster_map_change_notification_request_body& body) const -> bool
   {
-    auto rev = body.revision();
+    // Full push frames with 16-byte extras carry (epoch, rev) directly; legacy 4-byte full push
+    // frames carry protocol_revision, so revision extraction defers to the JSON body.
+    auto rev = (body.extras_size() == 16) ? body.revision()
+                                          : std::optional<topology::configuration::revision_id>{};
     if (!rev.has_value() && body.config_text().has_value()) {
       const auto notification_bucket =
         body.bucket().empty() ? std::optional<std::string>{} : std::optional{ body.bucket() };
@@ -2403,10 +2446,12 @@ public:
     log_dropped_configuration(std::unique_lock(config_mutex_), config);
   }
 
-  void update_configuration(topology::configuration config, bool allow_blank_network = false)
+  auto update_configuration(topology::configuration config,
+                            bool allow_blank_network = false,
+                            bool notify_listeners = true) -> std::optional<topology::configuration>
   {
     if (stopped_) {
-      return;
+      return std::nullopt;
     }
     std::unique_lock lock(config_mutex_);
     // MB-60405 fixes this for 7.6.2, but for earlier versions we need to protect against using a
@@ -2416,14 +2461,14 @@ public:
     if (config.vbmap && config.vbmap->empty()) {
       log_dropped_configuration(std::move(lock), config);
       CB_LOG_DEBUG("{} received a configuration with an empty vbucket map, ignoring", log_prefix_);
-      return;
+      return std::nullopt;
     }
     if (config_) {
       if (config_->vbmap && config.vbmap && config_->vbmap->size() != config.vbmap->size()) {
         log_dropped_configuration(std::move(lock), config);
         CB_LOG_DEBUG("{} received a configuration with a different number of vbuckets, ignoring",
                      log_prefix_);
-        return;
+        return std::nullopt;
       }
       if (config == *config_) {
         CB_LOG_TRACE(
@@ -2431,14 +2476,14 @@ public:
           log_prefix_,
           config.rev_str(),
           config_->rev_str());
-        return;
+        return std::nullopt;
       }
       if (config < *config_) {
         CB_LOG_DEBUG("{} received a configuration with older revision (new={}, old={}), ignoring",
                      log_prefix_,
                      config.rev_str(),
                      config_->rev_str());
-        return;
+        return std::nullopt;
       }
     }
     if (!allow_blank_network && !has_usable_network_address_locked(config)) {
@@ -2460,7 +2505,7 @@ public:
           config.rev_str(),
           network);
       }
-      return;
+      return std::nullopt;
     }
     bool this_node_found = false;
     for (auto& node : config.nodes) {
@@ -2498,6 +2543,9 @@ public:
     const auto applied = applied_revision_;
     const auto applied_gen = applied_revision_generation_;
     configured_ = true;
+    if (!notify_listeners) {
+      return *config_;
+    }
     {
       const std::scoped_lock listeners_lock(session_info_mutex_);
       if (!stopped_) {
@@ -2528,6 +2576,7 @@ public:
         }
       }
     }
+    return *config_;
   }
 
   void handle_not_my_vbucket(const io::mcbp_message& msg)
@@ -3314,7 +3363,10 @@ private:
     bootstrap_callback_{};
   std::mutex command_handlers_mutex_{};
   opaque_ring_table<command_handler> command_handlers_{};
+  std::unordered_map<std::uint32_t, std::shared_ptr<std::optional<topology::configuration>>>
+    config_fetch_results_{};
   std::vector<std::shared_ptr<config_listener>> config_listeners_{};
+  config_push_handler config_push_handler_{};
   std::vector<std::weak_ptr<applied_revision::pending_claim>> pending_revision_claims_{};
   utils::movable_function<void()> on_stop_handler_{};
 
@@ -3605,6 +3657,15 @@ mcbp_session::write_priority_and_subscribe(std::uint32_t opaque,
 }
 
 void
+mcbp_session::fetch_cluster_config(
+  std::uint32_t opaque,
+  std::optional<topology::configuration::revision_id> known_version,
+  config_fetch_handler&& handler)
+{
+  return impl_->fetch_cluster_config(opaque, known_version, std::move(handler));
+}
+
+void
 mcbp_session::bootstrap(
   utils::movable_function<void(std::error_code, topology::configuration)>&& handler,
   bool retry_on_bucket_not_found,
@@ -3672,6 +3733,12 @@ void
 mcbp_session::on_configuration_update(std::shared_ptr<config_listener> handler)
 {
   return impl_->on_configuration_update(std::move(handler));
+}
+
+void
+mcbp_session::on_config_push(config_push_handler handler)
+{
+  return impl_->on_config_push(std::move(handler));
 }
 
 void

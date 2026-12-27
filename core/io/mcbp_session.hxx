@@ -31,6 +31,7 @@
 #include <atomic>
 #include <chrono>
 #include <cinttypes>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -78,6 +79,17 @@ class mcbp_session_unit_test_api;
 
 using command_handler = utils::movable_function<
   void(std::error_code, retry_reason, io::mcbp_message&&, std::optional<key_value_error_map_info>)>;
+
+using config_push_handler =
+  std::function<void(std::string_view, std::optional<topology::configuration::revision_id>)>;
+
+struct config_fetch_result {
+  std::error_code ec{};
+  bool wire_success{ false };
+  std::optional<topology::configuration> config{};
+};
+
+using config_fetch_handler = utils::movable_function<void(config_fetch_result)>;
 
 class mcbp_session
 {
@@ -162,6 +174,9 @@ public:
   void write_priority_and_subscribe(std::uint32_t opaque,
                                     std::vector<std::byte>&& data,
                                     command_handler&& handler);
+  void fetch_cluster_config(std::uint32_t opaque,
+                            std::optional<topology::configuration::revision_id> known_version,
+                            config_fetch_handler&& handler);
   // connect_attempts holds the attempt counter of each address, keyed by host:port. An address
   // without one gets a fresh counter.
   void bootstrap(
@@ -180,6 +195,7 @@ public:
   [[nodiscard]] auto config() const -> std::optional<topology::configuration>;
   [[nodiscard]] auto diag_info() const -> diag::endpoint_diag_info;
   void on_configuration_update(std::shared_ptr<config_listener> handler);
+  void on_config_push(config_push_handler handler);
   void share_applied_revision(std::shared_ptr<applied_revision> revision);
   void ping(const std::shared_ptr<diag::ping_reporter>& handler,
             std::optional<std::chrono::milliseconds> timeout = {}) const;
