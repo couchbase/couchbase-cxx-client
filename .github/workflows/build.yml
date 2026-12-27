@@ -17,20 +17,36 @@ concurrency:
 
 jobs:
   macos:
+    timeout-minutes: 105
     strategy:
       fail-fast: false
       matrix:
         os: [macos-26, macos-15]
     runs-on: ${{ matrix.os }}
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      # macOS Debug compiles ~3,050 translation units (BoringSSL, gRPC, Protobuf, Abseil,
+      # OpenTelemetry, SDK, fit_performer, and tests). 2G prevents mid-build eviction while
+      # keeping main caches within the repository quota.
+      CCACHE_MAXSIZE: 2G
+      CCACHE_COMPRESS: "1"
+      CCACHE_COMPILERCHECK: content
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
           persist-credentials: false
-      - name: ccache
-        uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af # v1.2.28
+      - name: Install ccache (${{ matrix.os }})
+        timeout-minutes: 10
+        run: HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install ccache
+      - name: Restore ccache (${{ matrix.os }})
+        timeout-minutes: 5
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          key: ${{ github.job }}-${{ matrix.os }}
+          path: .ccache
+          key: ccache-build-${{ matrix.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ccache-build-${{ matrix.os }}-
       - name: Build tests (${{ matrix.os }})
         timeout-minutes: 60
         env:
@@ -41,7 +57,14 @@ jobs:
           # so the only added cost is generating and compiling the schema. Apple clang is otherwise
           # never exercised against the generated code.
           CB_COUCHBASE2: 1
-        run: ./bin/build-tests
+        run: |
+          ccache -z
+          ./bin/build-tests
+      - name: Print ccache stats (${{ matrix.os }})
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        continue-on-error: true
+        run: ccache -s
       # Apple clang on these arm64 runners compiles hash_crc32 with the CRC32 instructions, and no
       # other job runs that path. The macro is required rather than assumed: without it the case
       # still passes on the software path, and the instructions go untested.
@@ -52,6 +75,16 @@ jobs:
         run: |
           echo | c++ -dM -E - | grep -q '__ARM_FEATURE_CRC32 1'
           ./cmake-build-tests/test/unit/core/unit_core_topology_configuration
+      # Save only after a successful branch push so cancelled or failed builds never publish
+      # partial caches and pull requests do not evict main caches from the repository quota.
+      - name: Save ccache (${{ matrix.os }})
+        if: ${{ success() && github.event_name == 'push' }}
+        timeout-minutes: 5
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ccache
+          key: ccache-build-${{ matrix.os }}-${{ github.run_id }}-${{ github.run_attempt }}
   windows:
     strategy:
       fail-fast: false
