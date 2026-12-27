@@ -1016,6 +1016,7 @@ public:
           cfg.node_locator != topology::configuration::node_locator_type::ketama &&
           (!cfg.vbmap || cfg.vbmap->empty());
         if (missing_vbmap) {
+          self->log_dropped_config(cfg);
           {
             const std::scoped_lock lock(self->sessions_mutex_);
             self->bootstrapping_session_.reset();
@@ -1051,6 +1052,7 @@ public:
         try {
           this_index = new_session.index();
         } catch (const std::exception&) {
+          self->log_dropped_config(cfg);
           {
             const std::scoped_lock lock(self->sessions_mutex_);
             self->bootstrapping_session_.reset();
@@ -1155,7 +1157,10 @@ public:
       const bool missing_vbmap =
         cfg.node_locator != topology::configuration::node_locator_type::ketama &&
         (!cfg.vbmap || cfg.vbmap->empty());
+      // The revisions of a recreated bucket can start lower.
+      cfg.force = true;
       if (missing_vbmap) {
+        self->log_dropped_config(cfg);
         CB_LOG_DEBUG(
           R"({} rebootstrap received bucket="{}" config without a vbucket map, ignoring)",
           session.log_prefix(),
@@ -1163,7 +1168,6 @@ public:
         session.stop(retry_reason::node_not_available, "configuration without a vbucket map");
         return;
       }
-      cfg.force = true;
       if (!self->apply_config(std::move(cfg), std::move(session), generation)) {
         return;
       }
@@ -1799,6 +1803,15 @@ public:
     static_cast<void>(apply_config(std::move(config), std::nullopt, std::nullopt));
   }
 
+  // Logs a config that is about to be dropped, if applied_revision_ allows it. Call it without
+  // holding a mutex, because a log callback can call the SDK.
+  void log_dropped_config(const topology::configuration& config)
+  {
+    if (const auto claim = applied_revision_->record_dropped(config); claim.should_log) {
+      topology::log_dropped_config(name_, claim.previous.get(), config);
+    }
+  }
+
   auto apply_config(topology::configuration config,
                     std::optional<io::mcbp_session> recovered_session,
                     std::optional<std::uint64_t> recovered_generation) -> bool
@@ -1811,6 +1824,7 @@ public:
     bool superseded = false;
     bool bucket_closed = false;
     std::shared_ptr<topology::configuration> previous_config{};
+    io::applied_revision::drop_claim dropped{};
     std::optional<topology::configuration::revision_id> current_revision{};
     std::shared_ptr<topology::configuration> published_config{};
     std::uint64_t published_config_seq{ 0 };
@@ -1833,38 +1847,16 @@ public:
       const bool requires_vbmap =
         config.node_locator != topology::configuration::node_locator_type::ketama;
       if (!superseded && requires_vbmap && (!config.vbmap || config.vbmap->empty())) {
-        if (!config_) {
-          CB_LOG_WARNING("{} will not initialize configuration rev={} because config has no "
-                         "non-empty partition map",
-                         log_prefix_,
-                         config.rev_str());
-        } else {
-          CB_LOG_WARNING("{} will not update the configuration old={} -> new={}, because new "
-                         "config has no non-empty partition map",
-                         log_prefix_,
-                         config_->rev_str(),
-                         config.rev_str());
-        }
+        dropped = applied_revision_->record_dropped(config);
+        previous_config = config_;
         missing_vbmap = true;
       }
       const auto& network = origin_.options().network;
       if (!superseded && !missing_vbmap &&
           !config.has_endpoint_for(
             network, service_type::key_value, origin_.options().enable_tls)) {
-        if (!config_) {
-          CB_LOG_ERROR(
-            R"({} will not initialize configuration rev={} because no node has a KV endpoint on network "{}")",
-            log_prefix_,
-            config.rev_str(),
-            network);
-        } else {
-          CB_LOG_ERROR(
-            R"({} will not update the configuration old={} -> new={}, because no node has a KV endpoint on network "{}")",
-            log_prefix_,
-            config_->rev_str(),
-            config.rev_str(),
-            network);
-        }
+        dropped = applied_revision_->record_dropped(config);
+        previous_config = config_;
         if (recovered_session) {
           dropped_sessions.push_back(std::move(*recovered_session));
           recovered_session.reset();
@@ -1924,9 +1916,9 @@ public:
           previous_config = std::move(config_);
           config_ = std::make_shared<topology::configuration>(config);
           if (config.force) {
-            applied_revision_->reset(config.revision());
+            applied_revision_->reset(config.revision(), config_);
           } else {
-            applied_revision_->advance(config.revision());
+            applied_revision_->advance(config.revision(), config_);
           }
           ++config_generation_;
           if (config_generation_ == 0) {
@@ -2100,6 +2092,38 @@ public:
             recovered_session.reset();
           }
         }
+      }
+    }
+    if (dropped.should_log) {
+      topology::log_dropped_config(name_, dropped.previous.get(), config);
+    }
+    if (missing_vbmap) {
+      if (!previous_config) {
+        CB_LOG_WARNING("{} will not initialize configuration rev={} because config has no "
+                       "non-empty partition map",
+                       log_prefix_,
+                       config.rev_str());
+      } else {
+        CB_LOG_WARNING("{} will not update the configuration old={} -> new={}, because new "
+                       "config has no non-empty partition map",
+                       log_prefix_,
+                       previous_config->rev_str(),
+                       config.rev_str());
+      }
+    } else if (missing_network) {
+      if (!previous_config) {
+        CB_LOG_ERROR(
+          R"({} will not initialize configuration rev={} because no node has a KV endpoint on network "{}")",
+          log_prefix_,
+          config.rev_str(),
+          origin_.options().network);
+      } else {
+        CB_LOG_ERROR(
+          R"({} will not update the configuration old={} -> new={}, because no node has a KV endpoint on network "{}")",
+          log_prefix_,
+          previous_config->rev_str(),
+          config.rev_str(),
+          origin_.options().network);
       }
     }
     if (published_config) {

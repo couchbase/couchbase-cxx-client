@@ -868,6 +868,15 @@ class mcbp_session_impl
                                 info,
                                 true,
                                 req.body().config_text().value_or(std::string_view{})));
+                } else if (config.has_value()) {
+                  session_->log_dropped_configuration(
+                    with_source(std::move(config.value()),
+                                info,
+                                true,
+                                req.body().config_text().value_or(std::string_view{})));
+                  CB_LOG_DEBUG("{} received a pushed configuration that does not name the bucket "
+                               "of its notification, ignoring",
+                               session_->log_prefix_);
                 } else if (const auto& error = req.body().parse_error(); error.has_value()) {
                   topology::log_unparsable_config(
                     session_->bucket_name_,
@@ -995,6 +1004,9 @@ class mcbp_session_impl
                       missing_network = true;
                     }
                     session_->update_configuration(with_source(
+                      cfg, info, false, resp.body().config_text().value_or(std::string_view{})));
+                  } else {
+                    session_->log_dropped_configuration(with_source(
                       cfg, info, false, resp.body().config_text().value_or(std::string_view{})));
                   }
                 }
@@ -1128,6 +1140,15 @@ class mcbp_session_impl
                                 info,
                                 true,
                                 req.body().config_text().value_or(std::string_view{})));
+                } else if (config.has_value()) {
+                  session_->log_dropped_configuration(
+                    with_source(std::move(config.value()),
+                                info,
+                                true,
+                                req.body().config_text().value_or(std::string_view{})));
+                  CB_LOG_DEBUG("{} received a pushed configuration that does not name the bucket "
+                               "of its notification, ignoring",
+                               session_->log_prefix_);
                 } else if (const auto& error = req.body().parse_error(); error.has_value()) {
                   topology::log_unparsable_config(
                     session_->bucket_name_,
@@ -2374,22 +2395,32 @@ public:
     return may_apply;
   }
 
+  void log_dropped_configuration(const topology::configuration& config)
+  {
+    if (stopped_) {
+      return;
+    }
+    log_dropped_configuration(std::unique_lock(config_mutex_), config);
+  }
+
   void update_configuration(topology::configuration config, bool allow_blank_network = false)
   {
     if (stopped_) {
       return;
     }
-    const std::scoped_lock lock(config_mutex_);
+    std::unique_lock lock(config_mutex_);
     // MB-60405 fixes this for 7.6.2, but for earlier versions we need to protect against using a
     // config that has an empty vbucket map.  We should be okay to ignore at this point b/c we
     // should already have a config w/ a non-empty vbucket map (bootstrap will not complete
     // successfully unless we have a config w/ a non-empty vbucket map).
     if (config.vbmap && config.vbmap->empty()) {
+      log_dropped_configuration(std::move(lock), config);
       CB_LOG_DEBUG("{} received a configuration with an empty vbucket map, ignoring", log_prefix_);
       return;
     }
     if (config_) {
       if (config_->vbmap && config.vbmap && config_->vbmap->size() != config.vbmap->size()) {
+        log_dropped_configuration(std::move(lock), config);
         CB_LOG_DEBUG("{} received a configuration with a different number of vbuckets, ignoring",
                      log_prefix_);
         return;
@@ -2412,19 +2443,22 @@ public:
     }
     if (!allow_blank_network && !has_usable_network_address_locked(config)) {
       const auto rev = config.revision();
-      if (last_rejected_network_rev_ != rev) {
-        last_rejected_network_rev_ = rev;
+      const bool repeated = last_rejected_network_rev_ == rev;
+      last_rejected_network_rev_ = rev;
+      const auto network = origin_.options().network;
+      log_dropped_configuration(std::move(lock), config);
+      if (!repeated) {
         CB_LOG_ERROR(
           R"({} ignoring configuration rev={} because no node has a usable address on network "{}")",
           log_prefix_,
           config.rev_str(),
-          origin_.options().network);
+          network);
       } else {
         CB_LOG_DEBUG(
           R"({} ignoring configuration rev={} because no node has a usable address on network "{}")",
           log_prefix_,
           config.rev_str(),
-          origin_.options().network);
+          network);
       }
       return;
     }
@@ -2612,6 +2646,23 @@ public:
   }
 
 private:
+  // Logs a dropped config that is newer than config_, if applied_revision_ allows it. Takes the
+  // lock of config_mutex_ and releases it before logging, because a log callback can call the SDK.
+  void log_dropped_configuration(std::unique_lock<std::mutex> lock,
+                                 const topology::configuration& config)
+  {
+    if (config_ && !(*config_ < config)) {
+      return;
+    }
+    const auto claim = applied_revision_->record_dropped(config, applied_revision_generation_);
+    // Another session of the bucket can have delivered a config newer than config_.
+    const auto previous = claim.previous ? claim.previous : config_;
+    lock.unlock();
+    if (claim.should_log) {
+      topology::log_dropped_config(bucket_name_, previous.get(), config);
+    }
+  }
+
   [[nodiscard]] auto has_usable_network_address_locked(const topology::configuration& config) const
     -> bool
   {

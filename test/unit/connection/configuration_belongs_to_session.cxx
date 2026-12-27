@@ -214,6 +214,91 @@ pending_claim_covers_only_while_active_and_matching_generation([[maybe_unused]] 
   assert_true(gen1_claim != nullptr, "current generation can claim pending revisions after reset");
   assert_true(applied->covers(revision_id{ 1, 2 }), "post-reset pending claim covers its revision");
 }
+
+auto
+config_at(std::int64_t rev, bool force = false) -> couchbase::core::topology::configuration
+{
+  couchbase::core::topology::configuration config{};
+  config.epoch = 1;
+  config.rev = rev;
+  config.force = force;
+  return config;
+}
+
+void
+a_dropped_revision_is_reported_once_and_is_not_covered([[maybe_unused]] context& ctx)
+{
+  applied_revision applied{};
+  applied.advance(revision_id{ 1, 10 });
+
+  assert_false(applied.record_dropped(config_at(10)).should_log,
+               "the applied revision is not reported");
+  assert_true(applied.record_dropped(config_at(12)).should_log, "a newer revision is reported");
+  assert_false(applied.record_dropped(config_at(12)).should_log,
+               "a repeated revision is not reported");
+  assert_false(applied.record_dropped(config_at(11)).should_log,
+               "a revision older than a dropped one is not reported");
+  assert_false(applied.covers(revision_id{ 1, 12 }), "a dropped revision was not applied");
+}
+
+void
+a_forced_config_is_reported_whatever_its_revision([[maybe_unused]] context& ctx)
+{
+  applied_revision applied{};
+  applied.advance(revision_id{ 1, 10 });
+
+  assert_true(applied.record_dropped(config_at(1, true)).should_log,
+              "a forced config with an older revision is reported");
+  assert_false(applied.record_dropped(config_at(1, true)).should_log,
+               "a repeated forced config is not reported");
+  assert_true(applied.record_dropped(config_at(12)).should_log, "a newer revision is reported");
+  assert_false(applied.record_dropped(config_at(1, true)).should_log,
+               "a newer revision does not make the forced one be reported again");
+  assert_false(applied.record_dropped(config_at(12)).should_log,
+               "a forced config does not make the newer one be reported again");
+  assert_false(applied.record_dropped(config_at(12, true)).should_log,
+               "a revision is reported once, forced or not");
+  applied.reset(revision_id{ 1, 5 });
+  assert_true(applied.record_dropped(config_at(1, true)).should_log,
+              "a reset forgets the forced revision");
+}
+
+void
+a_dropped_config_is_compared_with_the_applied_one([[maybe_unused]] context& ctx)
+{
+  applied_revision applied{};
+  const auto outdated = applied.generation();
+  const auto first =
+    std::make_shared<const couchbase::core::topology::configuration>(config_at(10));
+  applied.advance(first->revision(), first);
+  applied.advance(revision_id{ 1, 9 },
+                  std::make_shared<const couchbase::core::topology::configuration>(config_at(9)));
+  assert_true(applied.record_dropped(config_at(11)).previous == first,
+              "the newest applied config is returned");
+
+  const auto forced =
+    std::make_shared<const couchbase::core::topology::configuration>(config_at(1));
+  applied.reset(forced->revision(), forced);
+  assert_true(applied.record_dropped(config_at(2)).previous == forced,
+              "a reset replaces the applied config");
+  assert_true(applied.record_dropped(config_at(11), outdated).previous == nullptr,
+              "an outdated generation is not compared with a config applied after the reset");
+}
+
+void
+a_reset_forgets_the_dropped_revision([[maybe_unused]] context& ctx)
+{
+  applied_revision applied{};
+  const auto outdated = applied.generation();
+  assert_true(applied.record_dropped(config_at(20), outdated).should_log,
+              "a revision is reported before the reset");
+  applied.reset(revision_id{ 1, 1 });
+
+  assert_true(applied.record_dropped(config_at(20), outdated).should_log,
+              "an outdated generation is always reported");
+  assert_true(applied.record_dropped(config_at(2), applied.generation()).should_log,
+              "the reset cleared 1.20, and the outdated generation did not record it again");
+}
 } // namespace
 
 auto
@@ -235,6 +320,10 @@ tests() -> test_suite
       { CASE(a_pushed_revision_no_newer_than_the_current_one_is_not_parsed) },
       { CASE(a_revision_another_session_applied_is_covered) },
       { CASE(pending_claim_covers_only_while_active_and_matching_generation) },
+      { CASE(a_dropped_revision_is_reported_once_and_is_not_covered) },
+      { CASE(a_forced_config_is_reported_whatever_its_revision) },
+      { CASE(a_dropped_config_is_compared_with_the_applied_one) },
+      { CASE(a_reset_forgets_the_dropped_revision) },
     },
   };
 }

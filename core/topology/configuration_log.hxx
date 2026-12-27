@@ -54,6 +54,16 @@ log_older_config(std::optional<std::string_view> bucket,
                  const configuration& next) noexcept;
 
 /**
+ * Logs at INFO, in full, a config that is about to be dropped.  The line has the revisions and what
+ * changed since @p previous, or only the revision of @p next when @p previous is null.  @p bucket
+ * has the same meaning as in log_accepted_config().
+ */
+void
+log_dropped_config(std::optional<std::string_view> bucket,
+                   const configuration* previous,
+                   const configuration& next) noexcept;
+
+/**
  * Logs at WARN a config that could not be parsed, with at most its first 4096 bytes.
  */
 void
