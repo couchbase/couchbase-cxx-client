@@ -1,0 +1,30 @@
+libcouchbase_cxx_client.so.1.6 against previous commit 7c33771: no ABI change
+
+Leaf changes summary: 1 artifact changed
+Changed leaf types summary: 1 leaf type changed
+Removed/Changed/Added functions summary: 0 Removed, 0 Changed, 0 Added function
+Removed/Changed/Added variables summary: 0 Removed, 0 Changed, 0 Added variable
+Unreachable types summary: 4 removed, 1 changed, 0 added types
+
+'class couchbase::core::transactions::transactions at transactions.hxx:132:1' changed:
+  type size changed from 2176 to 2240 (in bits)
+  there are data member changes:
+    type 'class std::unique_ptr<couchbase::core::transactions::transactions_cleanup,std::default_delete<couchbase::core::transactions::transactions_cleanup>>' of 'couchbase::core::transactions::transactions::cleanup_' changed:
+      type name changed from 'std::unique_ptr<couchbase::core::transactions::transactions_cleanup,std::default_delete<couchbase::core::transactions::transactions_cleanup>>' to 'std::shared_ptr<couchbase::core::transactions::transactions_cleanup>'
+      type size changed from 64 to 128 (in bits)
+      1 data member deletion:
+        'std::__uniq_ptr_data<couchbase::core::transactions::transactions_cleanup,std::default_delete<couchbase::core::transactions::transactions_cleanup>,true,true> _M_t', at offset 0 (in bits) at unique_ptr.h:276:1
+    'std::shared_ptr<couchbase::core::transactions::shutdown_registry> shutdown_registry_' offset changed from 1920 to 1984 (in bits) (by +64 bits)
+    'std::atomic<longunsignedint> max_attempts_' offset changed from 2048 to 2112 (in bits) (by +64 bits)
+    'const std::chrono::milliseconds min_retry_delay_' offset changed from 2112 to 2176 (in bits) (by +64 bits)
+4 removed types unreachable from any public interface:
+
+  [D] 'struct std::_Nth_type<0,couchbase::core::transactions::transactions_cleanup*,std::default_delete<couchbase::core::transactions::transactions_cleanup>>' at utility.h:235:1
+  [D] 'struct std::_Nth_type<1,couchbase::core::transactions::transactions_cleanup*,std::default_delete<couchbase::core::transactions::transactions_cleanup>>' at utility.h:235:1
+  [D] 'struct std::tuple_element<0,std::tuple<couchbase::core::transactions::transactions_cleanup*,std::default_delete<couchbase::core::transactions::transactions_cleanup>>>' at tuple:2419:1
+  [D] 'struct std::tuple_element<1,std::tuple<couchbase::core::transactions::transactions_cleanup*,std::default_delete<couchbase::core::transactions::transactions_cleanup>>>' at tuple:2419:1
+
+1 changed type unreachable from any public interface:
+
+  [C] 'struct std::__allocated_ptr<std::allocator<std::_Sp_counted_ptr_inplace<couchbase::core::transactions::transaction_context::create(couchbase::core::transactions::transactions&,constcouchbase::transactions::transaction_options&)::transaction_context_wrapper,std::allocator<void>,(__gnu_cxx::_Lock_policy)2>>>' changed:
+
