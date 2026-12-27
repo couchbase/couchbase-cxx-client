@@ -59,6 +59,8 @@ struct latency_delta {
   [[nodiscard]] auto value_at_percentile(double percentile) const
     -> std::optional<std::chrono::microseconds>;
   void merge(const latency_delta& other);
+  // Keeps the larger maximum or, of equal ones, the earlier.
+  void merge_maximum(const latency_maximum& other) noexcept;
 };
 
 // What one or more harvests yield.
@@ -72,12 +74,6 @@ struct recorder_delta {
   [[nodiscard]] auto attempts() const -> std::uint64_t;
   void merge(const recorder_delta& other);
 };
-
-// The increments between two readings of a latency_histogram. A counter that wrapped in between
-// gives the right number, as long as it took fewer than 2^32 increments.
-[[nodiscard]] auto
-bucket_increments(const std::vector<std::uint32_t>& previous,
-                  const std::vector<std::uint32_t>& current) -> std::vector<std::uint64_t>;
 
 // Attempt latencies and phase maxima of one session, bucket or service. The record functions may be
 // called from any thread. They do not lock, allocate or read a clock. Every atomic operation is
@@ -95,9 +91,12 @@ public:
   void record_untimed_attempt() noexcept;
   void record_phase(phase p, std::chrono::microseconds total) noexcept;
 
-  // Returns what was recorded since the previous call. Only one thread may harvest at a time, and
-  // at least every 24 days, the range in which the completion time of a maximum is unambiguous.
-  // now is the current time of the clock that the completion times were read from.
+  // Adds to total what was recorded since the previous harvest, without allocating. Only one thread
+  // may harvest at a time, and at least every 24 days, the range in which the completion time of a
+  // maximum is unambiguous. now is the current time of the clock that the completion times were
+  // read from.
+  void harvest_into(recorder_delta& total, std::chrono::steady_clock::time_point now) noexcept;
+  // The same, into a new recorder_delta.
   [[nodiscard]] auto harvest(
     std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) -> recorder_delta;
 
@@ -108,13 +107,13 @@ private:
     // and so reads as none, when the low 32 bits of its completion time in milliseconds are all
     // ones.
     std::atomic<std::uint64_t> maximum{ 0 };
-    // The reading of the previous harvest. Only harvest() uses it.
+    // The reading of the previous harvest. Only harvest_into() uses it.
     std::vector<std::uint32_t> harvested =
       std::vector<std::uint32_t>(latency_histogram::bucket_count);
 
     void record(std::chrono::microseconds value,
                 std::chrono::steady_clock::time_point completed) noexcept;
-    auto harvest(std::chrono::steady_clock::time_point now) -> latency_delta;
+    void harvest_into(latency_delta& total, std::chrono::steady_clock::time_point now) noexcept;
   };
 
   static_assert(std::atomic<std::uint64_t>::is_always_lock_free);

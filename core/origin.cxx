@@ -17,6 +17,7 @@
 
 #include "origin.hxx"
 
+#include "core/capella.hxx"
 #include "core/io/streams.hxx"
 #include "core/utils/connection_string.hxx"
 #include "core/utils/url_codec.hxx"
@@ -132,9 +133,6 @@ struct traits<couchbase::periodic_stats_options::built> {
     switch (o.mode) {
       case couchbase::periodic_stats_mode::log:
         v["mode"] = "log";
-        break;
-      case couchbase::periodic_stats_mode::collect_only:
-        v["mode"] = "collect_only";
         break;
       case couchbase::periodic_stats_mode::disabled:
         v["mode"] = "disabled";
@@ -271,11 +269,73 @@ app_telemetry_endpoint_for_log(const std::string& endpoint) -> std::string
   }
   return "<invalid>";
 }
+
+// Applications can provide custom retry strategies. An exception from to_string() must not abort
+// opening a cluster.
+auto
+retry_strategy_for_log(const std::shared_ptr<retry_strategy>& strategy) -> std::string
+{
+  if (strategy == nullptr) {
+    return "none";
+  }
+  try {
+    return strategy->to_string();
+  } catch (...) {
+    return "unknown";
+  }
+}
+
+auto
+credential_type(const cluster_credentials& credentials, bool uses_sasl) -> std::string
+{
+  if (credentials.uses_certificate()) {
+    return "certificate";
+  }
+  if (credentials.uses_jwt()) {
+    return "jwt";
+  }
+  // SASL runs with an empty password. couchbase2 sends no Authorization header without one.
+  const bool uses_password =
+    uses_sasl ? !credentials.username.empty() : credentials.uses_password();
+  return uses_password ? "password" : "none";
+}
+
+// Returns the credential type and the SASL mechanisms, without usernames, paths or secrets.
+auto
+credentials_for_log(const cluster_credentials& credentials, bool is_tls, bool uses_sasl)
+  -> tao::json::value
+{
+  tao::json::value result = {
+    { "type", credential_type(credentials, uses_sasl) },
+  };
+  if (uses_sasl && !credentials.uses_certificate()) {
+    tao::json::value mechanisms = tao::json::empty_array;
+    for (const auto& mechanism : credentials.sasl_mechanisms(is_tls)) {
+      mechanisms.emplace_back(mechanism);
+    }
+    result["allowed_sasl_mechanisms"] = mechanisms;
+  }
+  return result;
+}
 } // namespace
 
 auto
 origin::to_json() const -> std::string
 {
+  // couchbase2 connects to the node that next_address() returns, and to no other.
+  const bool single_node = uses_protostellar_ && !nodes_.empty();
+  const auto first =
+    single_node && !exhausted_ ? node_list::const_iterator{ next_node_ } : nodes_.begin();
+  const auto last = single_node ? std::next(first) : nodes_.end();
+  const bool enforces_tls_settings =
+    options_.enable_tls && std::any_of(first, last, [](const auto& node) {
+      return is_capella_host(node.first);
+    });
+  auto periodic_stats = options_.periodic_stats;
+  if (uses_protostellar_) {
+    // The statistics cover KV sessions, which couchbase2 does not have.
+    periodic_stats.mode = periodic_stats_mode::disabled;
+  }
   tao::json::value json = {
     {
       "options",
@@ -297,7 +357,7 @@ origin::to_json() const -> std::string
         { "log_redaction", options_.log_redaction },
         { "disable_mozilla_ca_certificates", options_.disable_mozilla_ca_certificates },
         { "network", options_.network },
-        { "tls_verify", options_.tls_verify },
+        { "tls_verify", effective_tls_verify_mode(options_.tls_verify, enforces_tls_settings) },
         { "key_value_timeout", options_.key_value_timeout },
         { "key_value_durable_timeout", options_.key_value_durable_timeout },
         { "view_timeout", options_.view_timeout },
@@ -323,12 +383,16 @@ origin::to_json() const -> std::string
         { "metrics_options", options_.metrics_options },
         { "tracing_options", options_.tracing_options },
         { "orphan_reporter_options", options_.orphan_options },
-        { "periodic_stats_options", options_.periodic_stats },
+        { "periodic_stats_options", periodic_stats },
         { "transactions_options", options_.transactions },
         { "server_group", options_.server_group },
         { "key_value_scan_timeout", options_.key_value_scan_timeout },
-        { "tls_disable_deprecated_protocols", options_.tls_disable_deprecated_protocols },
-        { "tls_disable_v1_2", options_.tls_disable_v1_2 },
+        // The TLS stack of couchbase2 offers TLS 1.2 and later, whatever the two options say.
+        { "tls_disable_deprecated_protocols",
+          (uses_protostellar_ && options_.enable_tls) ||
+            options_.tls_disable_deprecated_protocols },
+        { "tls_disable_v1_2",
+          !uses_protostellar_ && (options_.tls_disable_v1_2 || enforces_tls_settings) },
         // The certificate itself is not logged, only whether one was passed by value.
         { "trust_certificate_value_set", !options_.trust_certificate_value.empty() },
         { "compression_min_size", options_.compression_min_size },
@@ -349,8 +413,10 @@ origin::to_json() const -> std::string
         { "custom_tracer", options_.tracer != nullptr },
         { "custom_meter", options_.meter != nullptr },
         { "max_allowed_instances", options_.max_allowed_instances },
+        { "default_retry_strategy", retry_strategy_for_log(options_.default_retry_strategy_) },
       },
     },
+    { "credentials", credentials_for_log(credentials(), options_.enable_tls, !uses_protostellar_) },
   };
   {
     tao::json::value nodes = tao::json::empty_array;

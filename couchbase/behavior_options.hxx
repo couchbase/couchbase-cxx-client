@@ -79,12 +79,16 @@ public:
    * logs a warning.
    *
    * An application is expected to open one cluster object and reuse it. The limit never prevents a
-   * cluster from opening. The connection string option `max_allowed_instances` overrides this
-   * value.
+   * cluster object from opening. The connection string option `max_allowed_instances` overrides
+   * this value. When neither is specified, the SDK chooses a default, which may change between
+   * releases.
    *
-   * @param limit the number of cluster objects open at once that logs no warning. The default is 1.
-   *              0 disables the warning.
+   * @param limit maximum number of cluster objects open at once without a warning. 0 disables the
+   *              warning.
    * @return this options object, for chaining
+   *
+   * @since 1.6.0
+   * @uncommitted
    */
   auto max_allowed_instances(std::size_t limit) -> behavior_options&
   {

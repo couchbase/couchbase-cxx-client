@@ -35,6 +35,8 @@ struct cluster_credentials {
   [[nodiscard]] auto requires_tls() const -> bool;
   [[nodiscard]] auto uses_jwt() const -> bool;
   [[nodiscard]] auto uses_password() const -> bool;
+  // The SASL mechanisms a KV session may use. Ignored when uses_certificate() is true.
+  [[nodiscard]] auto sasl_mechanisms(bool is_tls) const -> std::vector<std::string>;
   [[nodiscard]] auto is_same_type(const cluster_credentials& other) const -> bool;
 };
 

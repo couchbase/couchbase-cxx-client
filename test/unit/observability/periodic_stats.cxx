@@ -32,6 +32,8 @@
 
 #include <asio/error.hpp>
 #include <asio/io_context.hpp>
+#include <gsl/util>
+#include <spdlog/spdlog.h>
 
 #include <algorithm>
 #include <array>
@@ -851,6 +853,52 @@ the_timer_ticks_until_the_collector_is_stopped_or_destroyed(context& /* ctx */)
 }
 
 void
+a_report_that_nothing_receives_is_skipped(context& /* ctx */)
+{
+  std::vector<std::pair<std::shared_ptr<spdlog::logger>, spdlog::level::level_enum>> levels{};
+  spdlog::apply_all([&levels](const std::shared_ptr<spdlog::logger>& logger) {
+    levels.emplace_back(logger, logger->level());
+  });
+  const auto restore = gsl::finally([&levels] {
+    core::logger::unregister_log_callback();
+    for (const auto& [logger, level] : levels) {
+      logger->set_level(level);
+    }
+  });
+  core::logger::set_log_levels(core::logger::level::off);
+
+  // report() is the only reader of the wall clock in stop().
+  asio::io_context io{};
+  int wall_reads = 0;
+  const auto wall_reads_in_stop = [&] {
+    const auto collector = std::make_shared<periodic_stats_collector>(
+      io,
+      std::string{ client_id },
+      options{ periodic_stats_mode::log, 5min, 5 },
+      collector_hooks{ [&wall_reads] {
+                        ++wall_reads;
+                        return std::chrono::system_clock::now();
+                      },
+                       {},
+                       {} });
+    collector->start();
+    wall_reads = 0;
+    collector->stop();
+    return wall_reads;
+  };
+  assert_eq(wall_reads_in_stop(), 0, "no report is built while logging is off");
+
+  std::size_t messages = 0;
+  core::logger::register_log_callback([&messages](std::string_view message, auto, auto) {
+    if (message.find(header) == 0) {
+      ++messages;
+    }
+  });
+  assert_eq(wall_reads_in_stop(), 1, "a log callback receives the report at any level");
+  assert_eq(messages, std::size_t{ 1 }, "in one message");
+}
+
+void
 options_have_rfc_defaults_and_propagate(context& /* ctx */)
 {
   const auto parse = [](const std::string& parameters) {
@@ -861,18 +909,26 @@ options_have_rfc_defaults_and_propagate(context& /* ctx */)
   assert_eq(defaults.interval, 300000ms, "five minutes");
   assert_eq(defaults.sub_windows, std::int64_t{ 5 }, "five sub-windows");
 
-  const auto configured = parse("?periodic_stats_mode=collect_only&periodic_stats_interval=30s");
+  const auto configured = parse("?periodic_stats_mode=log&periodic_stats_interval=30s");
   assert_true(configured.warnings.empty(), "both parameters are known");
-  assert_true(configured.options.periodic_stats.mode == periodic_stats_mode::collect_only,
+  assert_true(configured.options.periodic_stats.mode == periodic_stats_mode::log,
               "the mode is parsed");
   assert_eq(configured.options.periodic_stats.interval, 30000ms, "the interval is parsed");
-  assert_true(parse("?periodic_stats_mode=log").options.periodic_stats.mode ==
-                periodic_stats_mode::log,
-              "log is parsed");
-  const auto invalid = parse("?periodic_stats_mode=LOUD");
-  assert_eq(invalid.warnings.size(), std::size_t{ 1 }, "an unknown mode is a warning");
-  assert_true(invalid.options.periodic_stats.mode == periodic_stats_mode::disabled,
-              "and keeps the default");
+  core::cluster_options enabled{};
+  enabled.periodic_stats.mode = periodic_stats_mode::log;
+  const auto disabled = core::utils::parse_connection_string(
+    "couchbase://127.0.0.1?periodic_stats_mode=disabled", enabled);
+  assert_true(disabled.warnings.empty(), "disabled is a known mode");
+  assert_true(disabled.options.periodic_stats.mode == periodic_stats_mode::disabled,
+              "the connection string overrides the options");
+  for (const std::string_view mode : { "LOUD", "collect_only" }) {
+    const auto invalid = parse("?periodic_stats_mode=" + std::string{ mode });
+    assert_eq(invalid.warnings.size(),
+              std::size_t{ 1 },
+              "an unknown mode is a warning: " + std::string{ mode });
+    assert_true(invalid.options.periodic_stats.mode == periodic_stats_mode::disabled,
+                "and keeps the default: " + std::string{ mode });
+  }
 }
 
 auto
@@ -987,10 +1043,8 @@ a_cluster_logs_its_final_interval_before_close_completes(context& /* ctx */)
   }
   assert_eq(log.messages().size(), std::size_t{ 2 }, "a cluster destroyed without close() reports");
   assert_ne(log.messages()[0], log.messages()[1], "each cluster has its own ID");
-  for (const auto mode : { periodic_stats_mode::disabled, periodic_stats_mode::collect_only }) {
-    connect_to(server, mode).close().get();
-  }
-  assert_eq(log.messages().size(), std::size_t{ 2 }, "the other modes do not log");
+  connect_to(server, periodic_stats_mode::disabled).close().get();
+  assert_eq(log.messages().size(), std::size_t{ 2 }, "the disabled mode does not log");
 }
 
 // io.run() returns only when no timer is pending.
@@ -1086,6 +1140,7 @@ tests() -> test_suite
       { CASE(a_full_error_table_counts_the_rest_as_other), {}, timeout::instant },
       { CASE(concurrent_use_loses_and_repeats_nothing), {}, timeout::slow },
       { CASE(the_timer_ticks_until_the_collector_is_stopped_or_destroyed), {}, timeout::fast },
+      { CASE(a_report_that_nothing_receives_is_skipped), {}, timeout::instant },
       { CASE(options_have_rfc_defaults_and_propagate), {}, timeout::instant },
       { CASE(invalid_options_fail_connect), {}, timeout::network },
       { CASE(a_cluster_logs_its_final_interval_before_close_completes), {}, timeout::network },

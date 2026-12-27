@@ -21,8 +21,6 @@
 #include <couchbase/retry_reason.hxx>
 #include <couchbase/retry_request.hxx>
 
-#include <spdlog/fmt/fmt.h>
-
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -103,10 +101,7 @@ best_effort_retry_strategy::retry_after(const retry_request& request,
 auto
 best_effort_retry_strategy::to_string() const -> std::string
 {
-  return fmt::format(R"(#<best_effort_retry_strategy:{} backoff_calculator=#<{}:{}>>)",
-                     static_cast<const void*>(this),
-                     typeid(backoff_calculator_).name(),
-                     typeid(backoff_calculator_).hash_code());
+  return "best_effort";
 }
 
 auto

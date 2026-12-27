@@ -34,7 +34,9 @@
 #include <couchbase/build_config.hxx>
 #include <couchbase/cluster_options.hxx>
 #include <couchbase/error_codes.hxx>
+#include <couchbase/fail_fast_retry_strategy.hxx>
 #include <couchbase/logger.hxx>
+#include <couchbase/retry_strategy.hxx>
 
 #include <asio/io_context.hpp>
 
@@ -45,6 +47,7 @@
 #include <functional>
 #include <future>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -888,6 +891,183 @@ the_startup_line_holds_a_usable_telemetry_endpoint([[maybe_unused]] context& ctx
                   "the setting is unchanged");
 }
 
+// The JSON object of the startup line.
+auto
+settings_for(const std::string& connection_string,
+             const core::cluster_credentials& credentials = credentials_for(password))
+  -> std::string
+{
+  auto parsed = core::utils::parse_connection_string(connection_string);
+  parsed.options.preserve_bootstrap_nodes_order = true;
+  return core::origin{ credentials, parsed }.to_json();
+}
+
+void
+the_startup_line_holds_the_tls_settings_in_effect_for_capella([[maybe_unused]] context& ctx)
+{
+  const std::string capella{ "cb.startup-lines.cloud.couchbase.com" };
+  const auto enforced = settings_for("couchbases://" + capella + "?tls_verify=none");
+  assert_contains(enforced, R"("tls_verify":"peer")", "verification is enforced");
+  assert_contains(enforced, R"("tls_disable_v1_2":true)", "TLS 1.2 is not offered");
+
+  const auto elsewhere = settings_for("couchbases://127.0.0.1?tls_verify=none");
+  assert_contains(elsewhere, R"("tls_verify":"none")", "the requested mode is in effect");
+  assert_contains(elsewhere, R"("tls_disable_v1_2":false)", "TLS 1.2 is offered");
+
+  const auto gateway = settings_for("couchbase2://127.0.0.1," + capella + "?tls_verify=none");
+  assert_contains(gateway, R"("tls_verify":"none")", "couchbase2 connects to the first node only");
+  const auto second_node = settings_for("couchbases://127.0.0.1," + capella + "?tls_verify=none");
+  assert_contains(second_node, R"("tls_verify":"peer")", "KV sessions connect to every node");
+  const auto capella_gateway =
+    settings_for("couchbase2://" + capella + "?tls_verify=none&tls_disable_v1_2=true");
+  assert_contains(
+    capella_gateway, R"("tls_verify":"peer")", "verification is enforced for couchbase2");
+  assert_contains(
+    capella_gateway, R"("tls_disable_v1_2":false)", "couchbase2 offers TLS 1.2 regardless");
+
+  auto parsed =
+    core::utils::parse_connection_string("couchbase2://127.0.0.1," + capella + "?tls_verify=none");
+  parsed.options.preserve_bootstrap_nodes_order = true;
+  core::origin advanced{ credentials_for(password), parsed };
+  static_cast<void>(advanced.next_address());
+  assert_contains(advanced.to_json(), R"("tls_verify":"peer")", "the second node is next");
+  static_cast<void>(advanced.next_address());
+  assert_contains(advanced.to_json(), R"("tls_verify":"none")", "the first node is next again");
+  advanced.set_nodes({});
+  assert_contains(advanced.to_json(), R"("tls_verify":"none")", "an origin without nodes");
+
+  const auto without_tls = settings_for("couchbase://" + capella + "?tls_verify=none");
+  assert_contains(without_tls, R"("tls_verify":"none")", "nothing is enforced without TLS");
+  assert_contains(without_tls, R"("tls_disable_v1_2":false)", "nothing is enforced without TLS");
+}
+
+void
+the_startup_line_holds_the_settings_in_effect_for_couchbase2([[maybe_unused]] context& ctx)
+{
+  const std::string options{ "?periodic_stats_mode=log&tls_disable_deprecated_protocols=false" };
+  const auto gateway = settings_for("couchbase2://127.0.0.1" + options);
+  assert_contains(gateway, R"("mode":"disabled")", "couchbase2 has no periodic statistics");
+  assert_contains(gateway,
+                  R"("tls_disable_deprecated_protocols":true)",
+                  "couchbase2 offers TLS 1.2 and later only");
+
+  const auto classic = settings_for("couchbases://127.0.0.1" + options);
+  assert_contains(classic, R"("mode":"log")", "the requested mode is in effect");
+  assert_contains(
+    classic, R"("tls_disable_deprecated_protocols":false)", "the requested value is in effect");
+}
+
+void
+the_startup_line_holds_the_credential_type_and_no_credential([[maybe_unused]] context& ctx)
+{
+  core::cluster_credentials user{};
+  user.username = "startup-user";
+  user.password = "startup-secret";
+  core::cluster_credentials certificate{};
+  certificate.certificate_path = "/startup-secret/cert.pem";
+  certificate.key_path = "/startup-secret/key.pem";
+  core::cluster_credentials jwt{};
+  jwt.jwt_token = "startup-secret";
+  auto restricted = user;
+  restricted.allowed_sasl_mechanisms = { "SCRAM-SHA512" };
+  auto restricted_jwt = jwt;
+  restricted_jwt.allowed_sasl_mechanisms = { "PLAIN" };
+  auto restricted_certificate = certificate;
+  restricted_certificate.allowed_sasl_mechanisms = { "PLAIN" };
+  core::cluster_credentials no_password{};
+  no_password.username = "startup-user";
+
+  struct expectation {
+    std::string connection_string;
+    core::cluster_credentials credentials;
+    std::string text;
+  };
+  const std::string plain{ "couchbase://127.0.0.1" };
+  const std::string tls{ "couchbases://127.0.0.1" };
+  for (
+    const auto& [connection_string, credentials, text] : std::vector<expectation>{
+      { plain,
+        user,
+        R"({"allowed_sasl_mechanisms":["SCRAM-SHA512","SCRAM-SHA256","SCRAM-SHA1"],"type":"password"})" },
+      { tls, user, R"({"allowed_sasl_mechanisms":["PLAIN"],"type":"password"})" },
+      { tls, restricted, R"({"allowed_sasl_mechanisms":["SCRAM-SHA512"],"type":"password"})" },
+      { tls, jwt, R"({"allowed_sasl_mechanisms":["OAUTHBEARER"],"type":"jwt"})" },
+      { tls, restricted_jwt, R"({"allowed_sasl_mechanisms":["PLAIN"],"type":"jwt"})" },
+      { tls, certificate, R"({"type":"certificate"})" },
+      { tls, restricted_certificate, R"({"type":"certificate"})" },
+      { tls, no_password, R"({"allowed_sasl_mechanisms":["PLAIN"],"type":"password"})" },
+      { tls, {}, R"({"allowed_sasl_mechanisms":["PLAIN"],"type":"none"})" },
+      { plain,
+        {},
+        R"({"allowed_sasl_mechanisms":["SCRAM-SHA512","SCRAM-SHA256","SCRAM-SHA1"],"type":"none"})" },
+      { "couchbase2://127.0.0.1", user, R"({"type":"password"})" },
+      { "couchbase2://127.0.0.1", jwt, R"({"type":"jwt"})" },
+      { "couchbase2://127.0.0.1", certificate, R"({"type":"certificate"})" },
+      { "couchbase2://127.0.0.1", no_password, R"({"type":"none"})" },
+      { "couchbase2://127.0.0.1", {}, R"({"type":"none"})" },
+    }) {
+    const auto settings = settings_for(connection_string, credentials);
+    assert_contains(
+      settings, R"("credentials":)" + text, "the credentials of " + connection_string);
+    assert_true(settings.find("startup-secret") == std::string::npos, "no credential: " + settings);
+    assert_true(settings.find("startup-user") == std::string::npos, "no username: " + settings);
+  }
+}
+
+class unprintable_retry_strategy : public couchbase::retry_strategy
+{
+public:
+  auto retry_after(const couchbase::retry_request& /* request */,
+                   couchbase::retry_reason /* reason */) -> couchbase::retry_action override
+  {
+    return couchbase::retry_action::do_not_retry();
+  }
+
+  [[nodiscard]] auto to_string() const -> std::string override
+  {
+    throw std::runtime_error("unprintable");
+  }
+};
+
+void
+the_startup_line_holds_the_default_retry_strategy([[maybe_unused]] context& ctx)
+{
+  const auto settings_with = [](std::shared_ptr<couchbase::retry_strategy> strategy) {
+    couchbase::cluster_options options{ "user", std::string{ password } };
+    options.default_retry_strategy(std::move(strategy));
+    return core::impl::options_to_origin("couchbase://127.0.0.1", options.build()).to_json();
+  };
+  const std::string key{ R"("default_retry_strategy":")" };
+  assert_contains(settings_for("couchbase://127.0.0.1"), key + R"(best_effort")", "the default");
+  assert_contains(settings_with(couchbase::make_fail_fast_retry_strategy()),
+                  key + R"(fail_fast")",
+                  "the strategy of the application");
+  assert_contains(settings_with(std::make_shared<unprintable_retry_strategy>()),
+                  key + R"(unknown")",
+                  "a strategy that fails to describe itself");
+
+  auto parsed = core::utils::parse_connection_string("couchbase://127.0.0.1");
+  parsed.options.default_retry_strategy_ = nullptr;
+  assert_contains(
+    core::origin{ credentials_for(password), parsed }.to_json(), key + R"(none")", "no strategy");
+}
+
+void
+a_retry_strategy_that_fails_to_describe_itself_does_not_fail_the_open([[maybe_unused]] context& ctx)
+{
+  fake_kv_node node;
+  const captured_log log;
+  auto parsed = core::utils::parse_connection_string(node.connection_string());
+  parsed.options.default_retry_strategy_ = std::make_shared<unprintable_retry_strategy>();
+
+  core_cluster cluster;
+  wait_for_success(cluster.open(core::origin{ credentials_for(password), parsed }));
+
+  const auto lines = startup_lines(log);
+  assert_eq(lines.size(), std::size_t{ 1 }, "the startup line is logged");
+  assert_contains(lines.front(), R"("default_retry_strategy":"unknown")", "the strategy");
+}
+
 auto
 credential_update_lines(const captured_log& log) -> std::vector<std::string>
 {
@@ -1090,6 +1270,11 @@ tests() -> test_suite
       { CASE(the_startup_line_omits_the_rest_of_a_malformed_connection_string) },
       { CASE(the_startup_line_keeps_a_parameter_whose_name_ends_like_the_telemetry_endpoint) },
       { CASE(the_startup_line_holds_a_usable_telemetry_endpoint) },
+      { CASE(the_startup_line_holds_the_tls_settings_in_effect_for_capella) },
+      { CASE(the_startup_line_holds_the_settings_in_effect_for_couchbase2) },
+      { CASE(the_startup_line_holds_the_credential_type_and_no_credential) },
+      { CASE(the_startup_line_holds_the_default_retry_strategy) },
+      { CASE(a_retry_strategy_that_fails_to_describe_itself_does_not_fail_the_open) },
       { CASE(no_line_holds_the_password), {}, timeout::fast },
       { CASE(an_accepted_password_update_logs_one_line_with_the_username), {}, timeout::fast },
       { CASE(an_accepted_jwt_update_logs_the_expiry_and_no_part_of_the_token), {}, timeout::fast },

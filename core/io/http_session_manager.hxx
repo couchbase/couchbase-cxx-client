@@ -26,6 +26,7 @@
 #include "core/service_type.hxx"
 #include "core/tls_context_provider.hxx"
 #include "core/topology/configuration.hxx"
+#include "core/topology/configuration_log.hxx"
 #include "core/tracing/noop_tracer.hxx"
 #include "core/tracing/tracer_wrapper.hxx"
 #include "core/utils/movable_function.hxx"
@@ -131,7 +132,8 @@ public:
         });
       }
       if (!evicted.empty()) {
-        reason = fmt::format("node removed in revision {}", config_.rev_str());
+        reason =
+          fmt::format("node removed in revision {}", topology::revision_text(config_.revision()));
       }
     }
     // Tear the evicted connections down now instead of leaving them open until
@@ -466,7 +468,8 @@ public:
                                    options_.enable_tls,
                                    session->hostname(),
                                    session->port())) {
-        stop_reason = fmt::format("node not in revision {}", config_.rev_str());
+        stop_reason =
+          fmt::format("node not in revision {}", topology::revision_text(config_.revision()));
       } else {
         // Under sessions_mutex_, as check_out's reset_idle() is. set_idle() binds the timer
         // completion to the strand and never calls stop() inline, so on_stop cannot re-enter

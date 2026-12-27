@@ -87,7 +87,7 @@ struct collector_hooks {
   // Also the time base against which recorded completion times are restored, so the completion
   // times passed to the recorders must be read from this clock.
   std::function<std::chrono::steady_clock::time_point()> steady_clock{};
-  // Receives each interval. The default logs it at INFO, unless the mode is collect_only.
+  // Receives each interval. The default logs it at INFO.
   std::function<void(const interval_stats&)> emit{};
 };
 
@@ -144,7 +144,6 @@ private:
 
   asio::io_context& ctx_;
   const std::string client_id_;
-  const periodic_stats_mode mode_;
   const milliseconds interval_;
   const std::int64_t sub_windows_;
   const milliseconds sub_window_;

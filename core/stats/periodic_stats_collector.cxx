@@ -29,8 +29,8 @@ namespace
 {
 constexpr std::chrono::milliseconds minimum_sub_window{ std::chrono::seconds{ 1 } };
 
-// stats_recorder::harvest() has to be called at least every 24 days, and before one bucket gets
-// 2^32 increments. An hour allows more than a million of them per second.
+// stats_recorder::harvest_into() has to be called at least every 24 days, and before one bucket
+// gets 2^32 increments. An hour allows more than a million of them per second.
 constexpr std::chrono::milliseconds longest_wait{ std::chrono::hours{ 1 } };
 
 // A key is nonzero: | 1 | service | category index | value (32 bits) |
@@ -148,7 +148,6 @@ periodic_stats_collector::periodic_stats_collector(asio::io_context& ctx,
                                                    collector_hooks hooks)
   : ctx_{ ctx }
   , client_id_{ std::move(client_id) }
-  , mode_{ options.mode }
   , interval_{ options.interval }
   , sub_windows_{ std::max<std::int64_t>(options.sub_windows, 1) }
   , sub_window_{ interval_ / sub_windows_ }
@@ -305,9 +304,9 @@ periodic_stats_collector::schedule(milliseconds elapsed) -> milliseconds
   return wait;
 }
 
-// A failed report loses its interval. A failed harvest loses at most the counter or recorder it was
-// reading: what it had read before stays in window_, what it had not reached stays where it is, and
-// the next successful collect() reports both. After the one in stop() there is no next one.
+// A failed report loses its interval. A failed harvest loses at most the counter it was reading:
+// what it had read before stays in window_, what it had not reached stays where it is, and the next
+// successful collect() reports both. After the one in stop() there is no next one.
 void
 periodic_stats_collector::collect(bool window_over, bool interval_over) noexcept
 {
@@ -350,7 +349,7 @@ periodic_stats_collector::harvest()
       // use_count() is a relaxed read. The fence orders this harvest after everything that the last
       // owner recorded, so nothing is left in a recorder that is dropped.
       std::atomic_thread_fence(std::memory_order_acquire);
-      window_.services[service].attempts.merge(recorder->harvest(now));
+      recorder->harvest_into(window_.services[service].attempts, now);
       it = released ? recorders.erase(it) : std::next(it);
     }
   } catch (...) {
@@ -363,7 +362,7 @@ periodic_stats_collector::harvest()
 void
 periodic_stats_collector::report(const std::vector<stats_window>& windows) const
 {
-  if (!hooks_.emit && mode_ != periodic_stats_mode::log) {
+  if (!hooks_.emit && !logger::should_log(logger::level::info) && !logger::has_custom_callback()) {
     return;
   }
   interval_stats interval{ client_id_, wall_now(), steady_now(), {} };
@@ -374,6 +373,7 @@ periodic_stats_collector::report(const std::vector<stats_window>& windows) const
     return hooks_.emit(interval);
   }
   // One record, so that the lines of two clusters cannot interleave.
-  CB_LOG_INFO("{}", format_interval(interval));
+  const auto message = format_interval(interval);
+  CB_LOG_INFO_RAW(message);
 }
 } // namespace couchbase::core::stats

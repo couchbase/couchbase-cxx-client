@@ -109,11 +109,8 @@ one_value_is_within_one_percent_over_the_whole_range([[maybe_unused]] context& c
   std::vector<std::uint32_t> previous(latency_histogram::bucket_count);
   const auto check = [&](std::int64_t value) {
     histogram.record(std::chrono::microseconds{ value });
-    std::vector<std::uint32_t> current{};
-    histogram.read(current);
     latency_delta delta{};
-    delta.buckets = core::stats::bucket_increments(previous, current);
-    previous = current;
+    histogram.read_increments(previous, delta.buckets);
     assert_eq(delta.count(), std::uint64_t{ 1 }, "one value is counted once");
     assert_percentile(delta, 50, std::chrono::microseconds{ value });
   };
@@ -229,11 +226,20 @@ void
 a_wrapped_counter_gives_the_right_increment([[maybe_unused]] context& ctx)
 {
   constexpr auto highest = std::numeric_limits<std::uint32_t>::max();
-  const auto increments = core::stats::bucket_increments({ highest - 1, 7, highest }, { 5, 7, 0 });
-  assert_eq(increments.size(), std::size_t{ 3 }, "one increment per bucket");
-  assert_eq(increments[0], std::uint64_t{ 7 }, "from two below the wrap to five above it");
-  assert_eq(increments[1], std::uint64_t{ 0 }, "an unchanged counter");
-  assert_eq(increments[2], std::uint64_t{ 1 }, "exactly onto the wrap");
+  latency_histogram histogram{};
+  for (int i = 0; i < 5; ++i) {
+    histogram.record(0us);
+  }
+  std::vector<std::uint32_t> previous(latency_histogram::bucket_count);
+  previous[0] = highest - 1;
+  previous[2] = highest;
+  std::vector<std::uint64_t> totals(latency_histogram::bucket_count);
+  totals[0] = 10;
+  histogram.read_increments(previous, totals);
+  assert_eq(totals[0], std::uint64_t{ 17 }, "added, from two below the wrap to five above it");
+  assert_eq(totals[1], std::uint64_t{ 0 }, "an unchanged counter");
+  assert_eq(totals[2], std::uint64_t{ 1 }, "exactly onto the wrap");
+  assert_eq(previous[0], std::uint32_t{ 5 }, "the reading replaces the previous one");
 }
 
 void

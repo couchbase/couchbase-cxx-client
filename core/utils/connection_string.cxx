@@ -291,8 +291,6 @@ parse_option(periodic_stats_mode& receiver,
 {
   if (value == "log") {
     receiver = periodic_stats_mode::log;
-  } else if (value == "collect_only") {
-    receiver = periodic_stats_mode::collect_only;
   } else if (value == "disabled") {
     receiver = periodic_stats_mode::disabled;
   } else {
@@ -651,12 +649,12 @@ extract_options(connection_string& connstr)
       parse_option(connstr.options.enable_orphan_reporting, name, value, connstr.warnings);
     } else if (name == "periodic_stats_mode") {
       /**
-       * Whether request statistics are collected and logged: "log", "collect_only" or "disabled"
+       * Whether key-value request statistics are collected and logged: "log" or "disabled"
        */
       parse_option(connstr.options.periodic_stats.mode, name, value, connstr.warnings);
     } else if (name == "periodic_stats_interval") {
       /**
-       * The period of time between two reports of request statistics
+       * The period of time between two reports of key-value request statistics
        */
       parse_option(connstr.options.periodic_stats.interval, name, value, connstr.warnings);
     } else if (name == "tls_verify") {

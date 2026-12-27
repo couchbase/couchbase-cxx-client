@@ -22,7 +22,8 @@
 namespace couchbase
 {
 /**
- * Selects what the SDK does with the statistics it collects about its requests.
+ * Selects what the SDK does with key-value request statistics. Requests to other services, and
+ * cluster objects opened with `couchbase2://`, are not covered.
  *
  * @since 1.6.0
  * @uncommitted
@@ -34,21 +35,18 @@ enum class periodic_stats_mode {
   log,
 
   /**
-   * Collect statistics without logging them.
-   */
-  collect_only,
-
-  /**
    * Do not collect statistics.
    */
   disabled,
 };
 
 /**
- * Options of the periodic statistics.
+ * Options for periodic key-value request statistics.
  *
  * Intervals and their sub-windows are aligned to the wall clock, so the first interval is usually
- * shorter. Closing the cluster ends the last interval early.
+ * shorter. Closing the cluster object ends the last interval early.
+ *
+ * Unspecified options use SDK defaults, which may change between releases.
  *
  * @since 1.6.0
  * @uncommitted
@@ -56,10 +54,7 @@ enum class periodic_stats_mode {
 class periodic_stats_options
 {
 public:
-  static constexpr periodic_stats_mode default_mode{ periodic_stats_mode::disabled };
-  static constexpr std::chrono::milliseconds default_interval{ std::chrono::minutes{ 5 } };
   static constexpr std::chrono::milliseconds minimum_interval{ std::chrono::seconds{ 10 } };
-  static constexpr std::int64_t default_sub_windows{ 5 };
 
   /**
    * Selects whether statistics are collected and logged.
@@ -125,6 +120,10 @@ public:
   }
 
 private:
+  static constexpr periodic_stats_mode default_mode{ periodic_stats_mode::disabled };
+  static constexpr std::chrono::milliseconds default_interval{ std::chrono::minutes{ 5 } };
+  static constexpr std::int64_t default_sub_windows{ 5 };
+
   periodic_stats_mode mode_{ default_mode };
   std::chrono::milliseconds interval_{ default_interval };
   std::int64_t sub_windows_{ default_sub_windows };

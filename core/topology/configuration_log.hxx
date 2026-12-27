@@ -27,6 +27,12 @@
 namespace couchbase::core::topology
 {
 /**
+ * Formats @p revision as `epoch.rev` for the log lines. A missing part is 0.
+ */
+[[nodiscard]] auto
+revision_text(const configuration::revision_id& revision) -> std::string;
+
+/**
  * Logs an accepted config, which is the first one when @p previous is null: INFO for the first
  * config and for a meaningful change, DEBUG otherwise.  A forced config can have the revision of
  * @p previous or an older one; with the same revision it is not logged when it changes nothing.

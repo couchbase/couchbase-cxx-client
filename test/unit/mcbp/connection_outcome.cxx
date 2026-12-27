@@ -557,7 +557,7 @@ a_connection_to_a_removed_node_is_closed_with_the_revision([[maybe_unused]] cont
   log.expect(1,
              level::info,
              { "Closed KV connection to " + node.address() + " (no TLS) for bucket [default]",
-               "s: node removed in revision 1:42" });
+               "s: node removed in revision 1.42" });
   bucket->close();
 }
 

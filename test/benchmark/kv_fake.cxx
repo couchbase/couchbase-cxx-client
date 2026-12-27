@@ -264,6 +264,9 @@ public:
     credentials.password = server.password();
     auto connection_string = core::utils::parse_connection_string(server.connection_string());
     connection_string.options.periodic_stats.mode = stats;
+    // Intervals are aligned to the epoch. This one ends in 2069, so no report falls into the
+    // measurement. The collector still harvests once an hour.
+    connection_string.options.periodic_stats.interval = std::chrono::hours{ 24 * 36500 };
     const core::origin origin{ credentials, connection_string };
     require_success("connect", [&](auto&& handler) {
       core_.open(origin, std::forward<decltype(handler)>(handler));
@@ -344,7 +347,7 @@ kv_get_core(state& st)
 void
 kv_get_core_stats(state& st)
 {
-  measure_core(st, periodic_stats_mode::collect_only);
+  measure_core(st, periodic_stats_mode::log);
 }
 
 void

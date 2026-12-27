@@ -47,13 +47,18 @@ public:
     buckets_[bucket_index(value)].fetch_add(1, std::memory_order_relaxed);
   }
 
-  // Replaces the contents of out with the bucket_count counters.
-  void read(std::vector<std::uint32_t>& out) const
+  // Adds to totals the increments since the reading in previous, which this reading replaces. Both
+  // hold bucket_count elements. A counter that wrapped in between gives the right number, as long
+  // as it took fewer than 2^32 increments.
+  void read_increments(std::vector<std::uint32_t>& previous,
+                       std::vector<std::uint64_t>& totals) const noexcept
   {
-    out.resize(bucket_count);
-    std::transform(buckets_.begin(), buckets_.end(), out.begin(), [](const auto& bucket) {
-      return bucket.load(std::memory_order_relaxed);
-    });
+    for (std::size_t index = 0; index < bucket_count; ++index) {
+      const auto current = buckets_[index].load(std::memory_order_relaxed);
+      const std::uint32_t increment = current - previous[index];
+      totals[index] += increment;
+      previous[index] = current;
+    }
   }
 
   // The value that stands for every value counted in the bucket.
