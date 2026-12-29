@@ -112,6 +112,9 @@ pushed_configuration_may_apply(
  * generation and clearing in-flight claims). A session holds a scoped pending claim while its
  * posted update awaits delivery, so another session in the same I/O batch skips the parse while a
  * stopped or dropped session never pins a revision the bucket did not apply.
+ *
+ * It also keeps the last dropped revision, and the last forced one, for record_dropped(). They do
+ * not affect current() or covers().
  */
 class applied_revision
 {
@@ -154,20 +157,58 @@ public:
     return generation_;
   }
 
-  void advance(const topology::configuration::revision_id& revision)
+  void advance(const topology::configuration::revision_id& revision,
+               std::shared_ptr<const topology::configuration> config = {})
   {
     const std::scoped_lock lock(mutex_);
     if (!applied_ || applied_.value() < revision) {
       applied_ = revision;
+      applied_config_ = std::move(config);
     }
   }
 
-  void reset(const topology::configuration::revision_id& revision)
+  void reset(const topology::configuration::revision_id& revision,
+             std::shared_ptr<const topology::configuration> config = {})
   {
     const std::scoped_lock lock(mutex_);
     ++generation_;
     pending_.clear();
+    dropped_.reset();
+    dropped_forced_.reset();
     applied_ = revision;
+    applied_config_ = std::move(config);
+  }
+
+  struct drop_claim {
+    bool should_log{ false };
+    /// The applied config, if it is known.
+    std::shared_ptr<const topology::configuration> previous{};
+  };
+
+  /// Decides whether a dropped config has to be logged, and remembers its revision if so. The
+  /// revision has to differ from both remembered ones. Unless the config is forced, it also has to
+  /// be newer than the applied and the last dropped one.
+  ///
+  /// A config from an outdated generation is always logged. Its revision is not remembered, because
+  /// it can be higher than every revision after the reset.
+  [[nodiscard]] auto record_dropped(const topology::configuration& config,
+                                    std::optional<std::uint64_t> expected_generation = {})
+    -> drop_claim
+  {
+    const auto revision = config.revision();
+    const std::scoped_lock lock(mutex_);
+    if (expected_generation && expected_generation.value() != generation_) {
+      return { true, {} };
+    }
+    if (dropped_ == revision || dropped_forced_ == revision) {
+      return {};
+    }
+    if (!config.force && ((applied_ && !(applied_.value() < revision)) ||
+                          (dropped_ && !(dropped_.value() < revision)))) {
+      return {};
+    }
+    (config.force ? dropped_forced_ : dropped_) = revision;
+    return { true, applied_config_ };
   }
 
   [[nodiscard]] auto claim_pending(const std::shared_ptr<applied_revision>& self,
@@ -237,6 +278,9 @@ private:
   std::uint64_t generation_{ 0 };
   std::uint64_t next_token_{ 0 };
   std::optional<topology::configuration::revision_id> applied_{};
+  std::shared_ptr<const topology::configuration> applied_config_{};
+  std::optional<topology::configuration::revision_id> dropped_{};
+  std::optional<topology::configuration::revision_id> dropped_forced_{};
   std::vector<std::pair<std::uint64_t, topology::configuration::revision_id>> pending_{};
 };
 } // namespace couchbase::core::io

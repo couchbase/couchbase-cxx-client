@@ -88,6 +88,24 @@ is_cluster_category(config_change change) -> bool
   return change == config_change::nodes || change == config_change::cluster_capabilities ||
          change == config_change::cluster_identity;
 }
+
+// Without a bucket the line is about the cluster-level config, which has no bucket categories.
+auto
+changed_categories(std::optional<std::string_view> bucket,
+                   const configuration& previous,
+                   const configuration& next) -> std::vector<config_change>
+{
+  auto changes = diff(previous, next);
+  if (!bucket) {
+    changes.erase(std::remove_if(changes.begin(),
+                                 changes.end(),
+                                 [](config_change change) {
+                                   return !is_cluster_category(change);
+                                 }),
+                  changes.end());
+  }
+  return changes;
+}
 } // namespace
 
 auto
@@ -110,15 +128,7 @@ log_accepted_config(std::optional<std::string_view> bucket,
                   logger::not_sensitive(payload(bucket, next)));
       return;
     }
-    auto changes = diff(*previous, next);
-    if (!bucket) {
-      changes.erase(std::remove_if(changes.begin(),
-                                   changes.end(),
-                                   [](config_change change) {
-                                     return !is_cluster_category(change);
-                                   }),
-                    changes.end());
-    }
+    const auto changes = changed_categories(bucket, *previous, next);
     if (changes.empty() && previous->revision() == next.revision()) {
       return;
     }
@@ -155,6 +165,33 @@ log_older_config(std::optional<std::string_view> bucket,
                  sender(next),
                  revision_text(next.revision()),
                  revision_text(current));
+  } catch (...) { // NOLINT(bugprone-empty-catch)
+    // A failure to log never changes how the config is handled.
+  }
+}
+
+void
+log_dropped_config(std::optional<std::string_view> bucket,
+                   const configuration* previous,
+                   const configuration& next) noexcept
+{
+  try {
+    if (previous == nullptr) {
+      CB_LOG_INFO("Dropping {} at revision {}{}: {}",
+                  logger::not_sensitive(subject(bucket)),
+                  revision_text(next.revision()),
+                  sender(next),
+                  logger::not_sensitive(payload(next.bucket, next)));
+      return;
+    }
+    const auto changes = changed_categories(bucket, *previous, next);
+    CB_LOG_INFO("Dropping {} (revision {} -> {}) [{}]{}: {}",
+                logger::not_sensitive(subject(bucket)),
+                revision_text(previous->revision()),
+                revision_text(next.revision()),
+                fmt::join(changes, ", "),
+                sender(next),
+                logger::not_sensitive(payload(next.bucket, next)));
   } catch (...) { // NOLINT(bugprone-empty-catch)
     // A failure to log never changes how the config is handled.
   }

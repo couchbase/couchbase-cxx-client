@@ -15,6 +15,7 @@
  *   limitations under the License.
  */
 
+#include "framework/context.hxx"
 #include "framework/errors.hxx"
 #include "framework/test_registry.hxx"
 
@@ -531,7 +532,7 @@ drain_io(asio::io_context& io)
 auto
 wait_for_sessions(const std::shared_ptr<couchbase::core::bucket>& bucket, std::size_t count) -> bool
 {
-  const auto deadline = std::chrono::steady_clock::now() + 3s;
+  const auto deadline = std::chrono::steady_clock::now() + scaled_budget(3s);
   while (std::chrono::steady_clock::now() < deadline) {
     bool all_ready = true;
     for (std::size_t i = 0; i < count; ++i) {
@@ -940,6 +941,301 @@ null_shared_applied_revision_falls_back_to_private_instance([[maybe_unused]] con
   io_thread.join();
   node0.stop();
 }
+
+auto
+options_with_poll_interval(std::chrono::milliseconds interval) -> couchbase::core::cluster_options
+{
+  couchbase::core::cluster_options options{};
+  options.enable_tls = false;
+  options.config_poll_interval = interval;
+  return options;
+}
+
+auto
+bootstrap_bucket(const std::shared_ptr<couchbase::core::bucket>& bucket) -> std::error_code
+{
+  std::promise<std::error_code> done;
+  bucket->bootstrap([&done](std::error_code ec, const configuration&) {
+    done.set_value(ec);
+  });
+  return done.get_future().get();
+}
+
+void
+assert_dropped_at_bootstrap(kv_node& node, const std::string& json)
+{
+  node.set_config(json);
+  node.start();
+
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  const captured_log log;
+  auto bucket = make_bucket(io, tls, node.port(), options_with_poll_interval(30s));
+  bucket_io_guard io_guard{ bucket, io };
+  const auto ec = bootstrap_bucket(bucket);
+  io_guard.close_now();
+  node.stop();
+
+  assert_eq(ec,
+            std::error_code{ couchbase::errc::network::configuration_not_available },
+            "the bucket does not accept the config");
+  assert_eq(log.count(couchbase::logger::log_level::info, json),
+            std::size_t{ 1 },
+            "the dropped config is logged in full once");
+}
+
+void
+bootstrap_config_without_a_vbucket_map_is_logged_in_full([[maybe_unused]] context& ctx)
+{
+  kv_node node{};
+  assert_dropped_at_bootstrap(node, make_bucket_config_json(1, 11, { node.port() }, 0, "null"));
+}
+
+void
+bootstrap_config_without_this_node_is_logged_in_full([[maybe_unused]] context& ctx)
+{
+  kv_node node{};
+  // Port 1 is not the port of the node, and no node is marked as "thisNode".
+  assert_dropped_at_bootstrap(node, make_bucket_config_json(1, 11, { 1 }, 1, "[[0]]"));
+}
+
+// Bootstraps at revision 1.10, then rebootstraps twice from a node that sends this revision.
+void
+assert_dropped_at_rebootstrap(std::int64_t rev)
+{
+  kv_node node{};
+  node.set_config(make_bucket_config_json(1, 10, { node.port() }, 0, "[[0]]"));
+  node.start();
+
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  const captured_log log;
+  auto bucket = make_bucket(io, tls, node.port(), options_with_poll_interval(30s));
+  bucket_io_guard io_guard{ bucket, io };
+  const auto ec = bootstrap_bucket(bucket);
+  const auto json = make_bucket_config_json(1, rev, { node.port() }, 0, "null");
+  node.set_config(json);
+  bool ignored = true;
+  for (std::size_t attempt = 1; attempt <= 2; ++attempt) {
+    bucket->rebootstrap({ { "127.0.0.1", std::to_string(node.port()) } });
+    ignored = ignored && wait_until(
+                           [&log, attempt]() {
+                             return log.count(couchbase::logger::log_level::debug,
+                                              "config without a vbucket map, ignoring") == attempt;
+                           },
+                           scaled_budget(2s));
+  }
+  io_guard.close_now();
+  node.stop();
+
+  assert_success(ec, "bucket bootstrapped");
+  assert_true(ignored, "each rebootstrap ignores the config");
+  assert_eq(log.count(couchbase::logger::log_level::info, json),
+            std::size_t{ 1 },
+            "the dropped config is logged in full once");
+}
+
+void
+rebootstrap_config_without_a_vbucket_map_is_logged_in_full([[maybe_unused]] context& ctx)
+{
+  assert_dropped_at_rebootstrap(11);
+}
+
+void
+rebootstrap_config_with_an_older_revision_is_logged_in_full([[maybe_unused]] context& ctx)
+{
+  assert_dropped_at_rebootstrap(1);
+}
+
+// A session skips a config that another session delivered, so its own config can be older than the
+// config of the bucket.
+void
+dropped_config_is_compared_with_the_config_of_the_bucket([[maybe_unused]] context& ctx)
+{
+  kv_node node0{};
+  kv_node node1{};
+  const std::vector<std::uint16_t> ports{ node0.port(), node1.port() };
+  node0.set_config(make_bucket_config_json(1, 1, ports, 0, "[[0]]"));
+  node1.set_config(make_bucket_config_json(1, 1, ports, 1, "[[0]]"));
+  node0.start();
+  node1.start();
+
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  const captured_log log;
+  auto bucket = make_bucket(io, tls, node0.port(), options_with_poll_interval(30s));
+  bucket_io_guard io_guard{ bucket, io };
+  assert_success(bootstrap_bucket(bucket), "bucket bootstrapped");
+  assert_true(wait_for_sessions(bucket, 2), "both sessions ready");
+  drain_io(io);
+
+  const auto session0 = bucket->unit_test_api().find_session_by_index(0);
+  const auto session1 = bucket->unit_test_api().find_session_by_index(1);
+  assert_true(session0.has_value() && session1.has_value(), "both sessions present");
+  session0->handle_not_my_vbucket(
+    make_nmvb_message(make_bucket_config_json(1, 2, ports, 0, "[[1]]")));
+  assert_true(wait_until(
+                [&]() {
+                  return get_bucket_config(bucket)->rev.value_or(0) == 2;
+                },
+                scaled_budget(2s)),
+              "the bucket applied 1.2 from session0");
+  session1->handle_not_my_vbucket(make_nmvb_message(make_bucket_config_json(1, 3, ports, 1, "[]")));
+  io_guard.close_now();
+  node0.stop();
+  node1.stop();
+
+  assert_eq(log.count(couchbase::logger::log_level::info,
+                      "Dropping config for bucket [default] (revision 1.2 -> 1.3)"),
+            std::size_t{ 1 },
+            "the line has the revision that the bucket uses");
+}
+
+void
+polled_config_without_a_vbucket_map_is_logged_in_full([[maybe_unused]] context& ctx)
+{
+  kv_node node{};
+  node.set_config(make_bucket_config_json(1, 10, { node.port() }, 0, "[[0]]"));
+  node.start();
+
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  const captured_log log;
+  auto options = options_with_poll_interval(50ms);
+  options.config_poll_floor = 50ms;
+  auto bucket = make_bucket(io, tls, node.port(), options);
+  bucket_io_guard io_guard{ bucket, io };
+  const auto ec = bootstrap_bucket(bucket);
+  const auto json = make_bucket_config_json(1, 11, { node.port() }, 0, "null");
+  node.set_config(json);
+  const bool polled_twice = wait_until(
+    [&log]() {
+      return log.count(couchbase::logger::log_level::debug, "config poll failed") >= 2;
+    },
+    scaled_budget(2s));
+  bucket->update_config(couchbase::core::protocol::parse_config(json, "127.0.0.1", node.port()));
+  io_guard.close_now();
+  node.stop();
+
+  assert_success(ec, "bucket bootstrapped");
+  assert_true(polled_twice, "the config is polled again after it was dropped");
+  assert_eq(log.count(couchbase::logger::log_level::info, json),
+            std::size_t{ 1 },
+            "the dropped config is logged in full once");
+  assert_eq(log.count(couchbase::logger::log_level::info, "Dropping config"),
+            std::size_t{ 1 },
+            "the bucket does not log a revision that its session logged");
+}
+
+auto
+make_standalone_session(asio::io_context& io, const kv_node& node, bool dump_configuration = false)
+  -> couchbase::core::io::mcbp_session
+{
+  couchbase::core::cluster_options options{};
+  options.enable_tls = false;
+  options.dump_configuration = dump_configuration;
+  return {
+    "client-id", "node-uuid",
+    io,          couchbase::core::origin{ make_credentials(), "127.0.0.1", node.port(), options },
+    nullptr,     "default"
+  };
+}
+
+auto
+bootstrap_session(couchbase::core::io::mcbp_session& session) -> std::error_code
+{
+  std::promise<std::error_code> done;
+  session.bootstrap([&done](std::error_code ec, const configuration&) {
+    done.set_value(ec);
+  });
+  return done.get_future().get();
+}
+
+void
+pushed_config_that_does_not_name_the_bucket_is_logged_in_full([[maybe_unused]] context& ctx)
+{
+  kv_node node{};
+  node.set_config(make_bucket_config_json(1, 10, { node.port() }, 0, "[[0]]"));
+  node.start();
+  asio::io_context io{};
+  auto session = make_standalone_session(io, node);
+  auto work = asio::make_work_guard(io);
+  std::thread io_thread([&io]() {
+    io.run();
+  });
+  const captured_log log;
+
+  const auto ec = bootstrap_session(session);
+  auto json = make_bucket_config_json(1, 11, { node.port() }, 0, "[[0]]");
+  const std::string_view name{ R"("name":"default",)" };
+  json.erase(json.find(name), name.size());
+  node.send_raw_to_latest(build_cluster_map_push(1, 11, "default", json));
+  const bool ignored = wait_until(
+    [&log]() {
+      return log.count(couchbase::logger::log_level::debug, "does not name the bucket") == 1;
+    },
+    scaled_budget(2s));
+  session.stop(couchbase::retry_reason::do_not_retry);
+  work.reset();
+  io_thread.join();
+  node.stop();
+
+  assert_success(ec, "session bootstrapped");
+  assert_true(ignored, "the session ignores the config");
+  assert_eq(log.count(couchbase::logger::log_level::info,
+                      "Dropping config for bucket [default] (revision 1.10 -> 1.11)"),
+            std::size_t{ 1 },
+            "the dropped config is logged once");
+  assert_eq(log.count(couchbase::logger::log_level::info, json),
+            std::size_t{ 1 },
+            "the dropped config is logged in full");
+}
+
+// The callback stops the session between the arrival of a polled config and the check that drops
+// it.
+void
+stopped_session_does_not_log_a_dropped_config([[maybe_unused]] context& ctx)
+{
+  kv_node node{};
+  node.set_config(make_bucket_config_json(1, 10, { node.port() }, 0, "[[0]]"));
+  node.start();
+  asio::io_context io{};
+  auto session = make_standalone_session(io, node, true);
+  auto work = asio::make_work_guard(io);
+  std::thread io_thread([&io]() {
+    io.run();
+  });
+  std::atomic<std::size_t> dropped{ 0 };
+  couchbase::logger::register_log_callback(
+    [&session, &dropped](
+      std::string_view msg, couchbase::logger::log_level /* level */, auto /* location */) {
+      if (msg.find("configuration from get_cluster_config response") != std::string_view::npos) {
+        session.stop(couchbase::retry_reason::do_not_retry);
+      } else if (msg.find("Dropping config") != std::string_view::npos) {
+        ++dropped;
+      }
+    });
+  couchbase::logger::set_level(couchbase::logger::log_level::trace);
+
+  const auto ec = bootstrap_session(session);
+  node.send_raw_to_latest(build_mcbp_response(
+    0xb5, 0x0000, 0, {}, make_bucket_config_json(1, 11, { node.port() }, 0, "[]"), 0x01));
+  const bool stopped = wait_until(
+    [&session]() {
+      return session.is_stopped();
+    },
+    scaled_budget(2s));
+  session.stop(couchbase::retry_reason::do_not_retry);
+  work.reset();
+  io_thread.join();
+  couchbase::logger::unregister_log_callback();
+  couchbase::logger::set_level(couchbase::logger::log_level::info);
+  node.stop();
+
+  assert_success(ec, "session bootstrapped");
+  assert_true(stopped, "the callback stopped the session");
+  assert_eq(dropped.load(), std::size_t{ 0 }, "a stopped session logs nothing");
+}
 } // namespace
 
 auto
@@ -960,6 +1256,14 @@ tests() -> test_suite
         timeout::network },
       { CASE(non_forced_bootstrap_revision_prevents_redundant_push_parse), {}, timeout::network },
       { CASE(null_shared_applied_revision_falls_back_to_private_instance), {}, timeout::network },
+      { CASE(bootstrap_config_without_a_vbucket_map_is_logged_in_full), {}, timeout::network },
+      { CASE(bootstrap_config_without_this_node_is_logged_in_full), {}, timeout::network },
+      { CASE(rebootstrap_config_without_a_vbucket_map_is_logged_in_full), {}, timeout::network },
+      { CASE(rebootstrap_config_with_an_older_revision_is_logged_in_full), {}, timeout::network },
+      { CASE(dropped_config_is_compared_with_the_config_of_the_bucket), {}, timeout::network },
+      { CASE(polled_config_without_a_vbucket_map_is_logged_in_full), {}, timeout::network },
+      { CASE(pushed_config_that_does_not_name_the_bucket_is_logged_in_full), {}, timeout::network },
+      { CASE(stopped_session_does_not_log_a_dropped_config), {}, timeout::network },
     },
   };
 }

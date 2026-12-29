@@ -15,6 +15,7 @@
  *   limitations under the License.
  */
 
+#include "framework/context.hxx"
 #include "framework/errors.hxx"
 #include "framework/test_registry.hxx"
 
@@ -25,7 +26,9 @@
 #include "core/cluster.hxx"
 #include "core/cluster_credentials.hxx"
 #include "core/cluster_options.hxx"
+#include "core/diagnostics.hxx"
 #include "core/impl/bootstrap_state_listener.hxx"
+#include "core/io/configuration_belongs_to_session.hxx"
 #include "core/io/mcbp_message.hxx"
 #include "core/io/mcbp_session.hxx"
 #include "core/io/mcbp_session_unit_test_api.hxx"
@@ -35,6 +38,7 @@
 #include "core/origin.hxx"
 #include "core/orphan_reporter.hxx"
 #include "core/protocol/client_opcode.hxx"
+#include "core/protocol/cmd_get_cluster_config.hxx"
 #include "core/protocol/magic.hxx"
 #include "core/protocol/server_opcode.hxx"
 #include "core/tls_context_provider.hxx"
@@ -49,9 +53,11 @@
 #include <asio/error.hpp>
 #include <asio/io_context.hpp>
 #include <asio/post.hpp>
+#include <gsl/util>
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -78,6 +84,7 @@ using couchbase::core::topology::configuration;
 struct log_line {
   level lvl{};
   std::string text;
+  std::size_t position{};
 };
 
 class captured_log
@@ -88,7 +95,7 @@ public:
     couchbase::core::logger::register_log_callback(
       [this](std::string_view msg, level lvl, couchbase::core::logger::log_location /* loc */) {
         const std::scoped_lock lock(mutex_);
-        lines_.push_back({ lvl, std::string{ msg } });
+        lines_.push_back({ lvl, std::string{ msg }, lines_.size() });
       });
   }
   ~captured_log()
@@ -167,7 +174,9 @@ make_options() -> couchbase::core::cluster_options
 }
 
 auto
-make_bucket(asio::io_context& io, couchbase::core::tls_context_provider& tls)
+make_bucket(asio::io_context& io,
+            couchbase::core::tls_context_provider& tls,
+            const couchbase::core::cluster_options& options = make_options())
   -> std::shared_ptr<couchbase::core::bucket>
 {
   return std::make_shared<couchbase::core::bucket>(
@@ -181,21 +190,20 @@ make_bucket(asio::io_context& io, couchbase::core::tls_context_provider& tls)
     std::make_shared<couchbase::core::app_telemetry_meter>(),
     "default",
     couchbase::core::origin{
-      couchbase::core::cluster_credentials{ "user", "pass" }, "127.0.0.1", 11210, make_options() },
+      couchbase::core::cluster_credentials{ "user", "pass" }, "127.0.0.1", 11210, options },
     std::vector<couchbase::core::protocol::hello_feature>{},
     nullptr);
 }
 
 auto
-make_session(asio::io_context& io) -> mcbp_session
+make_session(asio::io_context& io, const couchbase::core::cluster_options& options = make_options())
+  -> mcbp_session
 {
   return { "client-id",
            "node-uuid",
            io,
-           couchbase::core::origin{ couchbase::core::cluster_credentials{ "user", "pass" },
-                                    "127.0.0.1",
-                                    11210,
-                                    make_options() },
+           couchbase::core::origin{
+             couchbase::core::cluster_credentials{ "user", "pass" }, "127.0.0.1", 11210, options },
            std::make_shared<stub_bootstrap_listener>(),
            std::string{ "default" } };
 }
@@ -350,6 +358,459 @@ partition_map_change_is_debug_and_fast_forward_map_is_info([[maybe_unused]] cont
     log.matching({ "Change to config for bucket [", "(revision 1.11 -> 1.12) [FAST_FORWARD_MAP]" });
   assert_eq(forward.size(), std::size_t{ 1 }, "the fast-forward map appearing is logged once");
   assert_true(forward[0].lvl == level::info, "the fast-forward map appearing is logged at INFO");
+}
+
+// A parsed config with its JSON and sender, as update_configuration() and update_config() receive
+// it.
+auto
+parsed_config(const std::string& json) -> configuration
+{
+  auto config = couchbase::core::protocol::parse_config(json, "127.0.0.1", 11210);
+  config.source = std::make_shared<couchbase::core::topology::config_source>(
+    couchbase::core::topology::config_source{ "127.0.0.1:11210", false, json });
+  return config;
+}
+
+void
+assert_logged_in_full_before_ignored(const captured_log& log,
+                                     const std::string& json,
+                                     std::string_view change,
+                                     std::string_view reason)
+{
+  const auto full = log.matching({ json });
+  assert_eq(full.size(), std::size_t{ 1 }, "the dropped config is logged in full once");
+  assert_true(full[0].lvl == level::info, "the dropped config is logged at INFO");
+  assert_true(full[0].text.find("config for bucket [default]") != std::string::npos,
+              "the line names the bucket: " + full[0].text);
+  assert_true(full[0].text.find(change) != std::string::npos,
+              "the line has the expected revisions: " + full[0].text);
+  assert_true(full[0].text.find("from 127.0.0.1:11210 (response)") != std::string::npos,
+              "the line names the sender: " + full[0].text);
+  const auto ignored = log.matching({ reason });
+  assert_false(ignored.empty(), "the line that says why the config is ignored is kept");
+  assert_true(full[0].position < ignored[0].position, "the config is logged before it is ignored");
+}
+
+void
+config_with_an_empty_vbucket_map_is_logged_in_full([[maybe_unused]] context& ctx)
+{
+  const captured_log log{};
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  const auto bucket = make_bucket(io, tls);
+  auto session = make_session(io);
+  session.on_configuration_update(bucket);
+  const teardown guard{ io, bucket, { session } };
+
+  deliver(io, session, bucket_config_json(10));
+  const auto json = bucket_config_json(11, "[]");
+  deliver(io, session, json);
+
+  assert_logged_in_full_before_ignored(log,
+                                       json,
+                                       "(revision 1.10 -> 1.11) [NUM_PARTITIONS, PARTITION_MAP]",
+                                       "with an empty vbucket map");
+}
+
+void
+config_with_another_number_of_vbuckets_is_logged_in_full([[maybe_unused]] context& ctx)
+{
+  const captured_log log{};
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  const auto bucket = make_bucket(io, tls);
+  auto session = make_session(io);
+  session.on_configuration_update(bucket);
+  const teardown guard{ io, bucket, { session } };
+
+  deliver(io, session, bucket_config_json(10));
+  const auto json = bucket_config_json(11, "[[0],[0],[0]]");
+  deliver(io, session, json);
+
+  assert_logged_in_full_before_ignored(log,
+                                       json,
+                                       "(revision 1.10 -> 1.11) [NUM_PARTITIONS, PARTITION_MAP]",
+                                       "with a different number of vbuckets");
+}
+
+// The session has no config yet, so the line has no previous revision.
+void
+config_without_a_usable_network_address_is_logged_in_full([[maybe_unused]] context& ctx)
+{
+  const captured_log log{};
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  const auto bucket = make_bucket(io, tls);
+  auto options = make_options();
+  options.network = "external";
+  auto session = make_session(io, options);
+  session.on_configuration_update(bucket);
+  const teardown guard{ io, bucket, { session } };
+
+  const auto json = bucket_config_json(11);
+  deliver(io, session, json);
+
+  assert_logged_in_full_before_ignored(
+    log, json, "at revision 1.11 from", R"(no node has a usable address on network "external")");
+}
+
+void
+dropped_config_is_logged_in_full_once_across_sessions([[maybe_unused]] context& ctx)
+{
+  const captured_log log{};
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  const auto bucket = make_bucket(io, tls);
+  std::vector<mcbp_session> sessions{ make_session(io), make_session(io), make_session(io) };
+  const auto revision = std::make_shared<couchbase::core::io::applied_revision>();
+  for (auto& session : sessions) {
+    session.on_configuration_update(bucket);
+    session.share_applied_revision(revision);
+  }
+  const teardown guard{ io, bucket, sessions };
+
+  for (const auto& session : sessions) {
+    deliver(io, session, bucket_config_json(10));
+  }
+  const auto json = bucket_config_json(11, "[[0],[0],[0]]");
+  for (const auto& session : sessions) {
+    deliver(io, session, json);
+  }
+
+  assert_eq(log.matching({ "with a different number of vbuckets" }).size(),
+            sessions.size(),
+            "each session drops the config");
+  assert_eq(log.matching({ json }).size(), std::size_t{ 1 }, "one session logs it in full");
+}
+
+void
+dropped_config_is_logged_in_full_once_per_revision([[maybe_unused]] context& ctx)
+{
+  const captured_log log{};
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  const auto bucket = make_bucket(io, tls);
+  auto session = make_session(io);
+  session.on_configuration_update(bucket);
+  const teardown guard{ io, bucket, { session } };
+
+  deliver(io, session, bucket_config_json(10));
+  const auto first = bucket_config_json(11, "[[0],[0],[0]]");
+  const auto second = bucket_config_json(12, "[[0],[0],[0]]");
+  deliver(io, session, first);
+  deliver(io, session, first);
+  deliver(io, session, second);
+  deliver(io, session, first);
+
+  assert_eq(log.matching({ "with a different number of vbuckets" }).size(),
+            std::size_t{ 4 },
+            "every delivery is parsed and dropped");
+  assert_eq(log.matching({ first }).size(), std::size_t{ 1 }, "a repeated revision is logged once");
+  assert_eq(log.matching({ second }).size(), std::size_t{ 1 }, "a newer revision is logged");
+}
+
+// A poll hands its config to the session without comparing revisions first.
+void
+dropped_config_with_an_old_revision_is_not_logged_in_full([[maybe_unused]] context& ctx)
+{
+  const captured_log log{};
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  const auto bucket = make_bucket(io, tls);
+  auto session = make_session(io);
+  session.on_configuration_update(bucket);
+  const teardown guard{ io, bucket, { session } };
+
+  deliver(io, session, bucket_config_json(10));
+  for (const auto rev : { 9, 10 }) {
+    for (const auto* vbmap : { "[]", "[[0],[0],[0]]" }) {
+      const auto json = bucket_config_json(rev, vbmap);
+      session.unit_test_api().update_configuration(parsed_config(json));
+      assert_true(log.matching({ json }).empty(), "a config that is not newer is not logged");
+    }
+  }
+  assert_eq(log.matching({ "with an empty vbucket map" }).size(),
+            std::size_t{ 2 },
+            "the line for an empty vbucket map is kept");
+  assert_eq(log.matching({ "with a different number of vbuckets" }).size(),
+            std::size_t{ 2 },
+            "the line for another number of vbuckets is kept");
+}
+
+void
+config_dropped_by_two_threads_is_logged_in_full_once([[maybe_unused]] context& ctx)
+{
+  const captured_log log{};
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  const auto bucket = make_bucket(io, tls);
+  std::vector<mcbp_session> sessions{ make_session(io), make_session(io) };
+  const auto revision = std::make_shared<couchbase::core::io::applied_revision>();
+  for (auto& session : sessions) {
+    session.share_applied_revision(revision);
+  }
+  const teardown guard{ io, bucket, sessions };
+  for (const auto& session : sessions) {
+    deliver(io, session, bucket_config_json(10));
+  }
+
+  constexpr std::int64_t last{ 60 };
+  std::atomic<std::size_t> arrived{ 0 };
+  std::vector<std::thread> threads;
+  threads.reserve(sessions.size());
+  for (const auto& session : sessions) {
+    threads.emplace_back([&session, &arrived, count = sessions.size()]() {
+      for (std::int64_t rev = 11; rev <= last; ++rev) {
+        const auto message = not_my_vbucket(bucket_config_json(rev, "[]"));
+        arrived.fetch_add(1);
+        while (arrived.load() < count * static_cast<std::size_t>(rev - 10)) {
+          std::this_thread::yield();
+        }
+        session.handle_not_my_vbucket(message);
+      }
+    });
+  }
+  for (auto& thread : threads) {
+    thread.join();
+  }
+
+  for (std::int64_t rev = 11; rev <= last; ++rev) {
+    assert_eq(log.matching({ bucket_config_json(rev, "[]") }).size(),
+              std::size_t{ 1 },
+              "each revision is logged in full once");
+  }
+}
+
+void
+bucket_logs_a_config_without_a_vbucket_map_in_full([[maybe_unused]] context& ctx)
+{
+  const captured_log log{};
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  const auto bucket = make_bucket(io, tls);
+  const teardown guard{ io, bucket, {} };
+
+  bucket->update_config(parsed_config(bucket_config_json(10)));
+  const auto older = bucket_config_json(9, "null");
+  bucket->update_config(parsed_config(older));
+  const auto json = bucket_config_json(11, "null");
+  bucket->update_config(parsed_config(json));
+  bucket->update_config(parsed_config(json));
+
+  assert_logged_in_full_before_ignored(log,
+                                       json,
+                                       "(revision 1.10 -> 1.11) [NUM_PARTITIONS, PARTITION_MAP]",
+                                       "will not update the configuration old=1.10 -> new=1.11");
+  assert_true(log.matching({ older }).empty(), "a config that is not newer is not logged in full");
+}
+
+void
+bucket_logs_a_config_without_a_kv_endpoint_in_full([[maybe_unused]] context& ctx)
+{
+  const captured_log log{};
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  auto options = make_options();
+  options.network = "external";
+  const auto bucket = make_bucket(io, tls, options);
+  const teardown guard{ io, bucket, {} };
+
+  const auto json = bucket_config_json(11);
+  bucket->update_config(parsed_config(json));
+
+  assert_logged_in_full_before_ignored(
+    log, json, "at revision 1.11 from", R"(no node has a KV endpoint on network "external")");
+}
+
+// The revisions of a recreated bucket can start lower, so a rebootstrap forces its config.
+void
+bucket_logs_a_forced_config_with_an_older_revision_in_full([[maybe_unused]] context& ctx)
+{
+  const captured_log log{};
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  auto options = make_options();
+  options.network = "external";
+  const auto bucket = make_bucket(io, tls, options);
+  const teardown guard{ io, bucket, {} };
+
+  auto reachable = bucket_config_json(50);
+  const std::string_view services{ R"("services":{"kv":11210})" };
+  reachable.insert(reachable.find(services) + services.size(),
+                   R"(,"alternateAddresses":{"external":{"hostname":"127.0.0.1"}})");
+  bucket->update_config(parsed_config(reachable));
+  assert_eq(log.matching({ "Saw config for bucket [default]", "at revision 1.50" }).size(),
+            std::size_t{ 1 },
+            "the first config is applied");
+
+  const auto json = bucket_config_json(1);
+  auto forced = parsed_config(json);
+  forced.force = true;
+  bucket->update_config(forced);
+  bucket->update_config(forced);
+
+  assert_logged_in_full_before_ignored(
+    log, json, "(revision 1.50 -> 1.1)", R"(no node has a KV endpoint on network "external")");
+}
+
+void
+dropped_config_without_a_name_is_logged_for_the_bucket([[maybe_unused]] context& ctx)
+{
+  const captured_log log{};
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  const auto bucket = make_bucket(io, tls);
+  auto session = make_session(io);
+  session.on_configuration_update(bucket);
+  const teardown guard{ io, bucket, { session } };
+
+  deliver(io, session, bucket_config_json(10));
+  auto json = bucket_config_json(11, "[]");
+  const std::string_view name{ R"("name":"default",)" };
+  json.erase(json.find(name), name.size());
+  deliver(io, session, json);
+
+  assert_logged_in_full_before_ignored(
+    log, json, "(revision 1.10 -> 1.11)", "with an empty vbucket map");
+}
+
+void
+dropped_config_is_logged_in_full_for_the_cluster([[maybe_unused]] context& ctx)
+{
+  const captured_log log{};
+  configuration cluster{};
+  cluster.epoch = 1;
+  cluster.rev = 10;
+  const auto json = bucket_config_json(11, "[]");
+  couchbase::core::topology::log_dropped_config(std::nullopt, &cluster, parsed_config(json));
+
+  const auto lines =
+    log.matching({ "Dropping cluster-level config (revision 1.10 -> 1.11) [NODES] from", json });
+  assert_eq(lines.size(), std::size_t{ 1 }, "the line has the JSON and no bucket category");
+}
+
+// Drops a config while a log callback reads the state of the SDK from another thread. Returns how
+// many of the lines about the dropped config were logged without holding a mutex that the read
+// needs. A callback that reads it on its own thread would deadlock on that mutex.
+auto
+lines_logged_without_a_mutex(const std::function<void()>& read_state,
+                             const std::function<void()>& drop_config) -> std::size_t
+{
+  std::vector<std::future<void>> readers;
+  std::size_t result{ 0 };
+  couchbase::core::logger::register_log_callback(
+    [&](std::string_view msg, level /* lvl */, couchbase::core::logger::log_location /* loc */) {
+      if (msg.find("Dropping config") == std::string_view::npos &&
+          msg.find("ignoring") == std::string_view::npos &&
+          msg.find("will not initialize") == std::string_view::npos) {
+        return;
+      }
+      readers.push_back(std::async(std::launch::async, read_state));
+      if (readers.back().wait_for(scaled_budget(std::chrono::seconds{ 2 })) ==
+          std::future_status::ready) {
+        ++result;
+      }
+    });
+  const auto unregister = gsl::finally([]() {
+    couchbase::core::logger::unregister_log_callback();
+  });
+  drop_config();
+  return result;
+}
+
+void
+session_logs_a_dropped_config_without_holding_a_mutex([[maybe_unused]] context& ctx)
+{
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  const auto bucket = make_bucket(io, tls);
+  auto session = make_session(io);
+  const teardown guard{ io, bucket, { session } };
+  deliver(io, session, bucket_config_json(10));
+  const auto read_config = [&session]() {
+    static_cast<void>(session.config());
+  };
+
+  assert_eq(lines_logged_without_a_mutex(read_config,
+                                         [&]() {
+                                           deliver(io, session, bucket_config_json(11, "[]"));
+                                         }),
+            std::size_t{ 2 },
+            "an empty vbucket map");
+  assert_eq(lines_logged_without_a_mutex(read_config,
+                                         [&]() {
+                                           deliver(
+                                             io, session, bucket_config_json(12, "[[0],[0],[0]]"));
+                                         }),
+            std::size_t{ 2 },
+            "a different number of vbuckets");
+  session.set_network("external");
+  assert_eq(lines_logged_without_a_mutex(read_config,
+                                         [&]() {
+                                           deliver(io, session, bucket_config_json(13));
+                                         }),
+            std::size_t{ 2 },
+            "no usable address on the network");
+}
+
+void
+bucket_logs_a_dropped_config_without_holding_a_mutex([[maybe_unused]] context& ctx)
+{
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  auto options = make_options();
+  options.network = "external";
+  const auto bucket = make_bucket(io, tls, options);
+  const teardown guard{ io, bucket, {} };
+  // update_config() holds the mutex of the config and the mutex of the sessions together. This read
+  // needs the second one.
+  const auto read_sessions = [&bucket]() {
+    couchbase::core::diag::diagnostics_result result{};
+    bucket->export_diag_info(result);
+  };
+
+  assert_eq(lines_logged_without_a_mutex(read_sessions,
+                                         [&bucket]() {
+                                           bucket->update_config(
+                                             parsed_config(bucket_config_json(10, "null")));
+                                         }),
+            std::size_t{ 2 },
+            "no vbucket map");
+  assert_eq(lines_logged_without_a_mutex(read_sessions,
+                                         [&bucket]() {
+                                           bucket->update_config(
+                                             parsed_config(bucket_config_json(11)));
+                                         }),
+            std::size_t{ 2 },
+            "no KV endpoint on the network");
+}
+
+void
+dropped_config_is_tagged_as_system_data([[maybe_unused]] context& ctx)
+{
+  const auto restore =
+    gsl::finally([previous = couchbase::core::logger::is_log_redaction_enabled()] {
+      couchbase::core::logger::set_log_redaction(previous);
+    });
+  couchbase::core::logger::set_log_redaction(true);
+  const captured_log log{};
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  const auto bucket = make_bucket(io, tls);
+  auto session = make_session(io);
+  session.on_configuration_update(bucket);
+  const teardown guard{ io, bucket, { session } };
+
+  deliver(io, session, bucket_config_json(10));
+  const auto json = bucket_config_json(11, "[]");
+  deliver(io, session, json);
+
+  const auto lines = log.matching({ json });
+  assert_eq(lines.size(), std::size_t{ 1 }, "the dropped config is logged in full once");
+  assert_true(lines[0].text.find("<sd>" + json + "</sd>") != std::string::npos,
+              "the JSON is tagged as system data: " + lines[0].text);
+  assert_true(lines[0].text.find("[<md>default</md>]") != std::string::npos,
+              "the bucket name is tagged as metadata: " + lines[0].text);
 }
 
 auto
@@ -556,6 +1017,35 @@ unparsable_pushed_config_logs_one_warn([[maybe_unused]] context& ctx)
 }
 
 void
+dropped_pushed_config_names_the_push([[maybe_unused]] context& ctx)
+{
+  const captured_log log{};
+  const auto json = bucket_config_json(11, "[]");
+  receive_during_bootstrap(cluster_map_change_notification("default", json));
+
+  const auto lines = log.matching({ json });
+  assert_eq(lines.size(), std::size_t{ 1 }, "the dropped config is logged in full once");
+  assert_true(lines[0].text.find("at revision 1.11 from 127.0.0.1:11210 (push)") !=
+                std::string::npos,
+              "the line says that the config was pushed: " + lines[0].text);
+}
+
+void
+pushed_config_that_does_not_name_the_bucket_is_logged_in_full([[maybe_unused]] context& ctx)
+{
+  const captured_log log{};
+  auto json = bucket_config_json(11);
+  const std::string_view name{ R"("name":"default",)" };
+  json.erase(json.find(name), name.size());
+  receive_during_bootstrap(cluster_map_change_notification("default", json));
+
+  const auto lines =
+    log.matching({ "Dropping config for bucket [default] at revision 1.11", json });
+  assert_eq(lines.size(), std::size_t{ 1 }, "the dropped config is logged in full once");
+  assert_true(lines[0].lvl == level::info, "the dropped config is logged at INFO");
+}
+
+void
 unparsable_get_cluster_config_logs_one_warn([[maybe_unused]] context& ctx)
 {
   const captured_log log{};
@@ -681,6 +1171,23 @@ tests() -> test_suite
       { CASE(same_config_from_three_sessions_logs_one_line) },
       { CASE(older_revision_logs_debug) },
       { CASE(partition_map_change_is_debug_and_fast_forward_map_is_info) },
+      { CASE(config_with_an_empty_vbucket_map_is_logged_in_full) },
+      { CASE(config_with_another_number_of_vbuckets_is_logged_in_full) },
+      { CASE(config_without_a_usable_network_address_is_logged_in_full) },
+      { CASE(dropped_config_is_logged_in_full_once_across_sessions) },
+      { CASE(dropped_config_is_logged_in_full_once_per_revision) },
+      { CASE(dropped_config_with_an_old_revision_is_not_logged_in_full) },
+      { CASE(config_dropped_by_two_threads_is_logged_in_full_once) },
+      { CASE(bucket_logs_a_config_without_a_vbucket_map_in_full) },
+      { CASE(bucket_logs_a_config_without_a_kv_endpoint_in_full) },
+      { CASE(bucket_logs_a_forced_config_with_an_older_revision_in_full) },
+      { CASE(dropped_config_without_a_name_is_logged_for_the_bucket) },
+      { CASE(dropped_config_is_logged_in_full_for_the_cluster) },
+      { CASE(session_logs_a_dropped_config_without_holding_a_mutex), {}, timeout::network },
+      { CASE(bucket_logs_a_dropped_config_without_holding_a_mutex), {}, timeout::network },
+      { CASE(dropped_config_is_tagged_as_system_data) },
+      { CASE(dropped_pushed_config_names_the_push) },
+      { CASE(pushed_config_that_does_not_name_the_bucket_is_logged_in_full) },
       { CASE(unparsable_config_in_not_my_vbucket_logs_one_warn) },
       { CASE(unparsable_pushed_config_logs_one_warn) },
       { CASE(unparsable_get_cluster_config_logs_one_warn) },
