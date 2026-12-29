@@ -946,7 +946,7 @@ class mcbp_session_impl
                 }
               }
               bool valid_config{ false };
-              bool missing_network{ false };
+              bool report_temporary_failure{ false };
               if (resp.status() == key_value_status_code::success) {
                 if (resp.body().empty_reply() &&
                     session_->supports_feature(
@@ -969,11 +969,12 @@ class mcbp_session_impl
                     (!cfg.vbmap || cfg.vbmap->empty());
                   const bool empty_vbmap = cfg.vbmap && cfg.vbmap->empty();
                   if (!missing_bucket_vbmap && !empty_vbmap) {
-                    if (!session_->bucket_name_.has_value() ||
-                        session_->has_usable_network_address(cfg)) {
-                      valid_config = true;
+                    if (session_->bucket_name_.has_value() &&
+                        (!session_->has_usable_network_address(cfg) ||
+                         session_->is_newer_with_different_vbucket_count(cfg))) {
+                      report_temporary_failure = true;
                     } else {
-                      missing_network = true;
+                      valid_config = true;
                     }
                     auto accepted = session_->update_configuration(
                       with_source(
@@ -1006,14 +1007,14 @@ class mcbp_session_impl
                                resp.opaque());
               }
               if (session_ != nullptr) {
-                // Report missing active-network endpoints as temporary_failure so the bucket
-                // poller tries the next candidate session without tightening the next round to
-                // config_poll_floor.
+                // Report missing active-network endpoints, or a newer config with a different
+                // number of vbuckets, as temporary_failure so the bucket poller tries the next
+                // candidate session without tightening the next round to config_poll_floor.
                 auto effective_status = status;
                 if (resp.status() == key_value_status_code::success && !valid_config) {
                   effective_status = static_cast<std::uint16_t>(
-                    missing_network ? key_value_status_code::temporary_failure
-                                    : key_value_status_code::not_found);
+                    report_temporary_failure ? key_value_status_code::temporary_failure
+                                             : key_value_status_code::not_found);
                 }
                 static_cast<void>(
                   session_->handle_request(opcode, effective_status, opaque, std::move(reply_msg)));
@@ -1543,6 +1544,17 @@ public:
   {
     const std::scoped_lock lock(config_mutex_);
     return has_usable_network_address_locked(config);
+  }
+
+  // update_configuration() drops a config whose number of vbuckets differs from config_. A config
+  // that the session or its bucket already covers is not newer.
+  [[nodiscard]] auto is_newer_with_different_vbucket_count(
+    const topology::configuration& config) const -> bool
+  {
+    const std::scoped_lock lock(config_mutex_);
+    return config_ && config_->vbmap && config.vbmap &&
+           config_->vbmap->size() != config.vbmap->size() && *config_ < config &&
+           !applied_revision_->covers(config.revision());
   }
 
   void bootstrap(
