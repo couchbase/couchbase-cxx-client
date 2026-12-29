@@ -1319,8 +1319,9 @@ TEST_CASE("transactions: get_multi fetches large batch across multiple IO thread
     ids.emplace_back(
       integration.ctx.bucket, "_default", "_default", test::utils::uniq_id("txn_gm"));
     if (i % 5 == 0) {
-      auto encoded = couchbase::codec::default_json_transcoder::encode(
-        tao::json::value{ { "index", static_cast<std::uint64_t>(i) } });
+      const std::uint64_t index = i;
+      auto encoded =
+        couchbase::codec::default_json_transcoder::encode(tao::json::value{ { "index", index } });
       couchbase::core::operations::upsert_request req{ ids.back(), encoded.data };
       req.flags = encoded.flags;
       auto resp = test::utils::execute(integration.cluster, req);

@@ -92,9 +92,9 @@ error_counters::find(service_type service, std::error_code ec) noexcept
     return other;
   }
 
+  const std::uint64_t category_index = category;
   const auto key = used_bit | (static_cast<std::uint64_t>(service) << service_shift) |
-                   (static_cast<std::uint64_t>(category) << category_shift) |
-                   static_cast<std::uint32_t>(ec.value());
+                   (category_index << category_shift) | static_cast<std::uint32_t>(ec.value());
   for (auto& entry : entries_) {
     auto current = entry.key.load(std::memory_order_relaxed);
     // Release: harvest() reads the category after it has read the key.
