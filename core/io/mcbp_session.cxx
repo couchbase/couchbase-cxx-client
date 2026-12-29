@@ -2565,18 +2565,33 @@ public:
         }
       }
     }
-    config_ = std::make_shared<const topology::configuration>(std::move(config));
-    last_rejected_network_rev_.reset();
+    const auto received = std::make_shared<const topology::configuration>(std::move(config));
+    const auto rev = received->revision();
     // Claim the revision only while listener delivery is in flight and only when the bucket can
     // apply the map (ketama or non-empty vbmap). An empty map was rejected above.
     const bool bucket_applicable =
-      config_->node_locator == topology::configuration::node_locator_type::ketama || config_->vbmap;
-    const auto rev = config_->revision();
+      received->node_locator == topology::configuration::node_locator_type::ketama ||
+      received->vbmap;
+    if (config_ && config_->vbmap && !bucket_applicable) {
+      // The bucket rejects this config and schedules a poll. It does not replace config_, or the
+      // valid config of the same revision would be ignored as a duplicate. The checks above compare
+      // with config_, so last_mapless_rev_ prevents a repeated delivery.
+      if (last_mapless_rev_ && !(*last_mapless_rev_ < rev)) {
+        CB_LOG_TRACE("{} received a configuration without a vbucket map again (rev={}), ignoring",
+                     log_prefix_,
+                     received->rev_str());
+        return std::nullopt;
+      }
+      last_mapless_rev_ = rev;
+    } else {
+      config_ = received;
+      last_rejected_network_rev_.reset();
+    }
     const auto applied = applied_revision_;
     const auto applied_gen = applied_revision_generation_;
     configured_ = true;
     if (!notify_listeners) {
-      return *config_;
+      return *received;
     }
     {
       const std::scoped_lock listeners_lock(session_info_mutex_);
@@ -2596,7 +2611,7 @@ public:
           asio::post(ctx_,
                      [weak_self = weak_from_this(),
                       listener,
-                      c = *config_,
+                      c = *received,
                       claim = std::move(claim)]() mutable {
                        if (auto self = weak_self.lock(); self != nullptr && !self->stopped_) {
                          listener->update_config(std::move(c));
@@ -2608,7 +2623,7 @@ public:
         }
       }
     }
-    return *config_;
+    return *received;
   }
 
   void handle_not_my_vbucket(const io::mcbp_message& msg)
@@ -3460,6 +3475,7 @@ private:
   std::chrono::time_point<std::chrono::steady_clock> last_active_{};
   std::atomic<diag::endpoint_state> state_{ diag::endpoint_state::disconnected };
   std::optional<topology::configuration::revision_id> last_rejected_network_rev_{};
+  std::optional<topology::configuration::revision_id> last_mapless_rev_{};
   std::function<void(std::uint32_t)> before_subscribe_{};
 
   // Both are null when periodic statistics are disabled.
