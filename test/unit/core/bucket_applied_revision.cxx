@@ -57,6 +57,7 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -273,6 +274,13 @@ public:
     config_json_ = std::move(json);
   }
 
+  // Sends the bytes before each response to GET_CLUSTER_CONFIG.
+  void set_push_before_config(std::vector<std::uint8_t> bytes)
+  {
+    const std::scoped_lock lock(mutex_);
+    push_before_config_ = std::move(bytes);
+  }
+
   void send_raw_to_latest(std::vector<std::uint8_t> bytes)
   {
     std::promise<void> done;
@@ -392,9 +400,14 @@ private:
         break;
       case 0xb5: { // GET_CLUSTER_CONFIG
         std::string cfg;
+        std::vector<std::uint8_t> push;
         {
           const std::scoped_lock lock(mutex_);
           cfg = config_json_;
+          push = push_before_config_;
+        }
+        if (!push.empty()) {
+          send(push);
         }
         send(build_mcbp_response(opcode, 0x0000, opaque, {}, cfg, 0x01));
       } break;
@@ -409,6 +422,7 @@ private:
   std::uint16_t port_;
   std::mutex mutex_{};
   std::string config_json_{};
+  std::vector<std::uint8_t> push_before_config_{};
   std::vector<std::shared_ptr<asio::ip::tcp::socket>> sockets_{};
   std::atomic_bool stopping_{ false };
   std::thread io_thread_{};
@@ -447,6 +461,19 @@ public:
     for (const auto& [lvl, message] : state_->entries) {
       if (lvl == level && message.find(text) != std::string::npos) {
         ++hits;
+      }
+    }
+    return hits;
+  }
+
+  // The positions of the lines that contain the text, at any level.
+  [[nodiscard]] auto positions(std::string_view text) const -> std::vector<std::size_t>
+  {
+    const std::scoped_lock lock(state_->mutex);
+    std::vector<std::size_t> hits{};
+    for (std::size_t i = 0; i < state_->entries.size(); ++i) {
+      if (state_->entries[i].second.find(text) != std::string::npos) {
+        hits.push_back(i);
       }
     }
     return hits;
@@ -1128,16 +1155,21 @@ polled_config_without_a_vbucket_map_is_logged_in_full([[maybe_unused]] context& 
 }
 
 auto
-make_standalone_session(asio::io_context& io, const kv_node& node, bool dump_configuration = false)
+make_standalone_session(asio::io_context& io,
+                        const kv_node& node,
+                        bool dump_configuration = false,
+                        const std::string& network = "auto",
+                        std::optional<std::string> bucket_name = "default")
   -> couchbase::core::io::mcbp_session
 {
   couchbase::core::cluster_options options{};
+  options.network = network;
   options.enable_tls = false;
   options.dump_configuration = dump_configuration;
   return {
     "client-id", "node-uuid",
     io,          couchbase::core::origin{ make_credentials(), "127.0.0.1", node.port(), options },
-    nullptr,     "default"
+    nullptr,     std::move(bucket_name)
   };
 }
 
@@ -1189,6 +1221,134 @@ pushed_config_that_does_not_name_the_bucket_is_logged_in_full([[maybe_unused]] c
   assert_eq(log.count(couchbase::logger::log_level::info, json),
             std::size_t{ 1 },
             "the dropped config is logged in full");
+}
+
+struct failing_bootstrap {
+  std::string json{};
+  std::string reason{};
+  std::string line{ "Dropping config for bucket [default] at revision 1.10 from" };
+  std::string network{ "auto" };
+  std::optional<std::string> bucket_name{ "default" };
+};
+
+// Repeated bootstrap attempts with the same unusable config log its JSON once, before the
+// disconnect reason.
+void
+assert_logged_once_when_bootstrap_fails(kv_node& node, const failing_bootstrap& failing)
+{
+  node.set_config(failing.json);
+  node.start();
+  asio::io_context io{};
+  const captured_log log;
+  auto session = make_standalone_session(io, node, false, failing.network, failing.bucket_name);
+  auto work = asio::make_work_guard(io);
+  std::thread io_thread([&io]() {
+    io.run();
+  });
+
+  session.bootstrap([](std::error_code, const configuration&) {
+  });
+  const bool repeated = wait_until(
+    [&log, &failing]() {
+      return log.positions(failing.reason).size() >= 3;
+    },
+    scaled_budget(2s));
+  session.stop(couchbase::retry_reason::do_not_retry);
+  work.reset();
+  io_thread.join();
+  node.stop();
+
+  assert_true(repeated, "the session repeats the bootstrap");
+  assert_eq(log.count(couchbase::logger::log_level::info, failing.line),
+            std::size_t{ 1 },
+            "the config is logged once");
+  assert_eq(log.count(couchbase::logger::log_level::info, failing.json),
+            std::size_t{ 1 },
+            "the config is logged in full");
+  assert_true(log.positions(failing.json).front() < log.positions(failing.reason).front(),
+              "the config is logged before the session disconnects");
+}
+
+void
+bootstrap_config_with_an_empty_vbucket_map_is_logged_in_full([[maybe_unused]] context& ctx)
+{
+  kv_node node{};
+  assert_logged_once_when_bootstrap_fails(
+    node,
+    { make_bucket_config_json(1, 10, { node.port() }, 0, "[]"),
+      "the server sent an empty vbucket map" });
+}
+
+void
+bootstrap_config_without_a_usable_address_is_logged_in_full([[maybe_unused]] context& ctx)
+{
+  kv_node node{};
+  assert_logged_once_when_bootstrap_fails(
+    node,
+    { make_bucket_config_json(1, 10, { node.port() }, 0, "[[0]]"),
+      R"(rev=1.10 has no usable address on network "external")",
+      "Dropping config for bucket [default] at revision 1.10 from",
+      "external" });
+}
+
+void
+bootstrap_config_without_a_bucket_is_logged_in_full([[maybe_unused]] context& ctx)
+{
+  kv_node node{};
+  assert_logged_once_when_bootstrap_fails(
+    node,
+    { fmt::format(
+        R"({{"rev":10,"revEpoch":1,"nodesExt":[{{"services":{{"kv":{},"mgmt":8091}},"thisNode":true,"hostname":"127.0.0.1"}}]}})",
+        node.port()),
+      R"(rev=1.10 has no usable address on network "external")",
+      "Dropping cluster-level config at revision 1.10 from",
+      "external",
+      std::nullopt });
+}
+
+// No listener receives a config that is pushed during the bootstrap, so the config that makes the
+// bootstrap fail is logged even if it is not newer.
+void
+config_pushed_during_bootstrap_does_not_hide_the_failing_one([[maybe_unused]] context& ctx)
+{
+  for (const std::int64_t rev : { 9, 10 }) {
+    kv_node node{};
+    node.set_push_before_config(build_cluster_map_push(
+      1, 10, "default", make_bucket_config_json(1, 10, { node.port() }, 0, "[[0]]")));
+    assert_logged_once_when_bootstrap_fails(
+      node,
+      { make_bucket_config_json(1, rev, { node.port() }, 0, "[]"),
+        "the server sent an empty vbucket map",
+        fmt::format("Dropping config for bucket [default] at revision 1.{} from", rev) });
+  }
+}
+
+void
+successful_bootstrap_does_not_log_a_dropped_config([[maybe_unused]] context& ctx)
+{
+  kv_node node{};
+  const auto json = make_bucket_config_json(1, 10, { node.port() }, 0, "[[0]]");
+  node.set_config(json);
+  node.start();
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  const captured_log log;
+  auto bucket = make_bucket(io, tls, node.port(), options_with_poll_interval(30s));
+  bucket_io_guard io_guard{ bucket, io };
+  const auto ec = bootstrap_bucket(bucket);
+  io_guard.close_now();
+  node.stop();
+
+  assert_success(ec, "bucket bootstrapped");
+  assert_eq(log.count(couchbase::logger::log_level::info, json),
+            std::size_t{ 1 },
+            "the config is logged in full once");
+  assert_eq(log.count(couchbase::logger::log_level::info, "Saw config for bucket [default]"),
+            std::size_t{ 1 },
+            "the config is logged as accepted");
+  assert_eq(log.count(couchbase::logger::log_level::info, "Dropping"),
+            std::size_t{ 0 },
+            "no config is logged as dropped");
 }
 
 // The callback stops the session between the arrival of a polled config and the check that drops
@@ -1263,6 +1423,11 @@ tests() -> test_suite
       { CASE(dropped_config_is_compared_with_the_config_of_the_bucket), {}, timeout::network },
       { CASE(polled_config_without_a_vbucket_map_is_logged_in_full), {}, timeout::network },
       { CASE(pushed_config_that_does_not_name_the_bucket_is_logged_in_full), {}, timeout::network },
+      { CASE(bootstrap_config_with_an_empty_vbucket_map_is_logged_in_full), {}, timeout::network },
+      { CASE(bootstrap_config_without_a_usable_address_is_logged_in_full), {}, timeout::network },
+      { CASE(bootstrap_config_without_a_bucket_is_logged_in_full), {}, timeout::network },
+      { CASE(config_pushed_during_bootstrap_does_not_hide_the_failing_one), {}, timeout::network },
+      { CASE(successful_bootstrap_does_not_log_a_dropped_config), {}, timeout::network },
       { CASE(stopped_session_does_not_log_a_dropped_config), {}, timeout::network },
     },
   };

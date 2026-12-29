@@ -765,11 +765,15 @@ class mcbp_session_impl
                 // do timeout, we have a clear indication of the problem (i.e. it is a server bug
                 // and we cannot use a config w/ an empty vbucket map).
                 if (const auto vbmap = cfg.vbmap; vbmap.has_value() && vbmap->empty()) {
+                  session_->log_dropped_bootstrap_configuration(with_source(
+                    cfg, info, false, resp.body().config_text().value_or(std::string_view{})));
                   session_->connection_lost(errc::network::configuration_not_available,
                                             "the server sent an empty vbucket map");
                   return complete(errc::network::configuration_not_available);
                 }
                 if (!session_->has_usable_network_address(cfg)) {
+                  session_->log_dropped_bootstrap_configuration(with_source(
+                    cfg, info, false, resp.body().config_text().value_or(std::string_view{})));
                   auto error_msg = fmt::format(
                     R"(bootstrap configuration rev={} has no usable address on network "{}", available networks: [{}])",
                     cfg.rev_str(),
@@ -2444,6 +2448,22 @@ public:
       return;
     }
     log_dropped_configuration(std::unique_lock(config_mutex_), config);
+  }
+
+  // Logs a config that makes the bootstrap fail. It is not compared with config_, which can hold a
+  // config that the server pushed during the bootstrap and that no listener received.
+  void log_dropped_bootstrap_configuration(const topology::configuration& config)
+  {
+    if (stopped_) {
+      return;
+    }
+    std::unique_lock lock(config_mutex_);
+    const auto claim = applied_revision_->record_dropped(config, applied_revision_generation_);
+    // Release the lock before logging, because a log callback can call the SDK.
+    lock.unlock();
+    if (claim.should_log) {
+      topology::log_dropped_config(bucket_name_, claim.previous.get(), config);
+    }
   }
 
   auto update_configuration(topology::configuration config,

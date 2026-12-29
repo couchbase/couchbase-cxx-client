@@ -813,6 +813,34 @@ dropped_config_is_tagged_as_system_data([[maybe_unused]] context& ctx)
               "the bucket name is tagged as metadata: " + lines[0].text);
 }
 
+void
+first_config_is_tagged_as_system_data_when_dropped([[maybe_unused]] context& ctx)
+{
+  const auto restore =
+    gsl::finally([previous = couchbase::core::logger::is_log_redaction_enabled()] {
+      couchbase::core::logger::set_log_redaction(previous);
+    });
+  couchbase::core::logger::set_log_redaction(true);
+  const captured_log log{};
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  const auto bucket = make_bucket(io, tls);
+  auto session = make_session(io);
+  const teardown guard{ io, bucket, { session } };
+
+  const auto json = bucket_config_json(10, "[]");
+  deliver(io, session, json);
+
+  const auto lines = log.matching({ json });
+  assert_eq(lines.size(), std::size_t{ 1 }, "the dropped config is logged in full once");
+  assert_true(lines[0].text.find("at revision") != std::string::npos,
+              "there is no previous config: " + lines[0].text);
+  assert_true(lines[0].text.find("<sd>" + json + "</sd>") != std::string::npos,
+              "the JSON is tagged as system data: " + lines[0].text);
+  assert_true(lines[0].text.find("[<md>default</md>]") != std::string::npos,
+              "the bucket name is tagged as metadata: " + lines[0].text);
+}
+
 auto
 unparsable_text() -> std::string
 {
@@ -1186,6 +1214,7 @@ tests() -> test_suite
       { CASE(session_logs_a_dropped_config_without_holding_a_mutex), {}, timeout::network },
       { CASE(bucket_logs_a_dropped_config_without_holding_a_mutex), {}, timeout::network },
       { CASE(dropped_config_is_tagged_as_system_data) },
+      { CASE(first_config_is_tagged_as_system_data_when_dropped) },
       { CASE(dropped_pushed_config_names_the_push) },
       { CASE(pushed_config_that_does_not_name_the_bucket_is_logged_in_full) },
       { CASE(unparsable_config_in_not_my_vbucket_logs_one_warn) },
