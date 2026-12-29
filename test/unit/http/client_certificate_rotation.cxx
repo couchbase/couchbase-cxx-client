@@ -68,6 +68,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <ctime>
 #include <filesystem>
 #include <functional>
 #include <istream>
@@ -127,16 +128,16 @@ make_key() -> pkey_ptr
 // signed by issuer, or self-signed when issuer is null.
 auto
 make_identity(const std::string& common_name,
-              std::int64_t not_before,
-              std::int64_t not_after,
+              std::time_t not_before,
+              std::time_t not_after,
               const identity* issuer) -> identity
 {
   identity id{ make_key(), x509_ptr{ X509_new() } };
   X509* cert = id.cert.get();
   X509_set_version(cert, 2);
   ASN1_INTEGER_set(X509_get_serialNumber(cert), 1);
-  ASN1_TIME_set(X509_getm_notBefore(cert), static_cast<time_t>(not_before));
-  ASN1_TIME_set(X509_getm_notAfter(cert), static_cast<time_t>(not_after));
+  ASN1_TIME_set(X509_getm_notBefore(cert), not_before);
+  ASN1_TIME_set(X509_getm_notAfter(cert), not_after);
   X509_set_pubkey(cert, id.key.get());
   X509_NAME* name = X509_NAME_new();
   X509_NAME_add_entry_by_txt(name,
@@ -166,9 +167,9 @@ make_identity(const std::string& common_name,
   return id;
 }
 
-constexpr std::int64_t year_2000 = 946684800;
-constexpr std::int64_t year_2001 = 978307200;
-constexpr std::int64_t year_2099 = 4070908800;
+constexpr std::time_t year_2000 = 946684800;
+constexpr std::time_t year_2001 = 978307200;
+constexpr std::time_t year_2099 = 4070908800;
 
 auto
 common_name_of(const X509* cert) -> std::string

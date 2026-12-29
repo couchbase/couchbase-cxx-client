@@ -127,7 +127,7 @@ make_unmasked_64bit_frame(std::uint8_t first_byte,
   std::vector<std::byte> frame(10 + payload_size, fill);
   frame[0] = static_cast<std::byte>(first_byte);
   frame[1] = std::byte{ 127 };
-  const auto len = static_cast<std::uint64_t>(payload_size);
+  const std::uint64_t len = payload_size;
   for (std::size_t i = 0; i < 8; ++i) {
     frame[2 + i] = static_cast<std::byte>((len >> ((7U - i) * 8U)) & 0xffU);
   }
