@@ -21,6 +21,7 @@
 #include "core/protostellar/component.hxx"
 #include "core/protostellar/credentials.hxx"
 #include "core/protostellar/error_utils.hxx"
+#include "core/protostellar/tls_version.hxx"
 
 #include <couchbase/retry_strategy.hxx>
 
@@ -1666,6 +1667,11 @@ public:
     }
     if (protostellar::tls_peer_verification_disabled(options)) {
       warn_verification_disabled();
+    }
+    if (options.enable_tls && options.tls_disable_v1_2 && !protostellar::can_disable_tls_v1_2()) {
+      CB_LOG_WARNING("[{}]: tls_disable_v1_2=true has no effect, and TLS 1.2 is still offered: "
+                     "this library was built with gRPC older than 1.61.0.",
+                     id_);
     }
 
     // Build the channel before starting observability. The two sibling failure paths in open()

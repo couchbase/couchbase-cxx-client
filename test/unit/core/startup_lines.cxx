@@ -29,6 +29,7 @@
 #include "core/logger/logger.hxx"
 #include "core/meta/version.hxx"
 #include "core/origin.hxx"
+#include "core/protostellar/tls_version.hxx"
 #include "core/utils/connection_string.hxx"
 
 #include <couchbase/build_config.hxx>
@@ -778,6 +779,28 @@ couchbase2_warns_about_the_endpoint_it_connects_to([[maybe_unused]] context& ctx
             std::size_t{ 1 },
             "no warning that verification is disabled for Capella");
 }
+
+void
+couchbase2_warns_when_tls_v1_2_cannot_be_disabled([[maybe_unused]] context& ctx)
+{
+  const captured_log log;
+  core_cluster unrestricted;
+  wait_for_success(unrestricted.open("couchbase2://127.0.0.1"));
+  assert_true(warnings_containing(log, "tls_disable_v1_2").empty(), "the option is not set");
+
+  auto parsed =
+    core::utils::parse_connection_string("couchbase2://127.0.0.1?tls_disable_v1_2=true");
+  parsed.options.enable_tls = false;
+  core_cluster plaintext;
+  wait_for_success(plaintext.open(core::origin{ core::cluster_credentials{}, parsed }));
+  assert_true(warnings_containing(log, "tls_disable_v1_2").empty(), "the connection has no TLS");
+
+  core_cluster restricted;
+  wait_for_success(restricted.open("couchbase2://127.0.0.1?tls_disable_v1_2=true"));
+  assert_eq(warnings_containing(log, "tls_disable_v1_2").size(),
+            std::size_t{ core::protostellar::can_disable_tls_v1_2() ? 0U : 1U },
+            "one warning, only where gRPC offers TLS 1.2 regardless");
+}
 #endif
 
 void
@@ -922,8 +945,20 @@ the_startup_line_holds_the_tls_settings_in_effect_for_capella([[maybe_unused]] c
     settings_for("couchbase2://" + capella + "?tls_verify=none&tls_disable_v1_2=true");
   assert_contains(
     capella_gateway, R"("tls_verify":"peer")", "verification is enforced for couchbase2");
-  assert_contains(
-    capella_gateway, R"("tls_disable_v1_2":false)", "couchbase2 offers TLS 1.2 regardless");
+  assert_contains(capella_gateway,
+                  core::protostellar::can_disable_tls_v1_2() ? R"("tls_disable_v1_2":true)"
+                                                             : R"("tls_disable_v1_2":false)",
+                  "couchbase2 disables TLS 1.2 where gRPC can");
+  assert_contains(settings_for("couchbase2://" + capella),
+                  R"("tls_disable_v1_2":false)",
+                  "couchbase2 enforces no TLS version for Capella");
+
+  auto plaintext =
+    core::utils::parse_connection_string("couchbase2://127.0.0.1?tls_disable_v1_2=true");
+  plaintext.options.enable_tls = false;
+  assert_contains(core::origin{ core::cluster_credentials{}, plaintext }.to_json(),
+                  R"("tls_disable_v1_2":true)",
+                  "without TLS the option is printed as set, whatever the gRPC version");
 
   auto parsed =
     core::utils::parse_connection_string("couchbase2://127.0.0.1," + capella + "?tls_verify=none");
@@ -1265,6 +1300,7 @@ tests() -> test_suite
       { CASE(a_credential_update_rejected_by_a_close_does_not_warn), {}, timeout::fast },
 #ifdef COUCHBASE_CXX_CLIENT_BUILD_COUCHBASE2
       { CASE(couchbase2_warns_about_the_endpoint_it_connects_to), {}, timeout::fast },
+      { CASE(couchbase2_warns_when_tls_v1_2_cannot_be_disabled), {}, timeout::fast },
 #endif
       { CASE(the_startup_line_omits_a_telemetry_endpoint_that_can_hold_credentials) },
       { CASE(the_startup_line_omits_the_rest_of_a_malformed_connection_string) },

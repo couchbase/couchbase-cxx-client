@@ -53,7 +53,7 @@ struct ephemeral_tls_pair {
 };
 
 inline auto
-make_ephemeral_self_signed_tls() -> ephemeral_tls_pair
+make_ephemeral_self_signed_tls(const std::string& common_name = "127.0.0.1") -> ephemeral_tls_pair
 {
   std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)> key_ctx{
     EVP_PKEY_CTX_new_id(EVP_PKEY_EC, nullptr), &EVP_PKEY_CTX_free
@@ -74,8 +74,15 @@ make_ephemeral_self_signed_tls() -> ephemeral_tls_pair
   X509_set_pubkey(cert.get(), key.get());
   std::unique_ptr<X509_NAME, decltype(&X509_NAME_free)> name{ X509_NAME_new(), &X509_NAME_free };
   assert_true(name != nullptr, "X509_NAME allocated");
-  X509_NAME_add_entry_by_txt(
-    name.get(), "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>("127.0.0.1"), -1, -1, 0);
+  assert_true(
+    X509_NAME_add_entry_by_txt(name.get(),
+                               "CN",
+                               MBSTRING_ASC,
+                               reinterpret_cast<const unsigned char*>(common_name.c_str()),
+                               -1,
+                               -1,
+                               0) == 1,
+    "the common name is set");
   X509_set_subject_name(cert.get(), name.get());
   X509_set_issuer_name(cert.get(), name.get());
   assert_true(X509_sign(cert.get(), key.get(), EVP_sha256()) > 0, "certificate signed");

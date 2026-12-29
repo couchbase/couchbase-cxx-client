@@ -81,6 +81,9 @@ if(COUCHBASE_CXX_CLIENT_BUILD_COUCHBASE2
   # TLS/auth credentials (CXXCBC-890).
   add_cng_test(protostellar/credentials LINK_CLIENT LIBS couchbase_cxx_protostellar)
 
+  # TLS versions and peer verification, over real handshakes (CXXCBC-1389).
+  add_cng_test(protostellar/tls_handshake LINK_CLIENT LIBS couchbase_cxx_protostellar)
+
   # Error mapping (CXXCBC-893).
   add_cng_test(protostellar/error_utils LINK_CLIENT LIBS couchbase_cxx_protostellar)
 
