@@ -1,0 +1,20 @@
+libcouchbase_cxx_client.so.1.6 against previous commit 647f082: no ABI change
+
+Leaf changes summary: 0 artifact changed
+Changed leaf types summary: 0 leaf type changed
+Removed/Changed/Added functions summary: 0 Removed, 0 Changed, 0 Added function
+Removed/Changed/Added variables summary: 0 Removed, 0 Changed, 0 Added variable
+Unreachable types summary: 3 removed, 0 changed, 3 added types
+
+3 removed types unreachable from any public interface:
+
+  [D] 'struct __gnu_cxx::__ops::_Iter_pred<couchbase::core::topology::log_accepted_config(std::optional<std::basic_string_view<char>>,constconfiguration*,constconfiguration&)::<lambda(couchbase::core::topology::config_change)>>' at predefined_ops.h:304:1
+  [D] 'struct std::conditional<true,__gnu_cxx::__normal_iterator<couchbase::core::topology::config_change*,std::vector<couchbase::core::topology::config_change,std::allocator<couchbase::core::topology::config_change>>>,__gnu_cxx::__normal_iterator<couchbase::core::topology::config_change*,std::vector<couchbase::core::topology::config_change,std::allocator<couchbase::core::topology::config_change>>>&>' at type_traits:2461:1
+  [D] 'struct std::conditional<true,constfmt::v12::join_view<__gnu_cxx::__normal_iterator<couchbase::core::topology::config_change*,std::vector<couchbase::core::topology::config_change,std::allocator<couchbase::core::topology::config_change>>>,__gnu_cxx::__normal_iterator<couchbase::core::topology::config_change*,std::vector<couchbase::core::topology::config_change,std::allocator<couchbase::core::topology::config_change>>>,char>,fmt::v12::join_view<__gnu_cxx::__normal_iterator<couchbase::core::topology::config_change*,std::vector<couchbase::core::topology::config_change,std::allocator<couchbase::core::topology::config_change>>>,__gnu_cxx::__normal_iterator<couchbase::core::topology::config_change*,std::vector<couchbase::core::topology::config_change,std::allocator<couchbase::core::topology::config_change>>>,char>>' at type_traits:2461:1
+
+3 added types unreachable from any public interface:
+
+  [A] 'struct __gnu_cxx::__ops::_Iter_pred<couchbase::core::topology::(anonymousnamespace)::changed_categories(std::optional<std::basic_string_view<char>>,constcouchbase::core::topology::configuration&,constcouchbase::core::topology::configuration&)::<lambda(couchbase::core::topology::config_change)>>' at predefined_ops.h:304:1
+  [A] 'struct std::conditional<true,__gnu_cxx::__normal_iterator<constcouchbase::core::topology::config_change*,std::vector<couchbase::core::topology::config_change,std::allocator<couchbase::core::topology::config_change>>>,__gnu_cxx::__normal_iterator<constcouchbase::core::topology::config_change*,std::vector<couchbase::core::topology::config_change,std::allocator<couchbase::core::topology::config_change>>>&>' at type_traits:2461:1
+  [A] 'struct std::conditional<true,constfmt::v12::join_view<__gnu_cxx::__normal_iterator<constcouchbase::core::topology::config_change*,std::vector<couchbase::core::topology::config_change,std::allocator<couchbase::core::topology::config_change>>>,__gnu_cxx::__normal_iterator<constcouchbase::core::topology::config_change*,std::vector<couchbase::core::topology::config_change,std::allocator<couchbase::core::topology::config_change>>>,char>,fmt::v12::join_view<__gnu_cxx::__normal_iterator<constcouchbase::core::topology::config_change*,std::vector<couchbase::core::topology::config_change,std::allocator<couchbase::core::topology::config_change>>>,__gnu_cxx::__normal_iterator<constcouchbase::core::topology::config_change*,std::vector<couchbase::core::topology::config_change,std::allocator<couchbase::core::topology::config_change>>>,char>>' at type_traits:2461:1
+
