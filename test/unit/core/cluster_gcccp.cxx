@@ -158,6 +158,62 @@ public:
     poll_delay_ = delay;
   }
 
+  void set_supported_hello_features(std::vector<std::uint16_t> features)
+  {
+    const std::scoped_lock lock(mutex_);
+    supported_hello_features_ = std::move(features);
+  }
+
+  void set_poll_empty_ok(bool empty_ok)
+  {
+    const std::scoped_lock lock(mutex_);
+    poll_empty_ok_ = empty_ok;
+  }
+
+  [[nodiscard]] auto recorded_gcccp_poll_extras() const -> std::vector<std::vector<std::uint8_t>>
+  {
+    const std::scoped_lock lock(mutex_);
+    return recorded_gcccp_poll_extras_;
+  }
+
+  void push_brief_to_bucket_conns(std::int64_t epoch, std::int64_t rev, std::string key)
+  {
+    asio::post(io_, [this, epoch, rev, bname = std::move(key)]() {
+      if (stopped_.load(std::memory_order_acquire)) {
+        return;
+      }
+      const auto extlen = std::uint8_t{ 16 };
+      const auto keylen = static_cast<std::uint16_t>(bname.size());
+      const auto bodylen = static_cast<std::uint32_t>(extlen + keylen);
+      std::vector<std::uint8_t> pkt(24 + bodylen, 0);
+      pkt[0] = 0x82; // server_request
+      pkt[1] = 0x01; // cluster_map_change_notification
+      pkt[2] = static_cast<std::uint8_t>((keylen >> 8U) & 0xffU);
+      pkt[3] = static_cast<std::uint8_t>(keylen & 0xffU);
+      pkt[4] = extlen;
+      pkt[8] = static_cast<std::uint8_t>((bodylen >> 24U) & 0xffU);
+      pkt[9] = static_cast<std::uint8_t>((bodylen >> 16U) & 0xffU);
+      pkt[10] = static_cast<std::uint8_t>((bodylen >> 8U) & 0xffU);
+      pkt[11] = static_cast<std::uint8_t>(bodylen & 0xffU);
+      const auto write_u64 = [&](std::size_t off, std::uint64_t v) {
+        for (std::size_t i = 0; i < 8; ++i) {
+          pkt[off + i] = static_cast<std::uint8_t>((v >> (56U - i * 8U)) & 0xffU);
+        }
+      };
+      write_u64(24, static_cast<std::uint64_t>(epoch));
+      write_u64(32, static_cast<std::uint64_t>(rev));
+      for (std::size_t i = 0; i < bname.size(); ++i) {
+        pkt[40 + i] = static_cast<std::uint8_t>(bname[i]);
+      }
+      for (const auto& [s, flags] : conn_sockets_) {
+        if (s != nullptr && s->is_open() && flags != nullptr && flags->bucket_selected) {
+          std::error_code ec;
+          asio::write(*s, asio::buffer(pkt), ec);
+        }
+      }
+    });
+  }
+
   void push_config(std::int64_t epoch, std::int64_t rev, std::string bucket_name, std::string json)
   {
     asio::post(io_,
@@ -199,6 +255,49 @@ public:
                    }
                  }
                });
+  }
+
+  void push_brief_to_gcccp_conns(std::int64_t epoch, std::int64_t rev, std::string key)
+  {
+    asio::post(io_, [this, epoch, rev, key = std::move(key)]() {
+      if (stopped_.load(std::memory_order_acquire)) {
+        return;
+      }
+      const auto extlen = std::uint8_t{ 16 };
+      const auto keylen = static_cast<std::uint16_t>(key.size());
+      const auto bodylen = static_cast<std::uint32_t>(extlen + keylen);
+      std::vector<std::uint8_t> pkt(24 + bodylen, 0);
+      pkt[0] = 0x82; // server_request
+      pkt[1] = 0x01; // cluster_map_change_notification
+      pkt[2] = static_cast<std::uint8_t>((keylen >> 8U) & 0xffU);
+      pkt[3] = static_cast<std::uint8_t>(keylen & 0xffU);
+      pkt[4] = extlen;
+      pkt[8] = static_cast<std::uint8_t>((bodylen >> 24U) & 0xffU);
+      pkt[9] = static_cast<std::uint8_t>((bodylen >> 16U) & 0xffU);
+      pkt[10] = static_cast<std::uint8_t>((bodylen >> 8U) & 0xffU);
+      pkt[11] = static_cast<std::uint8_t>(bodylen & 0xffU);
+      const auto write_u64 = [&](std::size_t off, std::uint64_t v) {
+        for (std::size_t i = 0; i < 8; ++i) {
+          pkt[off + i] = static_cast<std::uint8_t>((v >> (56U - i * 8U)) & 0xffU);
+        }
+      };
+      write_u64(24, static_cast<std::uint64_t>(epoch));
+      write_u64(32, static_cast<std::uint64_t>(rev));
+      for (std::size_t i = 0; i < key.size(); ++i) {
+        pkt[40 + i] = static_cast<std::uint8_t>(key[i]);
+      }
+      for (const auto& [sock, flags] : conn_sockets_) {
+        if (sock != nullptr && sock->is_open() && flags != nullptr && !flags->bucket_selected) {
+          std::error_code ec;
+          asio::write(*sock, asio::buffer(pkt), ec);
+        }
+      }
+    });
+  }
+
+  [[nodiscard]] auto bucket_poll_count() const -> std::size_t
+  {
+    return bucket_polls_.load(std::memory_order_acquire);
   }
 
   void set_on_poll(std::function<void()> cb)
@@ -306,6 +405,7 @@ public:
         }
       }
       sockets_.clear();
+      conn_sockets_.clear();
       io_.stop();
     });
     if (io_thread_.joinable()) {
@@ -333,9 +433,11 @@ private:
         return;
       }
       accepted_.fetch_add(1, std::memory_order_acq_rel);
+      auto flags = std::make_shared<conn_flags>();
       sockets_.push_back(sock);
+      conn_sockets_.emplace_back(sock, flags);
       if (!silent_.load(std::memory_order_acquire)) {
-        read_header(sock, std::make_shared<conn_flags>());
+        read_header(sock, std::move(flags));
       }
       do_accept();
     });
@@ -365,15 +467,16 @@ private:
                                      (static_cast<std::uint32_t>((*hdr)[13]) << 16U) |
                                      (static_cast<std::uint32_t>((*hdr)[14]) << 8U) |
                                      static_cast<std::uint32_t>((*hdr)[15]);
-        auto dispatch = [this, sock, conn, opcode, opaque]() mutable {
-          if (silent_.load(std::memory_order_acquire)) {
-            return;
-          }
-          const bool paused = handle_packet(sock, conn, opcode, opaque);
-          if (!paused && !stopped_.load(std::memory_order_acquire) && sock->is_open()) {
-            read_header(sock, std::move(conn));
-          }
-        };
+        auto dispatch =
+          [this, sock, conn, hdr, opcode, opaque](const std::vector<std::uint8_t>& body) mutable {
+            if (silent_.load(std::memory_order_acquire)) {
+              return;
+            }
+            const bool paused = handle_packet(sock, conn, *hdr, body, opcode, opaque);
+            if (!paused && !stopped_.load(std::memory_order_acquire) && sock->is_open()) {
+              read_header(sock, std::move(conn));
+            }
+          };
         if (bodylen > 0) {
           auto body = std::make_shared<std::vector<std::uint8_t>>(bodylen);
           asio::async_read(
@@ -381,22 +484,43 @@ private:
             asio::buffer(*body),
             [body, dispatch = std::move(dispatch)](std::error_code bec, std::size_t) mutable {
               if (!bec) {
-                dispatch();
+                dispatch(*body);
               }
             });
         } else {
-          dispatch();
+          const std::vector<std::uint8_t> empty_body{};
+          dispatch(empty_body);
         }
       });
   }
 
   auto handle_packet(const std::shared_ptr<asio::ip::tcp::socket>& sock,
                      const std::shared_ptr<conn_flags>& conn,
+                     const std::array<std::uint8_t, 24>& hdr,
+                     const std::vector<std::uint8_t>& body,
                      std::uint8_t opcode,
                      std::uint32_t opaque) -> bool
   {
     if (opcode == 0x1f) { // hello
-      send_mcbp_resp(*sock, opcode, 0, opaque);
+      const auto keylen =
+        static_cast<std::uint16_t>((static_cast<std::uint16_t>(hdr[2]) << 8U) | hdr[3]);
+      std::string reply_features{};
+      {
+        const std::scoped_lock lock(mutex_);
+        if (body.size() >= keylen) {
+          for (std::size_t off = keylen; off + 1 < body.size(); off += 2) {
+            const auto feat = static_cast<std::uint16_t>(
+              (static_cast<std::uint16_t>(body[off]) << 8U) | body[off + 1]);
+            if (std::find(supported_hello_features_.begin(),
+                          supported_hello_features_.end(),
+                          feat) != supported_hello_features_.end()) {
+              reply_features.push_back(static_cast<char>((feat >> 8U) & 0xffU));
+              reply_features.push_back(static_cast<char>(feat & 0xffU));
+            }
+          }
+        }
+      }
+      send_mcbp_resp(*sock, opcode, 0, opaque, reply_features);
     } else if (opcode == 0x20) { // sasl_list_mechs
       send_mcbp_resp(*sock, opcode, 0, opaque, "PLAIN");
     } else if (opcode == 0x21) { // sasl_auth
@@ -421,19 +545,30 @@ private:
         }
         send_mcbp_resp(*sock, opcode, 0, opaque, json, 0x01);
       } else {
+        const std::uint8_t extlen = hdr[4];
+        std::vector<std::uint8_t> extras{};
+        if (extlen > 0 && body.size() >= extlen) {
+          extras.assign(body.begin(), body.begin() + extlen);
+        }
         polls_.fetch_add(1, std::memory_order_acq_rel);
         std::string json;
+        bool empty_ok{ false };
         bool hang{ false };
         std::chrono::milliseconds delay{ 0 };
         std::function<void()> cb;
         {
           const std::scoped_lock lock(mutex_);
-          if (conn->bucket_selected) {
-            json = !bucket_poll_json_.empty()
-                     ? bucket_poll_json_
-                     : (!bucket_json_.empty() ? bucket_json_ : bootstrap_json_);
-          } else {
+          if (!conn->bucket_selected) {
+            recorded_gcccp_poll_extras_.push_back(std::move(extras));
+            empty_ok = poll_empty_ok_;
             json = poll_json_.empty() ? bootstrap_json_ : poll_json_;
+          } else {
+            bucket_polls_.fetch_add(1, std::memory_order_acq_rel);
+            if (!bucket_poll_json_.empty()) {
+              json = bucket_poll_json_;
+            } else {
+              json = !bucket_json_.empty() ? bucket_json_ : bootstrap_json_;
+            }
           }
           hang = hang_on_poll_;
           delay = poll_delay_;
@@ -446,12 +581,18 @@ private:
           if (delay > 0ms) {
             auto timer = std::make_shared<asio::steady_timer>(io_);
             timer->expires_after(delay);
-            timer->async_wait(
-              [this, timer, sock, opcode, opaque, json = std::move(json)](std::error_code ec) {
-                if (!ec && !stopped_.load(std::memory_order_acquire) && sock->is_open()) {
+            timer->async_wait([this, timer, sock, opcode, opaque, empty_ok, json = std::move(json)](
+                                std::error_code ec) {
+              if (!ec && !stopped_.load(std::memory_order_acquire) && sock->is_open()) {
+                if (empty_ok) {
+                  send_mcbp_resp(*sock, opcode, 0, opaque, {}, 0x00);
+                } else {
                   send_mcbp_resp(*sock, opcode, 0, opaque, json, 0x01);
                 }
-              });
+              }
+            });
+          } else if (empty_ok) {
+            send_mcbp_resp(*sock, opcode, 0, opaque, {}, 0x00);
           } else {
             send_mcbp_resp(*sock, opcode, 0, opaque, json, 0x01);
           }
@@ -468,9 +609,13 @@ private:
   std::atomic_bool silent_{ false };
   std::atomic<std::size_t> accepted_{ 0 };
   std::atomic<std::size_t> polls_{ 0 };
+  std::atomic<std::size_t> bucket_polls_{ 0 };
   std::atomic<std::size_t> closed_{ 0 };
   std::atomic<std::size_t> bootstrap_waiting_{ 0 };
-  std::mutex mutex_{};
+  mutable std::mutex mutex_{};
+  std::vector<std::uint16_t> supported_hello_features_{};
+  std::vector<std::vector<std::uint8_t>> recorded_gcccp_poll_extras_{};
+  bool poll_empty_ok_{ false };
   std::string bootstrap_json_{};
   std::string poll_json_{};
   std::string bucket_json_{};
@@ -481,6 +626,8 @@ private:
   std::vector<pending_bootstrap> held_bootstraps_{};
   std::function<void()> on_poll_{};
   std::vector<std::shared_ptr<asio::ip::tcp::socket>> sockets_{};
+  std::vector<std::pair<std::shared_ptr<asio::ip::tcp::socket>, std::shared_ptr<conn_flags>>>
+    conn_sockets_{};
   std::thread io_thread_{};
 };
 
@@ -2166,6 +2313,351 @@ zero_config_poll_interval_disables_gcccp_polling_preserves_pushes_and_seed_pruni
     config_node.stop();
   }
 }
+
+void
+gcccp_known_version_poll_sends_revision_and_handles_empty_success_without_failover(
+  [[maybe_unused]] context& ctx)
+{
+  gcccp_loopback_node node0{};
+  const std::vector<std::uint16_t> ports{ node0.port() };
+  node0.set_supported_hello_features({ 0x0c, 0x1d, 0x1e, 0x1f });
+  node0.set_bootstrap_config(make_gcccp_config_json(3, ports, 0, 8093, "c1", false));
+  node0.set_poll_empty_ok(true);
+  node0.start();
+
+  asio::io_context io{};
+  couchbase::core::cluster cluster{ io };
+  std::thread io_thread([&io]() {
+    io.run();
+  });
+  cluster_io_guard io_guard{ cluster, io_thread };
+
+  couchbase::core::cluster_options options{};
+  options.enable_tls = false;
+  options.enable_dns_srv = false;
+  options.config_poll_interval = 100ms;
+  options.config_poll_floor = 50ms;
+
+  std::promise<std::error_code> open_promise;
+  cluster.open(couchbase::core::origin{ make_credentials(), "127.0.0.1", node0.port(), options },
+               [&](std::error_code ec) {
+                 open_promise.set_value(ec);
+               });
+  assert_success(open_promise.get_future().get(), "cluster opens");
+
+  assert_true(wait_until(
+                [&]() {
+                  return node0.poll_count() >= 2;
+                },
+                3s),
+              "at least two GCCCP polls completed");
+
+  const auto extras = node0.recorded_gcccp_poll_extras();
+  const auto closed = node0.closed_count();
+  const auto accepted = node0.accepted_count();
+
+  io_guard.close_now();
+  node0.stop();
+
+  assert_eq(
+    closed, std::size_t{ 0 }, "empty 0x1d success did not close or fail over GCCCP session");
+  assert_eq(accepted, std::size_t{ 1 }, "GCCCP kept its single session without reconnecting");
+  assert_false(extras.empty(), "recorded GCCCP poll extras");
+  assert_eq(extras.front().size(), std::size_t{ 16 }, "GCCCP poll sent 16-byte extras");
+  auto be64 = [](const std::vector<std::uint8_t>& buf, std::size_t off) {
+    std::uint64_t v = 0;
+    for (std::size_t i = 0; i < 8; ++i) {
+      v = (v << 8U) | buf[off + i];
+    }
+    return static_cast<std::int64_t>(v);
+  };
+  assert_eq(be64(extras.front(), 0), std::int64_t{ 1 }, "GCCCP known epoch = 1");
+  assert_eq(be64(extras.front(), 8), std::int64_t{ 3 }, "GCCCP known rev = 3");
+}
+
+void
+empty_key_brief_push_on_bucket_session_triggers_cluster_config_fetch([[maybe_unused]] context& ctx)
+{
+  gcccp_loopback_node node0{};
+  const std::vector<std::uint16_t> ports{ node0.port() };
+  node0.set_supported_hello_features({ 0x0c, 0x1d, 0x1e, 0x1f });
+  node0.set_bootstrap_config(make_gcccp_config_json(1, ports, 0, 8093, "c1", false));
+  node0.set_poll_config(make_gcccp_config_json(5, ports, 0, 18093, "c5", true));
+  node0.set_bucket_config(fmt::format(
+    R"({{"revEpoch":1,"rev":1,"name":"default","nodeLocator":"vbucket","nodesExt":[{{"hostname":"127.0.0.1","services":{{"kv":{},"n1ql":8093}},"thisNode":true}}],"vBucketServerMap":{{"numReplicas":0,"vBucketMap":[[0]]}}}})",
+    node0.port()));
+  node0.start();
+
+  asio::io_context io{};
+  couchbase::core::cluster cluster{ io };
+  std::thread io_thread([&io]() {
+    io.run();
+  });
+  cluster_io_guard io_guard{ cluster, io_thread };
+
+  couchbase::core::cluster_options options{};
+  options.enable_tls = false;
+  options.enable_dns_srv = false;
+  options.config_poll_interval = 0ms; // periodic polling disabled
+
+  std::promise<std::error_code> open_promise;
+  cluster.open(couchbase::core::origin{ make_credentials(), "127.0.0.1", node0.port(), options },
+               [&](std::error_code ec) {
+                 open_promise.set_value(ec);
+               });
+  assert_success(open_promise.get_future().get(), "cluster opens");
+
+  std::promise<std::error_code> bucket_promise;
+  cluster.open_bucket("default", [&](std::error_code ec) {
+    bucket_promise.set_value(ec);
+  });
+  assert_success(bucket_promise.get_future().get(), "bucket opens");
+
+  const auto mgr_result = cluster.http_session_manager();
+  assert_success(mgr_result.first, "http_session_manager is available");
+  const auto mgr = mgr_result.second;
+
+  // Deliver empty-key brief push ONLY on the bucket-selected KV connection.
+  node0.push_brief_to_bucket_conns(1, 5, "");
+
+  const bool updated = wait_until(
+    [&]() {
+      const auto nodes = mgr->configuration().config.nodes;
+      return !nodes.empty() && nodes.at(0).services_plain.query.value_or(0) == 18093 &&
+             mgr->configuration_capabilities().supports_read_from_replica();
+    },
+    3s);
+
+  const auto gcccp_extras = node0.recorded_gcccp_poll_extras();
+  io_guard.close_now();
+  node0.stop();
+
+  assert_true(updated,
+              "empty-key brief push on bucket session triggered GCCCP fetch and applied rev 5");
+  assert_false(gcccp_extras.empty(), "GCCCP session sent GET_CLUSTER_CONFIG after routed push");
+}
+
+void
+brief_push_routes_bucket_key_from_gcccp_and_ignores_unopened_bucket([[maybe_unused]] context& ctx)
+{
+  gcccp_loopback_node node0{};
+  const std::vector<std::uint16_t> ports{ node0.port() };
+  node0.set_supported_hello_features({ 0x0c, 0x1d, 0x1e, 0x1f });
+  node0.set_bootstrap_config(make_gcccp_config_json(1, ports, 0, 8093, "c1", false));
+  node0.set_bucket_config(fmt::format(
+    R"({{"revEpoch":1,"rev":1,"name":"default","nodeLocator":"vbucket","nodesExt":[{{"hostname":"127.0.0.1","services":{{"kv":{},"n1ql":8093}},"thisNode":true}}],"vBucketServerMap":{{"numReplicas":0,"vBucketMap":[[0]]}}}})",
+    node0.port()));
+  node0.set_bucket_poll_config(fmt::format(
+    R"({{"revEpoch":1,"rev":4,"name":"default","nodeLocator":"vbucket","nodesExt":[{{"hostname":"127.0.0.1","services":{{"kv":{},"n1ql":8093}},"thisNode":true}}],"vBucketServerMap":{{"numReplicas":0,"vBucketMap":[[0]]}}}})",
+    node0.port()));
+  node0.start();
+
+  asio::io_context io{};
+  couchbase::core::cluster cluster{ io };
+  std::thread io_thread([&io]() {
+    io.run();
+  });
+  cluster_io_guard io_guard{ cluster, io_thread };
+
+  couchbase::core::cluster_options options{};
+  options.enable_tls = false;
+  options.enable_dns_srv = false;
+  options.config_poll_interval = 0ms; // periodic polling disabled
+
+  std::promise<std::error_code> open_promise;
+  cluster.open(couchbase::core::origin{ make_credentials(), "127.0.0.1", node0.port(), options },
+               [&](std::error_code ec) {
+                 open_promise.set_value(ec);
+               });
+  assert_success(open_promise.get_future().get(), "cluster opens");
+
+  std::promise<std::error_code> bucket_promise;
+  cluster.open_bucket("default", [&](std::error_code ec) {
+    bucket_promise.set_value(ec);
+  });
+  assert_success(bucket_promise.get_future().get(), "bucket opens");
+
+  // Brief push for an unopened bucket on the GCCCP session must not trigger any fetch.
+  node0.push_brief_to_gcccp_conns(1, 4, "unopened");
+  std::this_thread::sleep_for(60ms);
+  const auto polls_after_unopened = node0.poll_count();
+
+  // Brief push for "default" on the GCCCP session must route to the open bucket.
+  node0.push_brief_to_gcccp_conns(1, 4, "default");
+  const bool bucket_fetched = wait_until(
+    [&]() {
+      return node0.bucket_poll_count() >= 1;
+    },
+    3s);
+  const auto gcccp_polls = node0.recorded_gcccp_poll_extras().size();
+
+  io_guard.close_now();
+  node0.stop();
+
+  assert_eq(
+    polls_after_unopened, std::size_t{ 0 }, "unopened-bucket brief push triggered no config fetch");
+  assert_true(bucket_fetched, "bucket-key brief push on GCCCP session triggered bucket fetch");
+  assert_eq(gcccp_polls, std::size_t{ 0 }, "bucket-key brief push did not trigger GCCCP poll");
+}
+
+void
+bucket_revision_does_not_suppress_gcccp_known_version_polls_or_global_brief_push(
+  [[maybe_unused]] context& ctx)
+{
+  gcccp_loopback_node node0{};
+  const std::vector<std::uint16_t> ports{ node0.port() };
+  node0.set_supported_hello_features({ 0x0c, 0x1d, 0x1e, 0x1f });
+  node0.set_bootstrap_config(make_gcccp_config_json(3, ports, 0, 8093, "c3", false));
+  node0.set_poll_config(make_gcccp_config_json(4, ports, 0, 18093, "c4", true));
+  // Bucket uses an independent, much higher revision (1, 100) than the global cluster config (1,3).
+  node0.set_bucket_config(fmt::format(
+    R"({{"revEpoch":1,"rev":100,"name":"default","nodeLocator":"vbucket","nodesExt":[{{"hostname":"127.0.0.1","services":{{"kv":{},"n1ql":8093}},"thisNode":true}}],"vBucketServerMap":{{"numReplicas":0,"vBucketMap":[[0]]}}}})",
+    node0.port()));
+  node0.start();
+
+  asio::io_context io{};
+  couchbase::core::cluster cluster{ io };
+  std::thread io_thread([&io]() {
+    io.run();
+  });
+  cluster_io_guard io_guard{ cluster, io_thread };
+
+  couchbase::core::cluster_options options{};
+  options.enable_tls = false;
+  options.enable_dns_srv = false;
+  options.config_poll_interval = 0ms; // periodic polling disabled
+
+  std::promise<std::error_code> open_promise;
+  cluster.open(couchbase::core::origin{ make_credentials(), "127.0.0.1", node0.port(), options },
+               [&](std::error_code ec) {
+                 open_promise.set_value(ec);
+               });
+  assert_success(open_promise.get_future().get(), "cluster opens");
+
+  std::promise<std::error_code> bucket_promise;
+  cluster.open_bucket("default", [&](std::error_code ec) {
+    bucket_promise.set_value(ec);
+  });
+  assert_success(bucket_promise.get_future().get(), "bucket opens");
+
+  // Global brief push for (1, 4) must not be suppressed by bucket revision (1, 100), and the
+  // resulting GCCCP 0x1d poll must carry global known version (1, 3). A subsequent push for (1, 5)
+  // must then carry global known version (1, 4), confirming (1, 4) advanced GCCCP tracking.
+  node0.push_brief_to_gcccp_conns(1, 4, "");
+  const bool first_fetched = wait_until(
+    [&]() {
+      return node0.recorded_gcccp_poll_extras().size() >= 1;
+    },
+    3s);
+
+  if (first_fetched) {
+    // Allow the posted update_cluster_config((1, 4)) callback to confirm (1, 4) before pushing 5.
+    std::this_thread::sleep_for(scaled_budget(100ms));
+    std::promise<void> drained;
+    asio::post(io, [&]() {
+      drained.set_value();
+    });
+    drained.get_future().get();
+    node0.set_poll_config(make_gcccp_config_json(5, ports, 0, 18093, "c5", true));
+    node0.push_brief_to_gcccp_conns(1, 5, "");
+  }
+  const bool second_fetched =
+    first_fetched && wait_until(
+                       [&]() {
+                         return node0.recorded_gcccp_poll_extras().size() >= 2;
+                       },
+                       3s);
+
+  const auto gcccp_extras = node0.recorded_gcccp_poll_extras();
+  io_guard.close_now();
+  node0.stop();
+
+  assert_true(first_fetched,
+              "global brief push (1,4) triggered GCCCP fetch despite bucket rev (1,100)");
+  assert_true(second_fetched, "second global brief push (1,5) triggered GCCCP fetch");
+  assert_true(gcccp_extras.size() >= 2, "recorded two GCCCP polls");
+  assert_eq(gcccp_extras[0].size(), std::size_t{ 16 }, "first GCCCP poll carried 16-byte extras");
+  assert_eq(gcccp_extras[1].size(), std::size_t{ 16 }, "second GCCCP poll carried 16-byte extras");
+  auto be64 = [](const std::vector<std::uint8_t>& buf, std::size_t off) {
+    std::uint64_t v = 0;
+    for (std::size_t i = 0; i < 8; ++i) {
+      v = (v << 8U) | buf[off + i];
+    }
+    return static_cast<std::int64_t>(v);
+  };
+  assert_eq(be64(gcccp_extras[0], 0), std::int64_t{ 1 }, "first GCCCP known epoch is 1");
+  assert_eq(be64(gcccp_extras[0], 8),
+            std::int64_t{ 3 },
+            "first GCCCP known rev remains 3 (not bucket 100)");
+  assert_eq(be64(gcccp_extras[1], 0), std::int64_t{ 1 }, "second GCCCP known epoch is 1");
+  assert_eq(be64(gcccp_extras[1], 8),
+            std::int64_t{ 4 },
+            "second GCCCP known rev advances to 4 after global (1,4)");
+}
+
+void
+gcccp_brief_push_during_bootstrap_fetches_once_session_becomes_ready([[maybe_unused]] context& ctx)
+{
+  gcccp_loopback_node node0{};
+  const std::vector<std::uint16_t> ports{ node0.port() };
+  node0.set_supported_hello_features({ 0x0c, 0x1d, 0x1e, 0x1f });
+  node0.set_bootstrap_config(make_gcccp_config_json(1, ports, 0, 8093, "c1", false));
+  node0.set_poll_config(make_gcccp_config_json(5, ports, 0, 18093, "c5", true));
+  node0.hold_bootstrap_config(true);
+  node0.start();
+
+  asio::io_context io{};
+  couchbase::core::cluster cluster{ io };
+  std::thread io_thread([&io]() {
+    io.run();
+  });
+  cluster_io_guard io_guard{ cluster, io_thread };
+
+  couchbase::core::cluster_options options{};
+  options.enable_tls = false;
+  options.enable_dns_srv = false;
+  options.config_poll_interval = 0ms; // periodic polling disabled
+
+  std::promise<std::error_code> open_promise;
+  cluster.open(couchbase::core::origin{ make_credentials(), "127.0.0.1", node0.port(), options },
+               [&](std::error_code ec) {
+                 open_promise.set_value(ec);
+               });
+
+  const bool held = wait_until(
+    [&]() {
+      return node0.bootstrap_waiting() >= 1;
+    },
+    3s);
+
+  // Send brief push (1, 5) while bootstrap GET_CLUSTER_CONFIG is held, then release rev (1, 1).
+  // The bounded push retry must fetch rev (1, 5) once the session finishes bootstrapping.
+  if (held) {
+    node0.push_brief_to_gcccp_conns(1, 5, "");
+    node0.release_bootstrap_config();
+  }
+
+  const auto open_ec = open_promise.get_future().get();
+  const auto mgr_result = cluster.http_session_manager();
+  const bool updated =
+    !open_ec && !mgr_result.first &&
+    wait_until(
+      [&]() {
+        const auto nodes = mgr_result.second->configuration().config.nodes;
+        return !nodes.empty() && nodes.at(0).services_plain.query.value_or(0) == 18093 &&
+               mgr_result.second->configuration_capabilities().supports_read_from_replica();
+      },
+      3s);
+
+  io_guard.close_now();
+  node0.stop();
+
+  assert_true(held, "bootstrap config request reached loopback node");
+  assert_success(open_ec, "cluster opens after releasing bootstrap config");
+  assert_true(updated,
+              "brief push received during bootstrap triggered GCCCP fetch once session was ready");
+}
+
 } // namespace
 
 auto
@@ -2211,6 +2703,21 @@ tests() -> test_suite
         timeout::network },
       { CASE(gcccp_fetch_timeout_floors_at_one_second), {}, timeout::network },
       { CASE(zero_config_poll_interval_disables_gcccp_polling_preserves_pushes_and_seed_pruning),
+        {},
+        timeout::network },
+      { CASE(gcccp_known_version_poll_sends_revision_and_handles_empty_success_without_failover),
+        {},
+        timeout::network },
+      { CASE(empty_key_brief_push_on_bucket_session_triggers_cluster_config_fetch),
+        {},
+        timeout::network },
+      { CASE(brief_push_routes_bucket_key_from_gcccp_and_ignores_unopened_bucket),
+        {},
+        timeout::network },
+      { CASE(bucket_revision_does_not_suppress_gcccp_known_version_polls_or_global_brief_push),
+        {},
+        timeout::network },
+      { CASE(gcccp_brief_push_during_bootstrap_fetches_once_session_becomes_ready),
         {},
         timeout::network },
     },

@@ -18,6 +18,7 @@
 #include "cmd_get_cluster_config.hxx"
 
 #include "core/topology/configuration_json.hxx"
+#include "core/utils/byteswap.hxx"
 #include "core/utils/json.hxx"
 
 #include <gsl/assert>
@@ -28,6 +29,7 @@
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 namespace couchbase::core::protocol
 {
@@ -681,6 +683,10 @@ get_cluster_config_response_body::parse(key_value_status_code status,
     }
     const std::string_view config_text{ reinterpret_cast<const char*>(body.data()) + offset,
                                         body.size() - offset };
+    if (config_text.empty()) {
+      empty_reply_ = true;
+      return true;
+    }
     try {
       config_ = parse_config(config_text, info.endpoint_address, info.endpoint_port);
       config_text_.emplace(config_text);
@@ -692,5 +698,23 @@ get_cluster_config_response_body::parse(key_value_status_code status,
     return true;
   }
   return false;
+}
+
+void
+get_cluster_config_request_body::known_version(const topology::configuration::revision_id& revision)
+{
+  extras_.clear();
+  if (!revision.rev.has_value() || *revision.rev < 1) {
+    return;
+  }
+  const std::int64_t epoch = revision.epoch.value_or(-1);
+  if (epoch < 1 && epoch != -1) {
+    return;
+  }
+  extras_.resize(16);
+  const auto wire_epoch = utils::host_to_network(static_cast<std::uint64_t>(epoch));
+  const auto wire_rev = utils::host_to_network(static_cast<std::uint64_t>(*revision.rev));
+  std::memcpy(extras_.data(), &wire_epoch, sizeof(wire_epoch));
+  std::memcpy(extras_.data() + sizeof(wire_epoch), &wire_rev, sizeof(wire_rev));
 }
 } // namespace couchbase::core::protocol

@@ -31,6 +31,8 @@ public:
   static const inline server_opcode opcode = server_opcode::cluster_map_change_notification;
 
 private:
+  bool valid_{ false };
+  std::uint8_t extras_size_{ 0 };
   std::uint32_t protocol_revision_{};
   std::optional<topology::configuration::revision_id> revision_{};
   std::string bucket_{};
@@ -40,12 +42,23 @@ private:
   mutable std::optional<std::string> parse_error_{};
 
 public:
+  [[nodiscard]] auto valid() const -> bool
+  {
+    return valid_;
+  }
+
+  [[nodiscard]] auto extras_size() const -> std::uint8_t
+  {
+    return extras_size_;
+  }
+
   [[nodiscard]] auto protocol_revision() const -> std::uint32_t
   {
     return protocol_revision_;
   }
 
-  /// The (epoch, revision) of the 16-byte extras form; std::nullopt for any other form.
+  /// The (epoch, rev) from 16-byte extras (with rev >= 0) or (0, u32) from 4-byte extras;
+  /// std::nullopt for any other extras form.
   [[nodiscard]] auto revision() const -> const std::optional<topology::configuration::revision_id>&
   {
     return revision_;
@@ -72,9 +85,8 @@ public:
     return parse_error_;
   }
 
-  auto parse(const header_buffer& header,
-             const std::vector<std::byte>& body,
-             const cmd_info& info) -> bool;
+  auto parse(const header_buffer& header, const std::vector<std::byte>& body, const cmd_info& info)
+    -> bool;
 };
 
 } // namespace couchbase::core::protocol

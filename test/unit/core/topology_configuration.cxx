@@ -25,6 +25,7 @@
 #include "core/bucket_unit_test_api.hxx"
 #include "core/cluster_credentials.hxx"
 #include "core/cluster_options.hxx"
+#include "core/config_push_tracker.hxx"
 #include "core/document_id.hxx"
 #include "core/impl/replica_utils.hxx"
 #include "core/impl/resolve_node_id.hxx"
@@ -523,7 +524,7 @@ cluster_map_change_notification_rejects_truncated_headers_and_defers_config_json
 }
 
 void
-cluster_map_change_notification_takes_a_revision_only_from_sixteen_byte_extras(
+cluster_map_change_notification_parses_sixteen_and_four_byte_revision_extras(
   [[maybe_unused]] context& ctx)
 {
   using couchbase::core::protocol::cluster_map_change_notification_request_body;
@@ -562,6 +563,12 @@ cluster_map_change_notification_takes_a_revision_only_from_sixteen_byte_extras(
                "a negative epoch compares as a configuration without revEpoch");
   assert_eq(uninitialised.revision()->rev.value_or(-1), std::int64_t{ 42 }, "rev");
 
+  cluster_map_change_notification_request_body negative_rev{};
+  assert_true(negative_rev.parse(hdr, body(1, static_cast<std::uint64_t>(-1)), {}),
+              "negative rev parses");
+  assert_false(negative_rev.revision().has_value(),
+               "a negative revision represents an unknown version");
+
   hdr[3] = std::byte{ 0 };
   hdr[4] = std::byte{ 4 };
   cluster_map_change_notification_request_body four_byte{};
@@ -569,8 +576,183 @@ cluster_map_change_notification_takes_a_revision_only_from_sixteen_byte_extras(
     four_byte.parse(hdr, { std::byte{ 0 }, std::byte{ 0 }, std::byte{ 0 }, std::byte{ 9 } }, {}),
     "4-byte extras parse");
   assert_eq(four_byte.protocol_revision(), std::uint32_t{ 9 }, "4-byte revision");
-  assert_false(four_byte.revision().has_value(),
-               "4-byte extras carry no epoch, so the gate parses the configuration");
+  assert_true(four_byte.revision().has_value(), "4-byte extras carry (0, u32) revision");
+  assert_eq(four_byte.revision()->epoch.value_or(-1), std::int64_t{ 0 }, "4-byte epoch is 0");
+  assert_eq(four_byte.revision()->rev.value_or(-1), std::int64_t{ 9 }, "4-byte rev is u32");
+
+  hdr[4] = std::byte{ 8 };
+  cluster_map_change_notification_request_body unknown_extras{};
+  assert_true(unknown_extras.parse(hdr, std::vector<std::byte>(8, std::byte{ 0 }), {}),
+              "8-byte extras parse");
+  assert_false(unknown_extras.revision().has_value(),
+               "unknown extras length leaves revision unset");
+}
+
+void
+get_cluster_config_accepts_empty_success_body_as_nothing_newer([[maybe_unused]] context& ctx)
+{
+  using couchbase::core::key_value_status_code;
+  using couchbase::core::protocol::get_cluster_config_response_body;
+
+  couchbase::core::protocol::header_buffer hdr{};
+  hdr[0] = static_cast<std::byte>(couchbase::core::protocol::magic::client_response);
+  hdr[1] = static_cast<std::byte>(get_cluster_config_response_body::opcode);
+
+  get_cluster_config_response_body empty_reply{};
+  assert_true(empty_reply.parse(key_value_status_code::success, hdr, 0, 0, 0, {}, {}),
+              "empty success reply parses cleanly as nothing newer");
+  assert_true(empty_reply.empty_reply(), "empty success reply sets empty_reply()");
+  assert_false(empty_reply.config_text().has_value(), "empty reply leaves config_text unset");
+  assert_false(empty_reply.parse_error().has_value(), "empty reply leaves parse_error unset");
+
+  get_cluster_config_response_body truncated{};
+  assert_false(truncated.parse(key_value_status_code::success, hdr, 0, 0, 16, {}, {}),
+               "truncated header/body fails parse");
+  assert_false(truncated.empty_reply(), "truncated response never sets empty_reply()");
+  assert_false(truncated.config_text().has_value(), "truncated response leaves config_text unset");
+}
+
+void
+get_cluster_config_request_encodes_known_version_extras([[maybe_unused]] context& ctx)
+{
+  using couchbase::core::protocol::get_cluster_config_request_body;
+  using revision_id = couchbase::core::topology::configuration::revision_id;
+
+  auto be64 = [](const std::vector<std::byte>& buf, std::size_t off) {
+    std::uint64_t v = 0;
+    for (std::size_t i = 0; i < 8; ++i) {
+      v = (v << 8U) | std::to_integer<std::uint8_t>(buf[off + i]);
+    }
+    return static_cast<std::int64_t>(v);
+  };
+
+  get_cluster_config_request_body req{};
+  assert_true(req.extras().empty(), "bootstrap request has 0-byte extras");
+  assert_eq(req.size(), std::size_t{ 0 }, "bootstrap request size is 0");
+
+  req.known_version(revision_id{ 2, 17 });
+  assert_eq(req.extras().size(), std::size_t{ 16 }, "known version sets 16-byte extras");
+  assert_eq(req.size(), std::size_t{ 16 }, "size matches extras length");
+  assert_eq(be64(req.extras(), 0), std::int64_t{ 2 }, "epoch encoded big-endian");
+  assert_eq(be64(req.extras(), 8), std::int64_t{ 17 }, "rev encoded big-endian");
+
+  req.known_version(revision_id{ std::nullopt, 5 });
+  assert_eq(req.extras().size(), std::size_t{ 16 }, "absent epoch encodes as -1");
+  assert_eq(be64(req.extras(), 0), std::int64_t{ -1 }, "absent epoch wire value is -1");
+  assert_eq(be64(req.extras(), 8), std::int64_t{ 5 }, "rev encoded big-endian");
+
+  req.known_version(revision_id{ 1, 0 });
+  assert_true(req.extras().empty(), "rev < 1 leaves extras empty");
+
+  req.known_version(revision_id{ 0, 5 });
+  assert_true(req.extras().empty(), "epoch == 0 leaves extras empty");
+}
+
+void
+config_push_tracker_coalesces_retries_with_bounded_backoff_and_forgets_exhausted_target(
+  [[maybe_unused]] context& ctx)
+{
+  using couchbase::core::config_push_retry_delay;
+  using couchbase::core::config_push_tracker;
+  using revision_id = couchbase::core::topology::configuration::revision_id;
+  using namespace std::chrono_literals;
+
+  // Backoff curve: 10 ms doubling to 500 ms.
+  assert_eq(config_push_retry_delay(0), 10ms, "retry 0 delay is 10 ms");
+  assert_eq(config_push_retry_delay(1), 20ms, "retry 1 delay is 20 ms");
+  assert_eq(config_push_retry_delay(2), 40ms, "retry 2 delay is 40 ms");
+  assert_eq(config_push_retry_delay(3), 80ms, "retry 3 delay is 80 ms");
+  assert_eq(config_push_retry_delay(4), 160ms, "retry 4 delay is 160 ms");
+  assert_eq(config_push_retry_delay(5), 320ms, "retry 5 delay is 320 ms");
+  assert_eq(config_push_retry_delay(6), 500ms, "retry 6 caps at 500 ms");
+  assert_eq(config_push_retry_delay(19), 500ms, "retry 19 stays capped at 500 ms");
+
+  config_push_tracker tracker{};
+  const revision_id current{ 1, 5 };
+
+  // Non-newer pushes are skipped.
+  assert_false(tracker.note_push(revision_id{ 1, 5 }, current), "equal revision skipped");
+  assert_false(tracker.note_push(revision_id{ 1, 4 }, current), "older revision skipped");
+
+  // Burst pushes coalesce to the highest version.
+  assert_true(tracker.note_push(revision_id{ 1, 10 }, current), "newer push accepted");
+  assert_false(tracker.note_push(revision_id{ 1, 10 }, current), "duplicate push skipped");
+  assert_true(tracker.note_push(revision_id{ 1, 15 }, current), "higher burst push accepted");
+  assert_false(tracker.note_push(revision_id{ 1, 12 }, current), "lower burst push skipped");
+
+  const auto plan = tracker.begin_pass(current);
+  assert_true(plan.should_run, "pass runs for coalesced target");
+  assert_true(plan.target.has_value() && *plan.target == revision_id{ 1, 15 },
+              "pass target is highest coalesced revision");
+
+  // If a newer push arrives during a pass, finish_pass requests an immediate follow-up.
+  assert_true(tracker.note_push(revision_id{ 1, 20 }, current), "in-flight newer push accepted");
+  const auto mid_outcome = tracker.finish_pass(plan, revision_id{ 1, 15 });
+  assert_true(mid_outcome.kind == config_push_tracker::completion_kind::run_now,
+              "newer in-flight push triggers immediate follow-up pass");
+
+  // Unsatisfied target backs off, resets backoff on forward progress, ignores regressions,
+  // and forgets the target after max_retries failed retries.
+  const auto plan20 = tracker.begin_pass(revision_id{ 1, 15 });
+  assert_true(plan20.target.has_value() && *plan20.target == revision_id{ 1, 20 },
+              "target is 1.20");
+  const auto retry1 = tracker.finish_pass(plan20, revision_id{ 1, 15 });
+  assert_true(retry1.kind == config_push_tracker::completion_kind::retry_after,
+              "first miss enters backoff");
+  assert_eq(retry1.delay, 10ms, "first backoff is 10 ms");
+  assert_eq(retry1.retries, std::size_t{ 1 }, "retry count is 1");
+
+  const auto retry_progress = tracker.finish_pass(plan20, revision_id{ 1, 16 });
+  assert_true(retry_progress.kind == config_push_tracker::completion_kind::retry_after,
+              "progress to 1.16 resets backoff");
+  assert_eq(retry_progress.retries, std::size_t{ 1 }, "progress resets retry counter to 1");
+
+  for (std::size_t i = 1; i < config_push_tracker::max_retries; ++i) {
+    const auto observed = (i % 2 == 1) ? revision_id{ 1, 15 } : revision_id{ 1, 16 };
+    const auto out = tracker.finish_pass(plan20, observed);
+    assert_true(out.kind == config_push_tracker::completion_kind::retry_after,
+                "unfulfilled pass schedules retry without resetting on regression");
+    assert_eq(out.delay, config_push_retry_delay(i), "retry backoff matches schedule");
+  }
+  const auto exhausted = tracker.finish_pass(plan20, revision_id{ 1, 16 });
+  assert_true(exhausted.kind == config_push_tracker::completion_kind::exhausted,
+              "target exhausts after 20 retries");
+  assert_true(exhausted.target.has_value() && *exhausted.target == revision_id{ 1, 20 },
+              "exhaustion reports forgotten target");
+  assert_eq(exhausted.retries, config_push_tracker::max_retries, "reports 20 exhausted retries");
+  assert_false(tracker.has_pending(revision_id{ 1, 16 }), "exhausted target is forgotten");
+  assert_true(tracker.note_push(revision_id{ 1, 17 }, revision_id{ 1, 16 }),
+              "lower push accepted after exhausted target was forgotten");
+
+  // Unversioned push retries on failure and idles once a pass succeeds.
+  tracker.forget();
+  assert_true(tracker.note_push(std::nullopt, revision_id{ 1, 16 }), "unversioned push accepted");
+  const auto unv_plan = tracker.begin_pass(revision_id{ 1, 16 });
+  assert_true(unv_plan.should_run && unv_plan.unversioned && !unv_plan.target.has_value(),
+              "unversioned push schedules unversioned pass");
+  const auto unv_retry =
+    tracker.finish_pass(unv_plan, revision_id{ 1, 16 }, /*unversioned_succeeded=*/false);
+  assert_true(unv_retry.kind == config_push_tracker::completion_kind::retry_after,
+              "failed unversioned pass backs off");
+  const auto unv_plan2 = tracker.begin_pass(revision_id{ 1, 16 });
+  const auto unv_done =
+    tracker.finish_pass(unv_plan2, revision_id{ 1, 16 }, /*unversioned_succeeded=*/true);
+  assert_true(unv_done.kind == config_push_tracker::completion_kind::idle,
+              "successful unversioned pass returns idle");
+
+  // forget() invalidates in-flight passes from an earlier generation.
+  assert_true(tracker.note_push(revision_id{ 1, 60 }, revision_id{ 1, 50 }),
+              "old-generation push recorded");
+  const auto stale_plan = tracker.begin_pass(revision_id{ 1, 50 });
+  tracker.forget();
+  assert_false(tracker.has_pending(revision_id{ 1, 1 }), "forget clears pending target");
+  assert_true(tracker.note_push(revision_id{ 1, 2 }, revision_id{ 1, 1 }),
+              "new cluster push accepted after forget");
+  const auto stale_out = tracker.finish_pass(stale_plan, revision_id{ 1, 50 });
+  assert_true(stale_out.kind == config_push_tracker::completion_kind::idle,
+              "invalidated pass does not touch new-generation state");
+  assert_true(tracker.has_pending(revision_id{ 1, 1 }),
+              "new-generation target survives stale pass completion");
 }
 
 void
@@ -1769,7 +1951,15 @@ tests() -> test_suite
       { CASE(cluster_map_change_notification_rejects_truncated_headers_and_defers_config_json),
         {},
         timeout::instant },
-      { CASE(cluster_map_change_notification_takes_a_revision_only_from_sixteen_byte_extras),
+      { CASE(cluster_map_change_notification_parses_sixteen_and_four_byte_revision_extras),
+        {},
+        timeout::instant },
+      { CASE(get_cluster_config_accepts_empty_success_body_as_nothing_newer),
+        {},
+        timeout::instant },
+      { CASE(get_cluster_config_request_encodes_known_version_extras), {}, timeout::instant },
+      { CASE(
+          config_push_tracker_coalesces_retries_with_bounded_backoff_and_forgets_exhausted_target),
         {},
         timeout::instant },
       { CASE(parse_config_handles_null_optional_fields_legacy_nodes_and_rejects_invalid_types),

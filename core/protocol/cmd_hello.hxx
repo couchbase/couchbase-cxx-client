@@ -89,6 +89,16 @@ public:
     features_.emplace_back(hello_feature::clustermap_change_notification);
   }
 
+  void enable_clustermap_change_notification_brief()
+  {
+    features_.emplace_back(hello_feature::clustermap_change_notification_brief);
+  }
+
+  void enable_get_cluster_config_with_known_version()
+  {
+    features_.emplace_back(hello_feature::get_cluster_config_with_known_version);
+  }
+
   void enable_deduplicate_not_my_vbucket_clustermap()
   {
     features_.emplace_back(hello_feature::deduplicate_not_my_vbucket_clustermap);

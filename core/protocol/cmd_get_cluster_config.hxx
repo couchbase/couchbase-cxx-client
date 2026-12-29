@@ -29,9 +29,8 @@ namespace couchbase::core::protocol
 {
 
 auto
-parse_config(std::string_view input,
-             std::string_view endpoint_address,
-             std::uint16_t endpoint_port) -> topology::configuration;
+parse_config(std::string_view input, std::string_view endpoint_address, std::uint16_t endpoint_port)
+  -> topology::configuration;
 
 /**
  * Extracts the top-level (revEpoch, rev) revision from a JSON cluster configuration when its
@@ -59,6 +58,7 @@ private:
   topology::configuration config_{};
   std::optional<std::string_view> config_text_;
   std::optional<std::string> parse_error_{};
+  bool empty_reply_{ false };
 
 public:
   [[nodiscard]] auto config() -> const topology::configuration&
@@ -77,6 +77,12 @@ public:
     return parse_error_;
   }
 
+  /** True when a success response carried an empty value (0x1d known-version unchanged reply). */
+  [[nodiscard]] auto empty_reply() const -> bool
+  {
+    return empty_reply_;
+  }
+
   auto parse(key_value_status_code status,
              const header_buffer& header,
              std::uint8_t framing_extras_size,
@@ -92,6 +98,13 @@ public:
   using response_body_type = get_cluster_config_response_body;
   static const inline client_opcode opcode = client_opcode::get_cluster_config;
 
+  /**
+   * Attaches the 16-byte big-endian (epoch, rev) extras payload for known-version
+   * GET_CLUSTER_CONFIG (0x1d). Leaves extras empty when rev < 1 or epoch is outside
+   * kv_engine's accepted range (epoch >= 1, or absent / -1 for uninitialised epoch).
+   */
+  void known_version(const topology::configuration::revision_id& revision);
+
   [[nodiscard]] auto key() const -> const std::string&
   {
     return empty_string;
@@ -102,9 +115,9 @@ public:
     return empty_buffer;
   }
 
-  [[nodiscard]] auto extras() const -> const auto&
+  [[nodiscard]] auto extras() const -> const std::vector<std::byte>&
   {
-    return empty_buffer;
+    return extras_;
   }
 
   [[nodiscard]] auto value() const -> const auto&
@@ -114,8 +127,11 @@ public:
 
   [[nodiscard]] auto size() const -> std::size_t
   {
-    return 0;
+    return extras_.size();
   }
+
+private:
+  std::vector<std::byte> extras_{};
 };
 
 } // namespace couchbase::core::protocol
