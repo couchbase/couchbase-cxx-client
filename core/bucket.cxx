@@ -746,22 +746,15 @@ public:
                  index,
                  session.id(),
                  logger::system_data(fmt::format("{}:{}", hostname, port)));
-    session.on_config_push(make_session_push_handler());
+    const auto rollback_generation = rollback_generation_;
+    session.on_config_push(make_session_push_handler(rollback_generation));
     session.bootstrap(
-      [self = shared_from_this(), session](std::error_code err,
-                                           topology::configuration cfg) mutable -> void {
+      [self = shared_from_this(), session, rollback_generation](
+        std::error_code err, topology::configuration cfg) mutable -> void {
         if (err) {
           return self->remove_session(session.id());
         }
-        self->record_session_bootstrapped(session.bootstrap_address());
-        self->update_config(std::move(cfg));
-        self->publish_active_endpoints_for_session(session.id());
-        session.on_configuration_update(self);
-        session.share_applied_revision(self->applied_revision_);
-        session.on_stop([id = session.id(), self]() -> void {
-          self->remove_session(id);
-        });
-        self->drain_deferred_queue({});
+        self->finish_session_bootstrap(session, std::move(cfg), rollback_generation);
       },
       true,
       { { session.bootstrap_address(),
@@ -791,11 +784,56 @@ public:
     return false;
   }
 
-  void record_session_bootstrapped(const std::string& address)
+  [[nodiscard]] auto has_session_locked(const std::string& id) const -> bool
   {
-    const std::scoped_lock lock(sessions_mutex_);
-    ++session_bootstrap_seq_;
-    reconnect_schedule_.session_bootstrapped(address, std::chrono::steady_clock::now());
+    return std::any_of(sessions_.begin(), sessions_.end(), [&id](const auto& entry) {
+      return entry.second.id() == id;
+    });
+  }
+
+  void finish_session_bootstrap(io::mcbp_session& session,
+                                topology::configuration cfg,
+                                std::uint64_t expected_rollback_generation)
+  {
+    const auto session_id = session.id();
+    bool active{ false };
+    bool already_stopped{ false };
+    {
+      const std::scoped_lock lock(sessions_mutex_);
+      if (!closed_ && expected_rollback_generation == rollback_generation_ &&
+          has_session_locked(session_id)) {
+        if (session.is_stopped()) {
+          already_stopped = true;
+        } else {
+          ++session_bootstrap_seq_;
+          reconnect_schedule_.session_bootstrapped(session.bootstrap_address(),
+                                                   std::chrono::steady_clock::now());
+          session.on_configuration_update(
+            make_session_config_listener(expected_rollback_generation));
+          session.share_applied_revision(applied_revision_);
+          session.on_stop([id = session_id, self = shared_from_this()]() {
+            self->remove_session(id);
+          });
+          active = true;
+        }
+      }
+    }
+    if (already_stopped) {
+      remove_session(session_id);
+      return;
+    }
+    if (!active) {
+      session.stop(retry_reason::do_not_retry, "session superseded");
+      return;
+    }
+    if (session.is_stopped()) {
+      remove_session(session_id);
+      return;
+    }
+    static_cast<void>(
+      apply_config(std::move(cfg), std::nullopt, std::nullopt, expected_rollback_generation));
+    publish_active_endpoints_for_session(session_id);
+    drain_deferred_queue({});
   }
 
   void restart_sessions()
@@ -895,22 +933,15 @@ public:
                    kv_node_index,
                    session.id(),
                    logger::system_data(fmt::format("{}:{}", hostname, port)));
-      session.on_config_push(make_session_push_handler());
+      const auto rollback_generation = rollback_generation_;
+      session.on_config_push(make_session_push_handler(rollback_generation));
       session.bootstrap(
-        [self = shared_from_this(), session](std::error_code err,
-                                             topology::configuration cfg) mutable {
+        [self = shared_from_this(), session, rollback_generation](
+          std::error_code err, topology::configuration cfg) mutable {
           if (err) {
             return self->remove_session(session.id());
           }
-          self->record_session_bootstrapped(session.bootstrap_address());
-          self->update_config(std::move(cfg));
-          self->publish_active_endpoints_for_session(session.id());
-          session.on_configuration_update(self);
-          session.share_applied_revision(self->applied_revision_);
-          session.on_stop([id = session.id(), self]() {
-            self->remove_session(id);
-          });
-          self->drain_deferred_queue({});
+          self->finish_session_bootstrap(session, std::move(cfg), rollback_generation);
         },
         true,
         { { session.bootstrap_address(),
@@ -983,6 +1014,7 @@ public:
                                                         name_,
                                                         known_features_,
                                                         stats_collector_);
+    std::uint64_t initial_rollback_generation{ 0 };
     {
       // Publish the in-flight session so close() can stop it if the cluster is torn down before
       // this bootstrap completes; otherwise the continuation below (which captures new_session)
@@ -996,10 +1028,14 @@ public:
         return handler(errc::common::request_canceled, {});
       }
       bootstrapping_session_ = new_session;
+      initial_rollback_generation = rollback_generation_;
     }
-    new_session.on_config_push(make_session_push_handler());
-    new_session.bootstrap([self = shared_from_this(), new_session, h = std::move(handler)](
-                            std::error_code ec, topology::configuration cfg) mutable {
+    new_session.on_config_push(make_session_push_handler(initial_rollback_generation));
+    new_session.bootstrap([self = shared_from_this(),
+                           new_session,
+                           initial_rollback_generation,
+                           h = std::move(handler)](std::error_code ec,
+                                                   topology::configuration cfg) mutable {
       if (ec) {
         self->remove_session(new_session.id());
         {
@@ -1076,15 +1112,15 @@ public:
           // a concurrent close() finds it in exactly one of the two containers (never neither).
           const std::scoped_lock lock(self->sessions_mutex_);
           self->bootstrapping_session_.reset();
-          if (self->closed_) {
-            // The bucket was closed while this session was still bootstrapping (close() sets
-            // closed_ before it swaps the session maps). Do not register callbacks or add it to
-            // sessions_: a session established after close() would be stranded, and its on_stop
-            // handler could post restart_sessions() during shutdown. Stop it here instead -- no
-            // on_stop is registered, so stopping under the lock cannot re-enter remove_session().
-            new_session.stop(retry_reason::do_not_retry, "bucket closed");
+          if (self->closed_ || initial_rollback_generation != self->rollback_generation_) {
+            // The bucket was closed or rolled back while this session was still bootstrapping. Do
+            // not register callbacks or add it to sessions_: no on_stop is registered, so stopping
+            // under the lock cannot re-enter remove_session().
+            new_session.stop(retry_reason::do_not_retry,
+                             self->closed_ ? "bucket closed" : "session superseded");
           } else {
-            new_session.on_configuration_update(self);
+            new_session.on_configuration_update(
+              self->make_session_config_listener(initial_rollback_generation));
             new_session.share_applied_revision(self->applied_revision_);
             new_session.on_stop([id = new_session.id(), self]() {
               self->remove_session(id);
@@ -1094,7 +1130,8 @@ public:
           }
         }
         if (established) {
-          self->update_config(cfg);
+          static_cast<void>(
+            self->apply_config(cfg, std::nullopt, std::nullopt, initial_rollback_generation));
           self->drain_deferred_queue({});
           self->start_config_polling();
         }
@@ -1145,7 +1182,6 @@ public:
       previous->stop(retry_reason::do_not_retry);
     }
     auto session = std::move(*session_opt);
-    session.on_config_push(make_session_push_handler());
     session.bootstrap([self = shared_from_this(), session, generation](
                         std::error_code ec, topology::configuration cfg) mutable {
       {
@@ -1314,6 +1350,7 @@ public:
     std::uint32_t active_opaque{ 0 };
     std::uint32_t config_generation{ 0 };
     std::uint64_t session_bootstrap_seq{ 0 };
+    std::uint64_t rollback_generation{ 0 };
     config_push_tracker::pass_plan push_plan{};
     bool completed{ false };
     bool saw_answer{ false };
@@ -1328,22 +1365,60 @@ public:
     }
   };
 
+  class session_config_listener : public config_listener
+  {
+  public:
+    session_config_listener(std::weak_ptr<bucket_impl> bucket, std::uint64_t rollback_generation)
+      : bucket_{ std::move(bucket) }
+      , rollback_generation_{ rollback_generation }
+    {
+    }
+
+    void update_config(topology::configuration config) override
+    {
+      if (auto self = bucket_.lock(); self != nullptr) {
+        static_cast<void>(
+          self->apply_config(std::move(config), std::nullopt, std::nullopt, rollback_generation_));
+      }
+    }
+
+  private:
+    std::weak_ptr<bucket_impl> bucket_;
+    std::uint64_t rollback_generation_;
+  };
+
+  [[nodiscard]] auto make_session_config_listener(std::uint64_t rollback_generation)
+    -> std::shared_ptr<config_listener>
+  {
+    return std::make_shared<session_config_listener>(weak_from_this(), rollback_generation);
+  }
+
+  [[nodiscard]] auto is_poll_rollback_generation_current(std::uint64_t rollback_generation) -> bool
+  {
+    const std::scoped_lock lock(poll_mutex_);
+    return !closed_ && rollback_generation == poll_rollback_generation_;
+  }
+
   void on_config_push_router(io::config_push_handler router)
   {
     const std::scoped_lock lock(push_router_mutex_);
     push_router_ = std::move(router);
   }
 
-  [[nodiscard]] auto make_session_push_handler() -> io::config_push_handler
+  [[nodiscard]] auto make_session_push_handler(std::uint64_t rollback_generation)
+    -> io::config_push_handler
   {
-    return [weak_self = weak_from_this()](
+    return [weak_self = weak_from_this(), rollback_generation](
              std::string_view key, std::optional<topology::configuration::revision_id> revision) {
       auto self = weak_self.lock();
       if (!self || self->closed_) {
         return;
       }
       if (key == self->name_) {
-        self->handle_config_push(revision);
+        self->handle_config_push(revision, rollback_generation);
+        return;
+      }
+      if (!self->is_poll_rollback_generation_current(rollback_generation)) {
         return;
       }
       io::config_push_handler router{};
@@ -1361,7 +1436,8 @@ public:
     };
   }
 
-  void handle_config_push(std::optional<topology::configuration::revision_id> revision)
+  void handle_config_push(std::optional<topology::configuration::revision_id> revision,
+                          std::optional<std::uint64_t> expected_rollback_generation = std::nullopt)
   {
     if (closed_) {
       return;
@@ -1369,7 +1445,8 @@ public:
     bool start_now = false;
     {
       const std::scoped_lock lock(poll_mutex_);
-      if (closed_) {
+      if (closed_ || (expected_rollback_generation.has_value() &&
+                      *expected_rollback_generation != poll_rollback_generation_)) {
         return;
       }
       if (!push_coordinator_.note_push_locked(revision, applied_revision_->current())) {
@@ -1569,7 +1646,8 @@ public:
           return;
         }
         if (!result.ec && result.config.has_value() && !self->closed_) {
-          self->update_config(std::move(*result.config));
+          static_cast<void>(self->apply_config(
+            std::move(*result.config), std::nullopt, std::nullopt, state->rollback_generation));
         }
         bool schedule_followup = false;
         bool post_push_followup = false;
@@ -1698,6 +1776,7 @@ public:
                               std::optional<std::uint64_t> retry_token = std::nullopt)
   {
     config_push_tracker::pass_plan push_plan{};
+    std::uint64_t initial_poll_rollback_generation{ 0 };
     {
       const std::scoped_lock lock(poll_mutex_);
       if (closed_) {
@@ -1715,16 +1794,19 @@ public:
         return;
       }
       push_plan = *plan;
+      initial_poll_rollback_generation = poll_rollback_generation_;
     }
     std::vector<io::mcbp_session> candidates{};
     std::uint32_t poll_config_generation{ 0 };
     std::uint64_t poll_session_bootstrap_seq{ 0 };
+    std::uint64_t poll_rollback_generation{ 0 };
     bool no_sessions{ false };
     {
       const std::shared_lock config_lock(config_mutex_);
       const std::shared_lock lock(sessions_mutex_);
       poll_config_generation = config_generation_;
       poll_session_bootstrap_seq = session_bootstrap_seq_;
+      poll_rollback_generation = rollback_generation_;
       no_sessions = sessions_.empty();
       if (!no_sessions) {
         candidates.reserve(sessions_.size());
@@ -1789,10 +1871,12 @@ public:
     state->candidates = std::move(candidates);
     state->config_generation = poll_config_generation;
     state->session_bootstrap_seq = poll_session_bootstrap_seq;
+    state->rollback_generation = poll_rollback_generation;
     state->push_plan = push_plan;
     {
       const std::scoped_lock lock(poll_mutex_);
-      if (closed_) {
+      if (closed_ || poll_rollback_generation != initial_poll_rollback_generation ||
+          poll_rollback_generation != poll_rollback_generation_) {
         return;
       }
       if (active_poll_ != nullptr) {
@@ -1976,7 +2060,9 @@ public:
 
   auto apply_config(topology::configuration config,
                     std::optional<io::mcbp_session> recovered_session,
-                    std::optional<std::uint64_t> recovered_generation) -> bool
+                    std::optional<std::uint64_t> recovered_generation,
+                    std::optional<std::uint64_t> expected_rollback_generation = std::nullopt)
+    -> bool
   {
     std::vector<topology::configuration::node> added{};
     std::vector<topology::configuration::node> removed{};
@@ -1992,6 +2078,7 @@ public:
     std::uint64_t published_config_seq{ 0 };
     std::vector<std::string> applied_kv_endpoints{};
     std::vector<io::mcbp_session> dropped_sessions{};
+    std::optional<std::pair<io::mcbp_session, std::uint32_t>> poll_to_cancel{};
     {
       const std::scoped_lock lock(config_mutex_, sessions_mutex_);
       // One read for the whole section. A close() that sets closed_ after this read swaps sessions_
@@ -2001,6 +2088,14 @@ public:
           (closed || *recovered_generation != rebootstrap_generation_)) {
         superseded = true;
         bucket_closed = closed;
+        if (recovered_session) {
+          dropped_sessions.push_back(std::move(*recovered_session));
+          recovered_session.reset();
+        }
+      }
+      if (!superseded && expected_rollback_generation.has_value() &&
+          *expected_rollback_generation != rollback_generation_) {
+        superseded = true;
         if (recovered_session) {
           dropped_sessions.push_back(std::move(*recovered_session));
           recovered_session.reset();
@@ -2077,10 +2172,35 @@ public:
           }
           previous_config = std::move(config_);
           config_ = std::make_shared<topology::configuration>(config);
+          const bool revision_rolled_back = config.force && previous_config != nullptr &&
+                                            config.revision() < previous_config->revision();
+          if (revision_rolled_back) {
+            ++rollback_generation_;
+            reconnect_schedule_ =
+              io::reconnect_schedule{ io::kv_reconnect_backoff, io::kv_stable_session_age };
+            // Reset expiry alongside cancelling so may_connect() cannot treat a cancelled future
+            // deadline as an armed restart wait.
+            restart_timer_.expires_at(asio::steady_timer::time_point::min());
+          }
           if (config.force) {
             applied_revision_->reset(config.revision(), config_);
             const std::scoped_lock poll_lock(poll_mutex_);
             push_coordinator_.forget_locked();
+            if (revision_rolled_back) {
+              poll_rollback_generation_ = rollback_generation_;
+              pending_followup_poll_ = false;
+              if (active_poll_ != nullptr) {
+                active_poll_->completed = true;
+                active_poll_->timer.cancel();
+                if (active_poll_->active_session.has_value()) {
+                  poll_to_cancel.emplace(*active_poll_->active_session,
+                                         active_poll_->active_opaque);
+                  active_poll_->active_session.reset();
+                  active_poll_->active_opaque = 0;
+                }
+                active_poll_.reset();
+              }
+            }
           } else {
             applied_revision_->advance(config.revision(), config_);
           }
@@ -2105,8 +2225,8 @@ public:
           }
           configured_ = true;
 
-          if (!closed && (recovered_session.has_value() || !added.empty() || !removed.empty() ||
-                          sequence_changed)) {
+          if (!closed && (revision_rolled_back || recovered_session.has_value() || !added.empty() ||
+                          !removed.empty() || sequence_changed)) {
             std::map<size_t, io::mcbp_session> new_sessions{};
 
             const auto kv_nodes = config.kv_node_count();
@@ -2131,31 +2251,33 @@ public:
                                     recovered_session->bootstrap_port_number() == port));
 
               bool reused_session{ false };
-              for (auto it = sessions_.begin(); it != sessions_.end(); ++it) {
-                if (it->second.bootstrap_hostname() == hostname &&
-                    it->second.bootstrap_port_number() == port) {
-                  // When a recovered session targets this node, only keep an existing session if it
-                  // is already bootstrapped and healthy; otherwise replace it with the recovered
-                  // one.
-                  if (recovered_matches_node &&
-                      (!it->second.is_bootstrapped() || it->second.is_stopped())) {
-                    continue;
+              if (!revision_rolled_back) {
+                for (auto it = sessions_.begin(); it != sessions_.end(); ++it) {
+                  if (it->second.bootstrap_hostname() == hostname &&
+                      it->second.bootstrap_port_number() == port) {
+                    // When a recovered session targets this node, only keep an existing session if
+                    // it is already bootstrapped and healthy; otherwise replace it with the
+                    // recovered one.
+                    if (recovered_matches_node &&
+                        (!it->second.is_bootstrapped() || it->second.is_stopped())) {
+                      continue;
+                    }
+                    CB_LOG_DEBUG(R"({} rev={}, preserve session="{}", address="{}", index={}->{})",
+                                 log_prefix_,
+                                 config.rev_str(),
+                                 it->second.id(),
+                                 logger::system_data(it->second.bootstrap_address()),
+                                 it->first,
+                                 next_index);
+                    new_sessions.insert_or_assign(next_index, std::move(it->second));
+                    reused_session = true;
+                    sessions_.erase(it);
+                    if (recovered_matches_node) {
+                      dropped_sessions.push_back(std::move(*recovered_session));
+                      recovered_session.reset();
+                    }
+                    break;
                   }
-                  CB_LOG_DEBUG(R"({} rev={}, preserve session="{}", address="{}", index={}->{})",
-                               log_prefix_,
-                               config.rev_str(),
-                               it->second.id(),
-                               logger::system_data(it->second.bootstrap_address()),
-                               it->first,
-                               next_index);
-                  new_sessions.insert_or_assign(next_index, std::move(it->second));
-                  reused_session = true;
-                  sessions_.erase(it);
-                  if (recovered_matches_node) {
-                    dropped_sessions.push_back(std::move(*recovered_session));
-                    recovered_session.reset();
-                  }
-                  break;
                 }
               }
               if (reused_session) {
@@ -2166,7 +2288,8 @@ public:
                 auto session = std::move(*recovered_session);
                 recovered_session.reset();
                 *reconnect_schedule_.connect_attempts(fmt::format("{}:{}", hostname, port)) = 0;
-                session.on_configuration_update(shared_from_this());
+                session.on_config_push(make_session_push_handler(rollback_generation_));
+                session.on_configuration_update(make_session_config_listener(rollback_generation_));
                 session.share_applied_revision(applied_revision_);
                 session.on_stop([id = session.id(), self = shared_from_this()]() {
                   self->remove_session(id);
@@ -2205,9 +2328,10 @@ public:
                            session.id(),
                            logger::system_data(fmt::format("{}:{}", hostname, port)),
                            next_index);
-              session.on_config_push(make_session_push_handler());
+              const auto rollback_generation = rollback_generation_;
+              session.on_config_push(make_session_push_handler(rollback_generation));
               session.bootstrap(
-                [self = shared_from_this(), session, idx = next_index](
+                [self = shared_from_this(), session, idx = next_index, rollback_generation](
                   std::error_code err, topology::configuration cfg) mutable {
                   if (err) {
                     CB_LOG_DEBUG(
@@ -2219,15 +2343,7 @@ public:
                       err.message());
                     return self->remove_session(session.id());
                   }
-                  self->record_session_bootstrapped(session.bootstrap_address());
-                  self->update_config(std::move(cfg));
-                  self->publish_active_endpoints_for_session(session.id());
-                  session.on_configuration_update(self);
-                  session.share_applied_revision(self->applied_revision_);
-                  session.on_stop([id = session.id(), self]() {
-                    self->remove_session(id);
-                  });
-                  self->drain_deferred_queue({});
+                  self->finish_session_bootstrap(session, std::move(cfg), rollback_generation);
                 },
                 true,
                 { { session.bootstrap_address(),
@@ -2295,6 +2411,9 @@ public:
       topology::log_accepted_config(name_, previous_config.get(), config);
     } else if (current_revision && config.revision() < *current_revision) {
       topology::log_older_config(name_, *current_revision, config);
+    }
+    if (poll_to_cancel.has_value()) {
+      static_cast<void>(poll_to_cancel->first.discard(poll_to_cancel->second));
     }
     // Stop dropped sessions synchronously after releasing sessions_mutex_ (stop() fires on_stop ->
     // remove_session(), which re-acquires the mutex) so bucket-capturing handlers are cleared
@@ -2661,6 +2780,8 @@ private:
   bool heartbeat_is_followup_{ false };
   bool rebalancing_{ false };
   std::uint64_t poll_config_generation_{ 0 };
+  // Mirrors rollback_generation_ under poll_mutex_ to linearize push/poll fencing with rollback.
+  std::uint64_t poll_rollback_generation_{ 0 };
   bool pending_followup_poll_{ false };
   std::shared_ptr<config_poll_state> active_poll_{};
   config_push_coordinator push_coordinator_;
@@ -2710,6 +2831,7 @@ private:
   std::optional<io::mcbp_session> bootstrapping_session_{};
   std::optional<io::mcbp_session> rebootstrap_session_{};
   std::uint64_t rebootstrap_generation_{ 0 };
+  std::uint64_t rollback_generation_{ 0 };
   mutable std::shared_mutex sessions_mutex_{};
   std::atomic_size_t round_robin_next_{ 0 };
 };
