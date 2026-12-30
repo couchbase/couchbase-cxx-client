@@ -19,8 +19,8 @@
 
 #include "framework/test_framework.hxx"
 
-// BoringSSL's vendored headers are passed via -I so they take precedence over system OpenSSL;
-// suppress C-style cast and GNU extension warnings emitted by BoringSSL's own headers under
+// BoringSSL's vendored headers are passed via -I so they take precedence over system OpenSSL.
+// Suppress C-style cast, useless cast and GNU extension warnings emitted by those headers under
 // -Werror.
 #if defined(__clang__) || defined(__GNUC__)
 #pragma GCC diagnostic push
@@ -30,6 +30,8 @@
 #if defined(__clang__)
 #pragma clang diagnostic ignored "-Wgnu-anonymous-struct"
 #pragma clang diagnostic ignored "-Wnested-anon-types"
+#elif defined(__GNUC__)
+#pragma GCC diagnostic ignored "-Wuseless-cast"
 #endif
 #include <openssl/bio.h>
 #include <openssl/ec.h>
