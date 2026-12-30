@@ -1271,7 +1271,7 @@ component::execute(const operations::query_request& request,
   auto meta_received = std::make_shared<bool>(false);
   auto stream = std::make_shared<row_stream_state>();
   if (request.row_callback) {
-    stream->callback = std::move(*request.row_callback);
+    stream->callback = *request.row_callback;
   }
 
   return dispatch_server_stream<query_v1::QueryResponse>(
@@ -1383,7 +1383,7 @@ component::execute(const operations::analytics_request& request,
   auto meta_received = std::make_shared<bool>(false);
   auto stream = std::make_shared<row_stream_state>();
   if (request.row_callback) {
-    stream->callback = std::move(*request.row_callback);
+    stream->callback = *request.row_callback;
   }
 
   return dispatch_server_stream<analytics_v1::AnalyticsQueryResponse>(

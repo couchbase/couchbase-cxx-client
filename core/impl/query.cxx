@@ -221,7 +221,14 @@ dispatch_query_stream(const core::cluster& core,
                       std::unique_ptr<observability_recorder> obs_rec,
                       query_stream_handler&& handler)
 {
-  if (!request.adhoc) {
+  const bool uses_protostellar = [&core]() {
+    if (core.is_protostellar()) {
+      return true;
+    }
+    auto [ec, origin] = core.origin();
+    return !ec && origin.uses_protostellar();
+  }();
+  if (!request.adhoc && !uses_protostellar) {
     // Prepared statements rely on buffered retry/replay, so they cannot be streamed live. Run the
     // buffered path and replay the already-parsed result through a buffered query_stream — no JSON
     // re-serialization or re-parsing — so callers observe identical semantics to the adhoc path.

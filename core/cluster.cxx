@@ -625,7 +625,7 @@ make_protostellar_kv_closed_response(const Request& request) -> typename Request
 
 template<class Request>
 auto
-make_protostellar_http_closed_response(Request& request, const io::retry_context<false>& retries) ->
+make_protostellar_http_closed_response(Request& request, const retry_request& retries) ->
   typename Request::response_type
 {
   using response_type = typename Request::response_type;
@@ -2008,36 +2008,48 @@ public:
   }
 
   // Retry for non-KV couchbase2 operations (query/analytics/search/view/management). These
-  // HTTP-shaped requests carry no retry_context, so the retry state lives here: a heap
-  // retry_context threaded across re-dispatches, mutated in place so the strategy sees the
-  // accumulated attempts. In practice only service_not_available (a transport UNAVAILABLE -- the
-  // call never reached a server) arises on this path: retry_reason_for is shared with the KV path
-  // and can also report key_value_locked, which no query/analytics/search/view/management response
-  // produces. The strategy permits service_not_available for non-idempotent ops too, so the fixed
-  // retry_context<false> idempotency is not load-bearing. The strategy is the origin
-  // default (these requests have no per-request override). Like the KV path, retries are bounded by
-  // the strategy and by an overall deadline stamped before the first attempt: the request's own
-  // timeout when it carries one, the per-service default otherwise. Every attempt is therefore
-  // bounded, including the first.
-  //
-  // This overload stamps that deadline; the one below carries it. Taking a plain time_point rather
-  // than an optional keeps "no deadline yet" unrepresentable once the loop has started.
+  // HTTP-shaped requests carry no retry_context, so a heap retry_context_base is threaded across
+  // re-dispatches with the per-operation retry_strategy (falling back to the cluster default),
+  // runtime idempotency derived from operation_kind_for(), and client_context_id as identifier.
+  // Retries are bounded by the strategy and by an overall deadline stamped before the first
+  // attempt.
   template<class Request, class Handler>
   void execute_protostellar_http(Request request, Handler&& handler)
   {
     const auto default_timeout = timeout_for<Request>(make_component_timeouts(origin_.options()));
     const auto deadline = io::saturating_steady_expiry(request.timeout.value_or(default_timeout));
-    execute_protostellar_http(
-      std::move(request),
-      std::forward<Handler>(handler),
-      std::make_shared<io::retry_context<false>>(origin_.options().default_retry_strategy_),
-      deadline);
+    std::shared_ptr<retry_strategy> strategy{};
+    if constexpr (io::http_traits::supports_retry_strategy_v<Request>) {
+      strategy = request.retry_strategy;
+    }
+    if (!strategy) {
+      strategy = origin_.options().default_retry_strategy_;
+    }
+    std::string identifier{};
+    if constexpr (has_client_context_id<Request>::value) {
+      if (request.client_context_id.has_value()) {
+        identifier = *request.client_context_id;
+      } else {
+        identifier = uuid::to_string(uuid::random());
+        if constexpr (std::is_same_v<Request, operations::query_request> ||
+                      std::is_same_v<Request, operations::analytics_request>) {
+          request.client_context_id = identifier;
+        }
+      }
+    }
+    const bool idempotent =
+      protostellar::operation_kind_for(request) == protostellar::operation_kind::read_only;
+    execute_protostellar_http(std::move(request),
+                              std::forward<Handler>(handler),
+                              std::make_shared<io::retry_context_base>(
+                                std::move(strategy), std::move(identifier), idempotent),
+                              deadline);
   }
 
   template<class Request, class Handler>
   void execute_protostellar_http(Request request,
                                  Handler&& handler,
-                                 std::shared_ptr<io::retry_context<false>> retries,
+                                 std::shared_ptr<io::retry_context_base> retries,
                                  std::chrono::steady_clock::time_point deadline)
   {
     // Re-read through the locked accessor on every attempt: a retry re-enters this
@@ -4777,6 +4789,16 @@ cluster::query_stream(operations::query_request request,
                       utils::movable_function<void(couchbase::core::query_stream,
                                                    error_context::query)>&& handler) const
 {
+  if (impl_->uses_couchbase2_scheme()) {
+    error_context::query ctx{};
+    ctx.ec = errc::common::feature_not_available;
+    ctx.statement = request.statement;
+    ctx.client_context_id = request.client_context_id.has_value() ? *request.client_context_id
+                                                                  : uuid::to_string(uuid::random());
+    ctx.method = "POST";
+    ctx.path = "/query/service";
+    return handler({}, std::move(ctx));
+  }
   if (const auto deadline = io::saturating_steady_expiry(
         request.timeout.value_or(impl_->default_timeout_for(service_type::query)));
       impl_->defer_until_open(
@@ -4934,6 +4956,16 @@ cluster::analytics_query_stream(
   utils::movable_function<void(couchbase::core::analytics_stream, error_context::analytics)>&&
     handler) const
 {
+  if (impl_->uses_couchbase2_scheme()) {
+    error_context::analytics ctx{};
+    ctx.ec = errc::common::feature_not_available;
+    ctx.statement = request.statement;
+    ctx.client_context_id = request.client_context_id.has_value() ? *request.client_context_id
+                                                                  : uuid::to_string(uuid::random());
+    ctx.method = "POST";
+    ctx.path = "/query/service";
+    return handler({}, std::move(ctx));
+  }
   if (const auto deadline = io::saturating_steady_expiry(
         request.timeout.value_or(impl_->default_timeout_for(service_type::analytics)));
       impl_->defer_until_open(
