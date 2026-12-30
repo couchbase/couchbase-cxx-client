@@ -19,6 +19,7 @@
 # pushed image digest with that key, and upserts a single PR comment with local
 # and CI run commands.
 #
+#   bin/fit-performer-pr.rb prepare META_DIR [OPTIONS]
 #   bin/fit-performer-pr.rb resolve-tag [OPTIONS]
 #   bin/fit-performer-pr.rb tag [OPTIONS]
 #   bin/fit-performer-pr.rb comment [OPTIONS]
@@ -42,6 +43,8 @@ module FitPerformerPr
   DEFAULT_SERVER_URL = "https://github.com"
   DEFAULT_BOT_LOGIN = "github-actions[bot]"
   SHORT_SHA_LENGTH = 12
+  ARTIFACT_BYTE_LIMIT = 4096
+  TRUSTED_FORK_ASSOCIATIONS = %w[OWNER MEMBER].freeze
 
   TICKET_PREFIX = /\A[A-Z][A-Z0-9]+\z/
   TICKET_TAG = /\A[A-Z][A-Z0-9]+-[0-9]+\z/
@@ -92,6 +95,19 @@ module FitPerformerPr
     msg.empty? ? out.to_s.strip : msg
   end
 
+  # Reads an untrusted artifact file without following symlinks and scrubs invalid UTF-8 bytes.
+  def read_artifact_file(dir, name, max_bytes: ARTIFACT_BYTE_LIMIT)
+    path = File.join(dir, name)
+    return nil unless File.lstat(path).file?
+
+    flags = File::RDONLY | File::BINARY
+    flags |= File::NOFOLLOW if defined?(File::NOFOLLOW)
+    raw = File.open(path, flags) { |f| f.read(max_bytes) }
+    raw.to_s.force_encoding(Encoding::UTF_8).scrub
+  rescue Errno::ENOENT, Errno::ENOTDIR, Errno::ELOOP
+    nil
+  end
+
   def extract_ticket(text, prefix)
     valid_prefix = validate!(prefix, TICKET_PREFIX, "ticket prefix")
     match = text.to_s.match(/(?<![A-Za-z0-9])#{Regexp.escape(valid_prefix)}-([0-9]+)(?![A-Za-z0-9])/i)
@@ -122,6 +138,13 @@ module FitPerformerPr
     File.open(path, "a") { |f| f.puts(line) }
   end
 
+  def skip_build(reason, outputs: {}, github_output: nil, step_summary: nil, out: $stdout)
+    out.puts("Skipping FIT performer image build: #{reason}")
+    write_outputs(github_output, outputs.merge("skip" => "true", "tag" => ""))
+    append_summary(step_summary, "Skipped FIT performer image build: #{reason}.")
+    0
+  end
+
   def resolve_tag(prefix:, title: nil, branch: nil, pr_number: nil, commit_sha: nil,
                   event_action: nil, previous_title: nil,
                   github_output: nil, step_summary: nil, out: $stdout)
@@ -142,19 +165,98 @@ module FitPerformerPr
                   end
 
     if skip_reason
-      out.puts("Skipping FIT performer image build: #{skip_reason}")
-      outputs["skip"] = "true"
-      outputs["tag"] = ""
-      write_outputs(github_output, outputs)
-      append_summary(step_summary, "Skipped FIT performer image build: #{skip_reason}.")
-      return 0
+      return skip_build(skip_reason, outputs: outputs, github_output: github_output,
+                                     step_summary: step_summary, out: out)
     end
 
     out.puts("Resolved FIT performer tag: #{tag}")
-    outputs["skip"] = "false"
-    outputs["tag"] = tag
-    write_outputs(github_output, outputs)
+    write_outputs(github_output, outputs.merge("skip" => "false", "tag" => tag))
     0
+  end
+
+  def fetch_pull_request(repository:, pr_number:, server_url:, runner:)
+    path = "/repos/#{repository}/pulls/#{pr_number}"
+    stdout, err, ok = runner.call([*gh_api_prefix(server_url), path])
+    raise Error, "gh api GET #{path} failed: #{command_error(stdout, err)}" unless ok
+
+    parsed = JSON.parse(stdout)
+    raise Error, "expected JSON object for pull request, got #{parsed.class}" unless parsed.is_a?(Hash)
+
+    parsed
+  rescue JSON::ParserError => e
+    raise Error, "failed to parse GitHub pull request JSON: #{e.message}"
+  end
+
+  def trusted_pull_request?(pr:, repository:, actor:, triggering_actor:)
+    return true if pr.dig("head", "repo", "full_name") == repository
+
+    pr_author = pr.dig("user", "login").to_s
+    return false if pr_author.empty?
+    return false unless TRUSTED_FORK_ASSOCIATIONS.include?(pr["author_association"])
+    return false unless pr.dig("head", "repo", "owner", "login") == pr_author
+
+    actor.to_s.strip == pr_author && triggering_actor.to_s.strip == pr_author
+  end
+
+  # Verifies a workflow_run artifact against live GitHub PR state and trust policy before resolving the ticket tag.
+  def prepare_workflow_run(meta_dir:, prefix:, repository:, head_sha:, head_repo:, head_branch:,
+                           actor:, triggering_actor:,
+                           server_url: DEFAULT_SERVER_URL, github_output: nil, step_summary: nil,
+                           runner: default_runner, out: $stdout)
+    valid_prefix = validate!(prefix, TICKET_PREFIX, "ticket prefix")
+    valid_repo = validate!(repository, REPOSITORY, "repository")
+    valid_sha = validate!(head_sha, COMMIT_SHA, "head SHA").downcase
+    valid_server = validate!(server_url.to_s.strip.sub(%r{/+\z}, ""), SERVER_URL, "server URL")
+
+    if head_repo.to_s.strip.empty? || head_branch.to_s.strip.empty?
+      return skip_build("triggering workflow run has no head repository or branch",
+                        github_output: github_output, step_summary: step_summary, out: out)
+    end
+
+    raw_pr = read_artifact_file(meta_dir, "pr-number", max_bytes: 32).to_s.strip
+    unless raw_pr.match?(PR_NUMBER)
+      return skip_build("missing or malformed pr-number metadata artifact",
+                        github_output: github_output, step_summary: step_summary, out: out)
+    end
+
+    pr = fetch_pull_request(repository: valid_repo, pr_number: raw_pr, server_url: valid_server, runner: runner)
+
+    unless pr["state"] == "open"
+      return skip_build("PR ##{raw_pr} is not open",
+                        github_output: github_output, step_summary: step_summary, out: out)
+    end
+
+    unless pr.dig("head", "sha").to_s.downcase == valid_sha
+      return skip_build("PR ##{raw_pr} head moved past #{valid_sha[0, SHORT_SHA_LENGTH]}",
+                        github_output: github_output, step_summary: step_summary, out: out)
+    end
+
+    unless pr.dig("head", "repo", "full_name") == head_repo.to_s.strip &&
+           pr.dig("head", "ref") == head_branch.to_s.strip
+      return skip_build("PR ##{raw_pr} head repository or branch does not match triggering run",
+                        github_output: github_output, step_summary: step_summary, out: out)
+    end
+
+    unless trusted_pull_request?(pr: pr, repository: valid_repo, actor: actor, triggering_actor: triggering_actor)
+      return skip_build("PR ##{raw_pr} is from an untrusted fork or actor",
+                        github_output: github_output, step_summary: step_summary, out: out)
+    end
+
+    event_action = read_artifact_file(meta_dir, "event-action", max_bytes: 64)&.strip
+    previous_title = read_artifact_file(meta_dir, "previous-title")
+
+    resolve_tag(
+      prefix: valid_prefix,
+      title: pr["title"],
+      branch: pr.dig("head", "ref"),
+      pr_number: raw_pr,
+      commit_sha: valid_sha,
+      event_action: event_action,
+      previous_title: previous_title,
+      github_output: github_output,
+      step_summary: step_summary,
+      out: out
+    )
   end
 
   def tag_image(pinned:, tag:, github_output: nil, step_summary: nil, runner: default_runner, out: $stdout)
@@ -279,6 +381,39 @@ module FitPerformerPr
       out.puts("Created comment on PR ##{valid_pr}")
     end
     0
+  end
+
+  def run_prepare(argv, env: ENV, runner: default_runner, out: $stdout)
+    opts = {
+      prefix: env.fetch("TICKET_PREFIX", nil),
+      repository: env.fetch("GITHUB_REPOSITORY", nil),
+      head_sha: env.fetch("HEAD_SHA", nil),
+      head_repo: env.fetch("HEAD_REPO", nil),
+      head_branch: env.fetch("HEAD_BRANCH", nil),
+      actor: env.fetch("RUN_ACTOR", nil),
+      triggering_actor: env.fetch("TRIGGERING_ACTOR", nil),
+      server_url: env_or_default(env, "GITHUB_SERVER_URL", DEFAULT_SERVER_URL),
+      github_output: env.fetch("GITHUB_OUTPUT", nil),
+      step_summary: env.fetch("GITHUB_STEP_SUMMARY", nil),
+    }
+
+    OptionParser.new do |o|
+      o.banner = "usage: bin/fit-performer-pr.rb prepare META_DIR [OPTIONS]"
+      o.on("--ticket-prefix PREFIX", "Jira project key prefix (e.g. CXXCBC, RCBC, PCBC)") { |v| opts[:prefix] = v }
+      o.on("--repository OWNER/REPO", "GitHub repository") { |v| opts[:repository] = v }
+      o.on("--head-sha SHA", "Expected PR head commit SHA from workflow_run") { |v| opts[:head_sha] = v }
+      o.on("--head-repo OWNER/REPO", "Expected PR head repository from workflow_run") { |v| opts[:head_repo] = v }
+      o.on("--head-branch BRANCH", "Expected PR head branch from workflow_run") { |v| opts[:head_branch] = v }
+      o.on("--actor LOGIN", "Actor login from workflow_run") { |v| opts[:actor] = v }
+      o.on("--triggering-actor LOGIN", "Triggering actor login from workflow_run") { |v| opts[:triggering_actor] = v }
+      o.on("--server-url URL", "GitHub server URL (default: https://github.com)") { |v| opts[:server_url] = v }
+      o.on("--github-output PATH", "Path to GITHUB_OUTPUT file") { |v| opts[:github_output] = v }
+      o.on("--step-summary PATH", "Path to GITHUB_STEP_SUMMARY file") { |v| opts[:step_summary] = v }
+    end.parse!(argv)
+
+    raise Error, "usage: bin/fit-performer-pr.rb prepare META_DIR [OPTIONS]" unless argv.size == 1
+
+    prepare_workflow_run(meta_dir: argv[0], **opts, runner: runner, out: out)
   end
 
   def run_resolve_tag(argv, env: ENV, out: $stdout)
@@ -441,10 +576,9 @@ module FitPerformerPr
         check(failures, "resolve_tag summary records skip", File.read(skip_sum).include?("CXXCBC-<digits>"))
 
         edit_same_out = File.join(dir, "edit_same_output")
-        edit_same_sum = File.join(dir, "edit_same_summary")
         rc_same = FitPerformerPr.resolve_tag(
           prefix: "CXXCBC", title: "CXXCBC-1399: fix title typo", previous_title: "CXXCBC-1399: fix tpyo",
-          event_action: "edited", github_output: edit_same_out, step_summary: edit_same_sum, out: io
+          event_action: "edited", github_output: edit_same_out, out: io
         )
         check(failures, "edited unchanged ticket skips", rc_same.zero? && File.read(edit_same_out).include?("skip=true\n"))
 
@@ -458,6 +592,125 @@ module FitPerformerPr
         check_error(failures, "write_outputs rejects newline") do
           FitPerformerPr.write_outputs(File.join(dir, "bad"), { "k" => "a\nb" })
         end
+      end
+    end
+
+    def sample_pr(overrides = {})
+      {
+        "state" => "open",
+        "title" => "CXXCBC-1407: publish PR FIT performer",
+        "author_association" => "MEMBER",
+        "user" => { "login" => "avsej" },
+        "head" => {
+          "sha" => "0123456789abcdef0123456789abcdef01234567",
+          "ref" => "fix-branch",
+          "repo" => { "full_name" => "avsej/couchbase-cxx-client", "owner" => { "login" => "avsej" } },
+        },
+      }.merge(overrides)
+    end
+
+    def run_prepare_case(dir, name, pr_json, meta_files: { "pr-number" => "1407\n" }, **overrides)
+      meta_dir = File.join(dir, name)
+      Dir.mkdir(meta_dir)
+      meta_files.each { |k, v| File.binwrite(File.join(meta_dir, k), v) }
+      out_file = File.join(dir, "#{name}.out")
+      runner = lambda { |_, stdin_data: nil| [JSON.generate(pr_json), "", true] }
+      params = {
+        meta_dir: meta_dir,
+        prefix: "CXXCBC",
+        repository: "couchbase/couchbase-cxx-client",
+        head_sha: "0123456789abcdef0123456789abcdef01234567",
+        head_repo: "avsej/couchbase-cxx-client",
+        head_branch: "fix-branch",
+        actor: "avsej",
+        triggering_actor: "avsej",
+        github_output: out_file,
+        runner: runner,
+        out: StringIO.new,
+      }.merge(overrides)
+      rc = FitPerformerPr.prepare_workflow_run(**params)
+      [rc, File.read(out_file)]
+    end
+
+    def test_prepare_workflow_run(failures)
+      Dir.mktmpdir("fit-performer-pr-prepare") do |dir|
+        rc, out = run_prepare_case(dir, "member_fork", sample_pr)
+        check(failures, "prepare allows MEMBER personal fork",
+              rc.zero? && out.include?("skip=false\n") && out.include?("tag=CXXCBC-1407\n") && out.include?("pr-number=1407\n"))
+
+        rc_owner, out_owner = run_prepare_case(dir, "owner_fork", sample_pr("author_association" => "OWNER"))
+        check(failures, "prepare allows OWNER personal fork", rc_owner.zero? && out_owner.include?("skip=false\n"))
+
+        same_repo_pr = sample_pr(
+          "author_association" => "CONTRIBUTOR",
+          "head" => sample_pr["head"].merge(
+            "repo" => { "full_name" => "couchbase/couchbase-cxx-client", "owner" => { "login" => "couchbase" } }
+          )
+        )
+        rc_same, out_same = run_prepare_case(dir, "same_repo", same_repo_pr,
+                                             head_repo: "couchbase/couchbase-cxx-client", actor: "anyone", triggering_actor: "anyone")
+        check(failures, "prepare allows same-repo PR", rc_same.zero? && out_same.include?("skip=false\n"))
+
+        third_party_fork = sample_pr(
+          "head" => sample_pr["head"].merge(
+            "repo" => { "full_name" => "shared/couchbase-cxx-client", "owner" => { "login" => "shared" } }
+          )
+        )
+        rc_third, out_third = run_prepare_case(dir, "third_party_fork", third_party_fork, head_repo: "shared/couchbase-cxx-client")
+        check(failures, "prepare skips non-personal fork", rc_third.zero? && out_third.include?("skip=true\n"))
+
+        rc_collab, out_collab = run_prepare_case(dir, "collab_fork", sample_pr("author_association" => "COLLABORATOR"))
+        check(failures, "prepare skips COLLABORATOR fork", rc_collab.zero? && out_collab.include?("skip=true\n"))
+
+        rc_actor, out_actor = run_prepare_case(dir, "spoofed_actor", sample_pr, actor: "other-user")
+        check(failures, "prepare skips mismatched actor", rc_actor.zero? && out_actor.include?("skip=true\n"))
+
+        rc_trig, out_trig = run_prepare_case(dir, "spoofed_trig_actor", sample_pr, triggering_actor: "other-user")
+        check(failures, "prepare skips mismatched triggering_actor", rc_trig.zero? && out_trig.include?("skip=true\n"))
+
+        rc_sha, out_sha = run_prepare_case(dir, "superseded_sha", sample_pr, head_sha: "fedcba9876543210")
+        check(failures, "prepare skips superseded SHA", rc_sha.zero? && out_sha.include?("skip=true\n"))
+
+        rc_repo, out_repo = run_prepare_case(dir, "mismatched_repo", sample_pr, head_repo: "evil/couchbase-cxx-client")
+        check(failures, "prepare skips mismatched head repo", rc_repo.zero? && out_repo.include?("skip=true\n"))
+
+        rc_branch, out_branch = run_prepare_case(dir, "mismatched_branch", sample_pr, head_branch: "other-branch")
+        check(failures, "prepare skips mismatched head branch", rc_branch.zero? && out_branch.include?("skip=true\n"))
+
+        rc_empty_repo, out_empty_repo = run_prepare_case(dir, "empty_head_repo", sample_pr, head_repo: "")
+        check(failures, "prepare skips empty head repo", rc_empty_repo.zero? && out_empty_repo.include?("skip=true\n"))
+
+        rc_closed, out_closed = run_prepare_case(dir, "closed_pr", sample_pr("state" => "closed"))
+        check(failures, "prepare skips closed PR", rc_closed.zero? && out_closed.include?("skip=true\n"))
+
+        rc_bad_pr, out_bad_pr = run_prepare_case(dir, "malformed_pr", sample_pr, meta_files: { "pr-number" => "abc\n" })
+        check(failures, "prepare skips malformed pr-number", rc_bad_pr.zero? && out_bad_pr.include?("skip=true\n"))
+
+        rc_bad_utf8, out_bad_utf8 = run_prepare_case(
+          dir, "invalid_utf8_prev", sample_pr,
+          meta_files: {
+            "pr-number" => "1407\n",
+            "event-action" => "edited\n",
+            "previous-title" => "CXXCBC-1407 \xFF\xFE #{'é' * 3000}".b,
+          }
+        )
+        check(failures, "prepare scrubs invalid/truncated UTF-8 artifact",
+              rc_bad_utf8.zero? && out_bad_utf8.include?("skip=true\n"))
+
+        symlink_dir = File.join(dir, "symlink_meta")
+        Dir.mkdir(symlink_dir)
+        target = File.join(dir, "secret")
+        File.write(target, "1407\n")
+        File.symlink(target, File.join(symlink_dir, "pr-number"))
+        sym_out = File.join(dir, "symlink.out")
+        rc_sym = FitPerformerPr.prepare_workflow_run(
+          meta_dir: symlink_dir, prefix: "CXXCBC", repository: "couchbase/couchbase-cxx-client",
+          head_sha: "0123456789abcdef", head_repo: "avsej/couchbase-cxx-client", head_branch: "fix-branch",
+          actor: "avsej", triggering_actor: "avsej",
+          github_output: sym_out, runner: lambda { |_, stdin_data: nil| raise "should not call gh" },
+          out: StringIO.new
+        )
+        check(failures, "prepare ignores symlinked artifact files", rc_sym.zero? && File.read(sym_out).include?("skip=true\n"))
       end
     end
 
@@ -627,6 +880,25 @@ module FitPerformerPr
       rc = FitPerformerPr.run_resolve_tag(["--ticket-prefix", "CXXCBC", "--pr-title", "CXXCBC-7: ok"], env: {}, out: io)
       check(failures, "CLI resolve-tag", rc.zero?)
 
+      Dir.mktmpdir("fit-performer-pr-cli") do |dir|
+        File.write(File.join(dir, "pr-number"), "1407\n")
+        pr_mock = lambda { |_, stdin_data: nil| [JSON.generate(sample_pr), "", true] }
+        rc_prep = FitPerformerPr.run_prepare(
+          [dir],
+          env: {
+            "TICKET_PREFIX" => "CXXCBC",
+            "GITHUB_REPOSITORY" => "couchbase/couchbase-cxx-client",
+            "HEAD_SHA" => "0123456789abcdef0123456789abcdef01234567",
+            "HEAD_REPO" => "avsej/couchbase-cxx-client",
+            "HEAD_BRANCH" => "fix-branch",
+            "RUN_ACTOR" => "avsej",
+            "TRIGGERING_ACTOR" => "avsej",
+          },
+          runner: pr_mock, out: io
+        )
+        check(failures, "CLI prepare", rc_prep.zero?)
+      end
+
       calls = []
       mock = lambda { |argv, stdin_data: nil| calls << argv; [argv.include?("--slurp") ? "[[]]" : "{}", "", true] }
       rc_comment = FitPerformerPr.run_comment(
@@ -645,6 +917,7 @@ module FitPerformerPr
       failures = []
       test_ticket_extraction(failures)
       test_resolve_tag(failures)
+      test_prepare_workflow_run(failures)
       test_validation_and_tag(failures)
       test_comment_rendering(failures)
       test_comment_upsert(failures)
@@ -659,11 +932,12 @@ module FitPerformerPr
 
     cmd = argv.shift
     case cmd
+    when "prepare" then run_prepare(argv)
     when "resolve-tag" then run_resolve_tag(argv)
     when "tag" then run_tag(argv)
     when "comment" then run_comment(argv)
     else
-      raise Error, "usage: bin/fit-performer-pr.rb {resolve-tag | tag | comment | --self-test}"
+      raise Error, "usage: bin/fit-performer-pr.rb {prepare | resolve-tag | tag | comment | --self-test}"
     end
   rescue OptionParser::ParseError, Error => e
     warn e.message

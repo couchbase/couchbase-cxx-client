@@ -1,0 +1,149 @@
+name: PR FIT performer publish
+
+# Publishes a FIT performer image tagged with the PR's Jira ticket key and
+# upserts a single PR comment with local and CI run commands. Runs on the
+# default branch after pr-fit-performer.yml finishes so fork PRs have write
+# permissions for GHCR and PR comments. prune-stale-images.yml deletes the
+# ticket tag 7 days after the last push.
+
+permissions: {}
+
+env:
+  # Repo-specific settings (override when porting to Ruby or PHP):
+  TICKET_PREFIX: CXXCBC
+  SDK_NAME: cxx
+  DOCKERFILE: tools/fit_performer/Dockerfile.Release
+  FIT_WORKFLOW: fit-test.yml
+
+on:
+  workflow_run:
+    workflows: [PR FIT performer]
+    types: [completed]
+
+jobs:
+  # Runs with read-only permissions and no concurrency group so skipped
+  # upstream runs (non-title edits, untrusted forks) and unchanged title edits
+  # never cancel an active Docker build in the publish job.
+  prepare:
+    name: Verify pull request and resolve ticket tag
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      skip: ${{ steps.resolve.outputs.skip || 'true' }}
+      pr-number: ${{ steps.resolve.outputs.pr-number }}
+      commit-sha: ${{ steps.resolve.outputs.commit-sha }}
+      tag: ${{ steps.resolve.outputs.tag }}
+
+    steps:
+      - name: Check whether upstream trigger job ran
+        id: upstream
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW_RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          ran=$(gh api "/repos/${GITHUB_REPOSITORY}/actions/runs/${WORKFLOW_RUN_ID}/jobs" \
+            --jq 'any(.jobs[]; .conclusion == "success")')
+          echo "ran=${ran}" >> "${GITHUB_OUTPUT}"
+
+      - name: Download pull request metadata
+        if: steps.upstream.outputs.ran == 'true'
+        timeout-minutes: 5
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pr-fit-performer-meta
+          path: ${{ runner.temp }}/pr-meta
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+
+      - name: Check out helper script from default branch
+        if: steps.upstream.outputs.ran == 'true'
+        timeout-minutes: 5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: bin/fit-performer-pr.rb
+          sparse-checkout-cone-mode: false
+
+      - name: Verify pull request and resolve ticket tag
+        id: resolve
+        if: steps.upstream.outputs.ran == 'true'
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SERVER_URL: ${{ github.server_url }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          RUN_ACTOR: ${{ github.event.workflow_run.actor.login }}
+          TRIGGERING_ACTOR: ${{ github.event.workflow_run.triggering_actor.login }}
+        run: ruby bin/fit-performer-pr.rb prepare "${RUNNER_TEMP}/pr-meta"
+
+  publish:
+    name: Publish PR FIT performer image
+    needs: prepare
+    if: needs.prepare.outputs.skip == 'false'
+    concurrency:
+      group: pr-fit-performer-publish-pr-${{ needs.prepare.outputs.pr-number }}
+      cancel-in-progress: true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+      pull-requests: write
+
+    steps:
+      # Stage the helper script from the default branch into RUNNER_TEMP before
+      # sdk-docker-build-action checks out the PR commit into the workspace.
+      - name: Check out helper script from default branch
+        timeout-minutes: 5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: .fit-pr-helper
+          persist-credentials: false
+          sparse-checkout: bin/fit-performer-pr.rb
+          sparse-checkout-cone-mode: false
+
+      - name: Stage helper script
+        timeout-minutes: 5
+        run: |
+          cp .fit-pr-helper/bin/fit-performer-pr.rb "${RUNNER_TEMP}/fit-performer-pr.rb"
+          rm -rf .fit-pr-helper
+
+      # Build the immutable verified head commit SHA.
+      - name: Build and publish FIT performer image
+        id: build
+        timeout-minutes: 75
+        uses: couchbaselabs/sdk-docker-build-action@9ebcad6d35c4390a79e768eafd5eef2cfacc82a4 # v1
+        with:
+          sdk: ${{ env.SDK_NAME }}
+          ref: ${{ needs.prepare.outputs.commit-sha }}
+          dockerfile: ${{ env.DOCKERFILE }}
+
+      - name: Tag image with Jira ticket key
+        id: tag
+        timeout-minutes: 5
+        env:
+          PINNED_IMAGE: ${{ steps.build.outputs.pinned-image }}
+          TICKET_TAG: ${{ needs.prepare.outputs.tag }}
+        run: ruby "${RUNNER_TEMP}/fit-performer-pr.rb" tag
+
+      - name: Comment on pull request
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE: ${{ steps.tag.outputs.image }}
+          PR_NUMBER: ${{ needs.prepare.outputs.pr-number }}
+          COMMIT_SHA: ${{ needs.prepare.outputs.commit-sha }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SERVER_URL: ${{ github.server_url }}
+        run: ruby "${RUNNER_TEMP}/fit-performer-pr.rb" comment
