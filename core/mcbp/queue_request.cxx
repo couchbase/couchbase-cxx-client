@@ -18,6 +18,7 @@
 #include "queue_request.hxx"
 
 #include "../operation_map.hxx"
+#include "core/logger/logger.hxx"
 #include "core/service_type.hxx"
 #include "core/stats/periodic_stats_collector.hxx"
 #include "core/stats/stats_recorder.hxx"
@@ -114,14 +115,16 @@ cancel_timer(std::shared_ptr<asio::steady_timer> timer)
 } // namespace
 
 auto
-queue_request::internal_cancel(std::error_code reason) -> bool
+queue_request::claim_terminal(std::error_code reason,
+                              bool deliver_callback,
+                              std::shared_ptr<queue_response> response,
+                              queue_callback& immediate_cb) -> bool
 {
   {
     const std::scoped_lock lock(processing_mutex_);
 
     if (bool expected_state{ false };
         !is_completed_.compare_exchange_strong(expected_state, true)) {
-      // someone already completed this request
       return false;
     }
 
@@ -134,6 +137,20 @@ queue_request::internal_cancel(std::error_code reason) -> bool
     if (auto* waiting_in = waiting_in_.load(); waiting_in) {
       waiting_in->remove_request(shared_from_this());
     }
+
+    if (deliver_callback) {
+      if (active_persistent_callbacks_ > 0) {
+        terminal_callback_pending_ = true;
+        terminal_response_ = std::move(response);
+        terminal_error_ = reason;
+      } else {
+        immediate_cb = std::move(callback_);
+      }
+    } else if (active_persistent_callbacks_ > 0) {
+      clear_callback_on_idle_ = true;
+    } else {
+      callback_ = {};
+    }
   }
 
   end_dispatch_span();
@@ -141,14 +158,20 @@ queue_request::internal_cancel(std::error_code reason) -> bool
   return true;
 }
 
+auto
+queue_request::internal_cancel(std::error_code reason) -> bool
+{
+  queue_callback unused{};
+  return claim_terminal(reason, /* deliver_callback = */ false, {}, unused);
+}
+
 void
 queue_request::cancel(std::error_code error)
 {
-  if (internal_cancel(error)) {
-    // Move callback_ before invoking to release any captured state (e.g. shared_ptr cycles)
-    // as soon as the callback returns rather than retaining it for the lifetime of the request.
-    auto cb = std::move(callback_);
-    cb({}, shared_from_this(), error);
+  auto self = shared_from_this();
+  queue_callback cb{};
+  if (claim_terminal(error, /* deliver_callback = */ true, {}, cb) && cb) {
+    cb({}, std::move(self), error);
   }
 }
 
@@ -311,24 +334,88 @@ queue_request::end_dispatch_span(dispatch_attempt attempt)
 void
 queue_request::try_callback(std::shared_ptr<queue_response> response, std::error_code error)
 {
+  auto self = shared_from_this();
   if (persistent_) {
+    if (error) {
+      queue_callback cb{};
+      if (claim_terminal(error, /* deliver_callback = */ true, response, cb) && cb) {
+        cb(std::move(response), std::move(self), error);
+      }
+      return;
+    }
+
     {
       const std::scoped_lock lock(processing_mutex_);
-      cancel_timer(std::move(deadline_));
       cancel_timer(std::move(retry_backoff_));
-    }
-    if (error) {
-      if (internal_cancel(error)) {
-        // Move callback_ before invoking to release any captured state (e.g. shared_ptr cycles).
-        auto cb = std::move(callback_);
-        return cb(std::move(response), shared_from_this(), error);
+      if (is_completed_.load() || !callback_) {
+        return;
       }
-    } else if (!is_completed_) {
-      return callback_(std::move(response), shared_from_this(), error);
+      ++active_persistent_callbacks_;
+    }
+
+    struct deferred_terminal {
+      queue_callback cb{};
+      std::shared_ptr<queue_response> resp{};
+      std::error_code ec{};
+    };
+
+    struct persistent_callback_guard {
+      std::shared_ptr<queue_request> req;
+      bool finished{ false };
+
+      [[nodiscard]] auto finish() -> deferred_terminal
+      {
+        finished = true;
+        deferred_terminal out{};
+        queue_callback discarded{};
+        {
+          const std::scoped_lock lock(req->processing_mutex_);
+          --req->active_persistent_callbacks_;
+          if (req->active_persistent_callbacks_ == 0) {
+            if (req->terminal_callback_pending_) {
+              req->terminal_callback_pending_ = false;
+              out.cb = std::move(req->callback_);
+              out.resp = std::move(req->terminal_response_);
+              out.ec = req->terminal_error_;
+            } else if (req->clear_callback_on_idle_) {
+              req->clear_callback_on_idle_ = false;
+              discarded = std::move(req->callback_);
+            }
+          }
+        }
+        return out;
+      }
+
+      ~persistent_callback_guard()
+      {
+        if (finished) {
+          return;
+        }
+        // Only reached when callback_() exited via exception. Keep destructor noexcept-safe.
+        auto pending = finish();
+        if (pending.cb) {
+          try {
+            pending.cb(std::move(pending.resp), req, pending.ec);
+          } catch (const std::exception& e) {
+            CB_LOG_WARNING("deferred terminal callback threw during stack unwind: {}", e.what());
+          } catch (...) {
+            CB_LOG_WARNING("deferred terminal callback threw unknown exception during unwind");
+          }
+        }
+      }
+    };
+
+    persistent_callback_guard guard{ self };
+    callback_(std::move(response), self, error);
+    // Run deferred terminal delivery outside the destructor so user exceptions propagate normally.
+    auto pending = guard.finish();
+    if (pending.cb) {
+      pending.cb(std::move(pending.resp), self, pending.ec);
     }
     return;
   }
 
+  queue_callback cb{};
   {
     const std::scoped_lock lock(processing_mutex_);
     if (bool expected_state{ false };
@@ -337,13 +424,13 @@ queue_request::try_callback(std::shared_ptr<queue_response> response, std::error
     }
     cancel_timer(std::move(deadline_));
     cancel_timer(std::move(retry_backoff_));
+    cb = std::move(callback_);
   }
   end_dispatch_span();
   count_failure(error);
-  // Move callback_ before invoking to release any captured state (e.g. shared_ptr cycles)
-  // as soon as the callback returns.
-  auto cb = std::move(callback_);
-  return cb(std::move(response), shared_from_this(), error);
+  if (cb) {
+    cb(std::move(response), std::move(self), error);
+  }
 }
 
 void

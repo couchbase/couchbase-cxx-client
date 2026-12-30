@@ -17,6 +17,8 @@
 
 #include "streams.hxx"
 
+#include "steady_clock_utils.hxx"
+
 #include "core/cluster_options.hxx"
 #include "core/logger/logger.hxx"
 #include "core/utils/instance_id.hxx"
@@ -871,7 +873,7 @@ public:
         compute_staggered_attempt_limit(options.max_attempts, options.interval, options.timeout))
     , interval_(options.interval)
     , start_time_(std::chrono::steady_clock::now())
-    , deadline_(start_time_ + options.timeout)
+    , deadline_(saturating_steady_expiry(start_time_, options.timeout))
     , owner_pid_(utils::current_process_id())
     , dialer_(std::move(dialer))
     , handler_(std::move(handler))
@@ -937,7 +939,13 @@ private:
     if (finished_ || attempts_started_ >= max_attempts_) {
       return;
     }
-    const auto next_fire = start_time_ + interval_ * attempts_started_;
+    const auto step = clamp_steady_duration(interval_);
+    const auto attempts = static_cast<std::chrono::steady_clock::rep>(attempts_started_);
+    const auto max_rep = std::chrono::steady_clock::duration::max().count();
+    const auto offset = (step.count() > 0 && attempts > max_rep / step.count())
+                          ? std::chrono::steady_clock::duration::max()
+                          : step * attempts;
+    const auto next_fire = saturating_steady_expiry(start_time_, offset);
     if (next_fire >= deadline_) {
       return;
     }

@@ -21,6 +21,7 @@
 #include "core/error_context/key_value.hxx"
 #include "core/impl/replica_utils.hxx"
 #include "core/impl/with_cancellation.hxx"
+#include "core/io/steady_clock_utils.hxx"
 #include "core/logger/redaction.hxx"
 #include "core/operations/document_get.hxx"
 #include "core/operations/document_get_replica.hxx"
@@ -62,8 +63,8 @@ struct get_any_replica_request {
   template<typename Core, typename Handler>
   void execute(Core core, Handler handler)
   {
-    const auto deadline = std::chrono::steady_clock::now() +
-                          timeout.value_or(core->default_timeout_for(service_type::key_value));
+    const auto deadline = io::saturating_steady_expiry(
+      timeout.value_or(core->default_timeout_for(service_type::key_value)));
     core->with_bucket_configuration(
       id.bucket(),
       deadline,
@@ -159,43 +160,42 @@ struct get_any_replica_request {
               },
             };
             ctx->add_cancellation_token(req.cancel_token);
-            core->execute(
-              std::move(req), [ctx, subop_span](auto&& resp) {
-                {
-                  if (subop_span->uses_tags()) {
-                    subop_span->add_tag(tracing::attributes::op::retry_count,
-                                        resp.ctx.retry_attempts());
-                  }
-                  subop_span->end();
+            core->execute(std::move(req), [ctx, subop_span](auto&& resp) {
+              {
+                if (subop_span->uses_tags()) {
+                  subop_span->add_tag(tracing::attributes::op::retry_count,
+                                      resp.ctx.retry_attempts());
                 }
-                handler_type local_handler;
-                std::vector<std::shared_ptr<impl::cancellation_token>> cancel_tokens;
-                {
-                  std::scoped_lock lock(ctx->mutex_);
-                  if (ctx->done_) {
+                subop_span->end();
+              }
+              handler_type local_handler;
+              std::vector<std::shared_ptr<impl::cancellation_token>> cancel_tokens;
+              {
+                std::scoped_lock lock(ctx->mutex_);
+                if (ctx->done_) {
+                  return;
+                }
+                --ctx->expected_responses_;
+                if (resp.ctx.ec()) {
+                  if (ctx->expected_responses_ > 0) {
+                    // just ignore the response
                     return;
                   }
-                  --ctx->expected_responses_;
-                  if (resp.ctx.ec()) {
-                    if (ctx->expected_responses_ > 0) {
-                      // just ignore the response
-                      return;
-                    }
-                    // consider document irretrievable and give up
-                    resp.ctx.override_ec(errc::key_value::document_irretrievable);
-                  }
-                  ctx->done_ = true;
-                  std::swap(local_handler, ctx->handler_);
-                  cancel_tokens = ctx->get_cancellation_tokens();
+                  // consider document irretrievable and give up
+                  resp.ctx.override_ec(errc::key_value::document_irretrievable);
                 }
-                for (const auto& token : cancel_tokens) {
-                  token->cancel();
-                }
-                if (local_handler) {
-                  return local_handler(response_type{
-                    std::move(resp.ctx), std::move(resp.value), resp.cas, resp.flags, true });
-                }
-              });
+                ctx->done_ = true;
+                std::swap(local_handler, ctx->handler_);
+                cancel_tokens = ctx->get_cancellation_tokens();
+              }
+              for (const auto& token : cancel_tokens) {
+                token->cancel();
+              }
+              if (local_handler) {
+                return local_handler(response_type{
+                  std::move(resp.ctx), std::move(resp.value), resp.cas, resp.flags, true });
+              }
+            });
           } else {
             impl::with_cancellation<get_request> req{
               {

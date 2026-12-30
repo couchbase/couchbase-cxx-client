@@ -38,6 +38,7 @@
 #include "mcbp_session.hxx"
 #include "mcbp_traits.hxx"
 #include "retry_orchestrator.hxx"
+#include "steady_clock_utils.hxx"
 
 #include <couchbase/build_config.hxx>
 #include <couchbase/durability_level.hxx>
@@ -115,11 +116,21 @@ public:
     if (closed_) {
       return false;
     }
+    if (duration <= std::chrono::milliseconds::zero()) {
+      if (timer_.has_value()) {
+        timer_->cancel();
+      }
+      // asio::io_context::executor_type::defer always enqueues asynchronously, never inline.
+      asio::defer(ctx_, [h = std::forward<Handler>(handler)]() mutable {
+        h(std::error_code{});
+      });
+      return true;
+    }
     if (!timer_.has_value()) {
       timer_.emplace(ctx_);
       constructed_.store(true, std::memory_order_release);
     }
-    timer_->expires_after(duration);
+    timer_->expires_at(io::saturating_steady_expiry(duration));
     timer_->async_wait(std::forward<Handler>(handler));
     return true;
   }
@@ -247,7 +258,9 @@ struct mcbp_command
   std::chrono::time_point<std::chrono::steady_clock> started_at_{
     std::chrono::steady_clock::now()
   };
-  std::chrono::time_point<std::chrono::steady_clock> deadline_expiry_{ started_at_ + timeout_ };
+  std::chrono::time_point<std::chrono::steady_clock> deadline_expiry_{
+    io::saturating_steady_expiry(started_at_, timeout_)
+  };
   std::optional<std::chrono::microseconds> last_server_duration_{};
   std::chrono::microseconds total_server_duration_{};
   // Bucket-local monotonic config generation (0 = unset).
@@ -330,7 +343,8 @@ struct mcbp_command
     handler_ = std::move(handler);
     // The queue holds a strong reference until the deadline fires, stop() runs, or complete()
     // removes it.
-    manager_->deadlines().add(this->shared_from_this(), timeout_, &deadline_expiry_);
+    manager_->deadlines().add(
+      this->shared_from_this(), io::clamp_steady_duration(timeout_), &deadline_expiry_);
 
     if constexpr (is_cancellable_operation_v<Request>) {
       request.cancel_token->setup([weak_self = this->weak_from_this()] {
@@ -376,7 +390,13 @@ struct mcbp_command
     }
     const auto observed = claim_completion();
     if ((observed & state_completed) != 0) {
+      if (wire_response_.command == this) {
+        report_wire_response_orphan();
+      }
       return;
+    }
+    if (wire_response_.command == this) {
+      wire_response_.completed_by_answer = true;
     }
     const bool published = (observed & state_published) != 0;
     if (published && session_ && opaque_) {
@@ -545,9 +565,12 @@ struct mcbp_command
     }
 
     const auto reason = retry_reason::key_value_collection_outdated;
-    const auto backoff =
+    const auto decision =
       io::retry_orchestrator::decide_retry(manager_, this->shared_from_this(), reason);
-    if (!backoff.has_value()) {
+    if (decision.is_timed_out()) {
+      return cancel(retry_reason::do_not_retry, /* is_timeout = */ true);
+    }
+    if (!decision.should_retry()) {
       CB_LOG_TRACE(R"({} not retrying unknown collection for "{}", attempts={}, id="{}")",
                    session_ ? session_->log_prefix() : manager_->log_prefix(),
                    logger::document(request.id),
@@ -576,13 +599,13 @@ struct mcbp_command
       R"({} unknown collection response for "{}", backoff={}ms, time_left={}ms, attempts={}, id="{}")",
       session_ ? session_->log_prefix() : manager_->log_prefix(),
       logger::document(request.id),
-      backoff->count(),
-      std::chrono::duration_cast<std::chrono::milliseconds>(deadline_expiry_ -
-                                                            std::chrono::steady_clock::now())
+      decision.backoff.count(),
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+        io::saturating_steady_remaining(deadline_expiry_, std::chrono::steady_clock::now()))
         .count(),
       request.retries.retry_attempts(),
       id());
-    retry_backoff.schedule(*backoff, [self = this->shared_from_this()](std::error_code ec) {
+    retry_backoff.schedule(decision.backoff, [self = this->shared_from_this()](std::error_code ec) {
       if (ec == asio::error::operation_aborted) {
         return;
       }
@@ -1151,7 +1174,8 @@ private:
       telemetry_recorder->update_counter(app_telemetry_counter::kv_r_total);
       if (ec == errc::common::unambiguous_timeout || ec == errc::common::ambiguous_timeout) {
         telemetry_recorder->update_counter(app_telemetry_counter::kv_r_timedout);
-        auto time_left = deadline_expiry_ - std::chrono::steady_clock::now();
+        auto time_left =
+          io::saturating_steady_remaining(deadline_expiry_, std::chrono::steady_clock::now());
         CB_LOG_TRACE(R"([{}] timeout operation id="{}", {}, key="{}", partition={}, time_left={})",
                      session_readable && session_ ? session_->log_prefix() : manager_->log_prefix(),
                      id(),

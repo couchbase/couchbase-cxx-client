@@ -23,6 +23,7 @@
 #include "core/impl/replica_utils.hxx"
 #include "core/impl/subdoc/command.hxx"
 #include "core/impl/with_cancellation.hxx"
+#include "core/io/steady_clock_utils.hxx"
 #include "core/logger/redaction.hxx"
 #include "core/operations/document_lookup_in.hxx"
 #include "core/operations/operation_traits.hxx"
@@ -83,8 +84,8 @@ struct lookup_in_any_replica_request {
   template<typename Core, typename Handler>
   void execute(Core core, Handler handler)
   {
-    const auto deadline = std::chrono::steady_clock::now() +
-                          timeout.value_or(core->default_timeout_for(service_type::key_value));
+    const auto deadline = io::saturating_steady_expiry(
+      timeout.value_or(core->default_timeout_for(service_type::key_value)));
     core->with_bucket_configuration(
       id.bucket(),
       deadline,

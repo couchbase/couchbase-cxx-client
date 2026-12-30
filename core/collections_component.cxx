@@ -20,6 +20,7 @@
 #include "collection_id_cache_entry.hxx"
 #include "collections_component_unit_test_api.hxx"
 #include "core/collections_options.hxx"
+#include "core/io/steady_clock_utils.hxx"
 #include "core/logger/logger.hxx"
 #include "core/logger/redaction.hxx"
 #include "core/mcbp/big_endian.hxx"
@@ -40,6 +41,7 @@
 #include <couchbase/retry_reason.hxx>
 #include <couchbase/scope.hxx>
 
+#include <asio/defer.hpp>
 #include <asio/error.hpp>
 #include <asio/io_context.hpp>
 #include <asio/steady_timer.hpp>
@@ -260,12 +262,15 @@ public:
       }
       return mcbp::unknown_collection_outcome::declined;
     }
-    constexpr auto max_steady_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-      std::chrono::steady_clock::duration::max());
-    const auto backoff =
-      std::clamp(action.duration(), std::chrono::milliseconds::zero(), max_steady_ms);
+    const auto backoff = action.duration();
+    if (backoff <= std::chrono::milliseconds::zero()) {
+      asio::defer(io_, [self = shared_from_this(), request]() {
+        self->re_queue(request);
+      });
+      return mcbp::unknown_collection_outcome::retried;
+    }
     auto timer = std::make_shared<asio::steady_timer>(io_);
-    timer->expires_after(backoff);
+    timer->expires_at(io::saturating_steady_expiry(backoff));
     timer->async_wait([self = shared_from_this(), request](auto error) {
       if (error == asio::error::operation_aborted) {
         return;
@@ -336,7 +341,7 @@ public:
 
     if (options.timeout != std::chrono::milliseconds::zero()) {
       auto timer = std::make_shared<asio::steady_timer>(io_);
-      timer->expires_after(options.timeout);
+      timer->expires_at(io::saturating_steady_expiry(options.timeout));
       timer->async_wait([req](auto error) {
         if (error == asio::error::operation_aborted) {
           return;

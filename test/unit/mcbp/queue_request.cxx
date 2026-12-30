@@ -30,13 +30,17 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <future>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <system_error>
+#include <thread>
+#include <vector>
 
 namespace couchbase::test
 {
@@ -44,6 +48,7 @@ namespace
 {
 using couchbase::core::mcbp::queue_callback;
 using couchbase::core::mcbp::queue_request;
+using couchbase::core::mcbp::queue_response;
 
 auto
 make_get_request(queue_callback&& cb) -> std::shared_ptr<queue_request>
@@ -451,6 +456,149 @@ set_timers_on_completed_request_cancel_immediately([[maybe_unused]] context& ctx
   assert_true(backoff_observer.expired(), "cancelled backoff timer releases captured state");
   assert_true(deadline_observer.expired(), "cancelled deadline timer releases captured state");
 }
+
+void
+persistent_request_keeps_deadline_across_non_terminal_frames([[maybe_unused]] context& ctx)
+{
+  asio::io_context io;
+  int non_terminal_frames = 0;
+  std::error_code terminal_ec{};
+  int terminal_calls = 0;
+
+  auto req = make_get_request([&](const std::shared_ptr<queue_response>& /*resp*/,
+                                  const std::shared_ptr<queue_request>& /*request*/,
+                                  std::error_code ec) {
+    if (ec) {
+      ++terminal_calls;
+      terminal_ec = ec;
+    } else {
+      ++non_terminal_frames;
+    }
+  });
+  req->persistent_ = true;
+
+  auto deadline_timer = std::make_shared<asio::steady_timer>(io);
+  deadline_timer->expires_after(std::chrono::milliseconds{ 40 });
+  deadline_timer->async_wait([req](std::error_code ec) {
+    if (ec == asio::error::operation_aborted) {
+      return;
+    }
+    req->cancel(couchbase::errc::common::unambiguous_timeout);
+  });
+  req->set_deadline(std::move(deadline_timer));
+
+  req->try_callback(std::make_shared<queue_response>(couchbase::core::mcbp::packet{}), {});
+  req->try_callback(std::make_shared<queue_response>(couchbase::core::mcbp::packet{}), {});
+  assert_eq(non_terminal_frames, 2, "both non-terminal frames delivered");
+  assert_eq(terminal_calls, 0, "request stays open after non-terminal frames");
+
+  io.run();
+  assert_eq(terminal_calls, 1, "deadline timer stayed armed and fired after non-terminal frames");
+  assert_eq(terminal_ec,
+            std::error_code{ couchbase::errc::common::unambiguous_timeout },
+            "deadline cancelled persistent request with unambiguous_timeout");
+}
+
+void
+persistent_request_serializes_concurrent_and_reentrant_cancel([[maybe_unused]] context& ctx)
+{
+  // Re-entrant cancel() inside a non-terminal callback does not deadlock and runs terminal
+  // delivery after the non-terminal frame returns.
+  {
+    std::vector<std::string> events{};
+    auto req = make_get_request([&events](const std::shared_ptr<queue_response>& /*resp*/,
+                                          const std::shared_ptr<queue_request>& request,
+                                          std::error_code ec) {
+      if (!ec) {
+        events.emplace_back("frame-start");
+        request->cancel(couchbase::errc::common::request_canceled);
+        events.emplace_back("frame-end");
+      } else {
+        events.emplace_back("terminal:" + std::to_string(ec.value()));
+      }
+    });
+    req->persistent_ = true;
+
+    req->try_callback(std::make_shared<queue_response>(couchbase::core::mcbp::packet{}), {});
+    assert_eq(events.size(), std::size_t{ 3 }, "non-terminal completes before deferred terminal");
+    assert_eq(events[0], std::string{ "frame-start" }, "frame started first");
+    assert_eq(events[1], std::string{ "frame-end" }, "frame finished before terminal callback");
+    assert_eq(events[2],
+              "terminal:" + std::to_string(
+                              std::error_code{ couchbase::errc::common::request_canceled }.value()),
+              "terminal callback ran once after frame returned");
+  }
+
+  // Concurrent cancel() on another thread while a non-terminal callback executes never races on
+  // callback_ storage and delivers the terminal error once after the frame completes.
+  for (int round = 0; round < 50; ++round) {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool in_frame = false;
+    bool release_frame = false;
+    std::atomic_int frame_calls{ 0 };
+    std::atomic_int terminal_calls{ 0 };
+    std::error_code terminal_ec{};
+
+    auto sentinel = std::make_shared<int>(round);
+    std::weak_ptr<int> sentinel_observer = sentinel;
+
+    auto req = make_get_request([sentinel = std::move(sentinel),
+                                 &mu,
+                                 &cv,
+                                 &in_frame,
+                                 &release_frame,
+                                 &frame_calls,
+                                 &terminal_calls,
+                                 &terminal_ec](const std::shared_ptr<queue_response>& /*resp*/,
+                                               const std::shared_ptr<queue_request>& /*request*/,
+                                               std::error_code ec) {
+      if (!ec) {
+        {
+          const std::scoped_lock lock(mu);
+          in_frame = true;
+        }
+        cv.notify_all();
+        std::unique_lock lock(mu);
+        cv.wait(lock, [&release_frame] {
+          return release_frame;
+        });
+        if (*sentinel >= 0) {
+          frame_calls.fetch_add(1, std::memory_order_relaxed);
+        }
+      } else {
+        terminal_ec = ec;
+        terminal_calls.fetch_add(1, std::memory_order_relaxed);
+      }
+    });
+    req->persistent_ = true;
+
+    std::thread canceler([&]() {
+      {
+        std::unique_lock lock(mu);
+        cv.wait(lock, [&in_frame] {
+          return in_frame;
+        });
+      }
+      req->cancel(couchbase::errc::common::unambiguous_timeout);
+      {
+        const std::scoped_lock lock(mu);
+        release_frame = true;
+      }
+      cv.notify_all();
+    });
+
+    req->try_callback(std::make_shared<queue_response>(couchbase::core::mcbp::packet{}), {});
+    canceler.join();
+
+    assert_eq(frame_calls.load(), 1, "non-terminal frame finished using live callback state");
+    assert_eq(terminal_calls.load(), 1, "terminal callback ran exactly once");
+    assert_eq(terminal_ec,
+              std::error_code{ couchbase::errc::common::unambiguous_timeout },
+              "terminal error propagated");
+    assert_true(sentinel_observer.expired(), "callback captures released after terminal delivery");
+  }
+}
 } // namespace
 
 auto
@@ -479,6 +627,8 @@ tests() -> test_suite
       { CASE(a_persistent_dispatch_span_sums_every_frame_and_ends_at_the_final_one) },
       { CASE(a_dispatch_span_without_a_response_ends_on_cancel_with_no_result) },
       { CASE(set_timers_on_completed_request_cancel_immediately) },
+      { CASE(persistent_request_keeps_deadline_across_non_terminal_frames), {}, timeout::fast },
+      { CASE(persistent_request_serializes_concurrent_and_reentrant_cancel), {}, timeout::slow },
     },
   };
 }

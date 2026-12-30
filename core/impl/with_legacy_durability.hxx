@@ -21,7 +21,9 @@
 
 #include "core/timeout_defaults.hxx"
 
+#include "core/io/steady_clock_utils.hxx"
 #include <couchbase/persist_to.hxx>
+
 #include <couchbase/replicate_to.hxx>
 
 #include <chrono>
@@ -47,7 +49,7 @@ struct with_legacy_durability : public mutation_request {
       budget = ec ? timeout_defaults::key_value_durable_timeout
                   : origin.options().key_value_durable_timeout;
     }
-    const auto deadline = std::chrono::steady_clock::now() + *budget;
+    const auto deadline = io::saturating_steady_expiry(*budget);
     mutation_request::timeout = budget;
     auto id = mutation_request::id;
     core.execute(std::move(static_cast<mutation_request&>(*this)),
