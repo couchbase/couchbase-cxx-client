@@ -426,10 +426,10 @@ class mcbp_session_impl
       session_->flush();
     }
 
-    void complete(std::error_code ec)
+    void complete(std::error_code ec, std::optional<topology::configuration> cfg = {})
     {
       if (bool expected_state{ false }; stopped_.compare_exchange_strong(expected_state, true)) {
-        session_->invoke_bootstrap_handler(ec);
+        session_->invoke_bootstrap_handler(ec, std::move(cfg));
       }
     }
 
@@ -787,9 +787,9 @@ class mcbp_session_impl
                                             last_bootstrap_error_.error_message);
                   return complete(errc::network::configuration_not_available);
                 }
-                session_->update_configuration(with_source(
+                auto accepted = session_->update_configuration(with_source(
                   cfg, info, false, resp.body().config_text().value_or(std::string_view{})));
-                complete({});
+                complete({}, std::move(accepted));
               } else if (resp.status() == key_value_status_code::not_found) {
                 auto error_msg =
                   fmt::format("kv_engine node does not have configuration propagated yet "
@@ -968,9 +968,7 @@ class mcbp_session_impl
                 } else if (session_ != nullptr && resp.body().config_text().has_value()) {
                   const auto& cfg = resp.body().config();
                   const bool missing_bucket_vbmap =
-                    session_->bucket_name_.has_value() &&
-                    cfg.node_locator != topology::configuration::node_locator_type::ketama &&
-                    (!cfg.vbmap || cfg.vbmap->empty());
+                    session_->requires_vbucket_map(cfg) && (!cfg.vbmap || cfg.vbmap->empty());
                   const bool empty_vbmap = cfg.vbmap && cfg.vbmap->empty();
                   if (!missing_bucket_vbmap && !empty_vbmap) {
                     if (session_->bucket_name_.has_value() &&
@@ -1542,6 +1540,12 @@ public:
   {
     const std::scoped_lock lock(config_mutex_);
     return origin_.options().network;
+  }
+
+  [[nodiscard]] auto requires_vbucket_map(const topology::configuration& config) const -> bool
+  {
+    return bucket_name_.has_value() &&
+           config.node_locator != topology::configuration::node_locator_type::ketama;
   }
 
   [[nodiscard]] auto has_usable_network_address(const topology::configuration& config) const -> bool
@@ -2572,17 +2576,19 @@ public:
     const bool bucket_applicable =
       received->node_locator == topology::configuration::node_locator_type::ketama ||
       received->vbmap;
-    if (config_ && config_->vbmap && !bucket_applicable) {
-      // The bucket rejects this config and schedules a poll. It does not replace config_, or the
-      // valid config of the same revision would be ignored as a duplicate. The checks above compare
-      // with config_, so last_mapless_rev_ prevents a repeated delivery.
-      if (last_mapless_rev_ && !(*last_mapless_rev_ < rev)) {
-        CB_LOG_TRACE("{} received a configuration without a vbucket map again (rev={}), ignoring",
-                     log_prefix_,
-                     received->rev_str());
-        return std::nullopt;
+    if (requires_vbucket_map(*received) && !received->vbmap) {
+      // The bucket rejects this config and schedules a poll. Keep config_ unchanged so a valid
+      // config of the same revision still applies. After bootstrap, last_mapless_rev_ drops
+      // repeated deliveries of the same revision without a map.
+      if (bootstrapped_) {
+        if (last_mapless_rev_ && !(*last_mapless_rev_ < rev)) {
+          CB_LOG_TRACE("{} received a configuration without a vbucket map again (rev={}), ignoring",
+                       log_prefix_,
+                       received->rev_str());
+          return std::nullopt;
+        }
+        last_mapless_rev_ = rev;
       }
-      last_mapless_rev_ = rev;
     } else {
       config_ = received;
       last_rejected_network_rev_.reset();
@@ -2921,7 +2927,8 @@ private:
     stage_ = connection_stage::none;
   }
 
-  void invoke_bootstrap_handler(std::error_code ec)
+  void invoke_bootstrap_handler(std::error_code ec,
+                                std::optional<topology::configuration> bootstrap_cfg = {})
   {
     connection_deadline_.cancel();
     retry_backoff_.cancel();
@@ -2953,6 +2960,15 @@ private:
       const std::scoped_lock lock(config_mutex_);
       cfg = config_;
       network = origin_.options().network;
+      if (!cfg && bootstrap_cfg.has_value()) {
+        cfg = std::make_shared<const topology::configuration>(std::move(*bootstrap_cfg));
+        if (requires_vbucket_map(*cfg) && !cfg->vbmap) {
+          const auto rev = cfg->revision();
+          if (!last_mapless_rev_ || *last_mapless_rev_ < rev) {
+            last_mapless_rev_ = rev;
+          }
+        }
+      }
     }
 
     if (!bootstrapped_) {

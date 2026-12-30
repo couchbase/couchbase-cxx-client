@@ -295,6 +295,23 @@ public:
     f.get();
   }
 
+  void close_all_connections()
+  {
+    std::promise<void> done;
+    auto f = done.get_future();
+    asio::post(io_, [this, p = std::move(done)]() mutable {
+      std::error_code ec;
+      for (const auto& s : sockets_) {
+        if (s != nullptr) {
+          s->close(ec);
+        }
+      }
+      sockets_.clear();
+      p.set_value();
+    });
+    f.get();
+  }
+
   void start()
   {
     do_accept();
@@ -1247,6 +1264,160 @@ ketama_config_replaces_a_config_with_a_vbucket_map([[maybe_unused]] context& ctx
 }
 
 void
+reconnected_session_without_a_vbucket_map_applies_valid_config_of_same_revision(
+  [[maybe_unused]] context& ctx)
+{
+  kv_node node{};
+  node.set_config(make_bucket_config_json(1, 1, { node.port() }, 0, "[[0],[0]]"));
+  node.start();
+
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  const captured_log log;
+  auto options = options_with_poll_interval(50ms);
+  options.config_poll_floor = 50ms;
+  auto bucket = make_bucket(io, tls, node.port(), options);
+  bucket_io_guard io_guard{ bucket, io };
+  assert_success(bootstrap_bucket(bucket), "bucket bootstrapped");
+  assert_true(wait_for_sessions(bucket, 1), "initial session ready");
+
+  const auto initial_session = bucket->unit_test_api().find_session_by_index(0);
+  assert_true(initial_session.has_value(), "initial session present");
+  const auto old_session_id = initial_session->id();
+
+  node.set_config(make_mapless_config_json(2, node.port(), "vbucket"));
+  node.close_all_connections();
+
+  const bool reconnected = wait_until(
+    [&]() {
+      const auto session = bucket->unit_test_api().find_session_by_index(0);
+      return session.has_value() && session->id() != old_session_id && session->is_bootstrapped() &&
+             log.count(couchbase::logger::log_level::warn, "has no non-empty partition map") >= 1;
+    },
+    scaled_budget(3s));
+  assert_true(reconnected, "new session bootstrapped with map-less 1.2");
+  assert_eq(get_bucket_config(bucket)->rev_str(), std::string{ "1.1" }, "bucket kept 1.1");
+
+  node.set_config(make_bucket_config_json(1, 2, { node.port() }, 0, "[[0],[-1]]"));
+  const bool applied = wait_until(
+    [&]() {
+      return get_bucket_config(bucket)->rev.value_or(0) == 2;
+    },
+    scaled_budget(2s));
+  assert_true(applied, "bucket applied valid 1.2 from the reconnected session");
+
+  const auto session = bucket->unit_test_api().find_session_by_index(0);
+  assert_true(session.has_value() && session->config().has_value(), "reconnected session has 1.2");
+  assert_eq(session->config()->rev_str(), std::string{ "1.2" }, "session stored valid 1.2");
+
+  // A newer config with a different vbucket count is rejected against the stored map.
+  session->handle_not_my_vbucket(
+    make_nmvb_message(make_bucket_config_json(1, 3, { node.port() }, 0, "[[0]]")));
+  drain_io(io);
+  assert_eq(session->config()->rev_str(),
+            std::string{ "1.2" },
+            "session rejected 1.3 with a different number of vbuckets");
+  assert_eq(get_bucket_config(bucket)->rev_str(), std::string{ "1.2" }, "bucket stayed at 1.2");
+
+  io_guard.close_now();
+  node.stop();
+}
+
+void
+sibling_session_without_a_vbucket_map_applies_valid_config_of_same_revision(
+  [[maybe_unused]] context& ctx)
+{
+  for (const bool via_push : { true, false }) {
+    kv_node node0{};
+    kv_node node1{};
+    const std::vector<std::uint16_t> ports{ node0.port(), node1.port() };
+    node0.set_config(make_bucket_config_json(1, 1, ports, 0, "[[0]]"));
+    node1.set_config(make_mapless_config_json(2, node1.port(), "vbucket"));
+    node0.start();
+    node1.start();
+
+    asio::io_context io{};
+    couchbase::core::tls_context_provider tls{};
+    const captured_log log;
+    auto bucket = make_bucket(io, tls, node0.port(), options_with_poll_interval(30s));
+    bucket_io_guard io_guard{ bucket, io };
+    assert_success(bootstrap_bucket(bucket), "bucket bootstrapped");
+    assert_true(wait_for_sessions(bucket, 2), "both sessions ready");
+    assert_true(wait_until(
+                  [&]() {
+                    return log.count(couchbase::logger::log_level::warn,
+                                     "has no non-empty partition map") == 1;
+                  },
+                  scaled_budget(2s)),
+                "bucket rejected map-less 1.2 from sibling session");
+    assert_eq(get_bucket_config(bucket)->rev_str(), std::string{ "1.1" }, "bucket kept 1.1");
+
+    const auto session1 = bucket->unit_test_api().find_session_by_index(1);
+    assert_true(session1.has_value(), "sibling session present");
+
+    if (!via_push) {
+      session1->handle_not_my_vbucket(
+        make_nmvb_message(make_mapless_config_json(2, node1.port(), "vbucket")));
+      drain_io(io);
+      assert_eq(log.count(couchbase::logger::log_level::warn, "has no non-empty partition map"),
+                std::size_t{ 1 },
+                "repeated map-less 1.2 is not delivered again");
+    }
+
+    const auto valid_1_2 = make_bucket_config_json(1, 2, ports, 1, "[[1]]");
+    if (via_push) {
+      node1.send_raw_to_latest(build_cluster_map_push(1, 2, "default", valid_1_2));
+    } else {
+      session1->handle_not_my_vbucket(make_nmvb_message(valid_1_2));
+    }
+    const bool applied = wait_until(
+      [&]() {
+        return get_bucket_config(bucket)->rev.value_or(0) == 2;
+      },
+      scaled_budget(2s));
+    const auto session1_config = session1->config();
+    io_guard.close_now();
+    node0.stop();
+    node1.stop();
+
+    assert_true(applied,
+                via_push ? "bucket applied valid 1.2 pushed to sibling session"
+                         : "bucket applied valid 1.2 from sibling session not_my_vbucket");
+    assert_true(session1_config.has_value(), "sibling session stored valid 1.2");
+    assert_eq(session1_config->rev_str(), std::string{ "1.2" }, "sibling session is at 1.2");
+  }
+}
+
+void
+ketama_bucket_bootstraps_without_a_vbucket_map([[maybe_unused]] context& ctx)
+{
+  kv_node node{};
+  node.set_config(make_mapless_config_json(1, node.port(), "ketama"));
+  node.start();
+
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  auto bucket = make_bucket(io, tls, node.port(), options_with_poll_interval(30s));
+  bucket_io_guard io_guard{ bucket, io };
+  assert_success(bootstrap_bucket(bucket), "ketama bucket bootstrapped without a vbucket map");
+  assert_true(wait_for_sessions(bucket, 1), "session ready");
+
+  const auto session = bucket->unit_test_api().find_session_by_index(0);
+  assert_true(session.has_value() && session->config().has_value(), "session stored 1.1");
+  assert_eq(session->config()->rev_str(), std::string{ "1.1" }, "session is at 1.1");
+  assert_eq(get_bucket_config(bucket)->rev_str(), std::string{ "1.1" }, "bucket is at 1.1");
+
+  session->handle_not_my_vbucket(
+    make_nmvb_message(make_mapless_config_json(2, node.port(), "ketama")));
+  drain_io(io);
+  assert_eq(session->config()->rev_str(), std::string{ "1.2" }, "session applied 1.2");
+  assert_eq(get_bucket_config(bucket)->rev_str(), std::string{ "1.2" }, "bucket applied 1.2");
+
+  io_guard.close_now();
+  node.stop();
+}
+
+void
 polled_config_without_a_vbucket_map_is_logged_in_full([[maybe_unused]] context& ctx)
 {
   kv_node node{};
@@ -1594,6 +1765,13 @@ tests() -> test_suite
       { CASE(config_without_a_vbucket_map_is_delivered_once), {}, timeout::network },
       { CASE(config_without_a_vbucket_map_makes_the_bucket_poll), {}, timeout::network },
       { CASE(ketama_config_replaces_a_config_with_a_vbucket_map), {}, timeout::network },
+      { CASE(reconnected_session_without_a_vbucket_map_applies_valid_config_of_same_revision),
+        {},
+        timeout::network },
+      { CASE(sibling_session_without_a_vbucket_map_applies_valid_config_of_same_revision),
+        {},
+        timeout::network },
+      { CASE(ketama_bucket_bootstraps_without_a_vbucket_map), {}, timeout::network },
       { CASE(polled_config_without_a_vbucket_map_is_logged_in_full), {}, timeout::network },
       { CASE(session_without_a_bucket_accepts_a_newer_config), {}, timeout::network },
       { CASE(pushed_config_that_does_not_name_the_bucket_is_logged_in_full), {}, timeout::network },
