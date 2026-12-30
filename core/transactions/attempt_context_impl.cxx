@@ -28,6 +28,7 @@
 #include "core/transactions/error_class.hxx"
 #include "core/transactions/transaction_get_multi_mode.hxx"
 #include "couchbase/error_codes.hxx"
+#include "couchbase/fail_fast_retry_strategy.hxx"
 #include "durability_level.hxx"
 #include "exceptions.hxx"
 #include "exceptions_fmt.hxx"
@@ -1960,6 +1961,8 @@ wrap_query_request(const couchbase::transactions::transaction_query_options& opt
   req.raw["txtimeout"] = fmt::format("\"{}ms\"", remaining.count());
   req.timeout = // cppcheck-suppress redundantAssignment
     std::chrono::duration_cast<std::chrono::milliseconds>(txn_context->remaining()) + extra;
+  // Transaction query retries are owned by attempt_context_impl::handle_query_error().
+  req.retry_strategy = make_fail_fast_retry_strategy();
   return req;
 }
 } // namespace

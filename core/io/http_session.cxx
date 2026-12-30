@@ -334,8 +334,9 @@ http_session::endpoint() -> const asio::ip::tcp::endpoint&
 }
 
 void
-http_session::connect(utils::movable_function<void()>&& callback)
+http_session::connect(utils::movable_function<void()>&& callback, bool backoff_on_failure)
 {
+  backoff_on_connect_failure_.store(backoff_on_failure, std::memory_order_release);
   {
     const std::scoped_lock lock(connect_callback_mutex_);
     connect_callback_ = std::move(callback);
@@ -369,12 +370,14 @@ http_session::initiate_connect()
   } else {
     // reset state in case the session is being reused
     state_ = diag::endpoint_state::disconnected;
+    if (!backoff_on_connect_failure_.load(std::memory_order_acquire)) {
+      return invoke_connect_callback();
+    }
     auto backoff = reconnect_backoff;
     CB_LOG_DEBUG(
       "{} waiting for {}ms before trying to connect", info_.log_prefix(), backoff.count());
     const std::scoped_lock lock(retry_backoff_mutex_);
     // stop() can set stopped_ on another thread after the test at the top of this function.
-    // cppcheck-suppress knownConditionTrueFalse
     if (stopped_) {
       return;
     }
@@ -398,18 +401,28 @@ http_session::on_stop(std::function<void()> handler)
 void
 http_session::cancel_current_response(std::error_code ec)
 {
-  const std::scoped_lock lock(current_response_mutex_);
-  if (streaming_response_) {
-    auto ctx = std::move(current_streaming_response_);
-    if (auto handler = std::move(ctx.resp_handler); handler) {
+  bool streaming = false;
+  streaming_response_context streaming_ctx{};
+  response_context buffered_ctx{};
+  {
+    const std::scoped_lock lock(current_response_mutex_);
+    streaming = streaming_response_;
+    if (streaming) {
+      streaming_ctx = std::move(current_streaming_response_);
+    } else {
+      buffered_ctx = std::move(current_response_);
+    }
+  }
+  if (streaming) {
+    if (auto handler = std::move(streaming_ctx.resp_handler); handler) {
       handler(ec, {});
     }
-    if (auto handler = std::move(ctx.stream_end_handler); handler) {
+    if (auto handler = std::move(streaming_ctx.stream_end_handler); handler) {
       handler();
     }
   } else {
-    if (auto ctx = std::move(current_response_); ctx.handler) {
-      ctx.handler(ec, std::move(ctx.parser.response));
+    if (auto handler = std::move(buffered_ctx.handler); handler) {
+      handler(ec, std::move(buffered_ctx.parser.response));
     }
   }
 }
@@ -571,6 +584,7 @@ http_session::await_refusal_alert_after_write_error(std::error_code ec) -> bool
 void
 http_session::reconnect_to_resend()
 {
+  backoff_on_connect_failure_.store(true, std::memory_order_release);
   {
     const std::scoped_lock lock(connect_callback_mutex_);
     connect_callback_ = [self = shared_from_this()]() {
@@ -626,6 +640,10 @@ http_session::describe_connection(const http_session_info& info, std::string_vie
 void
 http_session::connect_failed(std::error_code ec, const asio::ip::tcp::endpoint& remote)
 {
+  {
+    const std::scoped_lock lock(info_mutex_);
+    last_connect_error_ = ec;
+  }
   const bool reached_tls = remote.port() != 0 && stream_->reached_tls();
   const auto local = reached_tls ? stream_->local_endpoint() : asio::ip::tcp::endpoint{};
   log_connection_event(
@@ -633,7 +651,7 @@ http_session::connect_failed(std::error_code ec, const asio::ip::tcp::endpoint& 
     fmt::format("Failed to connect to {} {}, attempt {} after {}, {} ({})",
                 type_,
                 describe_connection({ client_id_, id_, local, remote }),
-                connect_attempts_,
+                connect_attempts_.load(std::memory_order_relaxed),
                 elapsed_since(attempt_since_),
                 describe_connect_failure(ec, reached_tls),
                 ec == errc::common::unambiguous_timeout ? "connect timed out" : ec.message()));
@@ -793,11 +811,11 @@ http_session::flush()
   });
 }
 
-void
+auto
 http_session::write_and_stream(
   io::http_request& request,
   utils::movable_function<void(std::error_code, io::http_streaming_response)> resp_handler,
-  utils::movable_function<void()> stream_end_handler)
+  utils::movable_function<void()> stream_end_handler) -> bool
 {
   {
     streaming_response_context ctx{ std::move(resp_handler), std::move(stream_end_handler) };
@@ -806,6 +824,8 @@ http_session::write_and_stream(
       // As in write_and_subscribe: the stopped_ test shares the section that installs the
       // context, so a stop is either seen here or its cancel_current_response() ends the stream.
       const std::scoped_lock lock(current_response_mutex_);
+      current_request_written_.store(false, std::memory_order_release);
+      protocol_error_.store(false, std::memory_order_release);
       if (!stopped_) {
         std::swap(current_streaming_response_, ctx);
         streaming_response_ = true;
@@ -815,7 +835,7 @@ http_session::write_and_stream(
     if (!installed) {
       ctx.resp_handler(errc::common::request_canceled, {});
       ctx.stream_end_handler();
-      return;
+      return false;
     }
   }
   if (request.headers["connection"] == "keep-alive") {
@@ -843,6 +863,7 @@ http_session::write_and_stream(
   write(request.body);
   remember_request(creds.uses_certificate(), request.method);
   flush();
+  return true;
 }
 
 void
@@ -1139,7 +1160,7 @@ http_session::do_connect(asio::ip::tcp::resolver::results_type::iterator it)
                          fmt::format("Connecting to {} {}, attempt {}, timeout={}",
                                      type_,
                                      describe_connection({ client_id_, id_, {}, it->endpoint() }),
-                                     connect_attempts_,
+                                     connect_attempts_.load(std::memory_order_relaxed),
                                      http_ctx_.options.connect_timeout));
     {
       const std::scoped_lock lock(connect_deadline_timer_mutex_);
@@ -1228,7 +1249,7 @@ http_session::on_connect(const std::error_code& ec,
                            fmt::format("Connected to {} {}, attempt {} in {}",
                                        type_,
                                        describe_connection(info_, stream_->tls_session()),
-                                       connect_attempts_,
+                                       connect_attempts_.load(std::memory_order_relaxed),
                                        elapsed_since(attempt_since_)));
     }
     connect_attempts_ = 0;
@@ -1305,6 +1326,7 @@ http_session::do_read()
             reinterpret_cast<const char*>(self->input_buffer_.data()), bytes_transferred);
         }
         if (res.failure) {
+          self->protocol_error_.store(true, std::memory_order_release);
           self->log_connection_end(connection_end::unexpected, "malformed response");
           return self->stop();
         }
@@ -1371,6 +1393,7 @@ http_session::do_read()
         }
       }
       if (res.failure) {
+        self->protocol_error_.store(true, std::memory_order_release);
         self->log_connection_end(connection_end::unexpected, "malformed response");
         return self->stop();
       }
@@ -1378,8 +1401,8 @@ http_session::do_read()
         if (ctx.parser.response.must_close_connection()) {
           self->keep_alive_ = false;
         }
-        ctx.handler({}, std::move(ctx.parser.response));
         self->reading_ = false;
+        ctx.handler({}, std::move(ctx.parser.response));
         return;
       }
       self->reading_ = false;
@@ -1413,6 +1436,7 @@ http_session::do_write()
   }
   // Recorded where the request is handed to the socket. A request a stop() keeps from this point
   // is not reported as written on this connection.
+  current_request_written_.store(true, std::memory_order_release);
   record_dispatch();
   batch->buffers.reserve(batch->payloads.size());
   for (auto& buf : batch->payloads) {

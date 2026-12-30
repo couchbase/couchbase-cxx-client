@@ -24,6 +24,7 @@
 #include "core/metrics/meter_wrapper.hxx"
 #include "core/operations/http_noop.hxx"
 #include "core/service_type.hxx"
+#include "core/stats/periodic_stats_collector.hxx"
 #include "core/tls_context_provider.hxx"
 #include "core/topology/configuration.hxx"
 #include "core/topology/configuration_log.hxx"
@@ -32,10 +33,13 @@
 #include "core/utils/movable_function.hxx"
 #include "http_command.hxx"
 #include "http_context.hxx"
+#include "http_retry_wait.hxx"
 #include "http_session.hxx"
 #include "http_traits.hxx"
 
+#include <asio/defer.hpp>
 #include <gsl/narrow>
+#include <gsl/util>
 
 #include <algorithm>
 #include <atomic>
@@ -84,6 +88,34 @@ public:
   void set_app_telemetry_meter(std::shared_ptr<core::app_telemetry_meter> app_telemetry_meter)
   {
     app_telemetry_meter_ = std::move(app_telemetry_meter);
+  }
+
+  void set_stats_collector(std::shared_ptr<stats::periodic_stats_collector> stats_collector)
+  {
+    stats_collector_ = std::move(stats_collector);
+  }
+
+  [[nodiscard]] auto stats_collector() const -> std::shared_ptr<stats::periodic_stats_collector>
+  {
+    return stats_collector_;
+  }
+
+  [[nodiscard]] auto default_retry_strategy() const -> std::shared_ptr<retry_strategy>
+  {
+    const std::scoped_lock lock(config_mutex_);
+    return options_.default_retry_strategy_;
+  }
+
+  [[nodiscard]] auto current_generation() -> std::uint64_t
+  {
+    const std::scoped_lock lock(sessions_mutex_);
+    return generation_;
+  }
+
+  auto publish_busy_session(const std::shared_ptr<http_session>& session,
+                            bool leaving_pending = false) -> bool
+  {
+    return publish_busy(session, leaving_pending);
   }
 
   auto configuration_capabilities() const -> configuration_capabilities
@@ -312,35 +344,98 @@ public:
                  const std::string& undesired_node_address = {})
     -> std::pair<std::error_code, std::shared_ptr<http_session>>
   {
-    node_details preferred_node{};
-
-    if (preferred_node_address.empty() && !undesired_node_address.empty()) {
-      // No sticky node, but one to avoid. Retrying elsewhere requires a different node chosen
-      // at random, not merely any node this manager happens to hold an idle session to.
-      if (auto n = pick_random_node(type, undesired_node_address); n.port != 0) {
-        preferred_node_address = fmt::format("{}:{}", n.hostname, n.port);
-        preferred_node = std::move(n);
-      }
-    } else if (!preferred_node_address.empty()) {
-      // A 'sticky' node was specified. We should populate the node details.
-      preferred_node = lookup_node(type, preferred_node_address);
-      if (preferred_node.port == 0) {
-        return { errc::common::service_not_available, nullptr };
-      }
-    }
-    return check_out_node(type, preferred_node_address, preferred_node);
+    return check_out_impl(
+      type, std::move(preferred_node_address), undesired_node_address, std::nullopt);
   }
 
   // Fails with the error of lookup_node_by_uuid() when the UUID does not resolve.
   auto check_out_by_node_uuid(service_type type, const std::string& node_uuid)
     -> std::pair<std::error_code, std::shared_ptr<http_session>>
   {
-    auto [ec, node] = lookup_node_by_uuid(type, node_uuid);
-    if (ec) {
-      return { ec, nullptr };
+    return check_out_by_node_uuid_impl(type, node_uuid, std::nullopt);
+  }
+
+  // Checks out a session only if close() has not advanced past expected_generation.
+  auto check_out_in_generation(std::uint64_t expected_generation,
+                               service_type type,
+                               std::string preferred_node_address,
+                               const std::string& undesired_node_address = {})
+    -> std::pair<std::error_code, std::shared_ptr<http_session>>
+  {
+    return check_out_impl(
+      type, std::move(preferred_node_address), undesired_node_address, expected_generation);
+  }
+
+  // Checks out a node-pinned session only if close() has not advanced past expected_generation.
+  auto check_out_by_node_uuid_in_generation(std::uint64_t expected_generation,
+                                            service_type type,
+                                            const std::string& node_uuid)
+    -> std::pair<std::error_code, std::shared_ptr<http_session>>
+  {
+    return check_out_by_node_uuid_impl(type, node_uuid, expected_generation);
+  }
+
+  // Schedules a retry wakeup tracked under expected_generation so close() cancels sleeping waits
+  // and drains in-flight wakeups before invoking on_stopped. Returns nullptr when close() has
+  // already retired expected_generation. Invokes on_scheduled only when the generation matched,
+  // before arming the timer or deferring wakeup.
+  auto schedule_retry(std::uint64_t expected_generation,
+                      std::chrono::milliseconds delay,
+                      std::chrono::steady_clock::time_point target,
+                      http_retry_wait::callback_type on_complete,
+                      utils::movable_function<void()> on_scheduled = {})
+    -> std::shared_ptr<http_retry_wait>
+  {
+    auto wait = std::make_shared<http_retry_wait>(ctx_, std::move(on_complete));
+    const std::scoped_lock wait_lock(wait->mutex_);
+    {
+      const std::scoped_lock lock(sessions_mutex_);
+      if (generation_ != expected_generation) {
+        return nullptr;
+      }
+      if (retry_waits_.size() == retry_waits_.capacity()) {
+        retry_waits_.erase(std::remove_if(retry_waits_.begin(),
+                                          retry_waits_.end(),
+                                          [](const auto& weak) {
+                                            return weak.expired();
+                                          }),
+                           retry_waits_.end());
+      }
+      retry_waits_.emplace_back(wait);
     }
-    const auto address = fmt::format("{}:{}", node.hostname, node.port);
-    return check_out_node(type, address, node);
+
+    if (on_scheduled) {
+      on_scheduled();
+    }
+
+    auto runner = [wait]() {
+      http_retry_wait::callback_type cb{};
+      {
+        const std::scoped_lock lock(wait->mutex_);
+        if (wait->completed_) {
+          return;
+        }
+        wait->completed_ = true;
+        wait->timer_.reset();
+        cb = std::move(wait->on_complete_);
+      }
+      const auto drain = gsl::finally([wait]() {
+        wait->finish_drain();
+      });
+      if (cb) {
+        cb(/* closed */ false);
+      }
+    };
+
+    if (delay <= std::chrono::milliseconds::zero()) {
+      asio::defer(ctx_, std::move(runner));
+    } else {
+      wait->timer_.emplace(ctx_, target);
+      wait->timer_->async_wait([runner = std::move(runner)](std::error_code /*ec*/) mutable {
+        runner();
+      });
+    }
+    return wait;
   }
 
   struct configuration_snapshot {
@@ -365,14 +460,55 @@ public:
   }
 
 private:
+  auto check_out_impl(service_type type,
+                      std::string preferred_node_address,
+                      const std::string& undesired_node_address,
+                      std::optional<std::uint64_t> expected_generation)
+    -> std::pair<std::error_code, std::shared_ptr<http_session>>
+  {
+    node_details preferred_node{};
+
+    if (preferred_node_address.empty() && !undesired_node_address.empty()) {
+      // No sticky node, but one to avoid. Pick a different node at random so an idle session on
+      // another node does not bias failover.
+      if (auto n = pick_random_node(type, undesired_node_address); n.port != 0) {
+        preferred_node_address = fmt::format("{}:{}", n.hostname, n.port);
+        preferred_node = std::move(n);
+      }
+    } else if (!preferred_node_address.empty()) {
+      preferred_node = lookup_node(type, preferred_node_address);
+      if (preferred_node.port == 0) {
+        return { errc::common::service_not_available, nullptr };
+      }
+    }
+    return check_out_node(type, preferred_node_address, preferred_node, expected_generation);
+  }
+
+  auto check_out_by_node_uuid_impl(service_type type,
+                                   const std::string& node_uuid,
+                                   std::optional<std::uint64_t> expected_generation)
+    -> std::pair<std::error_code, std::shared_ptr<http_session>>
+  {
+    auto [ec, node] = lookup_node_by_uuid(type, node_uuid);
+    if (ec) {
+      return { ec, nullptr };
+    }
+    const auto address = fmt::format("{}:{}", node.hostname, node.port);
+    return check_out_node(type, address, node, expected_generation);
+  }
+
   // An idle session to `preferred_node`, or a new one. With an empty address, any idle session, or
   // a new one to next_node().
   auto check_out_node(service_type type,
                       const std::string& preferred_node_address,
-                      const node_details& preferred_node)
+                      const node_details& preferred_node,
+                      std::optional<std::uint64_t> expected_generation = std::nullopt)
     -> std::pair<std::error_code, std::shared_ptr<http_session>>
   {
     const std::scoped_lock lock(sessions_mutex_);
+    if (expected_generation.has_value() && generation_ != *expected_generation) {
+      return { errc::common::request_canceled, nullptr };
+    }
     idle_sessions_[type].remove_if([](const auto& s) {
       return !s;
     });
@@ -535,10 +671,11 @@ public:
   {
     std::map<service_type, std::list<std::shared_ptr<http_session>>> busy_sessions, idle_sessions,
       pending_sessions;
+    std::vector<std::weak_ptr<http_retry_wait>> retry_waits;
     {
-      // A new generation starts with the lists moved out. check_in and publish_busy refuse a
-      // session from an earlier one, so none is listed again; a connect callback stops its session
-      // instead. check_out creates sessions in the new generation.
+      // A new generation starts with the lists moved out. check_in, publish_busy, schedule_retry,
+      // and check_out_in_generation refuse earlier generations, so no retired session or wait is
+      // listed again; a connect callback stops its session on mismatch.
       const std::scoped_lock lock(sessions_mutex_);
       ++generation_;
       // Exchanged rather than moved: the manager goes on serving, and a moved-from map is only
@@ -546,6 +683,7 @@ public:
       busy_sessions = std::exchange(busy_sessions_, {});
       idle_sessions = std::exchange(idle_sessions_, {});
       pending_sessions = std::exchange(pending_sessions_, {});
+      retry_waits = std::exchange(retry_waits_, {});
     }
     // Every session is stopped on its own strand, as check_in and update_config() do. stop()
     // closes the stream and cancels the response, which the strand's read and write handlers use.
@@ -562,16 +700,49 @@ public:
         }
       }
     }
-    if (stopping.empty()) {
+    std::vector<std::shared_ptr<http_retry_wait>> active_waits;
+    for (auto& weak_wait : retry_waits) {
+      if (auto wait = weak_wait.lock(); wait) {
+        active_waits.emplace_back(std::move(wait));
+      }
+    }
+    if (stopping.empty() && active_waits.empty()) {
       if (on_stopped) {
         on_stopped();
       }
       return;
     }
-    auto remaining = std::make_shared<std::atomic_size_t>(stopping.size());
+    // Sentinel count 1 prevents on_stopped from firing before every session stop and retry-wait
+    // drain has been registered across multi-threaded io_context workers.
+    auto remaining = std::make_shared<std::atomic_size_t>(1 + stopping.size());
     auto done = std::make_shared<utils::movable_function<void()>>(std::move(on_stopped));
+    auto signal_one = [remaining, done]() {
+      if (remaining->fetch_sub(1, std::memory_order_acq_rel) == 1 && *done) {
+        (*done)();
+      }
+    };
+    for (auto& wait : active_waits) {
+      http_retry_wait::callback_type claimed_cb{};
+      remaining->fetch_add(1, std::memory_order_relaxed);
+      const bool must_wait = wait->close_or_await_drain(claimed_cb, [signal_one]() {
+        signal_one();
+      });
+      if (!must_wait) {
+        remaining->fetch_sub(1, std::memory_order_relaxed);
+        continue;
+      }
+      if (claimed_cb) {
+        asio::post(ctx_, [wait, cb = std::move(claimed_cb), signal_one]() mutable {
+          const auto drain = gsl::finally([wait, signal_one]() {
+            wait->finish_drain();
+            signal_one();
+          });
+          cb(/* closed */ true);
+        });
+      }
+    }
     for (auto& s : stopping) {
-      asio::post(s->get_executor(), [s, remaining, done]() {
+      asio::post(s->get_executor(), [s, signal_one]() {
         // A stop() that throws has still torn the session down, so its reads still drain.
         std::exception_ptr error{};
         try {
@@ -579,16 +750,15 @@ public:
         } catch (...) {
           error = std::current_exception();
         }
-        s->on_reads_drained([remaining, done]() {
-          if (remaining->fetch_sub(1) == 1 && *done) {
-            (*done)();
-          }
+        s->on_reads_drained([signal_one]() {
+          signal_one();
         });
         if (error) {
           std::rethrow_exception(error);
         }
       });
     }
+    signal_one();
   }
 
   template<typename Request, typename Handler>
@@ -608,13 +778,81 @@ public:
       return handler(request.make_response(std::move(ctx), encoded_response_type{}));
     }
 
+    std::shared_ptr<retry_strategy> fallback_strategy{};
+    operations::http_dispatch_hooks hooks{};
+    if constexpr (http_traits::supports_retry_strategy_v<Request>) {
+      fallback_strategy = default_retry_strategy();
+      const auto generation = session->pool_generation();
+      const auto weak = weak_from_this();
+      hooks.check_out = [weak, generation](service_type type,
+                                           const std::string& preferred,
+                                           const std::string& undesired)
+        -> std::pair<std::error_code, std::shared_ptr<http_session>> {
+        const auto self = weak.lock();
+        if (!self) {
+          return { errc::common::request_canceled, nullptr };
+        }
+        return self->check_out_in_generation(generation, type, preferred, undesired);
+      };
+      hooks.check_in = [weak](service_type type, std::shared_ptr<http_session> sess) {
+        if (const auto self = weak.lock(); self) {
+          self->check_in(type, std::move(sess));
+        } else if (sess) {
+          sess->stop("cluster closed");
+        }
+      };
+      hooks.connect = [weak](std::shared_ptr<http_session> sess,
+                             utils::movable_function<void(std::error_code)> cb) mutable {
+        sess->connect(
+          [weak, sess, cb = std::move(cb)]() mutable {
+            if (sess->is_stopped()) {
+              return cb(errc::common::request_canceled);
+            }
+            const auto self = weak.lock();
+            if (!self || self->is_retired(*sess)) {
+              sess->stop("cluster closed");
+              return cb(errc::common::request_canceled);
+            }
+            if (!sess->is_connected()) {
+              const auto connect_ec = sess->last_connect_error();
+              return cb(connect_ec ? connect_ec : errc::common::service_not_available);
+            }
+            if (!self->publish_busy(sess, /* leaving_pending */ true)) {
+              sess->stop("cluster closed");
+              return cb(errc::common::request_canceled);
+            }
+            cb({});
+          },
+          /* backoff_on_failure */ false);
+      };
+      hooks.schedule_retry = [weak, generation](std::chrono::milliseconds delay,
+                                                std::chrono::steady_clock::time_point target,
+                                                http_retry_wait::callback_type cb,
+                                                utils::movable_function<void()> on_scheduled) {
+        const auto self = weak.lock();
+        if (!self) {
+          return std::shared_ptr<http_retry_wait>{};
+        }
+        return self->schedule_retry(
+          generation, delay, target, std::move(cb), std::move(on_scheduled));
+      };
+      hooks.is_retired = [weak](const http_session& sess) {
+        const auto self = weak.lock();
+        return !self || self->is_retired(sess);
+      };
+    }
+
     auto cmd = std::make_shared<operations::http_command<Request>>(
       ctx_,
       request,
       tracer_,
       meter_,
       app_telemetry_meter_,
-      options_.default_timeout_for(request.type));
+      options_.default_timeout_for(request.type),
+      std::move(fallback_strategy),
+      stats_collector_,
+      std::move(hooks),
+      preferred_node);
 
     using response_type = typename Request::response_type;
     // Before start(), so a deadline that fires at once still reports the session's endpoint.
@@ -624,7 +862,9 @@ public:
       handler(std::move(resp));
       self->check_in(cmd->request.type, cmd->session_for_check_in());
     });
-    if (!session->is_connected()) {
+    if constexpr (http_traits::supports_retry_strategy_v<Request>) {
+      cmd->dispatch_session(session);
+    } else if (!session->is_connected()) {
       connect_then_send(session, cmd, preferred_node);
     } else {
       cmd->send_to();
@@ -798,12 +1038,6 @@ private:
       });
     }
     return true;
-  }
-
-  auto current_generation() -> std::uint64_t
-  {
-    const std::scoped_lock lock(sessions_mutex_);
-    return generation_;
   }
 
   // Serves a generation that a close() has ended.
@@ -1058,6 +1292,7 @@ private:
   std::shared_ptr<tracing::tracer_wrapper> tracer_{ nullptr };
   std::shared_ptr<metrics::meter_wrapper> meter_{ nullptr };
   std::shared_ptr<core::app_telemetry_meter> app_telemetry_meter_{ nullptr };
+  std::shared_ptr<stats::periodic_stats_collector> stats_collector_{ nullptr };
   cluster_options options_{};
 
   topology::configuration config_{};
@@ -1069,6 +1304,7 @@ private:
   std::map<service_type, std::list<std::shared_ptr<http_session>>> busy_sessions_{};
   std::map<service_type, std::list<std::shared_ptr<http_session>>> idle_sessions_{};
   std::map<service_type, std::list<std::shared_ptr<http_session>>> pending_sessions_{};
+  std::vector<std::weak_ptr<http_retry_wait>> retry_waits_{};
   std::size_t next_index_{ 0 };
   std::mutex next_index_mutex_{};
   std::mutex sessions_mutex_{};

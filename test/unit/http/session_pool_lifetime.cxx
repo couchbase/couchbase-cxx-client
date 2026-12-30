@@ -2179,7 +2179,7 @@ a_connection_close_response_is_not_pooled([[maybe_unused]] context& ctx)
           };
           auto request = make_request(v.path);
           if (v.streamed) {
-            return s->write_and_stream(
+            s->write_and_stream(
               request,
               [done](std::error_code ec, couchbase::core::io::http_streaming_response resp) {
                 if (ec) {
@@ -2188,6 +2188,7 @@ a_connection_close_response_is_not_pooled([[maybe_unused]] context& ctx)
                 drain(resp.body());
               },
               std::move(end));
+            return;
           }
           s->write_and_subscribe(
             request, [done, end](std::error_code ec, couchbase::core::io::http_response&&) {

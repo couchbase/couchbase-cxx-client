@@ -10,6 +10,7 @@ couchbase_add_test(unit/http/session_pool_lifetime LABEL unit LINK_CLIENT)
 couchbase_add_test(unit/http/http_400 LABEL unit LINK_CLIENT)
 couchbase_add_test(unit/http/complete_http_response LABEL unit LINK_CLIENT)
 couchbase_add_test(unit/http/command_retry LABEL unit LINK_CLIENT)
+couchbase_add_test(unit/http/operation_retry LABEL unit LINK_CLIENT)
 couchbase_add_test(unit/http/chat_routing LABEL unit LINK_CLIENT)
 # This test configures TLS contexts through the TLS library directly, so it must use the same copy
 # of that library as the client. A shared client with a statically linked TLS library has its own

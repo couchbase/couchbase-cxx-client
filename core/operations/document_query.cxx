@@ -335,18 +335,15 @@ query_request::make_response(error_context::query&& ctx, const encoded_response_
         response.ctx.first_error_reason_message =
           response.meta.errors->front().reason_message.value_or("");
 
-        // Prepared-statement codes that require cache eviction + retry must be handled
-        // before delegating to the pure map_query_error classifier.
-        switch (response.ctx.first_error_code) {
-          case 4040: /* IKey: "plan.build_prepared.no_such_name" */
-          case 4050: /* IKey: "plan.build_prepared.unrecognized_prepared" */
-          case 4070: /* IKey: "plan.build_prepared.decoding" */
-            if (ctx_.has_value()) {
+        // Evict stale prepared plans before mapping the error so both retries and subsequent
+        // caller requests re-prepare, while retry decisions go through retry_strategy.
+        if (ctx_.has_value()) {
+          for (const auto& err : *response.meta.errors) {
+            if (err.code == 4040 || err.code == 4050 || err.code == 4070) {
               ctx_->cache.erase(statement);
+              break;
             }
-            throw couchbase::core::priv::retry_http_request{};
-          default:
-            break;
+          }
         }
 
         response.ctx.ec = map_query_error(response.meta, encoded.status_code);

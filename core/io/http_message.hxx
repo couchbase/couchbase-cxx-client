@@ -67,7 +67,11 @@ public:
   {
     lexer_ =
       std::make_unique<utils::json::streaming_lexer>(settings.pointer_expression, settings.depth);
-    lexer_->on_row(std::move(settings.row_handler));
+    lexer_->on_row(
+      [storage = storage_, row_handler = std::move(settings.row_handler)](std::string&& row) {
+        ++storage->number_of_rows_;
+        return row_handler(std::move(row));
+      });
     lexer_->on_complete(
       [storage = storage_](std::error_code ec, std::size_t number_of_rows, std::string&& meta) {
         storage->ec_ = ec;

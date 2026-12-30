@@ -146,7 +146,7 @@ public:
   [[nodiscard]] auto port() const -> const std::string&;
   [[nodiscard]] auto endpoint() -> const asio::ip::tcp::endpoint&;
 
-  void connect(utils::movable_function<void()>&& callback);
+  void connect(utils::movable_function<void()>&& callback, bool backoff_on_failure = true);
   void on_stop(std::function<void()> handler);
   // Tells whether the node has left the configuration. Called without a lock of the session held.
   void on_node_left_check(std::function<bool()> check)
@@ -156,7 +156,29 @@ public:
   // Continues the attempt number of the session that this one replaces. Call before connect().
   void continue_attempts_of(const http_session& failed)
   {
-    connect_attempts_ = failed.connect_attempts_;
+    connect_attempts_.store(failed.connect_attempts_.load(std::memory_order_relaxed),
+                            std::memory_order_relaxed);
+  }
+  void set_connect_attempts(std::size_t attempts)
+  {
+    connect_attempts_.store(attempts, std::memory_order_relaxed);
+  }
+  [[nodiscard]] auto connect_attempts() const -> std::size_t
+  {
+    return connect_attempts_.load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] auto last_connect_error() const -> std::error_code
+  {
+    const std::scoped_lock lock(info_mutex_);
+    return last_connect_error_;
+  }
+  [[nodiscard]] auto current_request_written() const -> bool
+  {
+    return current_request_written_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] auto has_protocol_error() const -> bool
+  {
+    return protocol_error_.load(std::memory_order_acquire);
   }
   // Marks the session stopped and tears it down on the calling thread: releases the stream and
   // posts its close to the strand, runs the connect callback, cancels the timers and the current
@@ -182,7 +204,7 @@ public:
   [[nodiscard]] auto is_stopping() const -> bool;
 
   template<typename Handler>
-  void write_and_subscribe(io::http_request& request, Handler&& handler)
+  auto write_and_subscribe(io::http_request& request, Handler&& handler) -> bool
   {
     {
       response_context ctx{ std::forward<Handler>(handler) };
@@ -196,6 +218,8 @@ public:
         // or its cancel runs after the install and completes the request. Tested outside this
         // section, a stop in between would leave an installed context that nothing completes.
         const std::scoped_lock lock(current_response_mutex_);
+        current_request_written_.store(false, std::memory_order_release);
+        protocol_error_.store(false, std::memory_order_release);
         if (!stopped_) {
           streaming_response_ = false;
           std::swap(current_response_, ctx);
@@ -206,7 +230,8 @@ public:
         // Stopped between check-out and here, for example by the peer's FIN on the liveness read
         // or by http_session_manager::close(). A retryable cancellation, not a request left to
         // its deadline.
-        return ctx.handler(errc::common::request_canceled, {});
+        ctx.handler(errc::common::request_canceled, {});
+        return false;
       }
     }
     if (request.headers["connection"] == "keep-alive") {
@@ -234,12 +259,13 @@ public:
     write(request.body);
     remember_request(creds.uses_certificate(), request.method);
     flush();
+    return true;
   }
 
-  void write_and_stream(
+  auto write_and_stream(
     io::http_request& request,
     utils::movable_function<void(std::error_code, io::http_streaming_response)> resp_handler,
-    utils::movable_function<void()> stream_end_handler);
+    utils::movable_function<void()> stream_end_handler) -> bool;
 
   void set_idle(std::chrono::milliseconds timeout);
   auto reset_idle() -> bool;
@@ -340,8 +366,11 @@ private:
   std::atomic_bool refusal_logged_{ false };
   std::function<bool()> node_left_{};
   // Attempts since the request asked for a connection, or since the last one was established.
-  std::size_t connect_attempts_{ 0 };
+  std::atomic<std::size_t> connect_attempts_{ 0 };
   std::chrono::steady_clock::time_point attempt_since_{};
+  std::atomic_bool backoff_on_connect_failure_{ true };
+  std::atomic_bool current_request_written_{ false };
+  std::atomic_bool protocol_error_{ false };
 
   core::origin& origin_;
   std::string hostname_;
@@ -405,8 +434,9 @@ private:
   http_session_info info_;
   // Set while a connection is up whose end is not logged. Guarded by info_mutex_.
   std::optional<std::chrono::steady_clock::time_point> connected_since_{};
-  // Guards info_, connected_since_, dispatched_from_ and dispatched_to_.
-  std::mutex info_mutex_{};
+  // Guards info_, connected_since_, last_connect_error_, dispatched_from_ and dispatched_to_.
+  mutable std::mutex info_mutex_{};
+  std::error_code last_connect_error_{};
   std::string dispatched_from_{};
   std::string dispatched_to_{};
   couchbase::core::http_context http_ctx_;
