@@ -29,7 +29,9 @@
 
 #include <asio/io_context.hpp>
 #include <chrono>
+#include <memory>
 #include <optional>
+#include <string>
 #include <utility>
 
 namespace couchbase
@@ -448,6 +450,9 @@ public:
   // the hooks then wait for finish_teardown().
   [[nodiscard]] auto add_close_hook(std::weak_ptr<void> owner,
                                     utils::movable_function<void()>&& hook) const -> bool;
+  [[nodiscard]] auto add_bucket_close_hook(std::string bucket_name,
+                                           std::weak_ptr<void> owner,
+                                           utils::movable_function<void()>&& hook) const -> bool;
   // Calls the close hooks and stops the observability timers, unless close() has already done so.
   // For an owner that has stopped the io_context for good: the teardown close() posted may never
   // have run.

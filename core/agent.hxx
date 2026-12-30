@@ -50,6 +50,8 @@ public:
 
   [[nodiscard]] auto bucket_name() const -> const std::string&;
 
+  void close();
+
   auto get(const get_options& options, get_callback&& callback)
     -> tl::expected<std::shared_ptr<pending_operation>, std::error_code>;
 

@@ -89,6 +89,7 @@
 #include <atomic>
 #include <cctype>
 #include <cstring>
+#include <exception>
 #include <map>
 #include <mutex>
 #include <unordered_map>
@@ -1782,15 +1783,62 @@ public:
     on_stop_handler_ = std::move(handler);
   }
 
+  void register_stop_waiter(utils::movable_function<void()> on_stopped)
+  {
+    if (!on_stopped) {
+      return;
+    }
+    {
+      const std::scoped_lock lock(stop_waiters_mutex_);
+      if (!(strand_stopped_ && sync_stopped_)) {
+        stop_waiters_.push_back(std::move(on_stopped));
+        return;
+      }
+    }
+    on_stopped();
+  }
+
+  void mark_stop_phase_done(bool strand_phase)
+  {
+    std::vector<utils::movable_function<void()>> waiters{};
+    {
+      const std::scoped_lock lock(stop_waiters_mutex_);
+      if (strand_phase) {
+        strand_stopped_ = true;
+      } else {
+        sync_stopped_ = true;
+      }
+      if (strand_stopped_ && sync_stopped_) {
+        waiters.swap(stop_waiters_);
+      }
+    }
+    std::exception_ptr first_error{};
+    for (auto& waiter : waiters) {
+      try {
+        waiter();
+      } catch (...) {
+        if (!first_error) {
+          first_error = std::current_exception();
+        }
+      }
+    }
+    if (first_error) {
+      std::rethrow_exception(first_error);
+    }
+  }
+
   // close_reason completes the log line of a connection that is ready. With do_not_retry the line
   // says that the SDK closed it, with any other reason that it was lost.
-  void stop(retry_reason reason, std::string close_reason = "no longer needed")
+  void stop(retry_reason reason,
+            std::string close_reason = "no longer needed",
+            utils::movable_function<void()> on_stopped = {})
   {
     if (stopped_) {
+      register_stop_waiter(std::move(on_stopped));
       return;
     }
 
-    if (reason == retry_reason::socket_closed_while_in_flight && !bootstrapped_) {
+    if (reason == retry_reason::socket_closed_while_in_flight && !bootstrapped_ && !on_stopped) {
       // Dispatch close through the stream's strand to serialize with any in-flight on_connect
       // that may be reading plain_stream_impl::stream_ concurrently.
       return asio::dispatch(stream_->get_executor(), [self = shared_from_this()]() mutable -> void {
@@ -1818,8 +1866,34 @@ public:
     }
 
     if (stopped_.exchange(true)) {
+      register_stop_waiter(std::move(on_stopped));
       return;
     }
+    auto keep_alive = weak_from_this().lock();
+    register_stop_waiter(std::move(on_stopped));
+    struct sync_stop_guard {
+      mcbp_session_impl* owner{ nullptr };
+      bool finished{ false };
+      void finish()
+      {
+        finished = true;
+        owner->mark_stop_phase_done(/* strand_phase = */ false);
+      }
+      ~sync_stop_guard()
+      {
+        if (!finished && owner != nullptr) {
+          try {
+            owner->mark_stop_phase_done(/* strand_phase = */ false);
+          } catch (const std::exception& e) {
+            CB_LOG_WARNING("session stop completion threw during stack unwind: {}", e.what());
+          } catch (...) {
+            CB_LOG_WARNING("session stop completion threw unknown exception during stack unwind");
+          }
+        }
+      }
+    };
+    sync_stop_guard sync_guard{ this };
+
     state_ = diag::endpoint_state::disconnecting;
     std::string stop_log_prefix;
     {
@@ -1829,37 +1903,38 @@ public:
     CB_LOG_DEBUG("{} stop MCBP connection, reason={}", stop_log_prefix, reason);
     // Serialize timer cancellation, resolver cancellation, handler teardown, and stream close on
     // the stream strand.
-    if (auto self = weak_from_this().lock(); self) {
+    if (keep_alive) {
       asio::dispatch(stream_->get_executor(),
-                     [self, reason, why = std::move(close_reason)]() -> void {
+                     [self = keep_alive, reason, why = std::move(close_reason)]() -> void {
                        if (self->stage_ == connection_stage::ready) {
                          self->log_connection_end(reason != retry_reason::do_not_retry, why);
                        }
                        self->stage_ = connection_stage::none;
+                       ++self->attempt_gen_;
+                       ++self->reauth_gen_;
+                       self->reauth_in_progress_ = false;
+                       self->bootstrap_deadline_.cancel();
+                       self->resolve_deadline_.cancel();
+                       self->connection_deadline_.cancel();
+                       self->reauth_deadline_.cancel();
+                       self->retry_backoff_.cancel();
+                       for (auto& [_, timer] : self->ping_timers_) {
+                         timer.cancel();
+                       }
+                       self->ping_timers_.clear();
+                       self->resolver_.cancel();
+                       if (auto h = std::move(self->bootstrap_handler_); h) {
+                         h->stop();
+                       }
+                       if (auto h = std::move(self->handler_); h) {
+                         h->stop();
+                       }
+                       self->stream_->close([self](std::error_code) -> void {
+                         self->mark_stop_phase_done(/* strand_phase = */ true);
+                       });
                      });
-      asio::dispatch(stream_->get_executor(), [self = std::move(self)]() -> void {
-        ++self->attempt_gen_;
-        ++self->reauth_gen_;
-        self->reauth_in_progress_ = false;
-        self->bootstrap_deadline_.cancel();
-        self->resolve_deadline_.cancel();
-        self->connection_deadline_.cancel();
-        self->reauth_deadline_.cancel();
-        self->retry_backoff_.cancel();
-        for (auto& [_, timer] : self->ping_timers_) {
-          timer.cancel();
-        }
-        self->ping_timers_.clear();
-        self->resolver_.cancel();
-        if (auto h = std::move(self->bootstrap_handler_); h) {
-          h->stop();
-        }
-        if (auto h = std::move(self->handler_); h) {
-          h->stop();
-        }
-        self->stream_->close([](std::error_code) -> void {
-        });
-      });
+    } else {
+      mark_stop_phase_done(/* strand_phase = */ true);
     }
     const std::error_code ec = errc::common::request_canceled;
     if (!bootstrapped_) {
@@ -1934,6 +2009,7 @@ public:
     if (on_stop) {
       on_stop();
     }
+    sync_guard.finish();
   }
 
   void write(std::vector<std::byte>&& buf)
@@ -3713,6 +3789,11 @@ private:
   // The number of the running attempt, taken when it starts: another session sharing the counter
   // may reset it before this attempt logs its outcome.
   std::size_t attempt_{};
+
+  std::mutex stop_waiters_mutex_{};
+  bool strand_stopped_{ false };
+  bool sync_stopped_{ false };
+  std::vector<utils::movable_function<void()>> stop_waiters_{};
 };
 
 mcbp_session::mcbp_session(const std::string& client_id,
@@ -3966,9 +4047,11 @@ mcbp_session::on_stop(utils::movable_function<void()> handler)
 }
 
 void
-mcbp_session::stop(retry_reason reason, std::string close_reason)
+mcbp_session::stop(retry_reason reason,
+                   std::string close_reason,
+                   utils::movable_function<void()> on_stopped)
 {
-  return impl_->stop(reason, std::move(close_reason));
+  return impl_->stop(reason, std::move(close_reason), std::move(on_stopped));
 }
 
 auto

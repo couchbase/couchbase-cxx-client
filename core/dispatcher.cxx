@@ -38,14 +38,21 @@ dispatcher::stats_collector() const -> std::shared_ptr<stats::periodic_stats_col
 }
 
 auto
+dispatcher::add_close_hook(std::weak_ptr<void> owner, utils::movable_function<void()>&& hook) const
+  -> bool
+{
+  return shim_.cluster.add_bucket_close_hook(bucket_name_, std::move(owner), std::move(hook));
+}
+
+auto
 dispatcher::direct_dispatch(std::shared_ptr<mcbp::queue_request> req) const -> std::error_code
 {
   return shim_.cluster.direct_dispatch(bucket_name_, std::move(req));
 }
 
 auto
-dispatcher::direct_re_queue(std::shared_ptr<mcbp::queue_request> req,
-                            bool is_retry) const -> std::error_code
+dispatcher::direct_re_queue(std::shared_ptr<mcbp::queue_request> req, bool is_retry) const
+  -> std::error_code
 {
   return shim_.cluster.direct_re_queue(bucket_name_, std::move(req), is_retry);
 }

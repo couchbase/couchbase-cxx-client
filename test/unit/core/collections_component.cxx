@@ -159,21 +159,36 @@ make_closed_cluster(asio::io_context& io) -> couchbase::core::cluster
 }
 
 auto
-make_component(asio::io_context& io, const couchbase::core::cluster& cluster)
-  -> couchbase::core::collections_component
+make_component(asio::io_context& io,
+               const couchbase::core::cluster& cluster,
+               std::string bucket_name = "a-bucket") -> couchbase::core::collections_component
 {
   return { io,
-           couchbase::core::dispatcher{ "a-bucket", couchbase::core::core_sdk_shim{ cluster } },
+           couchbase::core::dispatcher{ std::move(bucket_name),
+                                        couchbase::core::core_sdk_shim{ cluster } },
            couchbase::core::collections_component_options{
              1024, couchbase::make_best_effort_retry_strategy() } };
+}
+
+// Constructs a live collections_component before marking the cluster stopped (without running io,
+// so finish_teardown() has not fired close hooks yet). direct_dispatch() / direct_re_queue()
+// answer cluster_closed synchronously while the component stays open for cache/lookup unit tests.
+auto
+make_component_with_stopping_cluster(asio::io_context& io)
+  -> std::pair<couchbase::core::cluster, couchbase::core::collections_component>
+{
+  auto cluster = couchbase::core::cluster(io);
+  auto component = make_component(io, cluster);
+  cluster.close([]() {
+  });
+  return { std::move(cluster), std::move(component) };
 }
 
 void
 a_collection_id_refresh_that_cannot_be_dispatched_surfaces_the_error([[maybe_unused]] context& ctx)
 {
   asio::io_context io;
-  auto cluster = make_closed_cluster(io);
-  auto component = make_component(io, cluster);
+  auto [cluster, component] = make_component_with_stopping_cluster(io);
 
   auto op = component.dispatch(make_request());
   assert_false(op.has_value(), "a dispatch onto a closed cluster does not yield an operation");
@@ -192,8 +207,7 @@ a_request_is_released_when_its_collection_id_refresh_cannot_be_dispatched(
   // the last reference to the request, and through the request's callback the
   // agent and the whole cluster graph behind it.
   asio::io_context io;
-  auto cluster = make_closed_cluster(io);
-  auto component = make_component(io, cluster);
+  auto [cluster, component] = make_component_with_stopping_cluster(io);
 
   std::weak_ptr<queue_request> observer;
   {
@@ -215,8 +229,8 @@ every_request_queued_behind_a_collection_not_found_lookup_is_retried([[maybe_unu
   std::weak_ptr<queue_request> queued_behind;
   {
     asio::io_context io;
-    auto cluster = make_closed_cluster(io);
-    auto component = make_component(io, cluster);
+    auto bundle = make_component_with_stopping_cluster(io);
+    auto& component = bundle.second;
 
     std::shared_ptr<queue_request> lookup;
     component.unit_test_api().intercept_collection_id_lookups(
@@ -250,8 +264,7 @@ void
 empty_scope_name_uses_the_default_scope_cache_entry([[maybe_unused]] context& ctx)
 {
   asio::io_context io;
-  auto cluster = make_closed_cluster(io);
-  auto component = make_component(io, cluster);
+  auto [cluster, component] = make_component_with_stopping_cluster(io);
 
   std::size_t lookups{ 0 };
   std::shared_ptr<queue_request> lookup;
@@ -292,8 +305,7 @@ void
 empty_collection_name_uses_the_default_collection_cache_entry([[maybe_unused]] context& ctx)
 {
   asio::io_context io;
-  auto cluster = make_closed_cluster(io);
-  auto component = make_component(io, cluster);
+  auto [cluster, component] = make_component_with_stopping_cluster(io);
 
   std::size_t lookups{ 0 };
   std::shared_ptr<queue_request> lookup;
@@ -334,8 +346,7 @@ void
 default_collection_with_one_empty_name_dispatches_directly([[maybe_unused]] context& ctx)
 {
   asio::io_context io;
-  auto cluster = make_closed_cluster(io);
-  auto component = make_component(io, cluster);
+  auto [cluster, component] = make_component_with_stopping_cluster(io);
 
   std::size_t lookups{ 0 };
   component.unit_test_api().intercept_collection_id_lookups(
@@ -366,8 +377,7 @@ void
 empty_scope_and_collection_names_bypass_cache_without_mutation([[maybe_unused]] context& ctx)
 {
   asio::io_context io;
-  auto cluster = make_closed_cluster(io);
-  auto component = make_component(io, cluster);
+  auto [cluster, component] = make_component_with_stopping_cluster(io);
 
   std::size_t lookups{ 0 };
   component.unit_test_api().intercept_collection_id_lookups(
@@ -401,12 +411,8 @@ a_dispatch_racing_with_collection_id_invalidation_never_assigns_a_sentinel_id(
   constexpr int invalidations = 300;
 
   asio::io_context io;
-  auto cluster = make_closed_cluster(io);
-  couchbase::core::collections_component component{
-    io,
-    couchbase::core::dispatcher{ "a-bucket", couchbase::core::core_sdk_shim{ cluster } },
-    couchbase::core::collections_component_options{ 20'000, nullptr },
-  };
+  auto bundle = make_component_with_stopping_cluster(io);
+  auto& component = bundle.second;
 
   // Answer each lookup immediately so an invalidated entry resolves without waiting on the main
   // thread.
@@ -528,14 +534,10 @@ a_refresh_drain_racing_with_collection_id_invalidation_never_assigns_a_sentinel_
   constexpr int queued_per_round = 30;
 
   asio::io_context io;
-  auto cluster = make_closed_cluster(io);
 
   for (int round = 0; round < rounds; ++round) {
-    couchbase::core::collections_component component{
-      io,
-      couchbase::core::dispatcher{ "a-bucket", couchbase::core::core_sdk_shim{ cluster } },
-      couchbase::core::collections_component_options{ 1'024, nullptr },
-    };
+    auto bundle = make_component_with_stopping_cluster(io);
+    auto& component = bundle.second;
 
     std::shared_ptr<queue_request> lookup;
     component.unit_test_api().intercept_collection_id_lookups(
@@ -595,8 +597,8 @@ void
 an_invalidation_before_the_drain_does_not_reach_drained_requests([[maybe_unused]] context& ctx)
 {
   asio::io_context io;
-  auto cluster = make_closed_cluster(io);
-  auto component = make_component(io, cluster);
+  auto bundle = make_component_with_stopping_cluster(io);
+  auto& component = bundle.second;
   std::shared_ptr<queue_request> lookup;
   component.unit_test_api().intercept_collection_id_lookups(
     [&lookup](std::shared_ptr<queue_request> request) {
@@ -628,8 +630,8 @@ void
 a_retry_after_unknown_collection_resolves_a_new_id([[maybe_unused]] context& ctx)
 {
   asio::io_context io;
-  auto cluster = make_closed_cluster(io);
-  auto component = make_component(io, cluster);
+  auto cluster = couchbase::core::cluster(io);
+  auto component = make_component(io, cluster, "");
   std::uint32_t next_id{ 0x42U };
   component.unit_test_api().intercept_collection_id_lookups(
     [&next_id](const std::shared_ptr<queue_request>& lookup) {
@@ -655,16 +657,18 @@ a_retry_after_unknown_collection_resolves_a_new_id([[maybe_unused]] context& ctx
   assert_eq(request->collection_id_, std::uint32_t{ 0x43 }, "the retry carries the new id");
   assert_eq(calls, std::size_t{ 1 }, "the retried request is completed");
   assert_eq(recorded_error,
-            couchbase::errc::network::cluster_closed,
+            couchbase::errc::common::invalid_argument,
             "the retry reports the re-queue error");
+  cluster.close([]() {
+  });
+  io.run();
 }
 
 void
 drained_request_is_completed_when_direct_re_queue_fails([[maybe_unused]] context& ctx)
 {
   asio::io_context io;
-  auto cluster = make_closed_cluster(io);
-  auto component = make_component(io, cluster);
+  auto [cluster, component] = make_component_with_stopping_cluster(io);
 
   std::shared_ptr<queue_request> lookup;
   component.unit_test_api().intercept_collection_id_lookups(
@@ -736,8 +740,7 @@ void
 every_drained_request_is_completed_with_its_own_error([[maybe_unused]] context& ctx)
 {
   asio::io_context io;
-  auto cluster = make_closed_cluster(io);
-  auto component = make_component(io, cluster);
+  auto [cluster, component] = make_component_with_stopping_cluster(io);
 
   std::shared_ptr<queue_request> lookup;
   component.unit_test_api().intercept_collection_id_lookups(
@@ -781,8 +784,7 @@ void
 unknown_collection_retry_honours_request_retry_strategy([[maybe_unused]] context& ctx)
 {
   asio::io_context io;
-  auto cluster = make_closed_cluster(io);
-  auto component = make_component(io, cluster);
+  auto [cluster, component] = make_component_with_stopping_cluster(io);
 
   std::shared_ptr<queue_request> lookup;
   component.unit_test_api().intercept_collection_id_lookups(
@@ -824,11 +826,14 @@ unknown_collection_retry_honours_request_retry_strategy([[maybe_unused]] context
     std::size_t calls{ 0 };
   };
   auto default_strategy = std::make_shared<counting_declining_strategy>();
+  auto default_cluster = couchbase::core::cluster(io);
   couchbase::core::collections_component fail_fast_component{
     io,
-    couchbase::core::dispatcher{ "a-bucket", couchbase::core::core_sdk_shim{ cluster } },
+    couchbase::core::dispatcher{ "a-bucket", couchbase::core::core_sdk_shim{ default_cluster } },
     couchbase::core::collections_component_options{ 1024, default_strategy },
   };
+  default_cluster.close([]() {
+  });
   std::shared_ptr<queue_request> default_lookup;
   fail_fast_component.unit_test_api().intercept_collection_id_lookups(
     [&default_lookup](std::shared_ptr<queue_request> req) {
@@ -854,8 +859,7 @@ void
 declined_unknown_collection_resets_cached_collection_id([[maybe_unused]] context& ctx)
 {
   asio::io_context io;
-  auto cluster = make_closed_cluster(io);
-  auto component = make_component(io, cluster);
+  auto [cluster, component] = make_component_with_stopping_cluster(io);
 
   std::size_t lookups{ 0 };
   std::uint32_t next_id{ 0x42U };
@@ -930,8 +934,7 @@ stale_unknown_collection_preserves_newer_cached_id([[maybe_unused]] context& ctx
     // Part A: declined stale 0x88 preserves newer cached 0x43.
     {
       asio::io_context io;
-      auto cluster = make_closed_cluster(io);
-      auto component = make_component(io, cluster);
+      auto [cluster, component] = make_component_with_stopping_cluster(io);
 
       std::size_t lookups{ 0 };
       std::uint32_t next_id{ 0x42U };
@@ -985,8 +988,13 @@ stale_unknown_collection_preserves_newer_cached_id([[maybe_unused]] context& ctx
     // lookup.
     {
       asio::io_context io;
-      auto cluster = make_closed_cluster(io);
-      auto component = make_component(io, cluster);
+      couchbase::core::cluster cluster{ io };
+      couchbase::core::collections_component component{
+        io,
+        couchbase::core::dispatcher{ "", couchbase::core::core_sdk_shim{ cluster } },
+        couchbase::core::collections_component_options{
+          20'000, couchbase::make_best_effort_retry_strategy() },
+      };
 
       std::size_t lookups{ 0 };
       std::uint32_t next_id{ 0x42U };
@@ -1019,7 +1027,7 @@ stale_unknown_collection_preserves_newer_cached_id([[maybe_unused]] context& ctx
                   "best-effort retries stale unknown_collection");
       while (callbacks == 0 && io.run_one_for(std::chrono::seconds{ 1 }) > 0) {
       }
-      assert_eq(callbacks, std::size_t{ 1 }, "retried request completed via closed cluster");
+      assert_eq(callbacks, std::size_t{ 1 }, "retried request completed via open cluster");
       assert_eq(lookups, std::size_t{ 2 }, "retry reused preserved 0x43 without extra lookup");
       if (is_range_scan) {
         assert_eq(stale_req->collection_id_, std::uint32_t{ 0 }, "range_scan packet cid stays 0");
@@ -1030,6 +1038,9 @@ stale_unknown_collection_preserves_newer_cached_id([[maybe_unused]] context& ctx
         assert_eq(
           stale_req->collection_id_, std::uint32_t{ 0x43 }, "retried KV carries preserved 0x43");
       }
+      cluster.close([]() {
+      });
+      io.run();
     }
   }
 }
@@ -1064,8 +1075,8 @@ cancelled_request_cancels_huge_backoff_timer_and_preserves_cache([[maybe_unused]
   };
 
   asio::io_context io;
-  auto cluster = make_closed_cluster(io);
-  auto component = make_component(io, cluster);
+  auto cluster = couchbase::core::cluster(io);
+  auto component = make_component(io, cluster, "");
 
   std::size_t lookups{ 0 };
   component.unit_test_api().intercept_collection_id_lookups(
@@ -1088,21 +1099,24 @@ cancelled_request_cancels_huge_backoff_timer_and_preserves_cache([[maybe_unused]
                 "hook ran with clamped max backoff");
   }
 
-  io.run();
+  io.poll();
   assert_true(observer.expired(), "cancelled backoff timer released completed request immediately");
 
   auto probe = make_request();
   assert_false(component.dispatch(probe).has_value(), "cache entry remained populated");
   assert_eq(probe->collection_id_, std::uint32_t{ 0x42 }, "cached 0x42 preserved");
   assert_eq(lookups, std::size_t{ 1 }, "no spurious re-lookup triggered");
+  cluster.close([]() {
+  });
+  io.run();
 }
 
 void
 concurrent_upsert_and_synchronous_dispatch_failure_do_not_deadlock([[maybe_unused]] context& ctx)
 {
   asio::io_context io;
-  auto cluster = make_closed_cluster(io);
-  auto component = make_component(io, cluster);
+  auto bundle = make_component_with_stopping_cluster(io);
+  auto& component = bundle.second;
 
   std::atomic<std::uint32_t> counter{ 0x10U };
   component.unit_test_api().intercept_collection_id_lookups(
@@ -1143,6 +1157,159 @@ concurrent_upsert_and_synchronous_dispatch_failure_do_not_deadlock([[maybe_unuse
   t2.join();
   assert_true(true, "concurrent upsert() and synchronous dispatch failures do not deadlock");
 }
+
+void
+cluster_close_cancels_armed_unknown_collection_retry_timers([[maybe_unused]] context& ctx)
+{
+  class long_backoff_strategy : public couchbase::retry_strategy
+  {
+  public:
+    auto retry_after(const couchbase::retry_request& /* request */,
+                     couchbase::retry_reason /* reason */) -> couchbase::retry_action override
+    {
+      return couchbase::retry_action{ std::chrono::seconds{ 60 } };
+    }
+
+    [[nodiscard]] auto to_string() const -> std::string override
+    {
+      return "long_backoff_strategy";
+    }
+  };
+
+  asio::io_context io;
+  auto cluster = couchbase::core::cluster(io);
+  auto component = make_component(io, cluster);
+
+  std::shared_ptr<queue_request> lookup;
+  component.unit_test_api().intercept_collection_id_lookups(
+    [&lookup](std::shared_ptr<queue_request> request) {
+      lookup = std::move(request);
+    });
+
+  std::error_code observed_ec{};
+  std::weak_ptr<queue_request> req_observer;
+  {
+    auto req =
+      make_request([&observed_ec](const std::shared_ptr<core::mcbp::queue_response>& /* resp */,
+                                  const std::shared_ptr<queue_request>& /* r */,
+                                  std::error_code ec) {
+        observed_ec = ec;
+      });
+    req_observer = req;
+    req->retry_strategy_ = std::make_shared<long_backoff_strategy>();
+    assert_true(component.dispatch(req).has_value(), "dispatch started intercepted lookup");
+    assert_true(static_cast<bool>(lookup), "lookup intercepted");
+    lookup->cancel(couchbase::errc::common::collection_not_found);
+    lookup.reset();
+    assert_eq(req->retry_attempts(), std::size_t{ 1 }, "unknown_collection armed 60s retry timer");
+  }
+
+  const auto started = std::chrono::steady_clock::now();
+  bool close_done = false;
+  cluster.close([&close_done]() {
+    close_done = true;
+  });
+  io.run();
+  const auto elapsed = std::chrono::steady_clock::now() - started;
+
+  assert_true(close_done, "cluster::close() completed");
+  assert_true(elapsed < scaled_budget(std::chrono::seconds{ 2 }),
+              "cluster::close() cancelled the 60s unknown_collection retry timer promptly");
+  assert_eq(observed_ec,
+            std::error_code{ couchbase::errc::common::request_canceled },
+            "pending unknown_collection retry completed with request_canceled");
+  assert_true(req_observer.expired(), "request reference released after close");
+}
+
+void
+close_bucket_cancels_unknown_collection_retry_without_reopening_bucket(
+  [[maybe_unused]] context& ctx)
+{
+  class long_backoff_strategy : public couchbase::retry_strategy
+  {
+  public:
+    auto retry_after(const couchbase::retry_request& /* request */,
+                     couchbase::retry_reason /* reason */) -> couchbase::retry_action override
+    {
+      return couchbase::retry_action{ std::chrono::seconds{ 60 } };
+    }
+
+    [[nodiscard]] auto to_string() const -> std::string override
+    {
+      return "long_backoff_strategy";
+    }
+  };
+
+  asio::io_context io;
+  auto cluster = couchbase::core::cluster(io);
+  auto component = make_component(io, cluster, "default");
+
+  std::shared_ptr<queue_request> lookup;
+  component.unit_test_api().intercept_collection_id_lookups(
+    [&lookup](std::shared_ptr<queue_request> request) {
+      lookup = std::move(request);
+    });
+
+  std::error_code observed_ec{};
+  std::weak_ptr<queue_request> req_observer;
+  {
+    auto req =
+      make_request([&observed_ec](const std::shared_ptr<core::mcbp::queue_response>& /* resp */,
+                                  const std::shared_ptr<queue_request>& /* r */,
+                                  std::error_code ec) {
+        observed_ec = ec;
+      });
+    req_observer = req;
+    req->retry_strategy_ = std::make_shared<long_backoff_strategy>();
+    assert_true(component.dispatch(req).has_value(), "dispatch started intercepted lookup");
+    assert_true(static_cast<bool>(lookup), "lookup intercepted");
+    lookup->cancel(couchbase::errc::common::collection_not_found);
+    lookup.reset();
+    assert_eq(req->retry_attempts(), std::size_t{ 1 }, "unknown_collection armed 60s retry timer");
+  }
+
+  // Close only the bucket (cluster remains open): the 60s retry timer must cancel immediately
+  // without waiting or reopening the bucket.
+  const auto started = std::chrono::steady_clock::now();
+  bool bucket_closed = false;
+  cluster.close_bucket("default", [&bucket_closed](std::error_code) {
+    bucket_closed = true;
+  });
+  io.poll();
+  const auto elapsed = std::chrono::steady_clock::now() - started;
+
+  assert_true(bucket_closed, "close_bucket() completed");
+  assert_true(elapsed < scaled_budget(std::chrono::seconds{ 2 }),
+              "close_bucket() cancelled the 60s unknown_collection retry timer promptly");
+  assert_eq(observed_ec,
+            std::error_code{ couchbase::errc::common::request_canceled },
+            "pending unknown_collection retry completed with request_canceled on close_bucket");
+  assert_true(req_observer.expired(), "request reference released after close_bucket");
+
+  cluster.close([]() {
+  });
+  io.run();
+}
+
+void
+component_created_on_closed_cluster_is_closed_immediately([[maybe_unused]] context& ctx)
+{
+  asio::io_context io;
+  auto cluster = make_closed_cluster(io);
+  auto component = make_component(io, cluster);
+  std::size_t lookups{ 0 };
+  component.unit_test_api().intercept_collection_id_lookups(
+    [&lookups](std::shared_ptr<queue_request>) {
+      ++lookups;
+    });
+
+  auto op = component.dispatch(make_request());
+  assert_false(op.has_value(), "dispatch onto component created after close fails immediately");
+  assert_eq(op.error(),
+            couchbase::errc::network::cluster_closed,
+            "closed component reports cluster_closed");
+  assert_eq(lookups, std::size_t{ 0 }, "closed component never starts a collection lookup");
+}
 } // namespace
 
 auto
@@ -1182,6 +1349,11 @@ tests() -> test_suite
       { CASE(concurrent_upsert_and_synchronous_dispatch_failure_do_not_deadlock),
         {},
         timeout::slow },
+      { CASE(cluster_close_cancels_armed_unknown_collection_retry_timers), {}, timeout::fast },
+      { CASE(close_bucket_cancels_unknown_collection_retry_without_reopening_bucket),
+        {},
+        timeout::fast },
+      { CASE(component_created_on_closed_cluster_is_closed_immediately), {}, timeout::fast },
     },
   };
 }

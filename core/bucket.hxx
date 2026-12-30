@@ -324,6 +324,7 @@ public:
 
   void on_configuration_update(std::shared_ptr<config_listener> handler);
   void close();
+  void close(utils::movable_function<void()> on_stopped);
   void export_diag_info(diag::diagnostics_result& res) const;
   void ping(const std::shared_ptr<diag::ping_collector>& collector,
             std::optional<std::chrono::milliseconds> timeout);

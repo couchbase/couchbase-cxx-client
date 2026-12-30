@@ -211,6 +211,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <exception>
 #include <list>
 #include <map>
 #include <memory>
@@ -855,8 +856,7 @@ public:
       return handler(errc::network::cluster_closed);
     }
     if (origin.get_nodes().empty()) {
-      stopped_ = true;
-      work_.reset();
+      mark_stopped_without_open();
       return handler(errc::common::invalid_argument);
     }
     if (const auto& options = origin.options().periodic_stats; !stats::is_valid(options)) {
@@ -927,9 +927,8 @@ public:
         "served.",
         id_,
         logger::user_data(origin_.connection_string_for_log()));
-      stopped_ = true;
       release_open_count();
-      work_.reset();
+      mark_stopped_without_open();
       return handler(errc::common::feature_not_available);
 #endif
     }
@@ -937,32 +936,47 @@ public:
       const std::scoped_lock lock(deferred_until_open_mutex_);
       opening_ = true;
     }
-    setup_observability();
+    if (!setup_observability()) {
+      run_deferred_until_open();
+      return handler(errc::network::cluster_closed);
+    }
     if (origin_.options().enable_dns_srv) {
       auto [hostname, port] = origin_.next_address();
-      dns_srv_tracker_ = std::make_shared<impl::dns_srv_tracker>(
+      auto tracker = std::make_shared<impl::dns_srv_tracker>(
         ctx_, hostname, origin_.options().dns_config, origin_.options().enable_tls);
-      dns_srv_tracker_->set_current_seeds(origin_.get_node_addresses());
-      dns_srv_tracker_->on_refresh([weak_self = weak_from_this()](origin::node_list nodes) {
+      tracker->set_current_seeds(origin_.get_node_addresses());
+      tracker->on_refresh([weak_self = weak_from_this()](origin::node_list nodes) {
         if (auto self = weak_self.lock(); self != nullptr) {
           self->rebootstrap_from_seeds(std::move(nodes));
         }
       });
+      utils::movable_function<void(std::error_code)> rejected{};
       {
         // close() completes the open itself rather than waiting out the lookup.
         const std::scoped_lock lock(dns_srv_open_handler_mutex_);
-        dns_srv_open_handler_ = std::move(handler);
+        if (stopped_.load(std::memory_order_acquire)) {
+          rejected = std::move(handler);
+        } else {
+          dns_srv_tracker_ = tracker;
+          dns_srv_open_handler_ = std::move(handler);
+        }
+      }
+      if (rejected) {
+        tracker->clear_refresh_callback();
+        run_deferred_until_open();
+        return rejected(errc::network::cluster_closed);
       }
       return asio::post(
         ctx_,
         [self = shared_from_this(),
+         tracker = std::move(tracker),
          hostname = std::move(hostname),
          warned_about_capella]() mutable {
-          return self->dns_srv_tracker_->get_srv_nodes(
-            [self, hostname = std::move(hostname), warned_about_capella](
+          return tracker->get_srv_nodes(
+            [self, tracker, hostname = std::move(hostname), warned_about_capella](
               origin::node_list nodes, std::error_code /* ec */) mutable {
-              auto handler = self->take_dns_srv_open_handler();
-              if (!handler) {
+              auto open_handler = self->take_dns_srv_open_handler();
+              if (!open_handler) {
                 return;
               }
               // A lookup that finds nothing, times out or fails leaves `nodes` empty, and the
@@ -970,7 +984,7 @@ public:
               if (!nodes.empty()) {
                 const std::scoped_lock lock(self->origin_mutex_);
                 self->origin_.set_nodes(std::move(nodes));
-                self->dns_srv_tracker_->set_current_seeds(self->origin_.get_node_addresses());
+                tracker->set_current_seeds(self->origin_.get_node_addresses());
                 CB_LOG_DEBUG(
                   "replace list of bootstrap nodes with addresses from DNS SRV of \"{}\": [{}]",
                   logger::system_data(hostname),
@@ -981,7 +995,7 @@ public:
               if (!warned_about_capella) {
                 self->warn_if_capella_without_tls();
               }
-              return self->do_open(std::move(handler));
+              return self->do_open(std::move(open_handler));
             });
         });
     }
@@ -1170,14 +1184,23 @@ public:
                   handler = std::move(handler)](std::error_code ec,
                                                 const topology::configuration& config) mutable {
       if (ec) {
+        bool removed{ false };
         {
           const std::scoped_lock lock(self->buckets_mutex_);
           if (auto it = self->buckets_.find(bucket_name);
               it != self->buckets_.end() && it->second == b) {
             self->buckets_.erase(it);
+            self->closing_buckets_.insert(b);
+            removed = true;
           }
         }
-        b->close();
+        if (removed) {
+          self->fire_bucket_close_hooks(bucket_name);
+          b->close([self, b]() {
+            const std::scoped_lock lock(self->buckets_mutex_);
+            self->closing_buckets_.erase(b);
+          });
+        }
       } else {
         // Fence bootstrap commits to the generation that built bucket_origin so an older-cluster
         // reply cannot consume a newer generation's pending forced reset.
@@ -1196,6 +1219,7 @@ public:
     if (stopped_) {
       return handler(errc::network::cluster_closed);
     }
+    fire_bucket_close_hooks(bucket_name);
     std::shared_ptr<bucket> b{};
     {
       const std::scoped_lock lock(buckets_mutex_);
@@ -1203,10 +1227,26 @@ public:
       if (auto ptr = buckets_.find(bucket_name); ptr != buckets_.end()) {
         b = std::move(ptr->second);
         buckets_.erase(ptr);
+        closing_buckets_.insert(b);
       }
     }
     if (b != nullptr) {
-      b->close();
+      b->close([self = shared_from_this(), b, handler = std::move(handler)]() mutable {
+        struct erase_guard {
+          std::shared_ptr<cluster_impl> owner{};
+          std::shared_ptr<bucket> entry{};
+          ~erase_guard()
+          {
+            if (owner && entry) {
+              const std::scoped_lock lock(owner->buckets_mutex_);
+              owner->closing_buckets_.erase(entry);
+            }
+          }
+        };
+        const erase_guard guard{ std::move(self), std::move(b) };
+        handler({});
+      });
+      return;
     }
     return handler({});
   }
@@ -1716,17 +1756,21 @@ public:
       channel = protostellar::make_channel(endpoint, options, origin_.credentials());
     } catch (const std::exception& e) {
       CB_LOG_ERROR(R"([{}]: failed to establish couchbase2 channel: {})", id_, e.what());
-      stopped_ = true;
       release_open_count();
-      work_.reset();
+      mark_stopped_without_open();
       return handler(errc::common::invalid_argument);
     }
-    setup_observability();
+    if (!setup_observability()) {
+      return handler(errc::network::cluster_closed);
+    }
     {
       // Written under the lock for symmetry with close(): the assignment itself happens before any
       // caller can reach execute() (the open handler has not fired yet), but leaving one access
       // unguarded is how the invariant gets lost later.
       const std::scoped_lock lock(protostellar_mutex_);
+      if (stopped_.load(std::memory_order_acquire)) {
+        return handler(errc::network::cluster_closed);
+      }
       protostellar_ = std::make_shared<protostellar::component>(
         ctx_,
         protostellar::component_config{ std::move(channel),
@@ -2188,12 +2232,14 @@ public:
         // configure_tls_context() reads the credentials, which a forked child's
         // set_authenticator() can rewrite while its reopen runs.
         const std::scoped_lock lock(update_credentials_mutex_);
-        ec =
-          configure_tls_context(ctx, origin_.options(), origin_.credentials(), has_capella_host());
-        if (!ec) {
-          session_ = io::mcbp_session(
-            id_, {}, ctx_, tls_, origin_, dns_srv_tracker_, {}, {}, stats_collector_);
-          initial_session = session_;
+        if (!stopped_) {
+          ec = configure_tls_context(
+            ctx, origin_.options(), origin_.credentials(), has_capella_host());
+          if (!ec) {
+            session_ = io::mcbp_session(
+              id_, {}, ctx_, tls_, origin_, dns_srv_tracker_, {}, {}, stats_collector_);
+            initial_session = session_;
+          }
         }
       }
       if (ec) {
@@ -2207,9 +2253,14 @@ public:
       }
     } else {
       const std::scoped_lock lock(update_credentials_mutex_);
-      session_ =
-        io::mcbp_session(id_, {}, ctx_, origin_, dns_srv_tracker_, {}, {}, stats_collector_);
-      initial_session = session_;
+      if (!stopped_) {
+        session_ =
+          io::mcbp_session(id_, {}, ctx_, origin_, dns_srv_tracker_, {}, {}, stats_collector_);
+        initial_session = session_;
+      }
+    }
+    if (!initial_session.has_value()) {
+      return handler(errc::network::cluster_closed);
     }
     initial_session->on_config_push(make_config_push_router());
     initial_session->bootstrap(
@@ -2310,11 +2361,19 @@ public:
     new_session.bootstrap(
       [self = shared_from_this(), new_session, generation, seeds = std::move(nodes)](
         std::error_code ec, topology::configuration config) mutable {
+        bool left_for_close{ false };
         {
           const std::scoped_lock lock(self->update_credentials_mutex_);
           if (self->rebootstrap_session_ && self->rebootstrap_session_->id() == new_session.id()) {
-            self->rebootstrap_session_.reset();
+            if (self->stopped_) {
+              left_for_close = true;
+            } else {
+              self->rebootstrap_session_.reset();
+            }
           }
+        }
+        if (left_for_close) {
+          return;
         }
         if (self->stopped_ || ec == errc::common::request_canceled) {
           new_session.stop(retry_reason::do_not_retry);
@@ -3229,11 +3288,16 @@ public:
       }
       std::optional<io::mcbp_session> stale_seed{};
       bool superseded{ false };
+      bool left_for_close{ false };
       {
         const std::scoped_lock inner_lock(self->update_credentials_mutex_);
         if (self->gcccp_connecting_session_ &&
             self->gcccp_connecting_session_->id() == replacement.id()) {
-          self->gcccp_connecting_session_.reset();
+          if (self->stopped_) {
+            left_for_close = true;
+          } else {
+            self->gcccp_connecting_session_.reset();
+          }
         }
         superseded =
           self->stopped_ || (self->session_.has_value() && !self->gcccp_session_is_seed_) ||
@@ -3242,6 +3306,9 @@ public:
           stale_seed = std::exchange(self->session_, std::nullopt);
           self->gcccp_session_is_seed_ = false;
         }
+      }
+      if (left_for_close) {
+        return;
       }
       if (stale_seed) {
         stale_seed->stop(retry_reason::do_not_retry);
@@ -3471,20 +3538,62 @@ public:
   // Members whose accessor already gates on stopped_ (e.g. session_manager_
   // via http_session_manager()) are safe to move out and intentionally
   // remain that way — callers there get a clean errc::network::cluster_closed.
+  struct countdown_barrier {
+    std::atomic<std::size_t> remaining;
+    utils::movable_function<void()> on_done;
+
+    countdown_barrier(std::size_t count, utils::movable_function<void()> done)
+      : remaining(count)
+      , on_done(std::move(done))
+    {
+    }
+
+    void arrive()
+    {
+      if (remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        if (auto fn = std::move(on_done); fn) {
+          fn();
+        }
+      }
+    }
+  };
+
+  void register_close_waiter(utils::movable_function<void()> waiter)
+  {
+    if (!waiter) {
+      return;
+    }
+    {
+      const std::scoped_lock lock(close_waiters_mutex_);
+      if (!close_completed_) {
+        close_waiters_.push_back(std::move(waiter));
+        return;
+      }
+    }
+    waiter();
+  }
+
   void close(utils::movable_function<void()>&& handler)
   {
     if (stopped_.exchange(true, std::memory_order_acq_rel)) {
-      return handler();
+      register_close_waiter(std::move(handler));
+      return;
     }
+    register_close_waiter(std::move(handler));
     release_open_count();
-    asio::post(ctx_, [self = shared_from_this(), handler = std::move(handler)]() mutable {
+    asio::post(ctx_, [self = shared_from_this()]() mutable {
       // Re-issued after stopped_ is set, so each deferred request completes with cluster_closed.
       self->run_deferred_until_open();
       if (auto open_handler = self->take_dns_srv_open_handler(); open_handler) {
         open_handler(errc::network::cluster_closed);
       }
-      if (self->dns_srv_tracker_ != nullptr) {
-        self->dns_srv_tracker_->clear_refresh_callback();
+      std::shared_ptr<impl::dns_srv_tracker> dns_tracker{};
+      {
+        const std::scoped_lock lock(self->dns_srv_open_handler_mutex_);
+        dns_tracker = self->dns_srv_tracker_;
+      }
+      if (dns_tracker != nullptr) {
+        dns_tracker->clear_refresh_callback();
       }
       std::optional<std::pair<io::mcbp_session, std::uint32_t>> poll_to_cancel{};
       {
@@ -3527,38 +3636,90 @@ public:
         gcccp_connecting_session = std::exchange(self->gcccp_connecting_session_, std::nullopt);
         session_manager = std::move(self->session_manager_);
       }
-      if (session) {
-        session->stop(retry_reason::do_not_retry, "cluster closed");
-      }
-      if (rebootstrap_session) {
-        rebootstrap_session->stop(retry_reason::do_not_retry, "cluster closed");
-      }
-      if (gcccp_connecting_session) {
-        gcccp_connecting_session->stop(retry_reason::do_not_retry, "cluster closed");
-      }
-
-      std::map<std::string, std::shared_ptr<bucket>> buckets{};
+      std::vector<std::shared_ptr<bucket>> buckets_to_close{};
       {
         const std::scoped_lock lock(self->buckets_mutex_);
-        buckets = std::move(self->buckets_);
+        buckets_to_close.reserve(self->buckets_.size() + self->closing_buckets_.size());
+        for (auto& [_, b] : self->buckets_) {
+          if (b != nullptr) {
+            buckets_to_close.push_back(std::move(b));
+          }
+        }
+        self->buckets_.clear();
+        for (const auto& b : self->closing_buckets_) {
+          if (b != nullptr) {
+            buckets_to_close.push_back(b);
+          }
+        }
       }
-      for (const auto& [_, bucket] : buckets) {
-        bucket->close();
+
+      // Wait until every MCBP session, bucket (including any in-flight close_bucket()), and HTTP
+      // session completes its strand teardown before running finish_close() so a caller may stop
+      // the io_context as soon as close() completes on single-threaded or multi-threaded
+      // io_contexts.
+      const std::size_t pending_count = (session ? 1U : 0U) + (rebootstrap_session ? 1U : 0U) +
+                                        (gcccp_connecting_session ? 1U : 0U) +
+                                        buckets_to_close.size() + (session_manager ? 1U : 0U);
+      if (pending_count == 0) {
+        return self->finish_close();
       }
-      // The rest of the teardown waits until every HTTP session is stopped and holds no
-      // read_some() call. The caller may stop the io_context as soon as `handler` runs, and an
-      // HTTP session whose stop is still queued then is never torn down.
-      if (session_manager) {
-        return session_manager->close([self, handler = std::move(handler)]() mutable {
-          self->finish_close(std::move(handler));
+
+      auto barrier = std::make_shared<countdown_barrier>(pending_count, [self]() {
+        self->finish_close();
+      });
+      auto invoke_participant = [&barrier](auto&& fn) {
+        auto arrived = std::make_shared<std::atomic_bool>(false);
+        auto on_done = [barrier, arrived]() {
+          if (!arrived->exchange(true, std::memory_order_acq_rel)) {
+            barrier->arrive();
+          }
+        };
+        try {
+          fn(std::move(on_done));
+        } catch (const std::exception& e) {
+          CB_LOG_WARNING("close participant threw exception: {}",
+                         logger::user_data(std::string_view{ e.what() }));
+          if (!arrived->exchange(true, std::memory_order_acq_rel)) {
+            barrier->arrive();
+          }
+        } catch (...) {
+          CB_LOG_WARNING("close participant threw unknown exception");
+          if (!arrived->exchange(true, std::memory_order_acq_rel)) {
+            barrier->arrive();
+          }
+        }
+      };
+      if (session) {
+        invoke_participant([&session](auto done) {
+          session->stop(retry_reason::do_not_retry, "cluster closed", std::move(done));
         });
       }
-      self->finish_close(std::move(handler));
+      if (rebootstrap_session) {
+        invoke_participant([&rebootstrap_session](auto done) {
+          rebootstrap_session->stop(retry_reason::do_not_retry, "cluster closed", std::move(done));
+        });
+      }
+      if (gcccp_connecting_session) {
+        invoke_participant([&gcccp_connecting_session](auto done) {
+          gcccp_connecting_session->stop(
+            retry_reason::do_not_retry, "cluster closed", std::move(done));
+        });
+      }
+      for (const auto& bucket : buckets_to_close) {
+        invoke_participant([&bucket](auto done) {
+          bucket->close(std::move(done));
+        });
+      }
+      if (session_manager) {
+        invoke_participant([&session_manager](auto done) {
+          session_manager->close(std::move(done));
+        });
+      }
     });
   }
 
-  // The part of close() that runs once every HTTP session is stopped and holds no read_some() call.
-  void finish_close(utils::movable_function<void()>&& handler)
+  // Runs once every MCBP, bucket, and HTTP session has completed teardown.
+  void finish_close()
   {
 #ifdef COUCHBASE_CXX_CLIENT_BUILD_COUCHBASE2
     // Drop the reference under the lock, and destroy the component outside it: ~component
@@ -3589,7 +3750,9 @@ public:
             entry->timer->cancel();
             entry->timer.reset();
           }
-          pending.push_back(std::move(entry->on_complete));
+          if (entry->on_complete) {
+            pending.push_back(std::move(entry->on_complete));
+          }
         }
       }
     }
@@ -3603,46 +3766,117 @@ public:
     }
     component.reset();
 
-    const bool need_post = had_protostellar || !pending.empty();
-    for (auto& cb : pending) {
-      if (cb) {
-        asio::post(ctx_, [cb = std::move(cb)]() mutable {
+    if (!pending.empty()) {
+      auto barrier =
+        std::make_shared<countdown_barrier>(pending.size(), [self = shared_from_this()]() {
+          self->complete_close();
+        });
+      for (auto& cb : pending) {
+        asio::post(ctx_, [cb = std::move(cb), barrier]() mutable {
+          struct arrival_guard {
+            std::shared_ptr<countdown_barrier> b{};
+            bool finished{ false };
+            void finish()
+            {
+              finished = true;
+              b->arrive();
+            }
+            ~arrival_guard()
+            {
+              if (!finished && b) {
+                try {
+                  b->arrive();
+                } catch (const std::exception& e) {
+                  CB_LOG_WARNING("protostellar close barrier arrival threw during unwind: {}",
+                                 logger::user_data(std::string_view{ e.what() }));
+                } catch (...) {
+                  CB_LOG_WARNING(
+                    "protostellar close barrier arrival threw unknown exception during unwind");
+                }
+              }
+            }
+          };
+          arrival_guard guard{ barrier };
           cb(protostellar_retry_wait_outcome::closed);
+          guard.finish();
         });
       }
+      return;
     }
 
-    if (need_post) {
-      // Post the tail onto ctx_ so on a single-threaded io_context every drained gRPC completion
-      // and cancelled backoff callback runs ahead of close_hooks_, work_.reset(), and close()'s
-      // handler (whose caller may stop ctx_ immediately).
-      asio::post(ctx_, [self = shared_from_this(), handler = std::move(handler)]() mutable {
-        self->complete_close(std::move(handler));
+    if (had_protostellar) {
+      asio::post(ctx_, [self = shared_from_this()]() {
+        self->complete_close();
       });
       return;
     }
 #endif
-    complete_close(std::move(handler));
+    complete_close();
   }
 
-  void complete_close(utils::movable_function<void()>&& handler)
+  void mark_stopped_without_open()
   {
-    // Before the handler: the caller may stop the io_context as soon as it runs, and an operation
-    // waiting on a timer would then never complete.
+    if (!stopped_.exchange(true, std::memory_order_acq_rel)) {
+      complete_close();
+    }
+  }
+
+  void complete_close()
+  {
+    // Before notifying waiters: the caller may stop the io_context as soon as close() completes.
     finish_teardown();
-    handler();
+    std::vector<utils::movable_function<void()>> waiters{};
+    {
+      const std::scoped_lock lock(close_waiters_mutex_);
+      close_completed_ = true;
+      waiters.swap(close_waiters_);
+    }
+    std::exception_ptr first_error{};
+    for (auto& waiter : waiters) {
+      try {
+        waiter();
+      } catch (...) {
+        if (!first_error) {
+          first_error = std::current_exception();
+        }
+      }
+    }
+    if (first_error) {
+      std::rethrow_exception(first_error);
+    }
   }
 
   void finish_teardown()
   {
-    if (teardown_finished_.exchange(true)) {
-      return;
+    std::shared_ptr<tracing::tracer_wrapper> tracer{};
+    std::shared_ptr<metrics::meter_wrapper> meter{};
+    std::shared_ptr<app_telemetry_meter> app_telemetry_meter{};
+    std::shared_ptr<app_telemetry_reporter> app_telemetry_reporter{};
+    std::shared_ptr<orphan_reporter> orphan_reporter{};
+    std::shared_ptr<stats::periodic_stats_collector> stats_collector{};
+    {
+      // Serialize with setup_observability() so concurrent open()/close() cannot race on
+      // observability shared_ptrs or start background timers after teardown begins.
+      const std::scoped_lock lock(observability_mutex_);
+      if (teardown_finished_.exchange(true, std::memory_order_acq_rel)) {
+        return;
+      }
+      // Snapshot local copies without std::move so member pointers remain valid across fork(child).
+      tracer = tracer_;
+      meter = meter_;
+      app_telemetry_meter = app_telemetry_meter_;
+      app_telemetry_reporter = app_telemetry_reporter_;
+      orphan_reporter = orphan_reporter_;
+      stats_collector = stats_collector_;
     }
     decltype(close_hooks_) hooks{};
+    decltype(bucket_close_hooks_) bucket_hooks{};
     {
       const std::scoped_lock lock(close_hooks_mutex_);
       hooks = std::move(close_hooks_);
       close_hooks_.clear();
+      bucket_hooks = std::move(bucket_close_hooks_);
+      bucket_close_hooks_.clear();
     }
     for (auto& [owner, hook] : hooks) {
       if (!owner.expired()) {
@@ -3657,27 +3891,40 @@ public:
         }
       }
     }
+    for (auto& [_, entries] : bucket_hooks) {
+      for (auto& [owner, hook] : entries) {
+        if (!owner.expired()) {
+          try {
+            hook();
+          } catch (const std::exception& e) {
+            CB_LOG_WARNING("[{}] bucket close hook threw exception: {}",
+                           id_,
+                           logger::user_data(std::string_view{ e.what() }));
+          } catch (...) {
+            CB_LOG_WARNING("[{}] bucket close hook threw unknown exception", id_);
+          }
+        }
+      }
+    }
     work_.reset();
-    // Observability members: stop in place, do NOT std::move. See the
-    // comment above close() for why this matters across fork(child).
-    if (tracer_) {
-      tracer_->stop();
+    if (tracer) {
+      tracer->stop();
     }
-    if (meter_) {
-      meter_->stop();
+    if (meter) {
+      meter->stop();
     }
-    if (app_telemetry_meter_) {
-      app_telemetry_meter_->disable();
+    if (app_telemetry_meter) {
+      app_telemetry_meter->disable();
     }
-    if (app_telemetry_reporter_) {
-      app_telemetry_reporter_->stop();
+    if (app_telemetry_reporter) {
+      app_telemetry_reporter->stop();
     }
-    if (orphan_reporter_) {
-      orphan_reporter_->stop();
+    if (orphan_reporter) {
+      orphan_reporter->stop();
     }
     // Reports the final interval, so it comes after everything above that completes requests.
-    if (stats_collector_) {
-      stats_collector_->stop();
+    if (stats_collector) {
+      stats_collector->stop();
     }
   }
 
@@ -3709,6 +3956,50 @@ public:
                        close_hooks_.end());
     close_hooks_.emplace_back(std::move(owner), std::move(hook));
     return true;
+  }
+
+  auto add_bucket_close_hook(std::string bucket_name,
+                             std::weak_ptr<void> owner,
+                             utils::movable_function<void()>&& hook) -> bool
+  {
+    const std::scoped_lock lock(close_hooks_mutex_);
+    if (stopped_) {
+      return false;
+    }
+    auto& entries = bucket_close_hooks_[std::move(bucket_name)];
+    entries.erase(std::remove_if(entries.begin(),
+                                 entries.end(),
+                                 [](const auto& entry) {
+                                   return entry.first.expired();
+                                 }),
+                  entries.end());
+    entries.emplace_back(std::move(owner), std::move(hook));
+    return true;
+  }
+
+  void fire_bucket_close_hooks(std::string_view bucket_name)
+  {
+    std::vector<std::pair<std::weak_ptr<void>, utils::movable_function<void()>>> entries{};
+    {
+      const std::scoped_lock lock(close_hooks_mutex_);
+      if (auto it = bucket_close_hooks_.find(bucket_name); it != bucket_close_hooks_.end()) {
+        entries = std::move(it->second);
+        bucket_close_hooks_.erase(it);
+      }
+    }
+    for (auto& [owner, hook] : entries) {
+      if (!owner.expired()) {
+        try {
+          hook();
+        } catch (const std::exception& e) {
+          CB_LOG_WARNING("[{}] bucket close hook threw exception: {}",
+                         id_,
+                         logger::user_data(std::string_view{ e.what() }));
+        } catch (...) {
+          CB_LOG_WARNING("[{}] bucket close hook threw unknown exception", id_);
+        }
+      }
+    }
   }
 
   auto direct_dispatch(const std::string& bucket_name,
@@ -3900,8 +4191,21 @@ private:
     }
   }
 
-  void setup_observability()
+  auto setup_observability() -> bool
   {
+    std::shared_ptr<io::http_session_manager> session_manager{};
+    {
+      const std::scoped_lock lock(update_credentials_mutex_);
+      if (stopped_.load(std::memory_order_acquire) || session_manager_ == nullptr) {
+        return false;
+      }
+      session_manager = session_manager_;
+    }
+    const std::scoped_lock lock(observability_mutex_);
+    if (stopped_.load(std::memory_order_acquire) ||
+        teardown_finished_.load(std::memory_order_acquire)) {
+      return false;
+    }
     // ignore the enable_tracing flag if a tracer was passed in
     if (nullptr != origin_.options().tracer) {
       tracer_ = tracing::tracer_wrapper::create(origin_.options().tracer, cluster_label_listener_);
@@ -3932,11 +4236,11 @@ private:
     }
     meter_->start();
 
-    session_manager_->set_tracer(tracer_);
-    session_manager_->set_meter(meter_);
+    session_manager->set_tracer(tracer_);
+    session_manager->set_meter(meter_);
 
     app_telemetry_meter_->update_agent(origin_.options().user_agent_extra);
-    session_manager_->set_app_telemetry_meter(app_telemetry_meter_);
+    session_manager->set_app_telemetry_meter(app_telemetry_meter_);
     app_telemetry_reporter_ =
       std::make_shared<app_telemetry_reporter>(app_telemetry_meter_, origin_, ctx_, tls_);
 
@@ -3951,6 +4255,7 @@ private:
         ctx_, id_, origin_.options().periodic_stats);
       stats_collector_->start();
     }
+    return true;
   }
 
   // Counts this cluster in open_cluster_count, once until release_open_count(), and returns the
@@ -4055,6 +4360,7 @@ private:
   std::atomic<std::uint64_t> credentials_epoch_{ 0 };
   std::mutex update_credentials_mutex_{};
   std::map<std::string, std::shared_ptr<bucket>> buckets_{};
+  std::set<std::shared_ptr<bucket>> closing_buckets_{};
   couchbase::core::origin origin_{};
 #ifdef COUCHBASE_CXX_CLIENT_BUILD_COUCHBASE2
   // Set when the cluster was opened with a couchbase2:// connection string; KV ops route here
@@ -4073,6 +4379,7 @@ private:
   std::shared_ptr<class cluster_label_listener> cluster_label_listener_{
     std::make_shared<class cluster_label_listener>()
   };
+  std::mutex observability_mutex_{};
   std::shared_ptr<tracing::tracer_wrapper> tracer_{ nullptr };
   std::shared_ptr<metrics::meter_wrapper> meter_{ nullptr };
   std::shared_ptr<orphan_reporter> orphan_reporter_{ nullptr };
@@ -4085,6 +4392,13 @@ private:
   bool counted_{ false };
   std::mutex close_hooks_mutex_{};
   std::vector<std::pair<std::weak_ptr<void>, utils::movable_function<void()>>> close_hooks_{};
+  std::map<std::string,
+           std::vector<std::pair<std::weak_ptr<void>, utils::movable_function<void()>>>,
+           std::less<>>
+    bucket_close_hooks_{};
+  std::mutex close_waiters_mutex_{};
+  bool close_completed_{ false };
+  std::vector<utils::movable_function<void()>> close_waiters_{};
   std::mutex deferred_until_open_mutex_{};
   bool opening_{ false };
   // Each entry's resume holds this cluster until it runs, as session_'s bootstrap callback does.
@@ -5604,6 +5918,17 @@ cluster::add_close_hook(std::weak_ptr<void> owner, utils::movable_function<void(
     return false;
   }
   return impl_->add_close_hook(std::move(owner), std::move(hook));
+}
+
+auto
+cluster::add_bucket_close_hook(std::string bucket_name,
+                               std::weak_ptr<void> owner,
+                               utils::movable_function<void()>&& hook) const -> bool
+{
+  if (!impl_) {
+    return false;
+  }
+  return impl_->add_bucket_close_hook(std::move(bucket_name), std::move(owner), std::move(hook));
 }
 
 void
