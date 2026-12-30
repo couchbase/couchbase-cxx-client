@@ -29,6 +29,11 @@
 
 #include <tao/json/forward.hpp>
 
+namespace couchbase
+{
+class retry_strategy;
+} // namespace couchbase
+
 namespace couchbase::core::operations
 {
 struct analytics_request;
@@ -122,6 +127,7 @@ struct analytics_request {
 
   std::string body_str{};
   std::shared_ptr<couchbase::tracing::request_span> parent_span{ nullptr };
+  std::shared_ptr<couchbase::retry_strategy> retry_strategy{ nullptr };
 };
 
 } // namespace couchbase::core::operations
@@ -129,5 +135,20 @@ namespace couchbase::core::io::http_traits
 {
 template<>
 struct supports_readonly<couchbase::core::operations::analytics_request> : public std::true_type {
+};
+
+template<>
+struct supports_retry_strategy<couchbase::core::operations::analytics_request>
+  : public std::true_type {
+};
+
+template<>
+struct response_retry_classifier<couchbase::core::operations::analytics_request> {
+  [[nodiscard]] static auto classify(
+    const couchbase::core::operations::analytics_request& request,
+    std::error_code transport_ec,
+    const couchbase::core::operations::analytics_request::encoded_response_type& encoded,
+    const couchbase::core::operations::analytics_request::response_type& response)
+    -> http_retry_classification;
 };
 } // namespace couchbase::core::io::http_traits

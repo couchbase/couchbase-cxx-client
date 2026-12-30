@@ -31,10 +31,14 @@
 
 #include <tao/json/forward.hpp>
 
-namespace couchbase::tracing
+namespace couchbase
+{
+class retry_strategy;
+namespace tracing
 {
 class request_span;
-} // namespace couchbase::tracing
+} // namespace tracing
+} // namespace couchbase
 
 namespace couchbase::core::operations
 {
@@ -135,6 +139,7 @@ struct query_request {
   bool extract_encoded_plan_{ false };
   std::string body_str{};
   std::shared_ptr<couchbase::tracing::request_span> parent_span{ nullptr };
+  std::shared_ptr<couchbase::retry_strategy> retry_strategy{ nullptr };
 };
 
 } // namespace couchbase::core::operations
@@ -147,5 +152,19 @@ struct supports_sticky_node<couchbase::core::operations::query_request> : public
 
 template<>
 struct supports_readonly<couchbase::core::operations::query_request> : public std::true_type {
+};
+
+template<>
+struct supports_retry_strategy<couchbase::core::operations::query_request> : public std::true_type {
+};
+
+template<>
+struct response_retry_classifier<couchbase::core::operations::query_request> {
+  [[nodiscard]] static auto classify(
+    const couchbase::core::operations::query_request& request,
+    std::error_code transport_ec,
+    const couchbase::core::operations::query_request::encoded_response_type& encoded,
+    const couchbase::core::operations::query_request::response_type& response)
+    -> http_retry_classification;
 };
 } // namespace couchbase::core::io::http_traits

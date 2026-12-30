@@ -174,4 +174,31 @@ map_analytics_error(const analytics_response::analytics_meta_data& meta, std::ui
   return ec;
 }
 
+auto
+classify_analytics_retry(const analytics_response::analytics_meta_data& meta,
+                         std::uint32_t http_status,
+                         bool empty_body) -> retry_reason
+{
+  if (empty_body) {
+    return http_status == 503 ? retry_reason::service_not_available : retry_reason::do_not_retry;
+  }
+  if (meta.status == analytics_response::analytics_status::success && http_status != 400) {
+    return retry_reason::do_not_retry;
+  }
+  if (meta.errors.empty()) {
+    return retry_reason::do_not_retry;
+  }
+  for (const auto& err : meta.errors) {
+    switch (err.code) {
+      case 23000:
+      case 23003:
+      case 23007:
+        return retry_reason::analytics_temporary_failure;
+      default:
+        break;
+    }
+  }
+  return retry_reason::do_not_retry;
+}
+
 } // namespace couchbase::core::operations

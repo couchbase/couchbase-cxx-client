@@ -20,6 +20,7 @@
 #include "core/operations/document_analytics.hxx"
 
 #include <couchbase/error_codes.hxx>
+#include <couchbase/retry_reason.hxx>
 
 #include <tao/json/forward.hpp>
 
@@ -51,5 +52,16 @@ parse_analytics_meta(const tao::json::value& payload) -> analytics_response::ana
 [[nodiscard]] auto
 map_analytics_error(const analytics_response::analytics_meta_data& meta,
                     std::uint32_t http_status = 0) -> std::error_code;
+
+/**
+ * Classifies whether an Analytics response is eligible for retry under RFC 49.
+ *
+ * Retries empty HTTP 503 (`service_not_available`) and server codes 23000, 23003, and 23007
+ * (`analytics_temporary_failure`).
+ */
+[[nodiscard]] auto
+classify_analytics_retry(const analytics_response::analytics_meta_data& meta,
+                         std::uint32_t http_status,
+                         bool empty_body = false) -> retry_reason;
 
 } // namespace couchbase::core::operations

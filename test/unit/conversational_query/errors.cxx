@@ -19,10 +19,19 @@
 #include "framework/test_registry.hxx"
 
 #include "core/conversational_query/errors.hxx"
+#include "core/impl/conversational_query.hxx"
 #include "core/operations/query_response_parsing.hxx"
 #include "core/utils/json.hxx"
 
+#include <couchbase/conversational_ask_options.hxx>
+#include <couchbase/conversational_begin_chat_options.hxx>
+#include <couchbase/conversational_end_options.hxx>
+#include <couchbase/conversational_pause_options.hxx>
+#include <couchbase/conversational_query_options.hxx>
+#include <couchbase/conversational_resume_options.hxx>
 #include <couchbase/error_codes.hxx>
+#include <couchbase/fail_fast_retry_strategy.hxx>
+#include <couchbase/retry_reason.hxx>
 
 #include <spdlog/fmt/fmt.h>
 #include <tao/json/value.hpp>
@@ -173,6 +182,100 @@ category_message([[maybe_unused]] context& ctx)
               .message(),
             std::string{ "conversational_chat_currently_unavailable (205)" });
 }
+
+void
+conversational_retry_classifier_excludes_nl_codes_and_delegates_query_codes(
+  [[maybe_unused]] context& ctx)
+{
+  using couchbase::retry_reason;
+
+  assert_eq(cq::classify_conversational_retry({}, 503, true),
+            retry_reason::service_not_available,
+            "empty 503 retries");
+  assert_eq(cq::classify_conversational_retry({}, 500, true),
+            retry_reason::do_not_retry,
+            "empty 500 does not retry");
+
+  for (int code :
+       { 19220, 19221, 19222, 19226, 19228, 19236, 19240, 19241, 19243, 19246, 19255, 19257 }) {
+    const auto meta = meta_of(fmt::format(R"({{"code":{},"msg":"m","retry":true}})", code));
+    assert_eq(cq::classify_conversational_retry(meta, 503, false),
+              retry_reason::do_not_retry,
+              std::to_string(code) + " does not retry even with retry=true");
+  }
+
+  {
+    const auto meta = meta_of(R"({"code":5000,"msg":"temp","retry":true})");
+    assert_eq(cq::classify_conversational_retry(meta, 503, false),
+              retry_reason::service_response_code_indicated,
+              "generic Query retry=true delegates to Query retry classification");
+  }
+  {
+    const auto meta = meta_of(R"({"code":12016,"msg":"idx","retry":true})");
+    assert_eq(cq::classify_conversational_retry(meta, 500, false),
+              retry_reason::do_not_retry,
+              "Query 12016 exclusion still applies");
+  }
+  {
+    const auto meta = meta_of(R"({"code":4040,"msg":"missing prepared"})");
+    assert_eq(cq::classify_conversational_retry(meta, 500, false),
+              retry_reason::do_not_retry,
+              "4040 does not retry on conversational queries");
+  }
+  {
+    const auto payload = couchbase::core::utils::json::parse(
+      R"({"status":"errors","errors":[{"code":5000,"msg":"temp","retry":true},{"code":19220,"msg":"waiters","retry":true}]})");
+    const auto meta = couchbase::core::operations::parse_query_meta(payload);
+    assert_eq(cq::classify_conversational_retry(meta, 503, false),
+              retry_reason::do_not_retry,
+              "nl_* exclusion in second error entry blocks retry");
+  }
+}
+
+void
+conversational_builders_forward_retry_strategy([[maybe_unused]] context& ctx)
+{
+  const auto strat = couchbase::make_fail_fast_retry_strategy();
+  const std::vector<couchbase::conversational_keyspace> keyspaces{ { "b", "s", "c" } };
+  const cq::chat_handle handle{ "chat-1", "node-1" };
+
+  {
+    couchbase::conversational_query_options opts{};
+    opts.retry_strategy(strat);
+    const auto req = couchbase::core::impl::build_request("prompt", keyspaces, opts.build(), {});
+    assert_eq(req.controls.retry_strategy, strat, "one_shot_request forwards retry_strategy");
+  }
+  {
+    couchbase::conversational_begin_chat_options opts{};
+    opts.retry_strategy(strat);
+    const auto req = couchbase::core::impl::build_request(keyspaces, opts.build(), {});
+    assert_eq(req.controls.retry_strategy, strat, "begin_chat_request forwards retry_strategy");
+  }
+  {
+    couchbase::conversational_ask_options opts{};
+    opts.retry_strategy(strat);
+    const auto req = couchbase::core::impl::build_request(handle, {}, "prompt", opts.build(), {});
+    assert_eq(req.controls.retry_strategy, strat, "ask_request forwards retry_strategy");
+  }
+  {
+    couchbase::conversational_pause_options opts{};
+    opts.retry_strategy(strat);
+    const auto req = couchbase::core::impl::build_request(handle, {}, opts.build(), {});
+    assert_eq(req.controls.retry_strategy, strat, "pause_request forwards retry_strategy");
+  }
+  {
+    couchbase::conversational_resume_options opts{};
+    opts.retry_strategy(strat);
+    const auto req = couchbase::core::impl::build_request(handle, opts.build(), {});
+    assert_eq(req.controls.retry_strategy, strat, "resume_request forwards retry_strategy");
+  }
+  {
+    couchbase::conversational_end_options opts{};
+    opts.retry_strategy(strat);
+    const auto req = couchbase::core::impl::build_request(handle, opts.build(), {});
+    assert_eq(req.controls.retry_strategy, strat, "end_request forwards retry_strategy");
+  }
+}
 } // namespace
 
 auto
@@ -188,6 +291,8 @@ tests() -> test_suite
       { CASE(success_is_empty) },
       { CASE(codes_outside_the_rfc_table_fall_through) },
       { CASE(category_message) },
+      { CASE(conversational_retry_classifier_excludes_nl_codes_and_delegates_query_codes) },
+      { CASE(conversational_builders_forward_retry_strategy) },
     },
   };
 }

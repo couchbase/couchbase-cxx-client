@@ -125,7 +125,7 @@ analytics_request::encode_to(analytics_request::encoded_request_type& encoded,
     encoded.streaming.emplace(couchbase::core::io::streaming_settings{
       "/results/^",
       4,
-      std::move(row_callback.value()),
+      row_callback.value(),
     });
   }
   return {};
@@ -139,6 +139,21 @@ analytics_request::make_response(error_context::analytics&& ctx,
   response.ctx.statement = statement;
   response.ctx.parameters = body_str;
   if (!response.ctx.ec) {
+    if (encoded.body.data().empty()) {
+      switch (encoded.status_code) {
+        case 503:
+          response.ctx.ec = errc::common::service_not_available;
+          break;
+        case 400:
+          response.ctx.ec = errc::common::invalid_argument;
+          break;
+        case 500:
+        default:
+          response.ctx.ec = errc::common::internal_server_failure;
+          break;
+      }
+      return response;
+    }
     const auto decoding_error =
       encoded.status_code == 400 ? errc::common::invalid_argument : errc::common::parsing_failure;
     tao::json::value payload;
@@ -180,3 +195,21 @@ analytics_request::make_response(error_context::analytics&& ctx,
   return response;
 }
 } // namespace couchbase::core::operations
+
+namespace couchbase::core::io::http_traits
+{
+auto
+response_retry_classifier<operations::analytics_request>::classify(
+  const operations::analytics_request& /* request */,
+  std::error_code transport_ec,
+  const operations::analytics_request::encoded_response_type& encoded,
+  const operations::analytics_request::response_type& response) -> http_retry_classification
+{
+  if (transport_ec || encoded.body.number_of_rows() > 0) {
+    return {};
+  }
+  const auto reason = operations::classify_analytics_retry(
+    response.meta, encoded.status_code, encoded.body.data().empty());
+  return { reason, reason != retry_reason::do_not_retry };
+}
+} // namespace couchbase::core::io::http_traits

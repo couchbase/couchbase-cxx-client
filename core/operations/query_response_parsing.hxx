@@ -20,6 +20,7 @@
 #include "core/operations/document_query.hxx"
 
 #include <couchbase/error_codes.hxx>
+#include <couchbase/retry_reason.hxx>
 
 #include <tao/json/forward.hpp>
 
@@ -56,5 +57,18 @@ parse_query_meta(const tao::json::value& payload) -> query_response::query_meta_
 [[nodiscard]] auto
 map_query_error(const query_response::query_meta_data& meta, std::uint32_t http_status = 0)
   -> std::error_code;
+
+/**
+ * Classifies whether a Query response is eligible for retry under RFC 49.
+ *
+ * Does not mutate the prepared-statement cache. Scans all error entries: rate-limit (1191..1194)
+ * and MB-50643 (12016) exclusions take precedence across the whole error list; prepared eviction
+ * codes (4040/4050/4070) retry only when `prepared` is true.
+ */
+[[nodiscard]] auto
+classify_query_retry(const query_response::query_meta_data& meta,
+                     std::uint32_t http_status,
+                     bool empty_body = false,
+                     bool prepared = false) -> retry_reason;
 
 } // namespace couchbase::core::operations

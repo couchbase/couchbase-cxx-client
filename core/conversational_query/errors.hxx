@@ -20,6 +20,8 @@
 #include "core/conversational_query/types.hxx"
 #include "core/operations/document_query.hxx"
 
+#include <couchbase/retry_reason.hxx>
+
 #include <cstdint>
 #include <optional>
 #include <system_error>
@@ -47,4 +49,16 @@ namespace couchbase::core::conversational_query
 map_conversational_error(const operations::query_response::query_meta_data& meta,
                          std::optional<chat_operation> op,
                          std::uint32_t http_status) -> std::error_code;
+
+/**
+ * Classifies whether a conversational query preamble error is eligible for retry.
+ *
+ * Excludes conversational rate-limit, capability, argument, authentication, and chat-state errors
+ * even when the server sets "retry": true, then delegates remaining Query errors to
+ * `operations::classify_query_retry`.
+ */
+[[nodiscard]] auto
+classify_conversational_retry(const operations::query_response::query_meta_data& meta,
+                              std::uint32_t http_status,
+                              bool empty_body = false) -> retry_reason;
 } // namespace couchbase::core::conversational_query

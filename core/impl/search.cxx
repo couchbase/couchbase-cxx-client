@@ -196,6 +196,7 @@ build_search_request(std::string index_name,
     options.timeout,
   };
   request.parent_span = std::move(op_span);
+  request.retry_strategy = options.retry_strategy;
   apply_scoring(request, options.scoring);
   return request;
 }
@@ -242,6 +243,7 @@ build_search_request(std::string index_name,
     options.timeout,
   };
   core_request.parent_span = std::move(op_span);
+  core_request.retry_strategy = options.retry_strategy;
   apply_scoring(core_request, options.scoring);
 
   if (auto vector_search = request.vector_search(); vector_search.has_value()) {

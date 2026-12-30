@@ -24,10 +24,14 @@
 
 #include "core/analytics_scan_consistency.hxx"
 #include "core/cluster_options.hxx"
+#include "core/impl/analytics.hxx"
 #include "core/impl/error.hxx"
+#include "core/impl/query.hxx"
+#include "core/impl/search.hxx"
 #include "core/io/http_context.hxx"
 #include "core/io/http_error.hxx"
 #include "core/io/http_message.hxx"
+#include "core/io/http_traits.hxx"
 #include "core/operations/analytics_response_parsing.hxx"
 #include "core/operations/document_analytics.hxx"
 #include "core/operations/document_query.hxx"
@@ -36,7 +40,14 @@
 #include "core/topology/configuration.hxx"
 #include "core/utils/json.hxx"
 
+#include <couchbase/analytics_options.hxx>
 #include <couchbase/error_codes.hxx>
+#include <couchbase/fail_fast_retry_strategy.hxx>
+#include <couchbase/match_all_query.hxx>
+#include <couchbase/query_options.hxx>
+#include <couchbase/retry_reason.hxx>
+#include <couchbase/search_options.hxx>
+#include <couchbase/search_request.hxx>
 
 #include <tao/json/from_string.hpp>
 #include <tao/json/value.hpp>
@@ -873,6 +884,273 @@ query_and_analytics_preserve_control_fields_and_validate_response_types(
         body);
   }
 }
+
+void
+parse_query_meta_extracts_top_level_and_nested_retry_flags([[maybe_unused]] context& ctx)
+{
+  {
+    const auto payload = couchbase::core::utils::json::parse(
+      R"({"status":"errors","errors":[{"code":5000,"msg":"temp","retry":true}]})");
+    const auto meta = ops::parse_query_meta(payload);
+    assert_true(meta.errors && meta.errors->size() == 1, "one error parsed");
+    assert_true(meta.errors->front().retry.value_or(false), "top-level retry=true is parsed");
+  }
+  {
+    const auto payload = couchbase::core::utils::json::parse(
+      R"({"status":"errors","errors":[{"code":1080,"msg":"timeout","retry":false,"reason":{"retry":true}}]})");
+    const auto meta = ops::parse_query_meta(payload);
+    assert_true(meta.errors && meta.errors->size() == 1, "one error parsed");
+    assert_true(meta.errors->front().retry.has_value(), "top-level retry is present");
+    assert_false(*meta.errors->front().retry,
+                 "top-level retry=false overrides nested reason.retry");
+  }
+  {
+    const auto payload = couchbase::core::utils::json::parse(
+      R"({"status":"errors","errors":[{"code":5000,"msg":"nested","reason":{"retry":true}}]})");
+    const auto meta = ops::parse_query_meta(payload);
+    assert_true(meta.errors && meta.errors->size() == 1, "one error parsed");
+    assert_true(meta.errors->front().retry.value_or(false),
+                "nested reason.retry is used when top-level retry is absent");
+  }
+}
+
+void
+classify_query_retry_enforces_rfc49_and_exclusions([[maybe_unused]] context& ctx)
+{
+  using couchbase::retry_reason;
+
+  assert_eq(ops::classify_query_retry({}, 503, true),
+            retry_reason::service_not_available,
+            "empty HTTP 503 retries with service_not_available");
+  assert_eq(ops::classify_query_retry({}, 500, true),
+            retry_reason::do_not_retry,
+            "empty HTTP 500 does not retry");
+  assert_eq(ops::classify_query_retry(query_meta_with("success", 0), 200, false),
+            retry_reason::do_not_retry,
+            "success does not retry");
+
+  for (const std::uint64_t code : { 4040ULL, 4050ULL, 4070ULL }) {
+    assert_eq(ops::classify_query_retry(query_meta_with("errors", code), 500, false, true),
+              retry_reason::query_prepared_statement_failure,
+              "prepared eviction code maps to query_prepared_statement_failure when prepared");
+    assert_eq(ops::classify_query_retry(query_meta_with("errors", code), 500, false, false),
+              retry_reason::do_not_retry,
+              "prepared eviction code does not retry for adhoc query");
+  }
+
+  {
+    auto meta = query_meta_with("errors", 5000);
+    meta.errors->front().message = "GSI scan failed: queryport.indexNotFound";
+    assert_eq(ops::classify_query_retry(meta, 500, false),
+              retry_reason::query_index_not_found,
+              "5000 with queryport.indexNotFound maps to query_index_not_found");
+  }
+
+  // Server-marked retry=true retries 1080 and 5000, but never 12016 or 1191..1194.
+  for (const std::uint64_t code : { 1080ULL, 5000ULL }) {
+    auto meta = query_meta_with("errors", code);
+    meta.errors->front().retry = true;
+    assert_eq(ops::classify_query_retry(meta, 503, false),
+              retry_reason::service_response_code_indicated,
+              "retry=true maps to service_response_code_indicated");
+  }
+  assert_eq(ops::classify_query_retry(query_meta_with("errors", 1080), 503, false),
+            retry_reason::do_not_retry,
+            "1080 without retry=true does not retry");
+
+  for (const std::uint64_t code : { 1191ULL, 1192ULL, 1193ULL, 1194ULL, 12016ULL }) {
+    auto meta = query_meta_with("errors", code);
+    meta.errors->front().retry = true;
+    assert_eq(ops::classify_query_retry(meta, 500, false),
+              retry_reason::do_not_retry,
+              "rate-limited codes and 12016 do not retry even with retry=true");
+  }
+
+  // Multi-error responses: any exclusion blocks retry; retryable second entry still triggers.
+  {
+    auto meta = query_meta_with("errors", 5000);
+    meta.errors->front().retry = true;
+    ops::query_response::query_problem excl{};
+    excl.code = 1191;
+    excl.message = "rate limit";
+    meta.errors->push_back(excl);
+    assert_eq(ops::classify_query_retry(meta, 500, false),
+              retry_reason::do_not_retry,
+              "excluded second error blocks retry even when first has retry=true");
+  }
+  {
+    auto meta = query_meta_with("errors", 9999);
+    ops::query_response::query_problem prep{};
+    prep.code = 4040;
+    prep.message = "missing prepared";
+    meta.errors->push_back(prep);
+    assert_eq(ops::classify_query_retry(meta, 500, false, true),
+              retry_reason::query_prepared_statement_failure,
+              "prepared 4040 in second error entry triggers retry when prepared");
+    assert_eq(ops::classify_query_retry(meta, 500, false, false),
+              retry_reason::do_not_retry,
+              "prepared 4040 in second error entry does not retry when adhoc");
+  }
+}
+
+void
+classify_analytics_and_search_retries_and_empty_503([[maybe_unused]] context& ctx)
+{
+  using couchbase::retry_reason;
+
+  // Analytics empty 503 and temporary failure codes.
+  {
+    couchbase::core::io::http_response encoded{};
+    encoded.status_code = 503;
+    const auto resp = ops::analytics_request{}.make_response({}, encoded);
+    assert_error(resp.ctx.ec,
+                 couchbase::errc::common::service_not_available,
+                 "analytics empty 503 maps to service_not_available");
+    const auto cls = couchbase::core::io::http_traits::classify_response_retry(
+      ops::analytics_request{}, {}, encoded, resp);
+    assert_eq(cls.reason,
+              retry_reason::service_not_available,
+              "analytics empty 503 classifies as service_not_available");
+    assert_true(cls.avoid_current_node, "analytics empty 503 avoids current node");
+  }
+  for (const std::uint64_t code : { 23000ULL, 23003ULL, 23007ULL }) {
+    assert_eq(ops::classify_analytics_retry(
+                analytics_meta_with(ops::analytics_response::errors, code), 503, false),
+              retry_reason::analytics_temporary_failure,
+              "analytics transient code retries with analytics_temporary_failure");
+  }
+  assert_eq(ops::classify_analytics_retry(
+              analytics_meta_with(ops::analytics_response::errors, 21002), 503, false),
+            retry_reason::do_not_retry,
+            "analytics 21002 does not retry");
+  {
+    auto meta = analytics_meta_with(ops::analytics_response::errors, 9999);
+    ops::analytics_response::analytics_problem temp{};
+    temp.code = 23000;
+    temp.message = "transient";
+    meta.errors.push_back(temp);
+    assert_eq(ops::classify_analytics_retry(meta, 503, false),
+              retry_reason::analytics_temporary_failure,
+              "analytics transient code in second error entry triggers retry");
+  }
+
+  // Search HTTP 429 (plain text, JSON, rate-limited, quota-limited) and empty 503.
+  {
+    couchbase::core::io::http_response encoded{};
+    encoded.status_code = 429;
+    encoded.body.append("too many requests");
+    const auto resp = ops::search_request{}.make_response({}, encoded);
+    assert_error(resp.ctx.ec,
+                 couchbase::errc::common::internal_server_failure,
+                 "plain-text 429 maps to internal_server_failure when not retried");
+    const auto cls = couchbase::core::io::http_traits::classify_response_retry(
+      ops::search_request{}, {}, encoded, resp);
+    assert_eq(cls.reason,
+              retry_reason::search_too_many_requests,
+              "plain-text 429 classifies as search_too_many_requests");
+  }
+  {
+    couchbase::core::io::http_response encoded{};
+    encoded.status_code = 429;
+    encoded.body.append(R"({"status":"fail","error":"num_concurrent_requests exceeded"})");
+    const auto resp = ops::search_request{}.make_response({}, encoded);
+    assert_error(
+      resp.ctx.ec, couchbase::errc::common::rate_limited, "rate-limited 429 maps to rate_limited");
+    const auto cls = couchbase::core::io::http_traits::classify_response_retry(
+      ops::search_request{}, {}, encoded, resp);
+    assert_eq(cls.reason, retry_reason::do_not_retry, "rate-limited 429 does not retry");
+  }
+  {
+    couchbase::core::io::http_response encoded{};
+    encoded.status_code = 429;
+    encoded.body.append(R"({"msg":"num_queries_per_min exceeded"})");
+    const auto resp = ops::search_request{}.make_response({}, encoded);
+    assert_error(resp.ctx.ec,
+                 couchbase::errc::common::rate_limited,
+                 "JSON 429 without error key still detects rate_limited from raw body");
+    const auto cls = couchbase::core::io::http_traits::classify_response_retry(
+      ops::search_request{}, {}, encoded, resp);
+    assert_eq(cls.reason,
+              retry_reason::do_not_retry,
+              "JSON 429 without error key carrying rate-limit token does not retry");
+  }
+  {
+    couchbase::core::io::http_response encoded{};
+    encoded.status_code = 429;
+    encoded.body.append(R"({"status":"fail","error":"num_fts_indexes quota exceeded"})");
+    const auto resp = ops::search_request{}.make_response({}, encoded);
+    assert_error(resp.ctx.ec,
+                 couchbase::errc::common::quota_limited,
+                 "quota-limited 429 maps to quota_limited");
+    const auto cls = couchbase::core::io::http_traits::classify_response_retry(
+      ops::search_request{}, {}, encoded, resp);
+    assert_eq(cls.reason, retry_reason::do_not_retry, "quota-limited 429 does not retry");
+  }
+  {
+    couchbase::core::io::http_response encoded{};
+    encoded.status_code = 503;
+    const auto resp = ops::search_request{}.make_response({}, encoded);
+    assert_error(resp.ctx.ec,
+                 couchbase::errc::common::service_not_available,
+                 "search empty 503 maps to service_not_available");
+    const auto cls = couchbase::core::io::http_traits::classify_response_retry(
+      ops::search_request{}, {}, encoded, resp);
+    assert_eq(cls.reason,
+              retry_reason::service_not_available,
+              "search empty 503 classifies as service_not_available");
+  }
+}
+
+void
+http_traits_and_public_builders_forward_retry_strategy_and_idempotency(
+  [[maybe_unused]] context& ctx)
+{
+  namespace traits = couchbase::core::io::http_traits;
+  static_assert(traits::supports_retry_strategy_v<ops::query_request>);
+  static_assert(traits::supports_retry_strategy_v<ops::analytics_request>);
+  static_assert(traits::supports_retry_strategy_v<ops::search_request>);
+  static_assert(traits::always_idempotent_v<ops::search_request>);
+
+  ops::query_request ro_query{ "SELECT 1" };
+  ro_query.readonly = true;
+  assert_true(traits::is_idempotent(ro_query), "readonly query is idempotent");
+  assert_false(traits::is_idempotent(ops::query_request{ "INSERT 1" }),
+               "non-readonly query is not idempotent");
+
+  ops::analytics_request ro_analytics{};
+  ro_analytics.readonly = true;
+  assert_true(traits::is_idempotent(ro_analytics), "readonly analytics is idempotent");
+  assert_false(traits::is_idempotent(ops::analytics_request{}),
+               "non-readonly analytics is not idempotent");
+
+  assert_true(traits::is_idempotent(ops::search_request{}), "search is always idempotent");
+
+  const auto strat = couchbase::make_fail_fast_retry_strategy();
+  {
+    couchbase::query_options opts{};
+    opts.retry_strategy(strat);
+    const auto req = couchbase::core::impl::build_query_request("SELECT 1", {}, opts.build(), {});
+    assert_eq(req.retry_strategy, strat, "build_query_request forwards retry_strategy");
+  }
+  {
+    couchbase::analytics_options opts{};
+    opts.retry_strategy(strat);
+    const auto req =
+      couchbase::core::impl::build_analytics_request("SELECT 1", opts.build(), {}, {}, {});
+    assert_eq(req.retry_strategy, strat, "build_analytics_request forwards retry_strategy");
+  }
+  {
+    couchbase::search_options opts{};
+    opts.retry_strategy(strat);
+    const auto req1 = couchbase::core::impl::build_search_request(
+      "idx", couchbase::match_all_query{}, opts.build(), {}, {}, {});
+    assert_eq(req1.retry_strategy, strat, "build_search_request(query) forwards retry_strategy");
+
+    const auto req2 = couchbase::core::impl::build_search_request(
+      "idx", couchbase::search_request{ couchbase::match_all_query{} }, opts.build(), {}, {}, {});
+    assert_eq(req2.retry_strategy, strat, "build_search_request(request) forwards retry_strategy");
+  }
+}
 } // namespace
 
 auto
@@ -907,6 +1185,10 @@ tests() -> test_suite
       { CASE(encode_options_reject_empty_named_parameters_and_invalid_json) },
       { CASE(search_error_responses_and_mistyped_facet_bounds_do_not_throw) },
       { CASE(query_and_analytics_preserve_control_fields_and_validate_response_types) },
+      { CASE(parse_query_meta_extracts_top_level_and_nested_retry_flags) },
+      { CASE(classify_query_retry_enforces_rfc49_and_exclusions) },
+      { CASE(classify_analytics_and_search_retries_and_empty_503) },
+      { CASE(http_traits_and_public_builders_forward_retry_strategy_and_idempotency) },
     },
   };
 }

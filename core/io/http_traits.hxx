@@ -17,6 +17,9 @@
 
 #pragma once
 
+#include "core/io/http_retry.hxx"
+
+#include <system_error>
 #include <type_traits>
 
 namespace couchbase::core::io::http_traits
@@ -34,5 +37,55 @@ struct supports_readonly : public std::false_type {
 
 template<typename T>
 inline constexpr bool supports_readonly_v = supports_readonly<T>::value;
+
+template<typename T>
+struct always_idempotent : public std::false_type {
+};
+
+template<typename T>
+inline constexpr bool always_idempotent_v = always_idempotent<T>::value;
+
+template<typename T>
+struct supports_retry_strategy : public std::false_type {
+};
+
+template<typename T>
+inline constexpr bool supports_retry_strategy_v = supports_retry_strategy<T>::value;
+
+template<typename Request>
+[[nodiscard]] constexpr auto
+is_idempotent(const Request& request) noexcept -> bool
+{
+  if constexpr (always_idempotent_v<Request>) {
+    return true;
+  } else if constexpr (supports_readonly_v<Request>) {
+    return request.readonly;
+  } else {
+    return false;
+  }
+}
+
+template<typename Request>
+struct response_retry_classifier {
+  [[nodiscard]] static auto classify(const Request& /* request */,
+                                     std::error_code /* transport_ec */,
+                                     const typename Request::encoded_response_type& /* encoded */,
+                                     const typename Request::response_type& /* response */)
+    -> http_retry_classification
+  {
+    return {};
+  }
+};
+
+template<typename Request>
+[[nodiscard]] auto
+classify_response_retry(const Request& request,
+                        std::error_code transport_ec,
+                        const typename Request::encoded_response_type& encoded,
+                        const typename Request::response_type& response)
+  -> http_retry_classification
+{
+  return response_retry_classifier<Request>::classify(request, transport_ec, encoded, response);
+}
 
 } // namespace couchbase::core::io::http_traits

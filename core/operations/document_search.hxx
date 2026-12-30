@@ -36,6 +36,11 @@
 #include <variant>
 #include <vector>
 
+namespace couchbase
+{
+class retry_strategy;
+} // namespace couchbase
+
 namespace couchbase::core::operations
 {
 struct search_response {
@@ -167,8 +172,8 @@ struct search_request {
 
   couchbase::core::search_scoring_mode scoring{};
 
-  [[nodiscard]] auto encode_to(encoded_request_type& encoded,
-                               http_context& context) -> std::error_code;
+  [[nodiscard]] auto encode_to(encoded_request_type& encoded, http_context& context)
+    -> std::error_code;
 
   [[nodiscard]] auto make_response(error_context::search&& ctx,
                                    const encoded_response_type& encoded) const -> search_response;
@@ -182,5 +187,32 @@ struct search_request {
   std::string body_str{};
 
   std::shared_ptr<couchbase::tracing::request_span> parent_span{ nullptr };
+  std::shared_ptr<couchbase::retry_strategy> retry_strategy{ nullptr };
 };
+
+[[nodiscard]] auto
+classify_search_retry(std::uint32_t http_status, std::error_code ec, bool empty_body)
+  -> retry_reason;
 } // namespace couchbase::core::operations
+
+namespace couchbase::core::io::http_traits
+{
+template<>
+struct always_idempotent<couchbase::core::operations::search_request> : public std::true_type {
+};
+
+template<>
+struct supports_retry_strategy<couchbase::core::operations::search_request>
+  : public std::true_type {
+};
+
+template<>
+struct response_retry_classifier<couchbase::core::operations::search_request> {
+  [[nodiscard]] static auto classify(
+    const couchbase::core::operations::search_request& request,
+    std::error_code transport_ec,
+    const couchbase::core::operations::search_request::encoded_response_type& encoded,
+    const couchbase::core::operations::search_request::response_type& response)
+    -> http_retry_classification;
+};
+} // namespace couchbase::core::io::http_traits
