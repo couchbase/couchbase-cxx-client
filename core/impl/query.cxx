@@ -231,7 +231,7 @@ dispatch_query_stream(const core::cluster& core,
                    if (resp.ctx.ec) {
                      // Terminal reached before a handle exists: record the operation metric/span
                      // here.
-                     obs_rec->finish(resp.ctx.ec);
+                     obs_rec->finish(resp.ctx.retry_attempts, resp.ctx.ec);
                      return handler(make_error(resp.ctx), {});
                    }
                    auto stream = std::make_shared<core::query_stream>(
@@ -242,7 +242,7 @@ dispatch_query_stream(const core::cluster& core,
                                   stream,
                                   ctx = std::move(resp.ctx)](std::error_code early_error) mutable {
                      if (early_error) {
-                       obs_rec->finish(early_error);
+                       obs_rec->finish(ctx.retry_attempts, early_error);
                        ctx.ec = early_error;
                        return handler(make_error(ctx), {});
                      }
@@ -262,7 +262,7 @@ dispatch_query_stream(const core::cluster& core,
                     [core, obs_rec = std::move(obs_rec), handler = std::move(handler)](
                       core::query_stream stream, core::error_context::query ctx) mutable {
                       if (ctx.ec) {
-                        obs_rec->finish(ctx.ec);
+                        obs_rec->finish(ctx.retry_attempts, ctx.ec);
                         return handler(make_error(ctx), {});
                       }
                       // The context travels with the handle: a terminal error reached later is

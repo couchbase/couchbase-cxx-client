@@ -195,7 +195,7 @@ internal_query_stream_result::resolve_meta_data(std::error_code ec)
   // operation is finished here: record the latency metric and end the operation span. ec is the
   // terminal error (falsy on a clean drain, request_canceled on teardown before a natural end).
   if (obs_rec_) {
-    obs_rec_->finish(ec);
+    obs_rec_->finish(ctx_.retry_attempts, ec);
   }
 }
 

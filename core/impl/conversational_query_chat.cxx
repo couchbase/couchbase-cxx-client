@@ -95,7 +95,7 @@ run_lifecycle(const std::shared_ptr<core::impl::conversational_query_impl>& impl
               recorder = std::move(recorder),
               close_on_success,
               handler = std::move(handler)](cq::lifecycle_result result) mutable {
-               recorder->finish(result.ctx.base.ec);
+               recorder->finish(result.ctx.base.retry_attempts, result.ctx.base.ec);
                state->apply(expected, result.next_handle);
                if (close_on_success && !result.ctx.base.ec) {
                  state->close();

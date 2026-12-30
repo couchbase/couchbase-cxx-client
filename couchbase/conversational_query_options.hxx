@@ -52,7 +52,8 @@ class tao_json_serializer;
  * `statement`, `client_context_id` (generated when unset), `timeout` (derived from the operation
  * timeout, or from the Query default when unset), and `"metrics":false` unless metrics() sets it.
  *
- * retry_strategy() is accepted and has no effect: no Query operation of this SDK reads it.
+ * retry_strategy() overrides the cluster default retry strategy for retryable pre-header transport
+ * and preamble errors. Mid-stream failures after preamble delivery are not retried.
  *
  * @since 1.6.0
  * @committed

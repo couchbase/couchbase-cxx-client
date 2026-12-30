@@ -341,13 +341,13 @@ run_buffered(std::unique_ptr<observability_recorder> recorder,
     cq::stream_handler{ [recorder = std::move(recorder), handler = std::move(handler)](
                           cq::stream stream, error_context::conversational_query ctx) mutable {
       if (ctx.base.ec) {
-        recorder->finish(ctx.base.ec);
+        recorder->finish(ctx.base.retry_attempts, ctx.base.ec);
         return handler(make_error(ctx), {});
       }
       cq::drain(std::move(stream),
                 [recorder = std::move(recorder),
                  handler = std::move(handler)](cq::buffered_result result) mutable {
-                  recorder->finish(result.ctx.base.ec);
+                  recorder->finish(result.ctx.base.retry_attempts, result.ctx.base.ec);
                   auto meta = build_meta_data(std::move(result.meta), result.fields);
                   handler(make_error(result.ctx),
                           conversational_result{ std::move(meta),
@@ -367,7 +367,7 @@ run_streamed(const core::cluster& core,
     cq::stream_handler{ [core, recorder = std::move(recorder), handler = std::move(handler)](
                           cq::stream stream, error_context::conversational_query ctx) mutable {
       if (ctx.base.ec) {
-        recorder->finish(ctx.base.ec);
+        recorder->finish(ctx.base.retry_attempts, ctx.base.ec);
         return handler(make_error(ctx), {});
       }
       stream.start([core, stream, recorder = std::move(recorder), handler = std::move(handler)](
@@ -516,7 +516,7 @@ conversational_query::begin_chat(std::vector<conversational_keyspace> keyspaces,
      inputs = std::move(inputs),
      recorder = std::move(recorder),
      handler = std::move(handler)](cq::lifecycle_result result) mutable {
-      recorder->finish(result.ctx.base.ec);
+      recorder->finish(result.ctx.base.retry_attempts, result.ctx.base.ec);
       if (result.ctx.base.ec) {
         return handler(core::impl::make_error(result.ctx), {});
       }

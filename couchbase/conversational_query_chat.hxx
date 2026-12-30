@@ -59,7 +59,9 @@ struct chat_access;
  * After a successful end(), every operation and handle() fail with
  * errc::common::invalid_argument before sending anything.
  *
- * retry_strategy() on the options is accepted and has no effect.
+ * retry_strategy() on an operation's options overrides the cluster default retry strategy for
+ * retryable pre-header transport and preamble errors. Chat operations retry on the Query node
+ * selected for the operation (mid-stream errors after preamble delivery are not retried).
  *
  * @since 1.6.0
  * @committed

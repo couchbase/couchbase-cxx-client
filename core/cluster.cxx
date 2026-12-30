@@ -4829,7 +4829,9 @@ cluster::query_stream(operations::query_request request,
 
   auto cluster_opts = impl_->origin().second.options();
   auto default_timeout = cluster_opts.default_timeout_for(service_type::query);
-  http_component http{ impl_->io_context(), core_sdk_shim{ *this } };
+  http_component http{ impl_->io_context(),
+                       core_sdk_shim{ *this },
+                       cluster_opts.default_retry_strategy_ };
   const query_stream_component component{
     impl_->io_context(), std::move(http), default_timeout, cluster_opts.streaming
   };
@@ -4956,7 +4958,9 @@ cluster::analytics_query_stream(
   }
   auto cluster_opts = impl_->origin().second.options();
   auto default_timeout = cluster_opts.default_timeout_for(service_type::analytics);
-  http_component http{ impl_->io_context(), core_sdk_shim{ *this } };
+  http_component http{ impl_->io_context(),
+                       core_sdk_shim{ *this },
+                       cluster_opts.default_retry_strategy_ };
   const analytics_stream_component component{
     impl_->io_context(), std::move(http), default_timeout, cluster_opts.streaming
   };

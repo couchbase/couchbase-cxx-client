@@ -43,6 +43,13 @@ class request_span;
 
 namespace couchbase::core
 {
+namespace io
+{
+class http_streaming_response;
+struct http_response;
+class retry_context_base;
+} // namespace io
+
 class http_request
 {
 public:
@@ -69,14 +76,17 @@ public:
     // the service, fails the request with `common::service_not_available`. One that shares its
     // endpoint with another node fails it with `common::feature_not_available`.
     std::string target_node_uuid{};
+    // Optional shared retry context owned by a streaming component so Layer 1 (pre-header
+    // transport retries) and Layer 2 (preamble retries) share one attempt counter and reason set.
+    std::shared_ptr<io::retry_context_base> retry_context{};
+    // Optional overall deadline shared across Layer 1 and Layer 2 retries.
+    std::optional<std::chrono::steady_clock::time_point> deadline{};
+    // Optional pool generation pinned by a streaming component across Layer 2 retries so a
+    // close() and reopen between attempts fails with request_canceled instead of dispatching on
+    // a new generation.
+    std::optional<std::uint64_t> pool_generation{};
   } internal{};
 };
-
-namespace io
-{
-class http_streaming_response;
-struct http_response;
-} // namespace io
 
 class http_response_impl;
 

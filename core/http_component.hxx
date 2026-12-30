@@ -35,7 +35,10 @@ class retry_strategy;
 
 namespace couchbase::core
 {
+namespace io
+{
 class http_session_manager;
+} // namespace io
 class http_component_impl;
 
 class http_component
@@ -44,6 +47,10 @@ public:
   http_component(asio::io_context& io,
                  core_sdk_shim shim,
                  std::shared_ptr<retry_strategy> default_retry_strategy = {});
+
+  [[nodiscard]] auto default_retry_strategy() const -> std::shared_ptr<retry_strategy>;
+  [[nodiscard]] auto session_manager() const
+    -> std::pair<std::error_code, std::shared_ptr<io::http_session_manager>>;
 
   auto do_http_request(const http_request& request, free_form_http_request_callback&& callback)
     -> tl::expected<std::shared_ptr<pending_operation>, std::error_code>;
