@@ -66,6 +66,9 @@ public:
   auto open_bucket(const std::string& bucket_name) -> std::error_code
   {
     const std::scoped_lock lock(bound_agents_mutex_);
+    if (closed_) {
+      return errc::network::cluster_closed;
+    }
 
     if (auto existing_agent = get_agent(bucket_name)) {
       return {};
@@ -100,6 +103,15 @@ public:
 
   auto close() -> std::error_code
   {
+    std::map<std::string, agent, std::less<>> agents{};
+    {
+      const std::scoped_lock lock(bound_agents_mutex_);
+      closed_ = true;
+      agents.swap(bound_agents_);
+    }
+    for (auto& [_, bound] : agents) {
+      bound.close();
+    }
     return {};
   }
 
@@ -137,11 +149,11 @@ public:
     return cluster_agent_.free_form_http_request(request, std::move(callback));
   }
 
-  auto wait_until_ready(
-    std::chrono::milliseconds /* timeout */,
-    const wait_until_ready_options& /* options */,
-    wait_until_ready_callback&&
-    /* callback */) -> tl::expected<std::shared_ptr<pending_operation>, std::error_code>
+  auto wait_until_ready(std::chrono::milliseconds /* timeout */,
+                        const wait_until_ready_options& /* options */,
+                        wait_until_ready_callback&&
+                        /* callback */)
+    -> tl::expected<std::shared_ptr<pending_operation>, std::error_code>
   {
     return {};
   }
@@ -163,6 +175,7 @@ private:
   const agent_group_config config_;
   cluster_agent cluster_agent_;
   std::map<std::string, agent, std::less<>> bound_agents_{};
+  bool closed_{ false };
   mutable std::recursive_mutex bound_agents_mutex_{};
 };
 

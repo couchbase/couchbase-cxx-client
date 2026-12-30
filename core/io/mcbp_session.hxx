@@ -188,8 +188,11 @@ public:
   void set_network(std::string network);
   void on_stop(utils::movable_function<void()> handler);
   // A connection that is ready is logged as closed for close_reason when reason is do_not_retry,
-  // and as lost for close_reason otherwise.
-  void stop(retry_reason reason, std::string close_reason = "no longer needed");
+  // and as lost for close_reason otherwise. When on_stopped is provided, it runs after both
+  // synchronous handler draining and strand-side stream close complete.
+  void stop(retry_reason reason,
+            std::string close_reason = "no longer needed",
+            utils::movable_function<void()> on_stopped = {});
   [[nodiscard]] auto index() const -> std::size_t;
   [[nodiscard]] auto has_config() const -> bool;
   [[nodiscard]] auto config() const -> std::optional<topology::configuration>;

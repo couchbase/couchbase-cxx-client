@@ -76,6 +76,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include <exception>
 #include <functional>
 #include <iterator>
 #include <map>
@@ -1061,7 +1062,9 @@ public:
         self->remove_session(new_session.id());
         {
           const std::scoped_lock lock(self->sessions_mutex_);
-          self->bootstrapping_session_.reset();
+          if (!self->closed_) {
+            self->bootstrapping_session_.reset();
+          }
         }
         if (self->state_listener_ != nullptr) {
           self->state_listener_->unregister_config_listener(self);
@@ -1079,9 +1082,16 @@ public:
           (!cfg.vbmap || cfg.vbmap->empty());
         if (missing_vbmap) {
           self->log_dropped_config(cfg);
+          bool stop_here{ true };
           {
             const std::scoped_lock lock(self->sessions_mutex_);
-            self->bootstrapping_session_.reset();
+            if (self->closed_ && self->bootstrapping_session_.has_value()) {
+              stop_here = false;
+            } else {
+              self->bootstrapping_session_.reset();
+            }
+          }
+          if (stop_here) {
             new_session.stop(retry_reason::node_not_available,
                              "configuration without a vbucket map");
           }
@@ -1100,11 +1110,18 @@ public:
             self->log_prefix_,
             cfg.rev_str(),
             self->origin_.options().network);
+          bool stop_here{ true };
           {
             const std::scoped_lock lock(self->sessions_mutex_);
-            self->bootstrapping_session_.reset();
+            if (self->closed_ && self->bootstrapping_session_.has_value()) {
+              stop_here = false;
+            } else {
+              self->bootstrapping_session_.reset();
+            }
           }
-          new_session.stop(retry_reason::do_not_retry);
+          if (stop_here) {
+            new_session.stop(retry_reason::do_not_retry);
+          }
           if (self->state_listener_ != nullptr) {
             self->state_listener_->unregister_config_listener(self);
           }
@@ -1115,9 +1132,16 @@ public:
           this_index = new_session.index();
         } catch (const std::exception&) {
           self->log_dropped_config(cfg);
+          bool stop_here{ true };
           {
             const std::scoped_lock lock(self->sessions_mutex_);
-            self->bootstrapping_session_.reset();
+            if (self->closed_ && self->bootstrapping_session_.has_value()) {
+              stop_here = false;
+            } else {
+              self->bootstrapping_session_.reset();
+            }
+          }
+          if (stop_here) {
             new_session.stop(
               retry_reason::node_not_available,
               "the configuration does not mark this node as a KV node of the bucket");
@@ -1128,18 +1152,27 @@ public:
           return h(errc::network::configuration_not_available, cfg);
         }
         bool established{ false };
+        std::optional<io::mcbp_session> session_to_stop{};
+        std::string stop_reason{};
         {
           // Establish the session and stop tracking it as bootstrapping in one critical section, so
           // a concurrent close() finds it in exactly one of the two containers (never neither).
           const std::scoped_lock lock(self->sessions_mutex_);
-          self->bootstrapping_session_.reset();
-          if (self->closed_ || initial_rollback_generation != self->rollback_generation_) {
-            // The bucket was closed or rolled back while this session was still bootstrapping. Do
-            // not register callbacks or add it to sessions_: no on_stop is registered, so stopping
-            // under the lock cannot re-enter remove_session().
-            new_session.stop(retry_reason::do_not_retry,
-                             self->closed_ ? "bucket closed" : "session superseded");
+          if (self->closed_) {
+            ec = errc::common::request_canceled;
+            // Leave the session in bootstrapping_session_ when close() has not swapped it out yet
+            // so close()'s drain barrier stops and awaits it. If close() already swapped it out,
+            // stop it outside sessions_mutex_.
+            if (!self->bootstrapping_session_.has_value()) {
+              session_to_stop.emplace(std::move(new_session));
+              stop_reason = "bucket closed";
+            }
+          } else if (initial_rollback_generation != self->rollback_generation_) {
+            self->bootstrapping_session_.reset();
+            session_to_stop.emplace(std::move(new_session));
+            stop_reason = "session superseded";
           } else {
+            self->bootstrapping_session_.reset();
             new_session.on_configuration_update(
               self->make_session_config_listener(initial_rollback_generation));
             new_session.share_applied_revision(self->applied_revision_);
@@ -1149,6 +1182,9 @@ public:
             self->sessions_.insert_or_assign(this_index, std::move(new_session));
             established = true;
           }
+        }
+        if (session_to_stop.has_value()) {
+          session_to_stop->stop(retry_reason::do_not_retry, std::move(stop_reason));
         }
         if (established) {
           static_cast<void>(
@@ -1205,14 +1241,20 @@ public:
     auto session = std::move(*session_opt);
     session.bootstrap([self = shared_from_this(), session, generation](
                         std::error_code ec, topology::configuration cfg) mutable {
+      bool left_for_close{ false };
       {
         const std::scoped_lock lock(self->sessions_mutex_);
         if (self->rebootstrap_session_ && self->rebootstrap_session_->id() == session.id()) {
-          self->rebootstrap_session_.reset();
+          if (self->closed_) {
+            left_for_close = true;
+          } else {
+            self->rebootstrap_session_.reset();
+          }
         }
       }
-      // close() stops rebootstrap_session_ only while it is set. After the reset above, this
-      // callback and apply_config() give the stop reason "bucket closed" for a closed bucket.
+      if (left_for_close) {
+        return;
+      }
       if (const bool closed = self->closed_; ec || closed) {
         session.stop(retry_reason::do_not_retry, closed ? "bucket closed" : "no longer needed");
         return;
@@ -1956,11 +1998,51 @@ public:
     fetch_config(/*request_followup=*/false);
   }
 
-  void close()
+  void register_close_waiter(utils::movable_function<void()> on_stopped)
   {
-    if (bool expected_state{ false }; !closed_.compare_exchange_strong(expected_state, true)) {
+    if (!on_stopped) {
       return;
     }
+    {
+      const std::scoped_lock lock(close_waiters_mutex_);
+      if (!sessions_drained_) {
+        close_waiters_.push_back(std::move(on_stopped));
+        return;
+      }
+    }
+    on_stopped();
+  }
+
+  void notify_close_waiters()
+  {
+    std::vector<utils::movable_function<void()>> waiters{};
+    {
+      const std::scoped_lock lock(close_waiters_mutex_);
+      sessions_drained_ = true;
+      waiters.swap(close_waiters_);
+    }
+    std::exception_ptr first_error{};
+    for (auto& waiter : waiters) {
+      try {
+        waiter();
+      } catch (...) {
+        if (!first_error) {
+          first_error = std::current_exception();
+        }
+      }
+    }
+    if (first_error) {
+      std::rethrow_exception(first_error);
+    }
+  }
+
+  void close(utils::movable_function<void()> on_stopped = {})
+  {
+    if (bool expected_state{ false }; !closed_.compare_exchange_strong(expected_state, true)) {
+      register_close_waiter(std::move(on_stopped));
+      return;
+    }
+    register_close_waiter(std::move(on_stopped));
 
     std::optional<std::pair<io::mcbp_session, std::uint32_t>> poll_to_cancel{};
     io::config_push_handler dropped_router{};
@@ -2018,16 +2100,49 @@ public:
       std::swap(bootstrapping_session, bootstrapping_session_);
       std::swap(rebootstrap_session, rebootstrap_session_);
     }
-    for (auto& [index, session] : old_sessions) {
-      session.stop(retry_reason::do_not_retry, "bucket closed");
+    std::vector<io::mcbp_session> sessions_to_stop{};
+    sessions_to_stop.reserve(old_sessions.size() + 2);
+    for (auto& [_, session] : old_sessions) {
+      sessions_to_stop.push_back(std::move(session));
     }
     // Stop the session that is still bootstrapping (if any): this completes its bootstrap with an
-    // error, releasing the continuation that would otherwise strand the session and this bucket.
+    // error, releasing the continuation so the session and this bucket are reclaimed.
     if (bootstrapping_session) {
-      bootstrapping_session->stop(retry_reason::do_not_retry, "bucket closed");
+      sessions_to_stop.push_back(std::move(*bootstrapping_session));
     }
     if (rebootstrap_session) {
-      rebootstrap_session->stop(retry_reason::do_not_retry, "bucket closed");
+      sessions_to_stop.push_back(std::move(*rebootstrap_session));
+    }
+    if (sessions_to_stop.empty()) {
+      notify_close_waiters();
+      return;
+    }
+    auto remaining = std::make_shared<std::atomic<std::size_t>>(sessions_to_stop.size());
+    for (auto& session : sessions_to_stop) {
+      auto arrived = std::make_shared<std::atomic_bool>(false);
+      auto on_done = [self = shared_from_this(), remaining, arrived]() {
+        if (!arrived->exchange(true, std::memory_order_acq_rel) &&
+            remaining->fetch_sub(1, std::memory_order_acq_rel) == 1) {
+          self->notify_close_waiters();
+        }
+      };
+      try {
+        session.stop(retry_reason::do_not_retry, "bucket closed", std::move(on_done));
+      } catch (const std::exception& e) {
+        CB_LOG_WARNING("{} session stop threw exception during bucket close: {}",
+                       log_prefix_,
+                       logger::user_data(std::string_view{ e.what() }));
+        if (!arrived->exchange(true, std::memory_order_acq_rel) &&
+            remaining->fetch_sub(1, std::memory_order_acq_rel) == 1) {
+          notify_close_waiters();
+        }
+      } catch (...) {
+        CB_LOG_WARNING("{} session stop threw unknown exception during bucket close", log_prefix_);
+        if (!arrived->exchange(true, std::memory_order_acq_rel) &&
+            remaining->fetch_sub(1, std::memory_order_acq_rel) == 1) {
+          notify_close_waiters();
+        }
+      }
     }
   }
 
@@ -2854,6 +2969,10 @@ private:
   std::uint64_t rollback_generation_{ 0 };
   mutable std::shared_mutex sessions_mutex_{};
   std::atomic_size_t round_robin_next_{ 0 };
+
+  std::mutex close_waiters_mutex_{};
+  bool sessions_drained_{ false };
+  std::vector<utils::movable_function<void()>> close_waiters_{};
 };
 
 bucket::bucket(std::string client_id,
@@ -2934,6 +3053,29 @@ void
 bucket::close()
 {
   impl_->close();
+  // Answers the commands that impl_->close() did not.
+  deadlines_->stop();
+}
+
+void
+bucket::close(utils::movable_function<void()> on_stopped)
+{
+  if (!on_stopped) {
+    return close();
+  }
+  auto finish = [deadlines = deadlines_, on_stopped = std::move(on_stopped)]() mutable {
+    std::exception_ptr stop_ex{};
+    try {
+      deadlines->stop();
+    } catch (...) {
+      stop_ex = std::current_exception();
+    }
+    on_stopped();
+    if (stop_ex) {
+      std::rethrow_exception(stop_ex);
+    }
+  };
+  impl_->close(std::move(finish));
   // Answers the commands that impl_->close() did not.
   deadlines_->stop();
 }

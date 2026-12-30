@@ -405,6 +405,229 @@ wait_until_off_io_thread_cancel_is_tsan_clean([[maybe_unused]] context& ctx)
     assert_eq(ops_status, std::future_status::ready, "all wait_until() requests completed once");
   }
 }
+
+void
+multithreaded_cluster_close_drains_mcbp_sessions_and_races_open([[maybe_unused]] context& ctx)
+{
+  bench::fake_server server{};
+
+  // Verify that cluster::close() awaits all MCBP sessions on a 4-thread io_context and notifies
+  // concurrent close() callers in order behind the same barrier.
+  for (int iter = 0; iter < 5; ++iter) {
+    auto open_promise = std::make_shared<std::promise<std::error_code>>();
+    auto open_future = open_promise->get_future();
+    auto bucket_promise = std::make_shared<std::promise<std::error_code>>();
+    auto bucket_future = bucket_promise->get_future();
+    auto first_done = std::make_shared<std::atomic_bool>(false);
+    auto second_saw_first = std::make_shared<std::atomic_bool>(false);
+    auto close_promise = std::make_shared<std::promise<void>>();
+    auto close_future = close_promise->get_future();
+    auto second_close_promise = std::make_shared<std::promise<void>>();
+    auto second_close_future = second_close_promise->get_future();
+
+    asio::io_context io{};
+    auto cluster = couchbase::core::cluster(io);
+    io_thread_pool pool{ io, 4 };
+    stop_io_on_exit unwind{ &io };
+
+    cluster.open(make_core_origin(server), [open_promise](std::error_code ec) mutable {
+      open_promise->set_value(ec);
+    });
+    assert_eq(open_future.wait_for(scaled_budget(5s)),
+              std::future_status::ready,
+              "cluster::open() completed");
+    assert_false(static_cast<bool>(open_future.get()), "cluster::open() succeeded");
+
+    cluster.open_bucket("default", [bucket_promise](std::error_code ec) mutable {
+      bucket_promise->set_value(ec);
+    });
+    assert_eq(bucket_future.wait_for(scaled_budget(5s)),
+              std::future_status::ready,
+              "cluster::open_bucket() completed");
+    assert_false(static_cast<bool>(bucket_future.get()), "cluster::open_bucket() succeeded");
+
+    cluster.close([first_done, close_promise]() mutable {
+      first_done->store(true, std::memory_order_release);
+      close_promise->set_value();
+    });
+    cluster.close([first_done, second_saw_first, second_close_promise]() mutable {
+      second_saw_first->store(first_done->load(std::memory_order_acquire),
+                              std::memory_order_release);
+      second_close_promise->set_value();
+    });
+
+    const auto c1 = close_future.wait_for(scaled_budget(5s));
+    const auto c2 = second_close_future.wait_for(scaled_budget(5s));
+    if (c1 != std::future_status::ready || c2 != std::future_status::ready) {
+      io.stop();
+    }
+    unwind.disarm();
+    pool.join();
+
+    assert_eq(
+      c1, std::future_status::ready, "cluster::close() waited for MCBP and bucket session drain");
+    assert_eq(c2,
+              std::future_status::ready,
+              "concurrent cluster::close() completed behind the same barrier");
+    assert_true(second_saw_first->load(std::memory_order_acquire),
+                "second close waiter ran after the first close waiter on the same barrier");
+  }
+
+  // Race open() against close() from two barrier-synchronized threads across 4 IO threads so
+  // do_open() genuinely contends with close() under update_credentials_mutex_.
+  for (int iter = 0; iter < 40; ++iter) {
+    auto open_promise = std::make_shared<std::promise<std::error_code>>();
+    auto open_future = open_promise->get_future();
+    auto close_promise = std::make_shared<std::promise<void>>();
+    auto close_future = close_promise->get_future();
+
+    asio::io_context io{};
+    auto cluster = couchbase::core::cluster(io);
+    io_thread_pool pool{ io, 4 };
+    stop_io_on_exit unwind{ &io };
+    auto origin = make_core_origin(server);
+
+    std::atomic<int> ready{ 0 };
+    std::thread opener([&]() {
+      ready.fetch_add(1, std::memory_order_acq_rel);
+      while (ready.load(std::memory_order_acquire) < 2) {
+        std::this_thread::yield();
+      }
+      cluster.open(origin, [open_promise](std::error_code ec) mutable {
+        open_promise->set_value(ec);
+      });
+    });
+    std::thread closer([&]() {
+      ready.fetch_add(1, std::memory_order_acq_rel);
+      while (ready.load(std::memory_order_acquire) < 2) {
+        std::this_thread::yield();
+      }
+      cluster.close([close_promise]() mutable {
+        close_promise->set_value();
+      });
+    });
+    opener.join();
+    closer.join();
+
+    const auto close_status = close_future.wait_for(scaled_budget(5s));
+    const auto open_status = open_future.wait_for(scaled_budget(5s));
+    if (close_status != std::future_status::ready || open_status != std::future_status::ready) {
+      io.stop();
+    }
+    unwind.disarm();
+    pool.join();
+
+    assert_eq(close_status, std::future_status::ready, "racing close() completed");
+    assert_eq(open_status, std::future_status::ready, "racing open() completed without hanging");
+  }
+}
+
+void
+cluster_close_waits_for_in_progress_close_bucket_drain([[maybe_unused]] context& ctx)
+{
+  bench::fake_server server{};
+  for (int iter = 0; iter < 30; ++iter) {
+    auto open_promise = std::make_shared<std::promise<std::error_code>>();
+    auto open_future = open_promise->get_future();
+    auto bucket_promise = std::make_shared<std::promise<std::error_code>>();
+    auto bucket_future = bucket_promise->get_future();
+    auto close_bucket_done = std::make_shared<std::atomic_bool>(false);
+    auto cluster_close_saw_bucket_done = std::make_shared<std::atomic_bool>(false);
+    auto close_bucket_promise = std::make_shared<std::promise<std::error_code>>();
+    auto close_bucket_future = close_bucket_promise->get_future();
+    auto close_promise = std::make_shared<std::promise<void>>();
+    auto close_future = close_promise->get_future();
+
+    asio::io_context io{};
+    auto cluster = couchbase::core::cluster(io);
+    io_thread_pool pool{ io, 4 };
+    stop_io_on_exit unwind{ &io };
+
+    cluster.open(make_core_origin(server), [open_promise](std::error_code ec) mutable {
+      open_promise->set_value(ec);
+    });
+    assert_eq(open_future.wait_for(scaled_budget(5s)), std::future_status::ready, "cluster opened");
+    assert_false(static_cast<bool>(open_future.get()), "cluster open succeeded");
+
+    cluster.open_bucket("default", [bucket_promise](std::error_code ec) mutable {
+      bucket_promise->set_value(ec);
+    });
+    assert_eq(
+      bucket_future.wait_for(scaled_budget(5s)), std::future_status::ready, "bucket opened");
+    assert_false(static_cast<bool>(bucket_future.get()), "bucket open succeeded");
+
+    // Start close_bucket() and immediately call cluster.close(): cluster.close() must track the
+    // draining bucket in closing_buckets_ and wait for its session close and callback before firing
+    // its own callback.
+    cluster.close_bucket("default",
+                         [close_bucket_done, close_bucket_promise](std::error_code ec) mutable {
+                           close_bucket_done->store(true, std::memory_order_release);
+                           close_bucket_promise->set_value(ec);
+                         });
+    cluster.close([close_bucket_done, cluster_close_saw_bucket_done, close_promise]() mutable {
+      cluster_close_saw_bucket_done->store(close_bucket_done->load(std::memory_order_acquire),
+                                           std::memory_order_release);
+      close_promise->set_value();
+    });
+
+    const auto c_status = close_future.wait_for(scaled_budget(5s));
+    const auto cb_status = close_bucket_future.wait_for(scaled_budget(5s));
+    if (c_status != std::future_status::ready || cb_status != std::future_status::ready) {
+      io.stop();
+    }
+    unwind.disarm();
+    pool.join();
+
+    assert_eq(c_status, std::future_status::ready, "cluster::close() completed");
+    assert_eq(cb_status, std::future_status::ready, "in-progress close_bucket() completed");
+    assert_true(cluster_close_saw_bucket_done->load(std::memory_order_acquire),
+                "cluster::close() waited for in-progress close_bucket() to finish draining");
+  }
+}
+
+void
+close_after_empty_bootstrap_nodes_open_completes_immediately([[maybe_unused]] context& ctx)
+{
+  auto open_promise = std::make_shared<std::promise<std::error_code>>();
+  auto open_future = open_promise->get_future();
+  auto close_promise = std::make_shared<std::promise<void>>();
+  auto close_future = close_promise->get_future();
+
+  asio::io_context io{};
+  auto connstr = couchbase::core::utils::parse_connection_string("couchbase://");
+  assert_true(connstr.bootstrap_nodes.empty(), "connection string has no bootstrap nodes");
+  auto origin = couchbase::core::origin({}, connstr);
+  couchbase::core::cluster cluster(io);
+  io_thread_pool pool{ io, 1 };
+  stop_io_on_exit unwind{ &io };
+
+  cluster.open(origin, [open_promise](std::error_code ec) mutable {
+    open_promise->set_value(ec);
+  });
+
+  const auto open_status = open_future.wait_for(scaled_budget(2s));
+  if (open_status != std::future_status::ready) {
+    io.stop();
+  }
+  assert_eq(open_status, std::future_status::ready, "open() with empty bootstrap nodes completes");
+  assert_eq(open_future.get(),
+            std::error_code{ couchbase::errc::common::invalid_argument },
+            "open() reports invalid_argument");
+
+  cluster.close([close_promise]() mutable {
+    close_promise->set_value();
+  });
+
+  const auto close_status = close_future.wait_for(scaled_budget(2s));
+  if (close_status != std::future_status::ready) {
+    io.stop();
+  }
+  assert_eq(close_status,
+            std::future_status::ready,
+            "close() after failed open() completes without hanging");
+  unwind.disarm();
+  pool.join();
+}
 } // namespace
 
 auto
@@ -428,6 +651,11 @@ tests() -> test_suite
         {},
         timeout::network },
       { CASE(wait_until_off_io_thread_cancel_is_tsan_clean), {}, timeout::network },
+      { CASE(multithreaded_cluster_close_drains_mcbp_sessions_and_races_open),
+        {},
+        timeout::network },
+      { CASE(cluster_close_waits_for_in_progress_close_bucket_drain), {}, timeout::network },
+      { CASE(close_after_empty_bootstrap_nodes_open_completes_immediately) },
     },
   };
 }

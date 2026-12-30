@@ -51,6 +51,7 @@
 #include <tl/expected.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -63,7 +64,9 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace couchbase::core
 {
@@ -143,10 +146,20 @@ public:
 
   [[nodiscard]] auto swap_queue() -> std::unique_ptr<mcbp::operation_queue>
   {
-    auto queue = std::make_unique<mcbp::operation_queue>();
     const std::scoped_lock lock(mutex_);
+    if (closed_) {
+      return {};
+    }
+    auto queue = std::make_unique<mcbp::operation_queue>();
     std::swap(queue_, queue);
     return queue;
+  }
+
+  [[nodiscard]] auto close_and_take_queue() -> std::unique_ptr<mcbp::operation_queue>
+  {
+    const std::scoped_lock lock(mutex_);
+    closed_ = true;
+    return std::move(queue_);
   }
 
 private:
@@ -157,6 +170,7 @@ private:
   const std::string collection_name_;
   const std::size_t max_queue_size_;
   std::uint32_t id_;
+  bool closed_{ false };
   mutable std::recursive_mutex mutex_{};
   std::unique_ptr<mcbp::operation_queue> queue_{ std::make_unique<mcbp::operation_queue>() };
 };
@@ -172,6 +186,51 @@ public:
     , max_queue_size_{ options.max_queue_size }
     , default_retry_strategy_{ options.default_retry_strategy }
   {
+  }
+
+  void register_close_hook()
+  {
+    if (!dispatcher_.add_close_hook(weak_from_this(), [weak = weak_from_this()]() {
+          if (auto self = weak.lock()) {
+            self->close();
+          }
+        })) {
+      close();
+    }
+  }
+
+  void close()
+  {
+    std::vector<std::shared_ptr<mcbp::queue_request>> retries_to_cancel{};
+    {
+      const std::scoped_lock lock(pending_retries_mutex_);
+      if (closed_.exchange(true)) {
+        return;
+      }
+      retries_to_cancel.reserve(pending_retries_.size());
+      for (const auto& [_, weak_req] : pending_retries_) {
+        if (auto req = weak_req.lock(); req != nullptr) {
+          retries_to_cancel.push_back(std::move(req));
+        }
+      }
+      pending_retries_.clear();
+    }
+    for (const auto& req : retries_to_cancel) {
+      req->cancel(errc::common::request_canceled);
+    }
+    std::map<std::string, std::shared_ptr<collection_id_cache_entry_impl>, std::less<>> entries{};
+    {
+      const std::scoped_lock lock(cache_mutex_);
+      entries.swap(cache_);
+    }
+    for (auto& [_, entry] : entries) {
+      if (auto queue = entry->close_and_take_queue(); queue != nullptr) {
+        queue->close();
+        queue->drain([](const auto& request) {
+          request->cancel(errc::common::request_canceled);
+        });
+      }
+    }
   }
 
   auto get_and_maybe_insert(std::string scope_name, std::string collection_name, std::uint32_t id)
@@ -220,6 +279,9 @@ public:
     std::shared_ptr<collection_id_cache_entry_impl> entry;
     {
       const std::scoped_lock lock(cache_mutex_);
+      if (closed_.load(std::memory_order_acquire)) {
+        return;
+      }
 
       auto key = build_key(scope_name, collection_name);
 
@@ -252,6 +314,10 @@ public:
     if (request->is_cancelled()) {
       return mcbp::unknown_collection_outcome::declined;
     }
+    if (closed_.load(std::memory_order_acquire)) {
+      request->cancel(errc::common::request_canceled);
+      return mcbp::unknown_collection_outcome::retried;
+    }
 
     auto action = retry_orchestrator::should_retry(
       request, retry_reason::key_value_collection_outdated, default_retry_strategy_);
@@ -262,9 +328,30 @@ public:
       }
       return mcbp::unknown_collection_outcome::declined;
     }
+    bool is_closed{ false };
+    {
+      const std::scoped_lock lock(pending_retries_mutex_);
+      is_closed = closed_.load(std::memory_order_acquire);
+      if (!is_closed) {
+        pending_retries_[request.get()] = request;
+      }
+    }
+    if (is_closed) {
+      request->cancel(errc::common::request_canceled);
+      return mcbp::unknown_collection_outcome::retried;
+    }
+
     const auto backoff = action.duration();
     if (backoff <= std::chrono::milliseconds::zero()) {
       asio::defer(io_, [self = shared_from_this(), request]() {
+        {
+          const std::scoped_lock lock(self->pending_retries_mutex_);
+          self->pending_retries_.erase(request.get());
+        }
+        if (self->closed_) {
+          request->cancel(errc::common::request_canceled);
+          return;
+        }
         self->re_queue(request);
       });
       return mcbp::unknown_collection_outcome::retried;
@@ -272,7 +359,15 @@ public:
     auto timer = std::make_shared<asio::steady_timer>(io_);
     timer->expires_at(io::saturating_steady_expiry(backoff));
     timer->async_wait([self = shared_from_this(), request](auto error) {
+      {
+        const std::scoped_lock lock(self->pending_retries_mutex_);
+        self->pending_retries_.erase(request.get());
+      }
       if (error == asio::error::operation_aborted) {
+        return;
+      }
+      if (self->closed_) {
+        request->cancel(errc::common::request_canceled);
         return;
       }
       self->re_queue(request);
@@ -284,6 +379,10 @@ public:
   void re_queue(const std::shared_ptr<mcbp::queue_request>& request)
   {
     if (request->is_cancelled()) {
+      return;
+    }
+    if (closed_) {
+      request->cancel(errc::common::request_canceled);
       return;
     }
     auto cache_entry =
@@ -305,6 +404,9 @@ public:
                                        get_collection_id_callback&& callback)
     -> tl::expected<std::shared_ptr<pending_operation>, std::error_code>
   {
+    if (closed_) {
+      return tl::unexpected(errc::network::cluster_closed);
+    }
     auto handler = [self = shared_from_this(),
                     cb = std::move(callback)](const std::shared_ptr<mcbp::queue_response>& response,
                                               const std::shared_ptr<mcbp::queue_request>& request,
@@ -357,17 +459,27 @@ public:
   auto direct_re_queue(std::shared_ptr<mcbp::queue_request> request, bool is_retry)
     -> std::error_code
   {
+    if (closed_.load(std::memory_order_acquire)) {
+      return errc::network::cluster_closed;
+    }
     return dispatcher_.direct_re_queue(std::move(request), is_retry);
   }
 
   auto direct_dispatch(std::shared_ptr<mcbp::queue_request> request) -> std::error_code
   {
+    if (closed_.load(std::memory_order_acquire)) {
+      return errc::network::cluster_closed;
+    }
     return dispatcher_.direct_dispatch(std::move(request));
   }
 
   auto dispatch(std::shared_ptr<mcbp::queue_request> request)
     -> tl::expected<std::shared_ptr<pending_operation>, std::error_code>
   {
+    if (closed_) {
+      request->count_failure(errc::network::cluster_closed);
+      return tl::unexpected(errc::network::cluster_closed);
+    }
     // GetCollectionID requests do not pass through here either, and are not counted.
     request->stats_collector_ = dispatcher_.stats_collector();
 
@@ -431,6 +543,9 @@ private:
   std::shared_ptr<retry_strategy> default_retry_strategy_;
   std::map<std::string, std::shared_ptr<collection_id_cache_entry_impl>, std::less<>> cache_{};
   mutable std::mutex cache_mutex_{};
+  std::mutex pending_retries_mutex_{};
+  std::unordered_map<mcbp::queue_request*, std::weak_ptr<mcbp::queue_request>> pending_retries_{};
+  std::atomic_bool closed_{ false };
   // Set only through collections_component_unit_test_api, before any dispatch.
   std::function<void(std::shared_ptr<mcbp::queue_request>)> lookup_interceptor_{};
 };
@@ -447,6 +562,9 @@ collection_id_cache_entry_impl::dispatch(std::shared_ptr<mcbp::queue_request> re
   std::uint32_t collection_id = unknown_collection_id;
   {
     const std::scoped_lock lock(mutex_);
+    if (closed_) {
+      return errc::network::cluster_closed;
+    }
     switch (id_) {
       case unknown_collection_id:
         CB_LOG_DEBUG("collection {}.{} unknown. refreshing id",
@@ -465,6 +583,9 @@ collection_id_cache_entry_impl::dispatch(std::shared_ptr<mcbp::queue_request> re
                      logger::metadata(req->scope_name_),
                      logger::metadata(req->collection_name_),
                      req->command_);
+        if (queue_ == nullptr) {
+          return errc::network::cluster_closed;
+        }
         return queue_->push(req, max_queue_size_);
 
       default:
@@ -512,6 +633,9 @@ collection_id_cache_entry_impl::refresh_collection_id(
                        logger::metadata(req->collection_name_));
           self->set_id(unknown_collection_id);
           auto queue = self->swap_queue();
+          if (queue == nullptr) {
+            return;
+          }
           queue->close();
           return queue->drain([self, ec](const auto& r) {
             if (self->manager_.lock()->handle_collection_unknown(r) !=
@@ -528,6 +652,9 @@ collection_id_cache_entry_impl::refresh_collection_id(
         // and try to callback on all the queued requests.
         self->manager_.lock()->remove(req->scope_name_, req->collection_name_);
         auto queue = self->swap_queue();
+        if (queue == nullptr) {
+          return;
+        }
         queue->close();
         return queue->drain([ec](const auto& r) {
           r->try_callback({}, ec);
@@ -541,6 +668,9 @@ collection_id_cache_entry_impl::refresh_collection_id(
                    logger::metadata(req->collection_name_),
                    res.collection_id);
       auto queue = self->swap_queue();
+      if (queue == nullptr) {
+        return;
+      }
       queue->close();
       return queue->drain([self, collection_id = res.collection_id](const auto& r) {
         if (auto ec = assign_collection_id(r, collection_id); ec) {
@@ -569,7 +699,9 @@ collection_id_cache_entry_impl::refresh_collection_id(
   // request back out and let the caller complete it with this error. Leaving it
   // queued strands it behind the cache entry, and its callback holds the agent
   // and the cluster graph behind it.
-  static_cast<void>(queue_->remove(req));
+  if (queue_ != nullptr) {
+    static_cast<void>(queue_->remove(req));
+  }
   return op.error();
 }
 
@@ -578,6 +710,13 @@ collections_component::collections_component(asio::io_context& io,
                                              const collections_component_options& options)
   : impl_{ std::make_shared<collections_component_impl>(io, std::move(dispatcher), options) }
 {
+  impl_->register_close_hook();
+}
+
+void
+collections_component::close()
+{
+  impl_->close();
 }
 
 auto

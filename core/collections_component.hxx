@@ -72,6 +72,8 @@ public:
   auto dispatch(std::shared_ptr<mcbp::queue_request> request)
     -> tl::expected<std::shared_ptr<pending_operation>, std::error_code>;
 
+  void close();
+
   /// Integration point for unit testing. Not for public usage.
   [[nodiscard]] auto unit_test_api() -> collections_component_unit_test_api;
 

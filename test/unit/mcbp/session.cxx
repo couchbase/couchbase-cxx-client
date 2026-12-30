@@ -2570,6 +2570,118 @@ pre_bootstrap_io_error_with_queued_login_timeout_reconnects_once([[maybe_unused]
             2,
             "queued login timeout did not trigger a duplicate third connect");
 }
+
+class gated_close_stream : public fake_mcbp_stream
+{
+public:
+  struct state {
+    std::mutex mutex{};
+    bool close_entered{ false };
+    couchbase::core::utils::movable_function<void(std::error_code)> close_handler{};
+  };
+
+  gated_close_stream(asio::io_context& ctx, std::shared_ptr<state> st)
+    : fake_mcbp_stream(ctx, 40005)
+    , state_(std::move(st))
+  {
+  }
+
+  void close(couchbase::core::utils::movable_function<void(std::error_code)>&& handler) override
+  {
+    open_.store(false, std::memory_order_release);
+    const std::scoped_lock lock(state_->mutex);
+    state_->close_entered = true;
+    state_->close_handler = std::move(handler);
+  }
+
+private:
+  std::shared_ptr<state> state_;
+};
+
+void
+stop_callback_waits_for_strand_stream_close_including_concurrent_callers(
+  [[maybe_unused]] context& ctx)
+{
+  asio::io_context io{};
+  auto st = std::make_shared<gated_close_stream::state>();
+  auto session = make_plain_session(io, std::make_unique<gated_close_stream>(io, st));
+
+  std::atomic_int cb1_calls{ 0 };
+  std::atomic_int cb2_calls{ 0 };
+  std::atomic_int cb3_calls{ 0 };
+
+  session.stop(couchbase::retry_reason::do_not_retry, "first", [&cb1_calls]() {
+    cb1_calls.fetch_add(1, std::memory_order_acq_rel);
+  });
+  session.stop(couchbase::retry_reason::do_not_retry, "second", [&cb2_calls]() {
+    cb2_calls.fetch_add(1, std::memory_order_acq_rel);
+  });
+
+  io.poll();
+  {
+    const std::scoped_lock lock(st->mutex);
+    assert_true(st->close_entered, "strand close entered stream_->close()");
+  }
+  assert_eq(cb1_calls.load(std::memory_order_acquire),
+            0,
+            "first stop callback waits until stream close completes");
+  assert_eq(cb2_calls.load(std::memory_order_acquire),
+            0,
+            "concurrent stop callback waits until stream close completes");
+
+  couchbase::core::utils::movable_function<void(std::error_code)> release{};
+  {
+    const std::scoped_lock lock(st->mutex);
+    release = std::move(st->close_handler);
+  }
+  release({});
+  io.run();
+
+  assert_eq(cb1_calls.load(std::memory_order_acquire), 1, "first stop callback ran once");
+  assert_eq(cb2_calls.load(std::memory_order_acquire), 1, "concurrent stop callback ran once");
+
+  session.stop(couchbase::retry_reason::do_not_retry, "third", [&cb3_calls]() {
+    cb3_calls.fetch_add(1, std::memory_order_acq_rel);
+  });
+  assert_eq(cb3_calls.load(std::memory_order_acquire),
+            1,
+            "stop callback after completed drain runs immediately");
+}
+
+void
+throwing_first_stop_waiter_still_notifies_remaining_waiters([[maybe_unused]] context& ctx)
+{
+  asio::io_context io{};
+  auto st = std::make_shared<gated_close_stream::state>();
+  auto session = make_plain_session(io, std::make_unique<gated_close_stream>(io, st));
+
+  std::atomic<int> second_calls{ 0 };
+  session.stop(couchbase::retry_reason::do_not_retry, "first", []() {
+    throw std::runtime_error("first waiter failed");
+  });
+  session.stop(couchbase::retry_reason::do_not_retry, "second", [&second_calls]() {
+    second_calls.fetch_add(1, std::memory_order_acq_rel);
+  });
+
+  io.poll();
+  couchbase::core::utils::movable_function<void(std::error_code)> release{};
+  {
+    const std::scoped_lock lock(st->mutex);
+    release = std::move(st->close_handler);
+  }
+  bool caught{ false };
+  try {
+    release({});
+  } catch (const std::runtime_error&) {
+    caught = true;
+  }
+  io.run();
+
+  assert_true(caught, "first waiter exception propagated after notifying remaining waiters");
+  assert_eq(second_calls.load(std::memory_order_acquire),
+            1,
+            "second stop waiter still ran after first waiter threw");
+}
 } // namespace
 
 auto
@@ -2610,6 +2722,8 @@ tests() -> test_suite
       { CASE(diag_info_and_endpoint_accessors_are_safe_under_concurrent_traffic) },
       { CASE(ping_racing_off_strand_stop_completes_and_releases_session) },
       { CASE(pre_bootstrap_io_error_with_queued_login_timeout_reconnects_once) },
+      { CASE(stop_callback_waits_for_strand_stream_close_including_concurrent_callers) },
+      { CASE(throwing_first_stop_waiter_still_notifies_remaining_waiters) },
     },
   };
 }

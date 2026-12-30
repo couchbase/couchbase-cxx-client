@@ -77,6 +77,11 @@ public:
     return bucket_name_;
   }
 
+  void close()
+  {
+    collections_.close();
+  }
+
   auto get(const get_options& /* options */, get_callback&& /* callback */)
     -> tl::expected<std::shared_ptr<pending_operation>, std::error_code>
   {
@@ -253,11 +258,11 @@ public:
       std::move(scope_name), std::move(collection_name), options, std::move(callback));
   }
 
-  auto wait_until_ready(
-    std::chrono::milliseconds /* timeout */,
-    const wait_until_ready_options& /* options */,
-    wait_until_ready_callback&&
-    /* callback */) -> tl::expected<std::shared_ptr<pending_operation>, std::error_code>
+  auto wait_until_ready(std::chrono::milliseconds /* timeout */,
+                        const wait_until_ready_options& /* options */,
+                        wait_until_ready_callback&&
+                        /* callback */)
+    -> tl::expected<std::shared_ptr<pending_operation>, std::error_code>
   {
     return tl::unexpected(errc::common::unsupported_operation);
   }
@@ -340,6 +345,12 @@ auto
 agent::bucket_name() const -> const std::string&
 {
   return impl_->bucket_name();
+}
+
+void
+agent::close()
+{
+  impl_->close();
 }
 
 auto

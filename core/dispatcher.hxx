@@ -16,6 +16,7 @@
 #pragma once
 
 #include "core_sdk_shim.hxx"
+#include "utils/movable_function.hxx"
 
 #include <memory>
 #include <system_error>
@@ -38,9 +39,11 @@ public:
   dispatcher(std::string bucket_name, core_sdk_shim shim);
 
   [[nodiscard]] auto stats_collector() const -> std::shared_ptr<stats::periodic_stats_collector>;
+  [[nodiscard]] auto add_close_hook(std::weak_ptr<void> owner,
+                                    utils::movable_function<void()>&& hook) const -> bool;
   auto direct_dispatch(std::shared_ptr<mcbp::queue_request> req) const -> std::error_code;
-  auto direct_re_queue(std::shared_ptr<mcbp::queue_request> req,
-                       bool is_retry) const -> std::error_code;
+  auto direct_re_queue(std::shared_ptr<mcbp::queue_request> req, bool is_retry) const
+    -> std::error_code;
 
 private:
   std::string bucket_name_;
