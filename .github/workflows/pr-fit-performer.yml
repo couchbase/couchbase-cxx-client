@@ -1,0 +1,110 @@
+name: PR FIT performer image
+
+# Publishes a FIT performer image tagged with the PR's Jira ticket key and
+# upserts a single PR comment with local and CI run commands.
+# prune-stale-images.yml deletes the ticket tag 7 days after the last push.
+
+permissions: {}
+
+env:
+  # Repo-specific settings (override when porting to Ruby or PHP):
+  TICKET_PREFIX: CXXCBC
+  SDK_NAME: cxx
+  DOCKERFILE: tools/fit_performer/Dockerfile.Release
+  FIT_WORKFLOW: fit-test.yml
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, edited]
+    paths:
+      - 'tools/fit_performer/**'
+      - 'core/**'
+      - 'couchbase/**'
+      - 'cmake/**'
+      - 'CMakeLists.txt'
+      - 'bin/fit-performer-*.rb'
+      - '.github/workflows/pr-fit-performer.yml'
+
+concurrency:
+  group: pr-fit-performer-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  publish:
+    name: Publish PR FIT performer image
+    # Only build trusted PRs: same-repository branches or fork PRs opened and
+    # updated by a repository owner or org member. Skip non-title edits.
+    if: >-
+      (github.event.action != 'edited' || github.event.changes.title != null) &&
+      (
+        github.event.pull_request.head.repo.full_name == github.repository ||
+        (
+          contains(fromJSON('["OWNER","MEMBER"]'), github.event.pull_request.author_association) &&
+          github.actor == github.event.pull_request.user.login
+        )
+      )
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+      pull-requests: write
+
+    steps:
+      # Check out only the helper script from the base branch into a temporary
+      # path, then copy it to RUNNER_TEMP before sdk-docker-build-action checks
+      # out the PR ref into the workspace.
+      - name: Check out helper script from base branch
+        timeout-minutes: 5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: .fit-pr-helper
+          persist-credentials: false
+          sparse-checkout: bin/fit-performer-pr.rb
+          sparse-checkout-cone-mode: false
+
+      - name: Resolve ticket tag
+        id: resolve
+        timeout-minutes: 5
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          BRANCH_NAME: ${{ github.event.pull_request.head.ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          COMMIT_SHA: ${{ github.event.pull_request.head.sha }}
+          EVENT_ACTION: ${{ github.event.action }}
+          PREVIOUS_PR_TITLE: ${{ github.event.changes.title.from }}
+        run: |
+          cp .fit-pr-helper/bin/fit-performer-pr.rb "${RUNNER_TEMP}/fit-performer-pr.rb"
+          rm -rf .fit-pr-helper
+          ruby "${RUNNER_TEMP}/fit-performer-pr.rb" resolve-tag
+
+      - name: Build and publish FIT performer image
+        id: build
+        if: steps.resolve.outputs.skip == 'false'
+        timeout-minutes: 75
+        uses: couchbaselabs/sdk-docker-build-action@9ebcad6d35c4390a79e768eafd5eef2cfacc82a4 # v1
+        with:
+          sdk: ${{ env.SDK_NAME }}
+          ref: refs/pull/${{ steps.resolve.outputs.pr-number }}/merge
+          dockerfile: ${{ env.DOCKERFILE }}
+
+      - name: Tag image with Jira ticket key
+        id: tag
+        if: steps.resolve.outputs.skip == 'false'
+        timeout-minutes: 5
+        env:
+          PINNED_IMAGE: ${{ steps.build.outputs.pinned-image }}
+          TICKET_TAG: ${{ steps.resolve.outputs.tag }}
+        run: ruby "${RUNNER_TEMP}/fit-performer-pr.rb" tag
+
+      - name: Comment on pull request
+        if: steps.resolve.outputs.skip == 'false'
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE: ${{ steps.tag.outputs.image }}
+          PR_NUMBER: ${{ steps.resolve.outputs.pr-number }}
+          COMMIT_SHA: ${{ steps.resolve.outputs.commit-sha }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SERVER_URL: ${{ github.server_url }}
+        run: ruby "${RUNNER_TEMP}/fit-performer-pr.rb" comment
