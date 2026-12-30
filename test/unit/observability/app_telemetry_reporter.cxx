@@ -1606,6 +1606,115 @@ a_stop_racing_with_the_upgrade_leaves_no_connection_without_a_disconnect(context
 {
   race_stop_with(race::stop_with_upgrade);
 }
+
+void
+a_backoff_interval_below_100ms_retries_without_overflow(context& /* ctx */)
+{
+  struct interval_expectation {
+    std::chrono::milliseconds interval;
+    std::size_t expected_attempts;
+    std::chrono::milliseconds::rep min_delay_ms;
+    std::chrono::milliseconds::rep max_delay_ms;
+  };
+  const std::vector<interval_expectation> cases{
+    { -5ms, 1U, 100, 199 }, { 0ms, 1U, 100, 199 },   { 1ms, 2U, 1, 1 },
+    { 20ms, 1U, 10, 19 },   { 500ms, 1U, 100, 199 },
+  };
+
+  for (const auto& entry : cases) {
+    const log_capture logs;
+    asio::io_context io{};
+    couchbase::core::tls_context_provider tls{};
+    const auto port = closed_port(io);
+    couchbase::core::cluster_options options{};
+    options.enable_app_telemetry = true;
+    options.app_telemetry_endpoint = fmt::format("ws://127.0.0.1:{}/collect", port);
+    options.app_telemetry_backoff_interval = entry.interval;
+    options.connect_timeout = 20s;
+    couchbase::core::origin origin{ password_credentials(), "127.0.0.1", 11210, options };
+    couchbase::core::app_telemetry_reporter reporter{
+      std::make_shared<couchbase::core::app_telemetry_meter>(), origin, io, tls
+    };
+    reporter.update_config(cluster_config_with_collector(18091, "/_p/appTelemetry"));
+
+    const auto failed = [&]() {
+      return logs.at(couchbase::core::logger::level::warn, "Failed to connect to app telemetry");
+    };
+    assert_true(
+      run_until(
+        io,
+        [&]() {
+          return failed().size() >= entry.expected_attempts;
+        },
+        15s),
+      fmt::format("attempts completed for backoff_interval={}ms", entry.interval.count()));
+    reporter.stop();
+    io.restart();
+    io.run_for(1s);
+
+    const auto lines = failed();
+    constexpr std::string_view marker{ "; retrying in " };
+    const auto pos = lines[0].find(marker);
+    assert_true(pos != std::string::npos, "backoff schedules a timer: " + lines[0]);
+    const auto ms_start = pos + marker.size();
+    const auto ms_end = lines[0].find("ms", ms_start);
+    assert_true(ms_end != std::string::npos, "delay logged in milliseconds: " + lines[0]);
+    const auto delay_ms = std::stoll(lines[0].substr(ms_start, ms_end - ms_start));
+    assert_true(delay_ms >= entry.min_delay_ms && delay_ms <= entry.max_delay_ms,
+                fmt::format("interval={}ms delay={}ms stays within [{}, {}]ms",
+                            entry.interval.count(),
+                            delay_ms,
+                            entry.min_delay_ms,
+                            entry.max_delay_ms));
+  }
+}
+
+void
+a_connection_that_drops_before_the_upgrade_restores_the_immediate_pass(context& /* ctx */)
+{
+  const log_capture logs;
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  couchbase::core::cluster_options options{};
+  options.enable_app_telemetry = true;
+  options.connect_timeout = 20s;
+  couchbase::core::origin origin{ password_credentials(), "127.0.0.1", 11210, options };
+  couchbase::core::app_telemetry_reporter reporter{
+    std::make_shared<couchbase::core::app_telemetry_meter>(), origin, io, tls
+  };
+  // All three nodes share one port, so the shuffle does not change which dial connects.
+  const auto port = closed_port(io);
+  auto config = cluster_config_with_collector(port, "/first");
+  for (const std::string path : { "/second", "/third" }) {
+    config.nodes.push_back(cluster_config_with_collector(port, path).nodes[0]);
+    config.nodes.back().node_uuid = "node" + path;
+  }
+  reporter.update_config(config);
+  const auto failed = [&]() {
+    return logs.at(couchbase::core::logger::level::warn, "Failed to connect to app telemetry");
+  };
+  const auto failures_reach = [&](std::size_t count) {
+    return run_until(
+      io,
+      [&]() {
+        return failed().size() >= count;
+      },
+      15s);
+  };
+  assert_true(failures_reach(3), "every node refused once");
+  asio::ip::tcp::acceptor acceptor{
+    io, asio::ip::tcp::endpoint{ asio::ip::make_address("127.0.0.1"), port }
+  };
+  acceptor.async_accept([](std::error_code /* ec */, asio::ip::tcp::socket socket) {
+    socket.close();
+  });
+  assert_true(failures_reach(4), "the accepted connection dropped");
+  reporter.stop();
+
+  const auto lines = failed();
+  assert_contains(lines[2], "; retrying in ", "the first pass ended, so the next dial waits");
+  assert_contains(lines[3], "; retrying immediately", "a connection restarts the immediate pass");
+}
 } // namespace
 
 auto
@@ -1653,6 +1762,10 @@ tests() -> test_suite
         timeout::slow },
       { CASE(a_stop_racing_with_a_dropped_connection_logs_one_disconnect), {}, timeout::slow },
       { CASE(a_stop_racing_with_the_upgrade_leaves_no_connection_without_a_disconnect),
+        {},
+        timeout::slow },
+      { CASE(a_backoff_interval_below_100ms_retries_without_overflow), {}, timeout::slow },
+      { CASE(a_connection_that_drops_before_the_upgrade_restores_the_immediate_pass),
         {},
         timeout::slow },
     },

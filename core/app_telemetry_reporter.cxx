@@ -23,6 +23,7 @@
 #include "logger/logger.hxx"
 #include "logger/redaction.hxx"
 #include "platform/base64.h"
+#include "utils/jittered_exponential_backoff.hxx"
 #include "utils/url_codec.hxx"
 #include "websocket_codec.hxx"
 
@@ -721,79 +722,6 @@ private:
   std::atomic<bool> is_reading_{ false };
 };
 
-class backoff_calculator
-{
-public:
-  backoff_calculator() = default;
-  backoff_calculator(const backoff_calculator&) = default;
-  backoff_calculator(backoff_calculator&&) = default;
-  auto operator=(backoff_calculator&&) -> backoff_calculator& = default;
-  auto operator=(const backoff_calculator&) -> backoff_calculator& = default;
-  virtual ~backoff_calculator() = default;
-
-  [[nodiscard]] virtual auto retry_after(std::size_t retry_attempts) const
-    -> std::chrono::milliseconds = 0;
-};
-
-class no_backoff : public backoff_calculator
-{
-public:
-  [[nodiscard]] auto retry_after(std::size_t /* retry_attempts */) const
-    -> std::chrono::milliseconds override
-  {
-    return std::chrono::milliseconds::zero();
-  }
-};
-
-class exponential_backoff_with_jitter : public backoff_calculator
-{
-public:
-  exponential_backoff_with_jitter(std::chrono::milliseconds min,
-                                  std::chrono::milliseconds max,
-                                  double factor,
-                                  double jitter_factor)
-    : min_{ static_cast<double>(min.count()) }
-    , max_{ static_cast<double>(max.count()) }
-    , factor_{ factor }
-    , jitter_factor_{ jitter_factor }
-  {
-  }
-
-  [[nodiscard]] auto retry_after(std::size_t retry_attempts) const
-    -> std::chrono::milliseconds override
-  {
-    double backoff = min_ * std::pow(factor_, static_cast<double>(retry_attempts));
-    backoff = std::max(std::min(backoff, max_), min_);
-
-    const double jitter = calculate_jitter(backoff);
-    backoff += jitter;
-
-    return std::chrono::milliseconds(static_cast<std::uint64_t>(backoff));
-  }
-
-private:
-  [[nodiscard]] auto calculate_jitter(double backoff) const -> double
-  {
-    if (backoff == 0) {
-      return 0;
-    }
-
-    static thread_local std::default_random_engine gen{ std::random_device{}() };
-
-    const double jitter_offset = (backoff * 100.0 * jitter_factor_) / 100.0;
-    auto low_bound = static_cast<std::int64_t>(std::max(min_ - backoff, -jitter_offset));
-    auto high_bound = static_cast<std::int64_t>(std::min(max_ - backoff, jitter_offset));
-
-    std::uniform_int_distribution<std::int64_t> dis(low_bound, high_bound);
-    return static_cast<double>(dis(gen));
-  }
-
-  double min_;
-  double max_;
-  double factor_;
-  double jitter_factor_;
-};
-
 } // namespace
 
 class app_telemetry_reporter_impl
@@ -812,9 +740,11 @@ public:
     , backoff_{ std::in_place, ctx }
     , exponential_backoff_calculator_{
       std::chrono::milliseconds{ 100 },
-      origin_.options().app_telemetry_backoff_interval,
-      2 /* backoff factor */,
-      0.5 /* jitter factor */,
+      origin_.options().app_telemetry_backoff_interval > std::chrono::milliseconds::zero()
+        ? origin_.options().app_telemetry_backoff_interval
+        : timeout_defaults::app_telemetry_backoff_interval,
+      /* growth_factor */ 2.0,
+      utils::jitter_window{ 0.5, 1.0 },
     }
   {
     if (!origin_.options().enable_app_telemetry) {
@@ -897,7 +827,7 @@ public:
                                                     shared_from_this(),
                                                     origin_.options().app_telemetry_ping_interval,
                                                     origin_.options().app_telemetry_ping_timeout);
-      retry_backoff_calculator_ = &no_backoff_calculator_;
+      apply_backoff_ = false;
       ++next_address_index_;
     }
     log_quietly([&] {
@@ -956,10 +886,12 @@ public:
           static thread_local std::default_random_engine gen{ std::random_device{}() };
           std::shuffle(addresses_.begin(), addresses_.end(), gen);
           next_address_index_ = 0;
-          retry_backoff_calculator_ = &exponential_backoff_calculator_;
+          apply_backoff_ = true;
         }
         next_address = addresses_[next_address_index_];
-        backoff = retry_backoff_calculator_->retry_after(attempt);
+        backoff = apply_backoff_ ? std::max(exponential_backoff_calculator_(attempt),
+                                            std::chrono::milliseconds{ 1 })
+                                 : std::chrono::milliseconds::zero();
       }
     }
 
@@ -1153,7 +1085,7 @@ private:
   tls_context_provider& tls_;
   // Released by stop(). A closed cluster keeps the reporter but not its io_context.
   std::optional<asio::steady_timer> backoff_;
-  const exponential_backoff_with_jitter exponential_backoff_calculator_;
+  const utils::jittered_exponential_backoff exponential_backoff_calculator_;
 
   std::shared_ptr<telemetry_dialer> dialer_{ nullptr };
 
@@ -1162,8 +1094,7 @@ private:
   std::vector<app_telemetry_address> addresses_{};
   std::size_t next_address_index_{ 0 };
 
-  const no_backoff no_backoff_calculator_{};
-  const backoff_calculator* retry_backoff_calculator_{ &no_backoff_calculator_ };
+  bool apply_backoff_{ false };
   std::size_t connection_attempt_{ 0 };
   // Never reset, unlike connection_attempt_, so a late on_error() can tell that a later dial ran.
   std::uint64_t dial_count_{ 0 };
