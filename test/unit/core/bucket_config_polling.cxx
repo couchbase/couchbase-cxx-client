@@ -55,6 +55,7 @@
 #include <asio/write.hpp>
 #include <spdlog/fmt/fmt.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -982,6 +983,145 @@ stopped_and_non_bootstrapped_sessions_are_skipped_immediately([[maybe_unused]] c
   assert_eq(stopped_node.poll_count(), std::size_t{ 0 }, "stopped session was skipped");
   assert_eq(latest_rev.load(std::memory_order_acquire), std::int64_t{ 2 }, "rev 2 applied");
   assert_true(elapsed < 3s, "unhealthy sessions skipped without waiting for 5s timeout");
+}
+
+struct poll_round {
+  std::size_t polls0{};
+  std::size_t polls1{};
+  std::int64_t applied_rev{};
+};
+
+// Bootstraps a session to each node at revision 2, then runs one poll round. Each node answers the
+// poll with its own config. With forced_rev, the bucket has that revision before the round, and the
+// sessions still have revision 2.
+auto
+run_one_poll_round(const std::function<std::string(const std::vector<std::uint16_t>&)>& answer0,
+                   const std::function<std::string(const std::vector<std::uint16_t>&)>& answer1,
+                   std::optional<std::int64_t> forced_rev = {}) -> poll_round
+{
+  loopback_kv_node node0{};
+  loopback_kv_node node1{};
+  const std::vector<std::uint16_t> ports{ node0.port(), node1.port() };
+  node0.set_bootstrap_config(make_bucket_config_json(2, ports, 0));
+  node1.set_bootstrap_config(make_bucket_config_json(2, ports, 1));
+  node0.set_poll_response(poll_behavior::respond_ok, answer0(ports));
+  node1.set_poll_response(poll_behavior::respond_ok, answer1(ports));
+  node0.start();
+  node1.start();
+
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  couchbase::core::cluster_options options{};
+  options.enable_lazy_connections = true;
+  options.config_poll_interval = 30s;
+  options.config_poll_floor = 50ms;
+  options.key_value_timeout = 5s;
+
+  auto bucket = make_bucket(io, tls, node0.port(), options);
+  std::atomic<std::int64_t> applied_rev{ 0 };
+  bucket->on_configuration_update(
+    std::make_shared<recording_config_listener>([&](const configuration& cfg) {
+      applied_rev = cfg.rev.value_or(0);
+    }));
+  auto s0 = bootstrap_session(io, options, node0.port(), bucket);
+  auto s1 = bootstrap_session(io, options, node1.port(), bucket);
+  bucket->unit_test_api().add_session(0, s0);
+  bucket->unit_test_api().add_session(1, s1);
+
+  if (forced_rev) {
+    // A forced config makes the bucket share its applied revision with the added sessions.
+    auto config = couchbase::core::protocol::parse_config(
+      make_bucket_config_json(*forced_rev, ports, 0), "127.0.0.1", node0.port());
+    config.force = true;
+    bucket->update_config(std::move(config));
+  }
+
+  bucket->fetch_config();
+  // Wait longer than several config_poll_floor periods. Periodic polling is not armed, so a second
+  // round runs only if the first schedules a follow-up.
+  asio::steady_timer window{ io };
+  window.expires_after(std::min<std::chrono::milliseconds>(scaled_budget(1s), 5s));
+  window.async_wait([&io](std::error_code) {
+    io.stop();
+  });
+  io.run();
+  io.restart();
+
+  const poll_round result{ node0.poll_count(), node1.poll_count(), applied_rev.load() };
+  bucket->close();
+  io.run();
+  node0.stop();
+  node1.stop();
+  return result;
+}
+
+auto
+config_with_another_number_of_vbuckets(std::int64_t rev,
+                                       const std::vector<std::uint16_t>& ports,
+                                       std::size_t this_node_idx) -> std::string
+{
+  auto json = make_bucket_config_json(rev, ports, this_node_idx);
+  const std::string_view key{ R"("vBucketMap":[)" };
+  json.insert(json.find(key) + key.size(), "[0],[0],[0],");
+  return json;
+}
+
+void
+poll_asks_the_next_session_after_another_number_of_vbuckets([[maybe_unused]] context& ctx)
+{
+  const auto round = run_one_poll_round(
+    [](const auto& ports) {
+      return config_with_another_number_of_vbuckets(3, ports, 0);
+    },
+    [](const auto& ports) {
+      return make_bucket_config_json(3, ports, 1);
+    });
+  assert_eq(round.polls0, std::size_t{ 1 }, "the first session is asked once");
+  assert_eq(round.polls1, std::size_t{ 1 }, "the next session is asked in the same round");
+  assert_eq(round.applied_rev, std::int64_t{ 3 }, "the config of the next session is applied");
+}
+
+void
+another_number_of_vbuckets_does_not_shorten_the_poll_interval([[maybe_unused]] context& ctx)
+{
+  const auto round = run_one_poll_round(
+    [](const auto& ports) {
+      return config_with_another_number_of_vbuckets(3, ports, 0);
+    },
+    [](const auto& ports) {
+      return config_with_another_number_of_vbuckets(3, ports, 1);
+    });
+  assert_eq(round.polls0, std::size_t{ 1 }, "the first session is asked once");
+  assert_eq(round.polls1, std::size_t{ 1 }, "the second session is asked once");
+  assert_eq(round.applied_rev, std::int64_t{ 2 }, "the config is not applied");
+}
+
+void
+poll_succeeds_with_current_or_older_config_of_another_number_of_vbuckets(
+  [[maybe_unused]] context& ctx)
+{
+  for (const std::int64_t rev : { 1, 2 }) {
+    const auto answer = [rev](const auto& ports) {
+      return config_with_another_number_of_vbuckets(rev, ports, 0);
+    };
+    const auto round = run_one_poll_round(answer, answer);
+    assert_eq(round.polls0 + round.polls1, std::size_t{ 1 }, "one session is asked");
+    assert_eq(round.applied_rev, std::int64_t{ 2 }, "the dropped config is not applied");
+  }
+}
+
+void
+poll_succeeds_with_another_number_of_vbuckets_at_a_revision_that_the_bucket_has(
+  [[maybe_unused]] context& ctx)
+{
+  for (const std::int64_t rev : { 4, 5 }) {
+    const auto answer = [rev](const auto& ports) {
+      return config_with_another_number_of_vbuckets(rev, ports, 0);
+    };
+    const auto round = run_one_poll_round(answer, answer, 5);
+    assert_eq(round.polls0 + round.polls1, std::size_t{ 1 }, "one session is asked");
+    assert_eq(round.applied_rev, std::int64_t{ 5 }, "the bucket keeps its config");
+  }
 }
 
 void
@@ -3392,6 +3532,14 @@ tests() -> test_suite
       { CASE(poll_fails_over_on_hung_node_timeout_in_same_pass), {}, timeout::network },
       { CASE(consecutive_polls_visit_distinct_sessions_round_robin), {}, timeout::network },
       { CASE(stopped_and_non_bootstrapped_sessions_are_skipped_immediately), {}, timeout::network },
+      { CASE(poll_asks_the_next_session_after_another_number_of_vbuckets), {}, timeout::network },
+      { CASE(another_number_of_vbuckets_does_not_shorten_the_poll_interval), {}, timeout::network },
+      { CASE(poll_succeeds_with_current_or_older_config_of_another_number_of_vbuckets),
+        {},
+        timeout::network },
+      { CASE(poll_succeeds_with_another_number_of_vbuckets_at_a_revision_that_the_bucket_has),
+        {},
+        timeout::network },
       { CASE(empty_vbmap_triggers_followup_poll_while_heartbeat_is_armed), {}, timeout::network },
       { CASE(close_cancels_in_flight_poll_without_leaking_bucket), {}, timeout::network },
       { CASE(on_demand_fetch_config_during_active_poll_schedules_floor_followup),

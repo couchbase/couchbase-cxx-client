@@ -1318,7 +1318,7 @@ public:
     bool completed{ false };
     bool saw_answer{ false };
     bool saw_invalid_config{ false };
-    bool saw_missing_network{ false };
+    bool saw_temporary_config_rejection{ false };
     bool saw_invalid_wire_config{ false };
     std::vector<failed_poll_attempt> failed_attempts{};
 
@@ -1441,7 +1441,7 @@ public:
             schedule_followup = !closed_;
           }
         }
-        if (!closed_ && !state->saw_answer && !state->saw_missing_network &&
+        if (!closed_ && !state->saw_answer && !state->saw_temporary_config_rejection &&
             !state->saw_invalid_wire_config) {
           exhausted_failures = std::move(state->failed_attempts);
         }
@@ -1612,7 +1612,7 @@ public:
             }
           } else {
             if (result.wire_success && result.ec == errc::common::temporary_failure) {
-              state->saw_missing_network = true;
+              state->saw_temporary_config_rejection = true;
             } else if (result.wire_success && result.ec == errc::key_value::document_not_found) {
               state->saw_invalid_config = true;
               state->saw_invalid_wire_config = true;
