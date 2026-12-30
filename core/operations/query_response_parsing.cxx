@@ -69,6 +69,9 @@ parse_query_meta(const tao::json::value& payload) -> query_response::query_meta_
       query_response::query_problem problem;
       problem.code = err.at("code").get_unsigned();
       problem.message = err.at("msg").get_string();
+      if (const auto* retry = err.find("retry"); retry != nullptr && retry->is_boolean()) {
+        problem.retry = retry->get_boolean();
+      }
       if (const auto* reason = err.find("reason"); reason != nullptr) {
         if (reason->is_object()) {
           if (const auto* code = reason->find("code"); code != nullptr && code->is_unsigned()) {
@@ -78,8 +81,11 @@ parse_query_meta(const tao::json::value& payload) -> query_response::query_meta_
               message != nullptr && message->is_string()) {
             problem.reason_message = message->get_string();
           }
-          if (const auto* retry = reason->find("retry"); retry != nullptr && retry->is_boolean()) {
-            problem.retry = retry->get_boolean();
+          if (!problem.retry.has_value()) {
+            if (const auto* retry = reason->find("retry");
+                retry != nullptr && retry->is_boolean()) {
+              problem.retry = retry->get_boolean();
+            }
           }
         } else if (reason->is_string()) {
           problem.reason_message = reason->get_string();
@@ -148,10 +154,8 @@ map_query_error(const query_response::query_meta_data& meta, std::uint32_t http_
     case 4070: /* IKey: "plan.build_prepared.decoding" */
     case 4080: /* IKey: "plan.build_prepared.name_encoded_plan_mismatch" */
     case 4090: /* IKey: "plan.build_prepared.name_not_in_encoded_plan" */
-      /* NOTE: make_response also does cache.erase + throw retry_http_request for codes
-       * 4040/4050/4070. That stateful logic stays in make_response. This pure classifier
-       * returns prepared_statement_failure so callers (e.g. streaming path) get a
-       * non-empty error_code. */
+      /* make_response evicts the prepared-statement cache for 4040/4050/4070 before calling
+       * map_query_error; retry eligibility is decided separately by classify_query_retry. */
       ec = errc::query::prepared_statement_failure;
       break;
     case 4300: /* IKey: "plan.new_index_already_exists" */
@@ -218,6 +222,59 @@ map_query_error(const query_response::query_meta_data& meta, std::uint32_t http_
   }
 
   return ec;
+}
+
+auto
+classify_query_retry(const query_response::query_meta_data& meta,
+                     std::uint32_t http_status,
+                     bool empty_body,
+                     bool prepared) -> retry_reason
+{
+  if (empty_body) {
+    return http_status == 503 ? retry_reason::service_not_available : retry_reason::do_not_retry;
+  }
+  if (meta.status == "success" && http_status != 400) {
+    return retry_reason::do_not_retry;
+  }
+  if (!meta.errors || meta.errors->empty()) {
+    return retry_reason::do_not_retry;
+  }
+
+  for (const auto& err : *meta.errors) {
+    switch (err.code) {
+      case 1191:  /* rate limit: concurrent requests */
+      case 1192:  /* rate limit: request rate */
+      case 1193:  /* rate limit: ingress */
+      case 1194:  /* rate limit: egress */
+      case 12016: /* MB-50643: index not found must not retry even when server sets retry: true */
+        return retry_reason::do_not_retry;
+      default:
+        break;
+    }
+  }
+
+  for (const auto& err : *meta.errors) {
+    switch (err.code) {
+      case 4040: /* IKey: "plan.build_prepared.no_such_name" */
+      case 4050: /* IKey: "plan.build_prepared.unrecognized_prepared" */
+      case 4070: /* IKey: "plan.build_prepared.decoding" */
+        if (prepared) {
+          return retry_reason::query_prepared_statement_failure;
+        }
+        break;
+      case 5000:
+        if (err.message.find("queryport.indexNotFound") != std::string::npos) {
+          return retry_reason::query_index_not_found;
+        }
+        break;
+      default:
+        break;
+    }
+    if (err.retry.value_or(false)) {
+      return retry_reason::service_response_code_indicated;
+    }
+  }
+  return retry_reason::do_not_retry;
 }
 
 } // namespace couchbase::core::operations

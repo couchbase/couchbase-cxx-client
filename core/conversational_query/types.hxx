@@ -32,10 +32,14 @@
 #include <variant>
 #include <vector>
 
-namespace couchbase::tracing
+namespace couchbase
+{
+class retry_strategy;
+namespace tracing
 {
 class request_span;
-} // namespace couchbase::tracing
+} // namespace tracing
+} // namespace couchbase
 
 namespace couchbase::core::conversational_query
 {
@@ -102,11 +106,13 @@ struct query_controls {
   std::optional<std::chrono::milliseconds> timeout{};
   std::map<std::string, json_string, std::less<>> raw{};
   std::shared_ptr<couchbase::tracing::request_span> parent_span{};
+  std::shared_ptr<couchbase::retry_strategy> retry_strategy{};
 };
 
 struct lifecycle_controls {
   std::optional<std::chrono::milliseconds> timeout{};
   std::shared_ptr<couchbase::tracing::request_span> parent_span{};
+  std::shared_ptr<couchbase::retry_strategy> retry_strategy{};
 };
 
 struct chat_handle {

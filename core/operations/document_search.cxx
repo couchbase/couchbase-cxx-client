@@ -293,7 +293,7 @@ search_request::encode_to(search_request::encoded_request_type& encoded, http_co
     encoded.streaming.emplace(couchbase::core::io::streaming_settings{
       "/hits/^",
       4,
-      std::move(row_callback.value()),
+      row_callback.value(),
     });
   }
   return {};
@@ -529,31 +529,54 @@ search_request::make_response(error_context::search&& ctx,
       return response;
     }
     if (encoded.status_code == 429) {
-      tao::json::value payload{};
-      try {
-        payload = utils::json::parse(encoded.body.data());
-        if (!payload.is_object()) {
-          response.ctx.ec = errc::common::parsing_failure;
-          return response;
+      std::string_view inspect_text = encoded.body.data();
+      if (!encoded.body.data().empty()) {
+        tao::json::value payload{};
+        bool parsed_json = false;
+        try {
+          payload = utils::json::parse(encoded.body.data());
+          parsed_json = true;
+        } catch (const tao::pegtl::parse_error&) {
+          // Plain-text 429 responses (for example "too many requests") are inspected as raw text
+          // below so FTS backpressure remains retryable.
+          parsed_json = false;
         }
-        if (const auto* s = payload.find("status"); s != nullptr) {
-          response.status = s->get_string();
+        if (parsed_json) {
+          if (!payload.is_object()) {
+            response.ctx.ec = errc::common::parsing_failure;
+            return response;
+          }
+          try {
+            if (const auto* s = payload.find("status"); s != nullptr) {
+              response.status = s->get_string();
+            }
+            if (const auto* e = payload.find("error"); e != nullptr) {
+              response.error = e->get_string();
+            }
+          } catch (const std::exception&) {
+            response.ctx.ec = errc::common::parsing_failure;
+            return response;
+          }
+          if (!response.error.empty()) {
+            inspect_text = response.error;
+          }
         }
-        if (const auto* e = payload.find("error"); e != nullptr) {
-          response.error = e->get_string();
-        }
-      } catch (const std::exception&) {
-        response.ctx.ec = errc::common::parsing_failure;
-        return response;
       }
 
-      if (response.error.find("num_concurrent_requests") != std::string::npos ||
-          response.error.find("num_queries_per_min") != std::string::npos ||
-          response.error.find("ingress_mib_per_min") != std::string::npos ||
-          response.error.find("egress_mib_per_min") != std::string::npos) {
+      if (inspect_text.find("num_concurrent_requests") != std::string_view::npos ||
+          inspect_text.find("num_queries_per_min") != std::string_view::npos ||
+          inspect_text.find("ingress_mib_per_min") != std::string_view::npos ||
+          inspect_text.find("egress_mib_per_min") != std::string_view::npos) {
         response.ctx.ec = errc::common::rate_limited;
         return response;
       }
+      if (inspect_text.find("num_fts_indexes") != std::string_view::npos) {
+        response.ctx.ec = errc::common::quota_limited;
+        return response;
+      }
+    } else if (encoded.status_code == 503 && encoded.body.data().empty()) {
+      response.ctx.ec = errc::common::service_not_available;
+      return response;
     } else if (encoded.status_code == 404) {
       tao::json::value payload{};
       try {
@@ -579,4 +602,39 @@ search_request::make_response(error_context::search&& ctx,
   }
   return response;
 }
+
+auto
+classify_search_retry(std::uint32_t http_status, std::error_code ec, bool empty_body)
+  -> retry_reason
+{
+  if (http_status == 429) {
+    if (ec == errc::common::rate_limited || ec == errc::common::quota_limited ||
+        ec == errc::common::parsing_failure) {
+      return retry_reason::do_not_retry;
+    }
+    return retry_reason::search_too_many_requests;
+  }
+  if (empty_body && http_status == 503) {
+    return retry_reason::service_not_available;
+  }
+  return retry_reason::do_not_retry;
+}
 } // namespace couchbase::core::operations
+
+namespace couchbase::core::io::http_traits
+{
+auto
+response_retry_classifier<operations::search_request>::classify(
+  const operations::search_request& /* request */,
+  std::error_code transport_ec,
+  const operations::search_request::encoded_response_type& encoded,
+  const operations::search_request::response_type& response) -> http_retry_classification
+{
+  if (transport_ec || encoded.body.number_of_rows() > 0) {
+    return {};
+  }
+  const auto reason = operations::classify_search_retry(
+    encoded.status_code, response.ctx.ec, encoded.body.data().empty());
+  return { reason, reason != retry_reason::do_not_retry };
+}
+} // namespace couchbase::core::io::http_traits

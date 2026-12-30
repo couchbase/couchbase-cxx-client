@@ -203,6 +203,7 @@ build_analytics_request(std::string statement,
     options.timeout,
   };
   request.parent_span = std::move(op_span);
+  request.retry_strategy = options.retry_strategy;
   if (!options.raw.empty()) {
     for (auto& [name, value] : options.raw) {
       request.raw[name] = std::move(value);

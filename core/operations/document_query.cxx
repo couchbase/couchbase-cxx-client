@@ -150,6 +150,7 @@ query_request::encode_to(query_request::encoded_request_type& encoded, http_cont
   -> std::error_code
 {
   ctx_.emplace(context);
+  extract_encoded_plan_ = false;
   // use_replica is only honored when the cluster advertises read-from-replica support; reject the
   // request up front otherwise. The field itself is encoded by encode_query_options below.
   if (use_replica.has_value() &&
@@ -227,7 +228,7 @@ query_request::encode_to(query_request::encoded_request_type& encoded, http_cont
     encoded.streaming.emplace(couchbase::core::io::streaming_settings{
       "/results/^",
       4,
-      std::move(row_callback.value()),
+      row_callback.value(),
     });
   }
   return {};
@@ -362,3 +363,24 @@ query_request::make_response(error_context::query&& ctx, const encoded_response_
   return response;
 }
 } // namespace couchbase::core::operations
+
+namespace couchbase::core::io::http_traits
+{
+auto
+response_retry_classifier<operations::query_request>::classify(
+  const operations::query_request& request,
+  std::error_code transport_ec,
+  const operations::query_request::encoded_response_type& encoded,
+  const operations::query_request::response_type& response) -> http_retry_classification
+{
+  if (transport_ec || encoded.body.number_of_rows() > 0) {
+    return {};
+  }
+  const auto reason = operations::classify_query_retry(
+    response.meta, encoded.status_code, encoded.body.data().empty(), !request.adhoc);
+  const bool avoid_node = reason == retry_reason::service_not_available ||
+                          reason == retry_reason::service_response_code_indicated ||
+                          reason == retry_reason::query_index_not_found;
+  return { reason, avoid_node };
+}
+} // namespace couchbase::core::io::http_traits

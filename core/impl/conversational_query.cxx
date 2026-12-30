@@ -108,6 +108,7 @@ to_query_controls(const Built& options, std::shared_ptr<couchbase::tracing::requ
     controls.raw.emplace(name, json_string{ value });
   }
   controls.parent_span = std::move(span);
+  controls.retry_strategy = options.retry_strategy;
   return controls;
 }
 
@@ -116,7 +117,7 @@ auto
 to_lifecycle_controls(const Built& options, std::shared_ptr<couchbase::tracing::request_span> span)
   -> cq::lifecycle_controls
 {
-  return { options.timeout, std::move(span) };
+  return { options.timeout, std::move(span), options.retry_strategy };
 }
 
 auto

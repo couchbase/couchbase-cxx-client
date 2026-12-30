@@ -68,4 +68,40 @@ map_conversational_error(const operations::query_response::query_meta_data& meta
   }
   return operations::map_query_error(meta, http_status);
 }
+
+auto
+classify_conversational_retry(const operations::query_response::query_meta_data& meta,
+                              std::uint32_t http_status,
+                              bool empty_body) -> retry_reason
+{
+  if (empty_body) {
+    return http_status == 503 ? retry_reason::service_not_available : retry_reason::do_not_retry;
+  }
+  if (meta.status == "success" && http_status != 400) {
+    return retry_reason::do_not_retry;
+  }
+  if (!meta.errors || meta.errors->empty()) {
+    return retry_reason::do_not_retry;
+  }
+  for (const auto& err : *meta.errors) {
+    switch (err.code) {
+      case server_error::nl_too_many_waiters:
+      case server_error::nl_timeout:
+      case server_error::nl_chat_cache_full:
+      case server_error::nl_chat_resume_failed:
+      case server_error::nl_model_without_vendor:
+      case server_error::nl_vendor_not_supported:
+      case server_error::nl_invalid_chat_timeout:
+      case server_error::nl_vendor_model_required:
+      case server_error::nl_req_feat_disabled:
+      case server_error::nl_no_such_chat:
+      case server_error::nl_chat_wrong_user:
+      case server_error::nl_chat_already_active:
+        return retry_reason::do_not_retry;
+      default:
+        break;
+    }
+  }
+  return operations::classify_query_retry(meta, http_status, false, /* prepared */ false);
+}
 } // namespace couchbase::core::conversational_query

@@ -24,17 +24,21 @@
 #include <cstdint>
 #include <memory>
 #include <set>
+#include <string>
+#include <utility>
 
 namespace couchbase::core::io
 {
 
-template<bool is_idempotent>
-class retry_context : public retry_request
+class retry_context_base : public retry_request
 {
 public:
-  retry_context(std::shared_ptr<retry_strategy> strategy = nullptr, std::string identifier = {})
+  retry_context_base(std::shared_ptr<retry_strategy> strategy = nullptr,
+                     std::string identifier = {},
+                     bool is_idempotent = false)
     : identifier_{ std::move(identifier) }
     , strategy_{ std::move(strategy) }
+    , idempotent_{ is_idempotent }
   {
   }
 
@@ -45,7 +49,7 @@ public:
 
   [[nodiscard]] auto idempotent() const -> bool override
   {
-    return is_idempotent;
+    return idempotent_;
   }
 
   [[nodiscard]] auto strategy() const -> std::shared_ptr<retry_strategy>
@@ -55,10 +59,11 @@ public:
 
   // Copies take the counts as they are at the time of the copy. Copy assignment stays deleted by
   // the const members.
-  retry_context(const retry_context& other)
+  retry_context_base(const retry_context_base& other)
     : retry_request(other)
     , identifier_{ other.identifier_ }
     , strategy_{ other.strategy_ }
+    , idempotent_{ other.idempotent_ }
     , retry_attempts_{ other.retry_attempts_.load(std::memory_order_acquire) }
     , reason_mask_{ other.reason_mask_.load(std::memory_order_acquire) }
   {
@@ -108,8 +113,19 @@ private:
 
   const std::string identifier_;
   const std::shared_ptr<retry_strategy> strategy_;
+  const bool idempotent_;
   std::atomic<std::size_t> retry_attempts_{ 0 };
   std::atomic<std::uint64_t> reason_mask_{ 0 };
+};
+
+template<bool is_idempotent>
+class retry_context : public retry_context_base
+{
+public:
+  retry_context(std::shared_ptr<retry_strategy> strategy = nullptr, std::string identifier = {})
+    : retry_context_base{ std::move(strategy), std::move(identifier), is_idempotent }
+  {
+  }
 };
 
 } // namespace couchbase::core::io
