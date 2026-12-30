@@ -26,7 +26,8 @@ namespace couchbase
 /**
  * Options for conversational_query_chat#pause().
  *
- * retry_strategy() is accepted and has no effect: no Query operation of this SDK reads it.
+ * retry_strategy() overrides the cluster default retry strategy for retryable pre-header transport
+ * and preamble errors on the pinned Query node.
  *
  * @since 1.6.0
  * @committed

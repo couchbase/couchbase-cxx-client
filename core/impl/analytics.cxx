@@ -166,7 +166,7 @@ dispatch_analytics_stream(const core::cluster& core,
     [core, obs_rec = std::move(obs_rec), handler = std::move(handler)](
       core::analytics_stream stream, core::error_context::analytics ctx) mutable {
       if (ctx.ec) {
-        obs_rec->finish(ctx.ec);
+        obs_rec->finish(ctx.retry_attempts, ctx.ec);
         return handler(make_error(ctx), {});
       }
       // Transfer the recorder to the handle; it finishes the operation at the stream terminal. The

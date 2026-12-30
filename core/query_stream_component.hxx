@@ -18,6 +18,7 @@
 #pragma once
 
 #include "error_context/query.hxx"
+#include "io/http_retry.hxx"
 #include "operations/document_query.hxx"
 #include "query_stream.hxx"
 #include "utils/movable_function.hxx"
@@ -25,21 +26,39 @@
 #include <asio/fwd.hpp>
 
 #include <chrono>
+#include <cstdint>
+#include <functional>
 #include <memory>
+#include <string>
 #include <system_error>
+#include <utility>
 
 namespace couchbase::core
 {
 class http_component;
 class http_request;
 
+// Optional overrides for free-form streaming query callers (such as conversational query) that
+// supply their own preamble retry classifier and per-attempt timeout body encoder.
+struct query_stream_retry_policy {
+  std::function<io::http_retry_classification(
+    const operations::query_response::query_meta_data& meta,
+    std::uint32_t http_status,
+    bool empty_body)>
+    classify_preamble{};
+  std::function<std::pair<std::error_code, std::string>(
+    std::chrono::milliseconds remaining_timeout)>
+    encode_body{};
+};
+
 /**
  * Dispatches a classic N1QL query as a streaming HTTP request and resolves to a query_stream
  * handle once the response preamble (signature + upfront errors) has been parsed.
  *
- * Unlike the buffered query() path this never materialises the full response body. It performs no
- * client-side retry or prepared-statement caching: the streaming path is only taken for adhoc
- * requests (the public layer routes prepared statements to the buffered path).
+ * Unlike the buffered query() path this never materialises the full response body. Retryable
+ * pre-header transport failures and preamble errors are retried according to the request's
+ * retry_strategy; mid-stream errors after preamble delivery are never retried. Prepared statements
+ * are routed to the buffered path by the public layer.
  */
 class query_stream_component
 {
@@ -67,7 +86,10 @@ public:
    * A failure after the request was handed to a connection sets `last_dispatched_to`, which is
    * otherwise empty on failure.
    */
-  void execute(http_request request, std::string parameters, handler_type&& handler) const;
+  void execute(http_request request,
+               std::string parameters,
+               handler_type&& handler,
+               query_stream_retry_policy retry_policy = {}) const;
 
 private:
   std::shared_ptr<class query_stream_component_impl> impl_;

@@ -210,6 +210,7 @@ dispatch(const settings& s, const Request& request, dispatch_handler&& done)
   http_req.timeout = timeout;
   http_req.client_context_id = client_context_id;
   http_req.is_read_only = !described.op.has_value();
+  http_req.retry_strategy = request.controls.retry_strategy;
   http_req.headers["connection"] = "keep-alive";
   http_req.headers["content-type"] = "application/json";
   http_req.parent_span = request.controls.parent_span;
@@ -243,8 +244,30 @@ dispatch(const settings& s, const Request& request, dispatch_handler&& done)
   auto [parameters, statement] = redact(body);
   http_req.body = std::move(body);
   const auto node_uuid = http_req.internal.target_node_uuid;
+  std::shared_ptr<retry_strategy> default_retry_strategy{};
+  if (auto [origin_ec, origin] = s.cluster.origin(); !origin_ec) {
+    default_retry_strategy = origin.options().default_retry_strategy_;
+  }
   const query_stream_component component{
-    s.io, http_component{ s.io, core_sdk_shim{ s.cluster } }, s.default_timeout, s.streaming_options
+    s.io,
+    http_component{ s.io, core_sdk_shim{ s.cluster }, std::move(default_retry_strategy) },
+    s.default_timeout,
+    s.streaming_options
+  };
+  query_stream_retry_policy retry_policy{};
+  retry_policy.classify_preamble =
+    [op = described.op](const query_meta& meta,
+                        std::uint32_t http_status,
+                        bool empty_body) -> io::http_retry_classification {
+    const auto reason = classify_conversational_retry(meta, http_status, empty_body);
+    // Unpinned one-shot queries avoid the failing node on retry; chat operations remain pinned to
+    // their routed target_node_uuid.
+    const bool avoid_node = !op.has_value() && reason != retry_reason::do_not_retry;
+    return { reason, avoid_node };
+  };
+  retry_policy.encode_body = [request,
+                              client_context_id](std::chrono::milliseconds remaining_timeout) {
+    return encode(request, client_context_id, remaining_timeout);
   };
   component.execute(
     std::move(http_req),
@@ -285,7 +308,8 @@ dispatch(const settings& s, const Request& request, dispatch_handler&& done)
         }
       }
       done(std::move(result));
-    });
+    },
+    std::move(retry_policy));
 }
 
 template<typename Request>

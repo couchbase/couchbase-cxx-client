@@ -113,7 +113,7 @@ internal_conversational_stream_result::resolve(std::error_code ec)
     promise.set_value(value);
   }
   if (recorder_) {
-    recorder_->finish(ec);
+    recorder_->finish(state.ctx.base.retry_attempts, ec);
   }
 }
 

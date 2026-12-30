@@ -33,7 +33,8 @@ namespace couchbase
  * The model and credential are not sent with BEGIN CHAT. The chat keeps them for its turns and
  * summarising pauses.
  *
- * retry_strategy() is accepted and has no effect: no Query operation of this SDK reads it.
+ * retry_strategy() overrides the cluster default retry strategy for retryable pre-header transport
+ * and preamble errors when starting the chat.
  *
  * @since 1.6.0
  * @committed
