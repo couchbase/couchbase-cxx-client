@@ -840,25 +840,26 @@ pre_force_session_cannot_poison_applied_revision_after_forced_reset([[maybe_unus
   assert_true(old_session.has_value(), "old_session present");
 
   auto forced_cfg = couchbase::core::protocol::parse_config(
-    make_bucket_config_json(1, 1, { old_node.port(), new_node.port() }, 1, "[[1]]"),
-    "127.0.0.1",
-    new_node.port());
+    make_bucket_config_json(1, 1, { new_node.port() }, 0, "[[0]]"), "127.0.0.1", new_node.port());
   forced_cfg.force = true;
-  bucket->update_config(forced_cfg);
-  assert_true(wait_for_sessions(bucket, 2), "new_node bootstrapped at rev 1:1");
 
-  // Old node pushes 5:101 and immediately triggers auth_stale so the bucket stays at Cluster 2's
-  // 1:1. That stopped update must not leave applied_revision_ pinned at 5:101.
-  auto combined = build_cluster_map_push(
-    5, 101, "default", make_bucket_config_json(5, 101, { old_node.port() }, 0, "[[0]]"));
-  auto stale = build_mcbp_response(0x00, 0x001f, 0x1234U);
-  combined.insert(combined.end(), stale.begin(), stale.end());
-  old_node.send_raw_to_latest(std::move(combined));
+  // Enqueue a pre-force 5:101 update on old_session (taking a pending claim on applied_revision_)
+  // and immediately apply Cluster 2's forced 1:1 reset in the same io_context turn. The reset must
+  // clear the pre-force claim, stop old_session, and keep Cluster 2 at 1:1.
+  std::promise<void> race_done;
+  asio::post(io, [&]() {
+    old_session->handle_not_my_vbucket(
+      make_nmvb_message(make_bucket_config_json(5, 101, { old_node.port() }, 0, "[[0]]")));
+    bucket->update_config(forced_cfg);
+    race_done.set_value();
+  });
+  race_done.get_future().get();
 
   assert_true(wait_until([&]() {
                 return old_session->is_stopped();
               }),
               "old_session stopped");
+  assert_true(wait_for_sessions(bucket, 1), "new_node bootstrapped at rev 1:1");
   drain_io(io);
   assert_eq(get_bucket_config(bucket)->epoch.value_or(0),
             std::int64_t{ 1 },
