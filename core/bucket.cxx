@@ -830,8 +830,16 @@ public:
       remove_session(session_id);
       return;
     }
+    const bool missing_vbmap =
+      cfg.node_locator != topology::configuration::node_locator_type::ketama &&
+      (!cfg.vbmap || cfg.vbmap->empty());
     static_cast<void>(
       apply_config(std::move(cfg), std::nullopt, std::nullopt, expected_rollback_generation));
+    if (missing_vbmap) {
+      // The session would ignore a valid config of the same revision as a duplicate.
+      session.stop(retry_reason::node_not_available, "configuration without a vbucket map");
+      return;
+    }
     publish_active_endpoints_for_session(session_id);
     drain_deferred_queue({});
   }

@@ -29,6 +29,7 @@
 #include "core/io/mcbp_session_unit_test_api.hxx"
 #include "core/metrics/meter_wrapper.hxx"
 #include "core/metrics/noop_meter.hxx"
+#include "core/operations/document_get.hxx"
 #include "core/origin.hxx"
 #include "core/orphan_reporter.hxx"
 #include "core/protocol/cmd_get_cluster_config.hxx"
@@ -293,6 +294,21 @@ public:
       p.set_value();
     });
     f.get();
+  }
+
+  // Closes the connections and keeps accepting new ones.
+  void drop_connections()
+  {
+    std::promise<void> done;
+    asio::post(io_, [this, &done]() {
+      std::error_code ec;
+      for (const auto& s : sockets_) {
+        s->close(ec);
+      }
+      sockets_.clear();
+      done.set_value();
+    });
+    done.get_future().get();
   }
 
   void start()
@@ -1246,6 +1262,153 @@ ketama_config_replaces_a_config_with_a_vbucket_map([[maybe_unused]] context& ctx
   assert_eq(bucket_rev, std::string{ "1.2" }, "the bucket applied the config");
 }
 
+[[nodiscard]] auto
+bucket_reaches_revision(const std::shared_ptr<couchbase::core::bucket>& bucket, std::int64_t rev)
+  -> bool
+{
+  return wait_until(
+    [&bucket, rev]() {
+      return get_bucket_config(bucket)->rev.value_or(0) == rev;
+    },
+    scaled_budget(2s));
+}
+
+[[nodiscard]] auto
+bucket_rejects_a_config_without_a_map(const captured_log& log) -> bool
+{
+  return wait_until(
+    [&log]() {
+      return log.count(couchbase::logger::log_level::warn, "has no non-empty partition map") >= 1;
+    },
+    scaled_budget(2s));
+}
+
+void
+reconnected_session_without_a_vbucket_map_does_not_hide_the_valid_config(
+  [[maybe_unused]] context& ctx)
+{
+  kv_node node{};
+  node.set_config(make_bucket_config_json(1, 1, { node.port() }, 0, "[[0],[0]]"));
+  node.start();
+
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  const captured_log log;
+  auto options = options_with_poll_interval(0ms);
+  options.key_value_timeout = scaled_budget(2500ms);
+  auto bucket = make_bucket(io, tls, node.port(), options);
+  std::promise<std::error_code> get_result;
+  bucket_io_guard io_guard{ bucket, io };
+  assert_success(bootstrap_bucket(bucket), "bucket bootstrapped");
+
+  node.set_config(make_mapless_config_json(2, node.port(), "vbucket"));
+  node.drop_connections();
+  assert_true(bucket_rejects_a_config_without_a_map(log),
+              "the bucket rejected the config without a map");
+
+  bucket->execute(couchbase::core::operations::get_request{ couchbase::core::document_id{
+                    "default", "_default", "_default", "key" } },
+                  [&get_result](const couchbase::core::operations::get_response& resp) {
+                    get_result.set_value(resp.ctx.ec());
+                  });
+  node.set_config(make_bucket_config_json(1, 2, { node.port() }, 0, "[[0],[0]]"));
+
+  assert_true(bucket_reaches_revision(bucket, 2), "the bucket applied the valid config");
+  assert_eq(get_result.get_future().get(),
+            std::error_code{ couchbase::errc::key_value::document_not_found },
+            "the node answered the operation");
+}
+
+// The second node sends 1.2, first without a map and then with one. With lazy connections,
+// connect_session() opens the session to it. Without them, apply_config() does.
+[[nodiscard]] auto
+bucket_applies_the_valid_config_of_a_second_node(bool lazy) -> bool
+{
+  kv_node node0{};
+  kv_node node1{};
+  const std::vector<std::uint16_t> ports{ node0.port(), node1.port() };
+  node0.set_config(make_bucket_config_json(1, 1, ports, 0, "[[0],[0]]"));
+  node1.set_config(make_mapless_config_json(2, node1.port(), "vbucket"));
+  node0.start();
+  node1.start();
+
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  const captured_log log;
+  auto options = options_with_poll_interval(0ms);
+  options.enable_lazy_connections = lazy;
+  auto bucket = make_bucket(io, tls, node0.port(), options);
+  bucket_io_guard io_guard{ bucket, io };
+  assert_success(bootstrap_bucket(bucket), "bucket bootstrapped");
+  if (lazy) {
+    assert_true(bucket->connect_session(1), "the second session was opened");
+  }
+  assert_true(bucket_rejects_a_config_without_a_map(log),
+              "the bucket rejected the config without a map");
+
+  node1.set_config(make_bucket_config_json(1, 2, ports, 1, "[[1],[1]]"));
+  return bucket_reaches_revision(bucket, 2);
+}
+
+void
+added_session_without_a_vbucket_map_does_not_hide_the_valid_config([[maybe_unused]] context& ctx)
+{
+  assert_true(bucket_applies_the_valid_config_of_a_second_node(false),
+              "the bucket applied the valid config");
+}
+
+void
+on_demand_session_without_a_vbucket_map_does_not_hide_the_valid_config(
+  [[maybe_unused]] context& ctx)
+{
+  assert_true(bucket_applies_the_valid_config_of_a_second_node(true),
+              "the bucket applied the valid config");
+}
+
+void
+config_without_a_vbucket_map_pushed_during_bootstrap_does_not_hide_the_valid_one(
+  [[maybe_unused]] context& ctx)
+{
+  kv_node node{};
+  node.set_config(make_bucket_config_json(1, 1, { node.port() }, 0, "[[0]]"));
+  node.start();
+
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  const captured_log log;
+  auto bucket = make_bucket(io, tls, node.port(), options_with_poll_interval(0ms));
+  bucket_io_guard io_guard{ bucket, io };
+  assert_success(bootstrap_bucket(bucket), "bucket bootstrapped");
+
+  node.set_push_before_config(
+    build_cluster_map_push(1, 2, "default", make_mapless_config_json(2, node.port(), "vbucket")));
+  node.set_config(make_bucket_config_json(1, 2, { node.port() }, 0, "[[0]]"));
+  node.drop_connections();
+  assert_true(bucket_rejects_a_config_without_a_map(log), "the bucket rejected the pushed config");
+
+  node.set_push_before_config({});
+  assert_true(bucket_reaches_revision(bucket, 2), "the bucket applied the valid config");
+}
+
+void
+reconnected_session_keeps_a_ketama_config([[maybe_unused]] context& ctx)
+{
+  kv_node node{};
+  node.set_config(make_mapless_config_json(1, node.port(), "ketama"));
+  node.start();
+
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  auto bucket = make_bucket(io, tls, node.port(), options_with_poll_interval(0ms));
+  bucket_io_guard io_guard{ bucket, io };
+  assert_success(bootstrap_bucket(bucket), "bucket bootstrapped");
+
+  node.set_config(make_mapless_config_json(2, node.port(), "ketama"));
+  node.drop_connections();
+  assert_true(bucket_reaches_revision(bucket, 2), "the bucket applied the config");
+  assert_true(wait_for_sessions(bucket, 1), "the session was kept");
+}
+
 void
 polled_config_without_a_vbucket_map_is_logged_in_full([[maybe_unused]] context& ctx)
 {
@@ -1594,6 +1757,19 @@ tests() -> test_suite
       { CASE(config_without_a_vbucket_map_is_delivered_once), {}, timeout::network },
       { CASE(config_without_a_vbucket_map_makes_the_bucket_poll), {}, timeout::network },
       { CASE(ketama_config_replaces_a_config_with_a_vbucket_map), {}, timeout::network },
+      { CASE(reconnected_session_without_a_vbucket_map_does_not_hide_the_valid_config),
+        {},
+        timeout::network },
+      { CASE(added_session_without_a_vbucket_map_does_not_hide_the_valid_config),
+        {},
+        timeout::network },
+      { CASE(on_demand_session_without_a_vbucket_map_does_not_hide_the_valid_config),
+        {},
+        timeout::network },
+      { CASE(config_without_a_vbucket_map_pushed_during_bootstrap_does_not_hide_the_valid_one),
+        {},
+        timeout::network },
+      { CASE(reconnected_session_keeps_a_ketama_config), {}, timeout::network },
       { CASE(polled_config_without_a_vbucket_map_is_logged_in_full), {}, timeout::network },
       { CASE(session_without_a_bucket_accepts_a_newer_config), {}, timeout::network },
       { CASE(pushed_config_that_does_not_name_the_bucket_is_logged_in_full), {}, timeout::network },
