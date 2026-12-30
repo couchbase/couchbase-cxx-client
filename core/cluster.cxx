@@ -1046,14 +1046,19 @@ public:
     couchbase::core::origin bucket_origin{};
     std::optional<topology::configuration> known_cluster_config{};
     std::uint64_t creds_epoch{ 0 };
+    std::uint64_t snapshot_generation{ 0 };
+    bool prefer_origin_seeds{ false };
     {
       const std::scoped_lock origin_lock(origin_mutex_);
       creds_epoch = credentials_epoch_.load(std::memory_order_acquire);
       bucket_origin = origin_;
       known_cluster_config = cluster_config_;
+      snapshot_generation = rebootstrap_generation_;
+      prefer_origin_seeds = pending_forced_reset_generation_ != 0 &&
+                            pending_forced_reset_generation_ == rebootstrap_generation_;
     }
     std::optional<io::mcbp_session> cluster_session{};
-    {
+    if (!prefer_origin_seeds) {
       const std::scoped_lock session_lock(update_credentials_mutex_);
       cluster_session = session_;
     }
@@ -1062,7 +1067,7 @@ public:
       if (const auto config = cluster_session->config(); config.has_value()) {
         bucket_origin = { bucket_origin, config.value() };
       }
-    } else if (known_cluster_config.has_value()) {
+    } else if (!prefer_origin_seeds && known_cluster_config.has_value()) {
       origin::node_list candidates{};
       std::set<std::string> seen_addrs{};
       auto append_candidate = [&](const std::string& host, const std::string& port_str) {
@@ -1101,10 +1106,7 @@ public:
                                                std::move(known_features),
                                                dns_srv_tracker_,
                                                stats_collector_);
-    new_bucket->on_configuration_update(cluster_label_listener_);
-    new_bucket->on_configuration_update(app_telemetry_reporter_);
     new_bucket->on_configuration_update(std::make_shared<cluster_config_tracker>(weak_from_this()));
-    new_bucket->on_configuration_update(session_manager_);
     new_bucket->on_config_push_router(make_config_push_router());
 
     std::shared_ptr<bucket> b{};
@@ -1135,8 +1137,13 @@ public:
       }
       b->update_credentials(std::move(latest_creds));
     }
-    b->bootstrap([self = shared_from_this(), b, bucket_name, handler = std::move(handler)](
-                   std::error_code ec, const topology::configuration& config) mutable {
+    b->bootstrap([self = shared_from_this(),
+                  b,
+                  bucket_name,
+                  snapshot_generation,
+                  prefer_origin_seeds,
+                  handler = std::move(handler)](std::error_code ec,
+                                                const topology::configuration& config) mutable {
       if (ec) {
         {
           const std::scoped_lock lock(self->buckets_mutex_);
@@ -1147,14 +1154,12 @@ public:
         }
         b->close();
       } else {
-        if (auto session = self->current_session(); session && !session->supports_gcccp()) {
-          cluster_options opts{};
-          {
-            const std::scoped_lock origin_lock(self->origin_mutex_);
-            opts = self->origin_.options();
-          }
-          self->session_manager_->set_configuration(config, opts);
-        }
+        // Fence bootstrap commits to the generation that built bucket_origin so an older-cluster
+        // reply cannot consume a newer generation's pending forced reset.
+        self->update_cluster_config(config,
+                                    /* is_initial */ false,
+                                    /* allow_forced_reset */ prefer_origin_seeds,
+                                    /* expected_generation */ snapshot_generation);
       }
       handler(ec);
     });
@@ -2321,6 +2326,7 @@ public:
               }
             } else {
               self->origin_.set_nodes(seeds);
+              self->pending_forced_reset_generation_ = generation;
             }
             if (self->dns_srv_tracker_ != nullptr) {
               self->dns_srv_tracker_->set_current_seeds(self->origin_.get_node_addresses());
@@ -2333,10 +2339,35 @@ public:
                                      /* replace_existing */ true,
                                      is_non_config_seed);
         } else {
+          const auto failed_addr = new_session.bootstrap_address();
           new_session.stop(retry_reason::do_not_retry);
-          const std::scoped_lock lock(self->update_credentials_mutex_);
-          if (self->stopped_ || generation != self->rebootstrap_generation_) {
-            return;
+          std::optional<io::mcbp_session> old_session{};
+          bool should_reconnect{ false };
+          {
+            const std::scoped_lock lock(self->update_credentials_mutex_, self->origin_mutex_);
+            if (self->stopped_ || generation != self->rebootstrap_generation_) {
+              return;
+            }
+            self->origin_.set_nodes(seeds);
+            if (self->dns_srv_tracker_ != nullptr) {
+              self->dns_srv_tracker_->set_current_seeds(self->origin_.get_node_addresses());
+            }
+            self->pending_forced_reset_generation_ = generation;
+            old_session = std::exchange(self->session_, std::nullopt);
+            self->gcccp_session_is_seed_ = false;
+            if (self->gcccp_enabled_.load(std::memory_order_acquire)) {
+              if (!failed_addr.empty()) {
+                self->gcccp_reconnect_schedule_.session_lost(failed_addr,
+                                                             std::chrono::steady_clock::now());
+              }
+              should_reconnect = true;
+            }
+          }
+          if (old_session) {
+            old_session->stop(retry_reason::do_not_retry, "replaced by DNS SRV rebootstrap");
+          }
+          if (should_reconnect) {
+            self->ensure_gcccp_session(failed_addr);
           }
         }
 
@@ -2509,28 +2540,114 @@ public:
     });
   }
 
-  void apply_fetched_gcccp_config(const topology::configuration& config)
+  struct pending_consumer_update {
+    topology::configuration config{};
+    bool is_initial{ false };
+    std::optional<cluster_options> initial_options{};
+    bool update_consumers{ true };
+  };
+
+  void drain_consumer_updates(pending_consumer_update current)
   {
-    update_cluster_config(config);
-    std::shared_ptr<io::http_session_manager> session_manager{};
-    {
-      const std::scoped_lock lock(update_credentials_mutex_);
-      session_manager = session_manager_;
+    struct dispatch_guard {
+      cluster_impl* owner{ nullptr };
+      bool active{ true };
+
+      ~dispatch_guard()
+      {
+        if (active) {
+          const std::scoped_lock lock(owner->origin_mutex_);
+          if (owner->stopped_.load(std::memory_order_acquire)) {
+            owner->pending_consumer_update_.reset();
+          }
+          owner->consumer_dispatch_running_ = false;
+        }
+      }
+    } guard{ this };
+
+    for (;;) {
+      if (stopped_.load(std::memory_order_acquire)) {
+        break;
+      }
+      std::shared_ptr<io::http_session_manager> session_manager{};
+      {
+        const std::scoped_lock lock(update_credentials_mutex_);
+        session_manager = session_manager_;
+      }
+      if (session_manager) {
+        if (current.is_initial && current.initial_options.has_value()) {
+          session_manager->set_configuration(current.config, *current.initial_options);
+        } else if (current.update_consumers) {
+          session_manager->update_config(current.config);
+        }
+      }
+      if (current.update_consumers) {
+        if (app_telemetry_reporter_) {
+          app_telemetry_reporter_->update_config(current.config);
+        }
+        if (cluster_label_listener_) {
+          cluster_label_listener_->update_config(current.config);
+        }
+      }
+
+      const std::scoped_lock lock(origin_mutex_);
+      if (!pending_consumer_update_.has_value() || stopped_.load(std::memory_order_acquire)) {
+        pending_consumer_update_.reset();
+        consumer_dispatch_running_ = false;
+        guard.active = false;
+        return;
+      }
+      current = std::move(*pending_consumer_update_);
+      pending_consumer_update_.reset();
     }
-    if (session_manager) {
-      session_manager->update_config(config);
-    }
-    app_telemetry_reporter_->update_config(config);
-    cluster_label_listener_->update_config(config);
   }
 
-  void update_cluster_config(const topology::configuration& config)
+  void enqueue_initial_options_locked(const topology::configuration& config,
+                                      std::optional<pending_consumer_update>& to_drain)
+  {
+    if (pending_consumer_update_.has_value()) {
+      pending_consumer_update_->is_initial = true;
+      pending_consumer_update_->initial_options = origin_.options();
+      return;
+    }
+    pending_consumer_update initial_only{
+      config,
+      /* is_initial */ true,
+      origin_.options(),
+      /* update_consumers */ false,
+    };
+    if (!consumer_dispatch_running_) {
+      consumer_dispatch_running_ = true;
+      to_drain.emplace(std::move(initial_only));
+    } else {
+      pending_consumer_update_.emplace(std::move(initial_only));
+    }
+  }
+
+  void update_cluster_config(const topology::configuration& config,
+                             bool is_initial = false,
+                             bool allow_forced_reset = false,
+                             std::optional<std::uint64_t> expected_generation = std::nullopt)
   {
     bool accepted = false;
     std::optional<topology::configuration> previous{};
     std::optional<topology::configuration::revision_id> current_revision{};
+    std::optional<pending_consumer_update> to_drain{};
+    const bool is_global = !config.bucket.has_value() || config.bucket->empty();
     {
       const std::scoped_lock lock(origin_mutex_);
+      if (expected_generation.has_value() && *expected_generation != rebootstrap_generation_) {
+        return;
+      }
+      const bool direct_gcccp_reset = is_global && expected_generation.has_value() &&
+                                      config.force &&
+                                      committed_rebootstrap_generation_ < rebootstrap_generation_;
+      const bool deferred_generation_reset =
+        (allow_forced_reset || config.force) && pending_forced_reset_generation_ != 0 &&
+        pending_forced_reset_generation_ == rebootstrap_generation_ &&
+        committed_rebootstrap_generation_ < rebootstrap_generation_;
+      const bool effective_force = direct_gcccp_reset || deferred_generation_reset;
+
       // Defence in depth behind mcbp_session's config filter for cluster-level topology updates.
       if (!config.has_address_for(origin_.options().network)) {
         CB_LOG_ERROR(
@@ -2538,29 +2655,81 @@ public:
           id_,
           config.rev_str(),
           origin_.options().network);
-        return;
-      }
-      accepted = cluster_config_revision_tracker_.accept(config);
-      if (!config.bucket.has_value() || config.bucket->empty()) {
-        auto config_ptr = std::make_shared<const topology::configuration>(config);
-        if (config.force) {
-          cluster_applied_revision_->reset(config.revision(), std::move(config_ptr));
+        if (direct_gcccp_reset) {
+          pending_forced_reset_generation_ = rebootstrap_generation_;
+          cluster_applied_revision_->clear();
           const std::scoped_lock poll_lock(gcccp_poll_mutex_);
           gcccp_push_coordinator_.forget_locked();
-        } else {
-          cluster_applied_revision_->advance(config.revision(), std::move(config_ptr));
         }
-      }
-      if (accepted) {
-        previous = std::exchange(cluster_config_, config);
-      } else if (cluster_config_) {
-        current_revision = cluster_config_->revision();
+        if (is_initial) {
+          enqueue_initial_options_locked(config, to_drain);
+        }
+      } else {
+        topology::configuration effective_config = config;
+        effective_config.force = effective_force;
+        accepted = cluster_config_revision_tracker_.accept(effective_config);
+        if (effective_force) {
+          committed_rebootstrap_generation_ = rebootstrap_generation_;
+          pending_forced_reset_generation_ = 0;
+        }
+        topology::configuration stored_config = effective_config;
+        stored_config.force = false;
+        if (is_global) {
+          auto config_ptr = std::make_shared<const topology::configuration>(stored_config);
+          if (effective_force) {
+            cluster_applied_revision_->reset(stored_config.revision(), std::move(config_ptr));
+            const std::scoped_lock poll_lock(gcccp_poll_mutex_);
+            gcccp_push_coordinator_.forget_locked();
+          } else {
+            cluster_applied_revision_->advance(stored_config.revision(), std::move(config_ptr));
+          }
+        } else if (effective_force) {
+          cluster_applied_revision_->clear();
+          const std::scoped_lock poll_lock(gcccp_poll_mutex_);
+          gcccp_push_coordinator_.forget_locked();
+        }
+        if (accepted) {
+          previous = std::exchange(cluster_config_, std::move(stored_config));
+          const bool merged_force = effective_force || (pending_consumer_update_.has_value() &&
+                                                        pending_consumer_update_->config.force);
+          const bool merged_initial = is_initial || (pending_consumer_update_.has_value() &&
+                                                     pending_consumer_update_->is_initial);
+          std::optional<cluster_options> merged_options{};
+          if (is_initial) {
+            merged_options = origin_.options();
+          } else if (pending_consumer_update_.has_value()) {
+            merged_options = pending_consumer_update_->initial_options;
+          }
+          effective_config.force = merged_force;
+          pending_consumer_update next_update{
+            std::move(effective_config),
+            merged_initial,
+            std::move(merged_options),
+            /* update_consumers */ true,
+          };
+          if (!consumer_dispatch_running_) {
+            consumer_dispatch_running_ = true;
+            to_drain.emplace(std::move(next_update));
+          } else {
+            pending_consumer_update_.emplace(std::move(next_update));
+          }
+        } else {
+          if (cluster_config_) {
+            current_revision = cluster_config_->revision();
+          }
+          if (is_initial) {
+            enqueue_initial_options_locked(config, to_drain);
+          }
+        }
       }
     }
     if (accepted) {
       topology::log_accepted_config(std::nullopt, previous ? &previous.value() : nullptr, config);
     } else if (current_revision && config.revision() < *current_revision) {
       topology::log_older_config(std::nullopt, *current_revision, config);
+    }
+    if (to_drain.has_value()) {
+      drain_consumer_updates(std::move(*to_drain));
     }
   }
 
@@ -2578,7 +2747,6 @@ public:
     const bool supports_gcccp = session.supports_gcccp();
     std::optional<io::mcbp_session> old_session{};
     std::optional<io::mcbp_session> superseded_connecting{};
-    std::shared_ptr<io::http_session_manager> session_manager{};
     {
       const std::scoped_lock lock(update_credentials_mutex_);
       if (stopped_ ||
@@ -2597,7 +2765,6 @@ public:
       if (replace_existing && !is_initial) {
         superseded_connecting = std::exchange(gcccp_connecting_session_, std::nullopt);
       }
-      session_manager = session_manager_;
       gcccp_reconnect_schedule_.session_bootstrapped(session.bootstrap_address(),
                                                      std::chrono::steady_clock::now());
       if (supports_gcccp) {
@@ -2605,7 +2772,10 @@ public:
       }
     }
     if (supports_gcccp || is_initial) {
-      update_cluster_config(config);
+      update_cluster_config(config,
+                            is_initial,
+                            /* allow_forced_reset */ !is_initial && supports_gcccp,
+                            expected_generation);
     } else {
       session.on_config_push({});
     }
@@ -2619,23 +2789,6 @@ public:
     if (supports_gcccp || is_initial) {
       session.share_applied_revision(cluster_applied_revision_);
       session.on_configuration_update(std::make_shared<cluster_config_tracker>(weak_from_this()));
-      if (session_manager) {
-        if (is_initial) {
-          cluster_options opts{};
-          {
-            const std::scoped_lock origin_lock(origin_mutex_);
-            opts = origin_.options();
-          }
-          session_manager->set_configuration(config, opts);
-        } else {
-          session_manager->update_config(config);
-        }
-        session.on_configuration_update(session_manager);
-      }
-      session.on_configuration_update(app_telemetry_reporter_);
-      session.on_configuration_update(cluster_label_listener_);
-      app_telemetry_reporter_->update_config(config);
-      cluster_label_listener_->update_config(config);
     }
 
     const auto session_id = session.id();
@@ -2852,7 +3005,7 @@ public:
           return;
         }
         if (!result.ec && result.config.has_value() && !self->stopped_) {
-          self->apply_fetched_gcccp_config(*result.config);
+          self->update_cluster_config(*result.config);
         }
         bool post_followup = false;
         {
@@ -2939,63 +3092,64 @@ public:
     }
 
     const auto now = std::chrono::steady_clock::now();
-    couchbase::core::origin base_origin{};
-    std::optional<topology::configuration> known_cluster_config{};
-    std::uint64_t creds_epoch{ 0 };
-    {
-      const std::scoped_lock origin_lock(origin_mutex_);
-      creds_epoch = credentials_epoch_.load(std::memory_order_acquire);
-      base_origin = origin_;
-      known_cluster_config = cluster_config_;
-    }
-
-    origin::node_list candidates{};
-    origin::node_list deferred_failed{};
-    std::set<std::string> seen_addrs{};
-    auto add_candidate = [&](const std::string& host, const std::string& port_str) {
-      const auto addr = fmt::format("{}:{}", host, port_str);
-      if (!seen_addrs.insert(addr).second) {
-        return;
-      }
-      if (!failed_addr.empty() && addr == failed_addr) {
-        deferred_failed.emplace_back(host, port_str);
-      } else {
-        candidates.emplace_back(host, port_str);
-      }
-    };
-    if (known_cluster_config.has_value()) {
-      const auto& network = base_origin.options().network;
-      const bool enable_tls = base_origin.options().enable_tls;
-      for (const auto& node : known_cluster_config->nodes) {
-        const auto kv_port = node.port_or(network, service_type::key_value, enable_tls, 0);
-        if (kv_port == 0) {
-          continue;
-        }
-        add_candidate(node.hostname_for(network), std::to_string(kv_port));
-      }
-    }
-    // Append deduplicated origin addresses so non-SRV clusters can recover to remaining
-    // configured nodes even when cluster_config_ listed only the now-unreachable node.
-    auto fallback = base_origin;
-    fallback.restart();
-    while (!fallback.exhausted()) {
-      const auto [host, port_str] = fallback.next_address();
-      add_candidate(host, port_str);
-    }
-    candidates.insert(candidates.end(), deferred_failed.begin(), deferred_failed.end());
-
     std::optional<io::mcbp_session> replacement_opt{};
     std::map<std::string, std::shared_ptr<std::atomic<std::size_t>>> connect_attempts{};
     std::uint64_t generation{ 0 };
     {
-      const std::scoped_lock lock(update_credentials_mutex_);
+      const std::scoped_lock lock(update_credentials_mutex_, origin_mutex_);
       if (stopped_ || (session_.has_value() && !gcccp_session_is_seed_) ||
           gcccp_connecting_session_.has_value() || rebootstrap_session_.has_value()) {
         return;
       }
-      if (credentials_epoch_.load(std::memory_order_acquire) != creds_epoch) {
-        base_origin.update_credentials(origin_.credentials());
+
+      couchbase::core::origin base_origin = origin_;
+      const bool prefer_origin_seeds = pending_forced_reset_generation_ != 0 &&
+                                       pending_forced_reset_generation_ == rebootstrap_generation_;
+
+      origin::node_list candidates{};
+      origin::node_list deferred_failed{};
+      std::set<std::string> seen_addrs{};
+      auto add_candidate = [&](const std::string& host, const std::string& port_str) {
+        const auto addr = fmt::format("{}:{}", host, port_str);
+        if (!seen_addrs.insert(addr).second) {
+          return;
+        }
+        if (!failed_addr.empty() && addr == failed_addr) {
+          deferred_failed.emplace_back(host, port_str);
+        } else {
+          candidates.emplace_back(host, port_str);
+        }
+      };
+      auto append_known_config_nodes = [&]() {
+        if (cluster_config_.has_value()) {
+          const auto& network = base_origin.options().network;
+          const bool enable_tls = base_origin.options().enable_tls;
+          for (const auto& node : cluster_config_->nodes) {
+            const auto kv_port = node.port_or(network, service_type::key_value, enable_tls, 0);
+            if (kv_port == 0) {
+              continue;
+            }
+            add_candidate(node.hostname_for(network), std::to_string(kv_port));
+          }
+        }
+      };
+      auto append_origin_nodes = [&]() {
+        // Append deduplicated origin addresses so non-SRV clusters can recover to remaining
+        // configured nodes even when cluster_config_ listed only the now-unreachable node.
+        auto fallback = base_origin;
+        fallback.restart();
+        while (!fallback.exhausted()) {
+          const auto [host, port_str] = fallback.next_address();
+          add_candidate(host, port_str);
+        }
+      };
+      if (prefer_origin_seeds) {
+        append_origin_nodes();
+      } else {
+        append_known_config_nodes();
+        append_origin_nodes();
       }
+      candidates.insert(candidates.end(), deferred_failed.begin(), deferred_failed.end());
 
       origin::node_list ready_candidates{};
       std::optional<std::chrono::steady_clock::time_point> earliest_retry{};
@@ -3843,7 +3997,14 @@ private:
   std::optional<io::mcbp_session> session_{};
   bool gcccp_session_is_seed_{ false };
   std::optional<io::mcbp_session> rebootstrap_session_{};
+  // Written under (update_credentials_mutex_, origin_mutex_); read under either mutex.
   std::uint64_t rebootstrap_generation_{ 0 };
+  // Guarded by origin_mutex_. Each rebootstrap generation commits at most one forced reset.
+  std::uint64_t committed_rebootstrap_generation_{ 0 };
+  std::uint64_t pending_forced_reset_generation_{ 0 };
+  // Guarded by origin_mutex_. Serializes consumer fan-out outside all cluster mutexes.
+  bool consumer_dispatch_running_{ false };
+  std::optional<pending_consumer_update> pending_consumer_update_{};
   std::atomic_bool open_completed_{ false };
   // The log says that tls_verify=none is overridden.
   std::atomic_bool verification_reported_enforced_{ false };

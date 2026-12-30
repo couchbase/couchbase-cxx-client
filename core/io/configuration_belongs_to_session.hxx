@@ -179,6 +179,17 @@ public:
     applied_config_ = std::move(config);
   }
 
+  void clear()
+  {
+    const std::scoped_lock lock(mutex_);
+    ++generation_;
+    pending_.clear();
+    dropped_.reset();
+    dropped_forced_.reset();
+    applied_.reset();
+    applied_config_.reset();
+  }
+
   struct drop_claim {
     bool should_log{ false };
     /// The applied config, if it is known.
