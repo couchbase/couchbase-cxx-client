@@ -18,6 +18,7 @@
 #pragma once
 
 #include <cstddef>
+#include <memory>
 #include <mutex>
 #include <utility>
 #include <vector>
@@ -106,30 +107,44 @@ public:
   }
 
   /**
-   * Move queued buffers into the writing batch so it can be handed to async_write.
-   * Priority buffers drain in their own batch ahead of regular buffers.
+   * Move queued buffers into the writing batch and return a shared handle to its payload storage
+   * under one mutex acquisition. Priority buffers drain in their own batch ahead of regular
+   * buffers.
    *
-   * @return true if there is a batch to send (see writing()); false if nothing is queued (the queue
-   * is returned to idle) or a write is already in flight (left untouched).
+   * Retaining the returned handle in an async_write completion handler keeps the underlying byte
+   * vectors valid across reset() until that handler completes. All copies must be released on the
+   * same strand that calls begin_writing_batch(), finish_writing(), and reset().
+   *
+   * @return non-null batch handle when there is data to send; null when nothing is queued (the
+   * queue returns to idle) or a write is already in flight (left untouched).
    */
-  [[nodiscard]] auto begin_writing() -> bool
+  [[nodiscard]] auto begin_writing_batch() -> std::shared_ptr<const std::vector<buffer>>
   {
     const std::scoped_lock lock(mutex_);
-    if (!writing_.empty()) {
+    if (!writing_->empty()) {
       // A batch is still in flight; issuing another async_write concurrently would corrupt the
       // stream. Leave it scheduled — the in-flight completion will re-drive us.
-      return false;
+      return {};
     }
+    reset_writing_locked();
     if (!priority_output_.empty()) {
-      std::swap(writing_, priority_output_);
-      return true;
+      std::swap(*writing_, priority_output_);
+      return writing_;
     }
     if (output_.empty()) {
       scheduled_ = false;
-      return false;
+      return {};
     }
-    std::swap(writing_, output_);
-    return true;
+    std::swap(*writing_, output_);
+    return writing_;
+  }
+
+  /**
+   * Convenience wrapper over begin_writing_batch() for callers that only check readiness.
+   */
+  [[nodiscard]] auto begin_writing() -> bool
+  {
+    return begin_writing_batch() != nullptr;
   }
 
   /**
@@ -138,7 +153,7 @@ public:
    */
   [[nodiscard]] auto writing() const -> const std::vector<buffer>&
   {
-    return writing_;
+    return *writing_;
   }
 
   /**
@@ -151,7 +166,7 @@ public:
   [[nodiscard]] auto finish_writing() -> bool
   {
     const std::scoped_lock lock(mutex_);
-    writing_.clear();
+    reset_writing_locked();
     if (priority_output_.empty() && output_.empty()) {
       scheduled_ = false;
       return false;
@@ -167,11 +182,19 @@ public:
     const std::scoped_lock lock(mutex_);
     priority_output_.clear();
     output_.clear();
-    writing_.clear();
+    reset_writing_locked();
     scheduled_ = false;
   }
 
 private:
+  void reset_writing_locked()
+  {
+    if (writing_.use_count() > 1) {
+      writing_ = std::make_shared<std::vector<buffer>>();
+    } else {
+      writing_->clear();
+    }
+  }
   // Precondition: mutex_ held. Transition idle -> scheduled, reporting whether the caller owns the
   // resulting write post.
   auto arm() -> bool
@@ -185,8 +208,8 @@ private:
 
   std::vector<buffer> priority_output_{};
   std::vector<buffer> output_{};
-  std::vector<buffer> writing_{};
+  std::shared_ptr<std::vector<buffer>> writing_{ std::make_shared<std::vector<buffer>>() };
   bool scheduled_{ false };
-  std::mutex mutex_{};
+  mutable std::mutex mutex_{};
 };
 } // namespace couchbase::core::io
