@@ -59,59 +59,71 @@ module FitPerformerPr
   PINNED_IMAGE = /\A(?<name>#{IMAGE_REPO})@sha256:[0-9a-f]{64}\z/
   TAGGED_IMAGE = /\A(?<name>#{IMAGE_REPO}):(?<tag>[A-Z][A-Z0-9]+-[0-9]+)\z/
 
+  DEFAULT_RUNNER = lambda do |argv, stdin_data: nil|
+    out, err, status = Open3.capture3(*argv, **({ stdin_data: stdin_data }.compact))
+    [out, err, status.success?]
+  rescue Errno::ENOENT => e
+    raise Error, "required command not found: #{e.message}"
+  end
+
   module_function
 
-  def default_runner
-    lambda do |argv, stdin_data: nil|
-      opts = stdin_data.nil? ? {} : { stdin_data: stdin_data }
-      out, err, status = Open3.capture3(*argv, **opts)
-      [out, err, status.success?]
-    rescue Errno::ENOENT => e
-      raise Error, "required command not found: #{e.message}"
-    end
+  # Returns a stripped non-empty String, or nil when absent, blank, or not a String.
+  def presence(value)
+    return nil unless value.is_a?(String)
+
+    stripped = value.strip
+    stripped.empty? ? nil : stripped
   end
 
   def validate!(value, pattern, label)
-    text = value.to_s.strip
-    raise Error, "invalid #{label}: #{value.inspect}" unless text.match?(pattern)
+    text = presence(value)
+    raise Error, "invalid #{label}: #{value.inspect}" unless text && pattern.match?(text)
 
     text
   end
 
-  def match!(value, pattern, label)
-    match = pattern.match(value.to_s.strip)
-    raise Error, "invalid #{label}: #{value.inspect}" unless match
-
-    match
+  def validate_server_url!(url)
+    text = presence(url) or raise Error, "invalid server URL: #{url.inspect}"
+    validate!(text.sub(%r{/+\z}, ""), SERVER_URL, "server URL")
   end
 
-  def env_or_default(env, key, default)
-    val = env.fetch(key, nil)
-    val.nil? || val.empty? ? default : val
+  def run_cmd(runner, argv, stdin_data: nil)
+    stdout, stderr, ok = runner.call(argv, stdin_data: stdin_data)
+    return stdout if ok
+
+    detail = presence(stderr) || presence(stdout) || "no output"
+    raise Error, "#{argv.first(4).join(' ')} failed: #{detail}"
   end
 
-  def command_error(out, err)
-    msg = err.to_s.strip
-    msg.empty? ? out.to_s.strip : msg
+  def gh_api_prefix(server_url)
+    host = URI.parse(server_url).host
+    host && host != "github.com" ? ["gh", "api", "--hostname", host] : ["gh", "api"]
   end
 
   # Reads an untrusted artifact file without following symlinks and scrubs invalid UTF-8 bytes.
   def read_artifact_file(dir, name, max_bytes: ARTIFACT_BYTE_LIMIT)
     path = File.join(dir, name)
-    return nil unless File.lstat(path).file?
+    stat = File.lstat(path)
+    return nil unless stat.file?
+    return "" if stat.zero?
 
     flags = File::RDONLY | File::BINARY
     flags |= File::NOFOLLOW if defined?(File::NOFOLLOW)
     raw = File.open(path, flags) { |f| f.read(max_bytes) }
-    raw.to_s.force_encoding(Encoding::UTF_8).scrub
+    return "" if raw.nil?
+
+    raw.force_encoding(Encoding::UTF_8).scrub
   rescue Errno::ENOENT, Errno::ENOTDIR, Errno::ELOOP
     nil
   end
 
   def extract_ticket(text, prefix)
     valid_prefix = validate!(prefix, TICKET_PREFIX, "ticket prefix")
-    match = text.to_s.match(/(?<![A-Za-z0-9])#{Regexp.escape(valid_prefix)}-([0-9]+)(?![A-Za-z0-9])/i)
-    match ? "#{valid_prefix}-#{match[1]}" : nil
+    return nil unless text.is_a?(String)
+
+    match = text.match(/(?<![A-Za-z0-9])#{Regexp.escape(valid_prefix)}-([0-9]+)(?![A-Za-z0-9])/i)
+    match && "#{valid_prefix}-#{match[1]}"
   end
 
   def resolve_ticket(prefix:, title: nil, branch: nil)
@@ -120,22 +132,24 @@ module FitPerformerPr
   end
 
   def write_outputs(path, pairs)
-    return if path.nil? || path.empty?
+    target = presence(path)
+    return unless target
 
-    File.open(path, "a") do |f|
+    File.open(target, "a") do |f|
       pairs.each do |key, value|
-        text = value.to_s
-        raise Error, "output value for #{key} contains a newline" if text.include?("\n") || text.include?("\r")
+        raise Error, "output value for #{key} must be a String" unless value.is_a?(String)
+        raise Error, "output value for #{key} contains a newline" if value.match?(/[\r\n]/)
 
-        f.puts("#{key}=#{text}")
+        f.puts("#{key}=#{value}")
       end
     end
   end
 
   def append_summary(path, line)
-    return if path.nil? || path.empty?
+    target = presence(path)
+    return unless target
 
-    File.open(path, "a") { |f| f.puts(line) }
+    File.open(target, "a") { |f| f.puts(line) }
   end
 
   def skip_build(reason, outputs: {}, github_output: nil, step_summary: nil, out: $stdout)
@@ -149,18 +163,19 @@ module FitPerformerPr
                   event_action: nil, previous_title: nil,
                   github_output: nil, step_summary: nil, out: $stdout)
     valid_prefix = validate!(prefix, TICKET_PREFIX, "ticket prefix")
-    valid_pr = pr_number.to_s.strip.empty? ? nil : validate!(pr_number, PR_NUMBER, "pull request number")
-    valid_sha = commit_sha.to_s.strip.empty? ? nil : validate!(commit_sha, COMMIT_SHA, "commit SHA").downcase
+    outputs = {}
+    if (pr = presence(pr_number))
+      outputs["pr-number"] = validate!(pr, PR_NUMBER, "pull request number")
+    end
+    if (sha = presence(commit_sha))
+      outputs["commit-sha"] = validate!(sha, COMMIT_SHA, "commit SHA").downcase
+    end
 
     tag = resolve_ticket(prefix: valid_prefix, title: title, branch: branch)
-    outputs = {}
-    outputs["pr-number"] = valid_pr if valid_pr
-    outputs["commit-sha"] = valid_sha if valid_sha
-
     skip_reason = if tag.nil?
                     "no `#{valid_prefix}-<digits>` ticket key found in PR title or branch name"
-                  elsif event_action == "edited" && !previous_title.to_s.empty? &&
-                        resolve_ticket(prefix: valid_prefix, title: previous_title, branch: branch) == tag
+                  elsif event_action == "edited" && (prev = presence(previous_title)) &&
+                        resolve_ticket(prefix: valid_prefix, title: prev, branch: branch) == tag
                     "PR title edit did not change resolved ticket tag `#{tag}`"
                   end
 
@@ -175,10 +190,7 @@ module FitPerformerPr
   end
 
   def fetch_pull_request(repository:, pr_number:, server_url:, runner:)
-    path = "/repos/#{repository}/pulls/#{pr_number}"
-    stdout, err, ok = runner.call([*gh_api_prefix(server_url), path])
-    raise Error, "gh api GET #{path} failed: #{command_error(stdout, err)}" unless ok
-
+    stdout = run_cmd(runner, [*gh_api_prefix(server_url), "/repos/#{repository}/pulls/#{pr_number}"])
     parsed = JSON.parse(stdout)
     raise Error, "expected JSON object for pull request, got #{parsed.class}" unless parsed.is_a?(Hash)
 
@@ -190,100 +202,92 @@ module FitPerformerPr
   def trusted_pull_request?(pr:, repository:, actor:, triggering_actor:)
     return true if pr.dig("head", "repo", "full_name") == repository
 
-    pr_author = pr.dig("user", "login").to_s
-    return false if pr_author.empty?
-    return false unless TRUSTED_FORK_ASSOCIATIONS.include?(pr["author_association"])
-    return false unless pr.dig("head", "repo", "owner", "login") == pr_author
+    author = presence(pr.dig("user", "login"))
+    return false unless author
 
-    actor.to_s.strip == pr_author && triggering_actor.to_s.strip == pr_author
+    TRUSTED_FORK_ASSOCIATIONS.include?(pr["author_association"]) &&
+      pr.dig("head", "repo", "owner", "login") == author &&
+      presence(actor) == author &&
+      presence(triggering_actor) == author
+  end
+
+  def pr_skip_reason(pr:, pr_number:, repository:, head_sha:, head_repo:, head_branch:, actor:, triggering_actor:)
+    return "PR ##{pr_number} is not open" unless pr["state"] == "open"
+
+    actual_sha = presence(pr.dig("head", "sha"))
+    return "PR ##{pr_number} head moved past #{head_sha[0, SHORT_SHA_LENGTH]}" unless actual_sha && actual_sha.downcase == head_sha
+
+    unless pr.dig("head", "repo", "full_name") == head_repo && pr.dig("head", "ref") == head_branch
+      return "PR ##{pr_number} head repository or branch does not match triggering run"
+    end
+
+    return if trusted_pull_request?(pr: pr, repository: repository, actor: actor, triggering_actor: triggering_actor)
+
+    "PR ##{pr_number} is from an untrusted fork or actor"
   end
 
   # Verifies a workflow_run artifact against live GitHub PR state and trust policy before resolving the ticket tag.
   def prepare_workflow_run(meta_dir:, prefix:, repository:, head_sha:, head_repo:, head_branch:,
                            actor:, triggering_actor:,
                            server_url: DEFAULT_SERVER_URL, github_output: nil, step_summary: nil,
-                           runner: default_runner, out: $stdout)
+                           runner: DEFAULT_RUNNER, out: $stdout)
     valid_prefix = validate!(prefix, TICKET_PREFIX, "ticket prefix")
     valid_repo = validate!(repository, REPOSITORY, "repository")
     valid_sha = validate!(head_sha, COMMIT_SHA, "head SHA").downcase
-    valid_server = validate!(server_url.to_s.strip.sub(%r{/+\z}, ""), SERVER_URL, "server URL")
+    valid_server = validate_server_url!(server_url)
+    skip = ->(reason) { skip_build(reason, github_output: github_output, step_summary: step_summary, out: out) }
 
-    if head_repo.to_s.strip.empty? || head_branch.to_s.strip.empty?
-      return skip_build("triggering workflow run has no head repository or branch",
-                        github_output: github_output, step_summary: step_summary, out: out)
-    end
+    expected_repo = presence(head_repo)
+    expected_branch = presence(head_branch)
+    return skip.call("triggering workflow run has no head repository or branch") unless expected_repo && expected_branch
 
-    raw_pr = read_artifact_file(meta_dir, "pr-number", max_bytes: 32).to_s.strip
-    unless raw_pr.match?(PR_NUMBER)
-      return skip_build("missing or malformed pr-number metadata artifact",
-                        github_output: github_output, step_summary: step_summary, out: out)
-    end
+    pr_number = presence(read_artifact_file(meta_dir, "pr-number", max_bytes: 32))
+    return skip.call("missing or malformed pr-number metadata artifact") unless pr_number && pr_number.match?(PR_NUMBER)
 
-    pr = fetch_pull_request(repository: valid_repo, pr_number: raw_pr, server_url: valid_server, runner: runner)
-
-    unless pr["state"] == "open"
-      return skip_build("PR ##{raw_pr} is not open",
-                        github_output: github_output, step_summary: step_summary, out: out)
-    end
-
-    unless pr.dig("head", "sha").to_s.downcase == valid_sha
-      return skip_build("PR ##{raw_pr} head moved past #{valid_sha[0, SHORT_SHA_LENGTH]}",
-                        github_output: github_output, step_summary: step_summary, out: out)
-    end
-
-    unless pr.dig("head", "repo", "full_name") == head_repo.to_s.strip &&
-           pr.dig("head", "ref") == head_branch.to_s.strip
-      return skip_build("PR ##{raw_pr} head repository or branch does not match triggering run",
-                        github_output: github_output, step_summary: step_summary, out: out)
-    end
-
-    unless trusted_pull_request?(pr: pr, repository: valid_repo, actor: actor, triggering_actor: triggering_actor)
-      return skip_build("PR ##{raw_pr} is from an untrusted fork or actor",
-                        github_output: github_output, step_summary: step_summary, out: out)
-    end
-
-    event_action = read_artifact_file(meta_dir, "event-action", max_bytes: 64)&.strip
-    previous_title = read_artifact_file(meta_dir, "previous-title")
+    pr = fetch_pull_request(repository: valid_repo, pr_number: pr_number, server_url: valid_server, runner: runner)
+    reason = pr_skip_reason(
+      pr: pr, pr_number: pr_number, repository: valid_repo,
+      head_sha: valid_sha, head_repo: expected_repo, head_branch: expected_branch,
+      actor: actor, triggering_actor: triggering_actor
+    )
+    return skip.call(reason) if reason
 
     resolve_tag(
       prefix: valid_prefix,
       title: pr["title"],
       branch: pr.dig("head", "ref"),
-      pr_number: raw_pr,
+      pr_number: pr_number,
       commit_sha: valid_sha,
-      event_action: event_action,
-      previous_title: previous_title,
+      event_action: presence(read_artifact_file(meta_dir, "event-action", max_bytes: 64)),
+      previous_title: read_artifact_file(meta_dir, "previous-title"),
       github_output: github_output,
       step_summary: step_summary,
       out: out
     )
   end
 
-  def tag_image(pinned:, tag:, github_output: nil, step_summary: nil, runner: default_runner, out: $stdout)
-    image = match!(pinned, PINNED_IMAGE, "pinned ghcr.io image")
-    valid_tag = validate!(tag, TICKET_TAG, "ticket tag")
-    tagged = "#{image[:name]}:#{valid_tag}"
+  def tag_image(pinned:, tag:, github_output: nil, step_summary: nil, runner: DEFAULT_RUNNER, out: $stdout)
+    ref = validate!(pinned, PINNED_IMAGE, "pinned ghcr.io image")
+    repo = PINNED_IMAGE.match(ref)[:name]
+    tagged = "#{repo}:#{validate!(tag, TICKET_TAG, 'ticket tag')}"
 
     # --prefer-index=false points the new tag at the existing manifest digest.
-    cmd = ["docker", "buildx", "imagetools", "create", "--prefer-index=false", "--tag", tagged, pinned.strip]
-    stdout, err, ok = runner.call(cmd)
-    raise Error, "#{cmd.join(' ')} failed: #{command_error(stdout, err)}" unless ok
-
-    out.puts("Tagged #{tagged} -> #{pinned.strip}")
+    run_cmd(runner, ["docker", "buildx", "imagetools", "create", "--prefer-index=false", "--tag", tagged, ref])
+    out.puts("Tagged #{tagged} -> #{ref}")
     write_outputs(github_output, { "image" => tagged })
     append_summary(step_summary, "🔖 `#{tagged}`")
     0
   end
 
   def render_comment(image:, commit_sha:, repository:, fit_workflow:, server_url: DEFAULT_SERVER_URL)
-    parsed = match!(image, TAGGED_IMAGE, "ticket-tagged ghcr.io image")
-    valid_sha = validate!(commit_sha, COMMIT_SHA, "commit SHA").downcase
+    ref = validate!(image, TAGGED_IMAGE, "ticket-tagged ghcr.io image")
+    parts = TAGGED_IMAGE.match(ref)
+    short_sha = validate!(commit_sha, COMMIT_SHA, "commit SHA").downcase[0, SHORT_SHA_LENGTH]
     valid_repo = validate!(repository, REPOSITORY, "repository")
     valid_workflow = validate!(fit_workflow, WORKFLOW_FILE, "workflow file")
-    valid_server = validate!(server_url.to_s.strip.sub(%r{/+\z}, ""), SERVER_URL, "server URL")
+    valid_server = validate_server_url!(server_url)
 
-    short_sha = valid_sha[0, SHORT_SHA_LENGTH]
-    performer = "#{parsed[:package]}:#{parsed[:tag]}"
+    performer = "#{parts[:package]}:#{parts[:tag]}"
     workflow_url = "#{valid_server}/#{valid_repo}/actions/workflows/#{valid_workflow}"
 
     <<~MARKDOWN
@@ -292,7 +296,7 @@ module FitPerformerPr
 
       Published for `#{short_sha}`:
       ```sh
-      #{image.strip}
+      #{ref}
       ```
 
       Run FIT locally against this PR:
@@ -301,7 +305,7 @@ module FitPerformerPr
       fit run preset <preset-name> --performer #{performer}
       ```
 
-      Or run it from the workflow [here](#{workflow_url}) with `performer_tag: #{parsed[:tag]}`.
+      Or run it from the workflow [here](#{workflow_url}) with `performer_tag: #{parts[:tag]}`.
 
       > [!NOTE]
       > _Each push to this PR replaces the image and edits this comment. The image is deleted 7 days after the last push._
@@ -311,28 +315,23 @@ module FitPerformerPr
   def marker_comment?(comment, bot_login:)
     return false unless comment.is_a?(Hash)
 
-    body = comment["body"].to_s
-    return false unless body == MARKER || body.start_with?("#{MARKER}\n") || body.start_with?("#{MARKER}\r\n")
-    return true if bot_login.nil? || bot_login.empty?
+    body = comment["body"]
+    return false unless body.is_a?(String)
 
-    comment.dig("user", "login") == bot_login
-  end
+    first_line = body.lines.first
+    return false unless first_line && first_line.chomp == MARKER
 
-  def gh_api_prefix(server_url)
-    host = URI.parse(server_url).host
-    host && host != "github.com" ? ["gh", "api", "--hostname", host] : ["gh", "api"]
+    login = presence(bot_login)
+    login.nil? || comment.dig("user", "login") == login
   end
 
   def find_existing_comment_id(repository:, pr_number:, server_url:, bot_login:, runner:)
     path = "/repos/#{repository}/issues/#{pr_number}/comments?per_page=100"
-    stdout, err, ok = runner.call([*gh_api_prefix(server_url), "--paginate", "--slurp", path])
-    raise Error, "gh api GET #{path} failed: #{command_error(stdout, err)}" unless ok
-
-    parsed = JSON.parse(stdout)
+    parsed = JSON.parse(run_cmd(runner, [*gh_api_prefix(server_url), "--paginate", "--slurp", path]))
     raise Error, "expected JSON array of comments, got #{parsed.class}" unless parsed.is_a?(Array)
 
     comments = parsed.first.is_a?(Array) ? parsed.flatten(1) : parsed
-    existing = comments.select { |c| marker_comment?(c, bot_login: bot_login) }.last
+    existing = comments.reverse_each.find { |c| marker_comment?(c, bot_login: bot_login) }
     return nil unless existing
 
     id = existing["id"]
@@ -345,254 +344,140 @@ module FitPerformerPr
 
   def upsert_comment(image:, pr_number:, commit_sha:, repository:, fit_workflow:,
                      server_url: DEFAULT_SERVER_URL, bot_login: DEFAULT_BOT_LOGIN,
-                     runner: default_runner, out: $stdout)
+                     runner: DEFAULT_RUNNER, out: $stdout)
     valid_pr = validate!(pr_number, PR_NUMBER, "pull request number")
     valid_repo = validate!(repository, REPOSITORY, "repository")
-    valid_server = validate!(server_url.to_s.strip.sub(%r{/+\z}, ""), SERVER_URL, "server URL")
+    valid_server = validate_server_url!(server_url)
     body = render_comment(
-      image: image,
-      commit_sha: commit_sha,
-      repository: valid_repo,
-      fit_workflow: fit_workflow,
-      server_url: valid_server
+      image: image, commit_sha: commit_sha, repository: valid_repo,
+      fit_workflow: fit_workflow, server_url: valid_server
     )
 
     comment_id = find_existing_comment_id(
-      repository: valid_repo,
-      pr_number: valid_pr,
-      server_url: valid_server,
-      bot_login: bot_login,
-      runner: runner
+      repository: valid_repo, pr_number: valid_pr, server_url: valid_server,
+      bot_login: bot_login, runner: runner
     )
 
-    api = gh_api_prefix(valid_server)
-    payload = JSON.generate({ "body" => body })
-    if comment_id
-      path = "/repos/#{valid_repo}/issues/comments/#{comment_id}"
-      stdout, err, ok = runner.call([*api, "-X", "PATCH", path, "--input", "-", "--silent"], stdin_data: payload)
-      raise Error, "gh api PATCH #{path} failed: #{command_error(stdout, err)}" unless ok
-
-      out.puts("Updated comment #{comment_id} on PR ##{valid_pr}")
-    else
-      path = "/repos/#{valid_repo}/issues/#{valid_pr}/comments"
-      stdout, err, ok = runner.call([*api, "-X", "POST", path, "--input", "-", "--silent"], stdin_data: payload)
-      raise Error, "gh api POST #{path} failed: #{command_error(stdout, err)}" unless ok
-
-      out.puts("Created comment on PR ##{valid_pr}")
-    end
+    method, path, verb = if comment_id
+                           ["PATCH", "/repos/#{valid_repo}/issues/comments/#{comment_id}", "Updated comment #{comment_id}"]
+                         else
+                           ["POST", "/repos/#{valid_repo}/issues/#{valid_pr}/comments", "Created comment"]
+                         end
+    run_cmd(runner, [*gh_api_prefix(valid_server), "-X", method, path, "--input", "-", "--silent"],
+            stdin_data: JSON.generate({ "body" => body }))
+    out.puts("#{verb} on PR ##{valid_pr}")
     0
   end
 
-  def run_prepare(argv, env: ENV, runner: default_runner, out: $stdout)
-    opts = {
-      prefix: env.fetch("TICKET_PREFIX", nil),
-      repository: env.fetch("GITHUB_REPOSITORY", nil),
-      head_sha: env.fetch("HEAD_SHA", nil),
-      head_repo: env.fetch("HEAD_REPO", nil),
-      head_branch: env.fetch("HEAD_BRANCH", nil),
-      actor: env.fetch("RUN_ACTOR", nil),
-      triggering_actor: env.fetch("TRIGGERING_ACTOR", nil),
-      server_url: env_or_default(env, "GITHUB_SERVER_URL", DEFAULT_SERVER_URL),
-      github_output: env.fetch("GITHUB_OUTPUT", nil),
-      step_summary: env.fetch("GITHUB_STEP_SUMMARY", nil),
-    }
-
-    OptionParser.new do |o|
-      o.banner = "usage: bin/fit-performer-pr.rb prepare META_DIR [OPTIONS]"
-      o.on("--ticket-prefix PREFIX", "Jira project key prefix (e.g. CXXCBC, RCBC, PCBC)") { |v| opts[:prefix] = v }
-      o.on("--repository OWNER/REPO", "GitHub repository") { |v| opts[:repository] = v }
-      o.on("--head-sha SHA", "Expected PR head commit SHA from workflow_run") { |v| opts[:head_sha] = v }
-      o.on("--head-repo OWNER/REPO", "Expected PR head repository from workflow_run") { |v| opts[:head_repo] = v }
-      o.on("--head-branch BRANCH", "Expected PR head branch from workflow_run") { |v| opts[:head_branch] = v }
-      o.on("--actor LOGIN", "Actor login from workflow_run") { |v| opts[:actor] = v }
-      o.on("--triggering-actor LOGIN", "Triggering actor login from workflow_run") { |v| opts[:triggering_actor] = v }
-      o.on("--server-url URL", "GitHub server URL (default: https://github.com)") { |v| opts[:server_url] = v }
-      o.on("--github-output PATH", "Path to GITHUB_OUTPUT file") { |v| opts[:github_output] = v }
-      o.on("--step-summary PATH", "Path to GITHUB_STEP_SUMMARY file") { |v| opts[:step_summary] = v }
+  def parse_options(argv, env, banner, specs)
+    opts = {}
+    OptionParser.new do |parser|
+      parser.banner = banner
+      specs.each do |key, flag, env_key, default, desc|
+        val = env.fetch(env_key, nil)
+        opts[key] = default && (val.nil? || val.empty?) ? default : val
+        parser.on(flag, desc) { |v| opts[key] = v }
+      end
     end.parse!(argv)
+    opts
+  end
 
-    raise Error, "usage: bin/fit-performer-pr.rb prepare META_DIR [OPTIONS]" unless argv.size == 1
+  def run_prepare(argv, env: ENV, runner: DEFAULT_RUNNER, out: $stdout)
+    banner = "usage: bin/fit-performer-pr.rb prepare META_DIR [OPTIONS]"
+    opts = parse_options(argv, env, banner, [
+      [:prefix, "--ticket-prefix PREFIX", "TICKET_PREFIX", nil, "Jira project key prefix"],
+      [:repository, "--repository OWNER/REPO", "GITHUB_REPOSITORY", nil, "GitHub repository"],
+      [:head_sha, "--head-sha SHA", "HEAD_SHA", nil, "Expected PR head commit SHA"],
+      [:head_repo, "--head-repo OWNER/REPO", "HEAD_REPO", nil, "Expected PR head repository"],
+      [:head_branch, "--head-branch BRANCH", "HEAD_BRANCH", nil, "Expected PR head branch"],
+      [:actor, "--actor LOGIN", "RUN_ACTOR", nil, "Actor login from workflow_run"],
+      [:triggering_actor, "--triggering-actor LOGIN", "TRIGGERING_ACTOR", nil, "Triggering actor login"],
+      [:server_url, "--server-url URL", "GITHUB_SERVER_URL", DEFAULT_SERVER_URL, "GitHub server URL"],
+      [:github_output, "--github-output PATH", "GITHUB_OUTPUT", nil, "Path to GITHUB_OUTPUT"],
+      [:step_summary, "--step-summary PATH", "GITHUB_STEP_SUMMARY", nil, "Path to GITHUB_STEP_SUMMARY"],
+    ])
+    raise Error, banner unless argv.size == 1
 
     prepare_workflow_run(meta_dir: argv[0], **opts, runner: runner, out: out)
   end
 
   def run_resolve_tag(argv, env: ENV, out: $stdout)
-    opts = {
-      prefix: env.fetch("TICKET_PREFIX", nil),
-      title: env.fetch("PR_TITLE", nil),
-      branch: env.fetch("BRANCH_NAME", nil),
-      pr_number: env.fetch("PR_NUMBER", nil),
-      commit_sha: env.fetch("COMMIT_SHA", nil),
-      event_action: env.fetch("EVENT_ACTION", nil),
-      previous_title: env.fetch("PREVIOUS_PR_TITLE", nil),
-      github_output: env.fetch("GITHUB_OUTPUT", nil),
-      step_summary: env.fetch("GITHUB_STEP_SUMMARY", nil),
-    }
-
-    OptionParser.new do |o|
-      o.banner = "usage: bin/fit-performer-pr.rb resolve-tag --ticket-prefix PREFIX [OPTIONS]"
-      o.on("--ticket-prefix PREFIX", "Jira project key prefix (e.g. CXXCBC, RCBC, PCBC)") { |v| opts[:prefix] = v }
-      o.on("--pr-title TITLE", "Pull request title") { |v| opts[:title] = v }
-      o.on("--branch-name BRANCH", "Pull request head branch name") { |v| opts[:branch] = v }
-      o.on("--pr-number N", "Pull request number") { |v| opts[:pr_number] = v }
-      o.on("--commit-sha SHA", "Pull request head commit SHA") { |v| opts[:commit_sha] = v }
-      o.on("--event-action ACTION", "GitHub pull_request action") { |v| opts[:event_action] = v }
-      o.on("--previous-title TITLE", "Previous PR title on edited events") { |v| opts[:previous_title] = v }
-      o.on("--github-output PATH", "Path to GITHUB_OUTPUT file") { |v| opts[:github_output] = v }
-      o.on("--step-summary PATH", "Path to GITHUB_STEP_SUMMARY file") { |v| opts[:step_summary] = v }
-    end.parse!(argv)
-
+    opts = parse_options(argv, env, "usage: bin/fit-performer-pr.rb resolve-tag [OPTIONS]", [
+      [:prefix, "--ticket-prefix PREFIX", "TICKET_PREFIX", nil, "Jira project key prefix"],
+      [:title, "--pr-title TITLE", "PR_TITLE", nil, "Pull request title"],
+      [:branch, "--branch-name BRANCH", "BRANCH_NAME", nil, "Pull request head branch name"],
+      [:pr_number, "--pr-number N", "PR_NUMBER", nil, "Pull request number"],
+      [:commit_sha, "--commit-sha SHA", "COMMIT_SHA", nil, "Pull request head commit SHA"],
+      [:event_action, "--event-action ACTION", "EVENT_ACTION", nil, "GitHub pull_request action"],
+      [:previous_title, "--previous-title TITLE", "PREVIOUS_PR_TITLE", nil, "Previous PR title on edited events"],
+      [:github_output, "--github-output PATH", "GITHUB_OUTPUT", nil, "Path to GITHUB_OUTPUT"],
+      [:step_summary, "--step-summary PATH", "GITHUB_STEP_SUMMARY", nil, "Path to GITHUB_STEP_SUMMARY"],
+    ])
     raise Error, "unexpected arguments: #{argv.join(' ')}" unless argv.empty?
 
     resolve_tag(**opts, out: out)
   end
 
-  def run_tag(argv, env: ENV, runner: default_runner, out: $stdout)
-    opts = {
-      pinned: env.fetch("PINNED_IMAGE", nil),
-      tag: env.fetch("TICKET_TAG", nil),
-      github_output: env.fetch("GITHUB_OUTPUT", nil),
-      step_summary: env.fetch("GITHUB_STEP_SUMMARY", nil),
-    }
-
-    OptionParser.new do |o|
-      o.banner = "usage: bin/fit-performer-pr.rb tag --pinned-image IMAGE@DIGEST --tag TAG [OPTIONS]"
-      o.on("--pinned-image IMAGE@DIGEST", "Pinned ghcr.io image digest") { |v| opts[:pinned] = v }
-      o.on("--tag TAG", "Validated Jira ticket tag") { |v| opts[:tag] = v }
-      o.on("--github-output PATH", "Path to GITHUB_OUTPUT file") { |v| opts[:github_output] = v }
-      o.on("--step-summary PATH", "Path to GITHUB_STEP_SUMMARY file") { |v| opts[:step_summary] = v }
-    end.parse!(argv)
-
+  def run_tag(argv, env: ENV, runner: DEFAULT_RUNNER, out: $stdout)
+    opts = parse_options(argv, env, "usage: bin/fit-performer-pr.rb tag [OPTIONS]", [
+      [:pinned, "--pinned-image IMAGE@DIGEST", "PINNED_IMAGE", nil, "Pinned ghcr.io image digest"],
+      [:tag, "--tag TAG", "TICKET_TAG", nil, "Validated Jira ticket tag"],
+      [:github_output, "--github-output PATH", "GITHUB_OUTPUT", nil, "Path to GITHUB_OUTPUT"],
+      [:step_summary, "--step-summary PATH", "GITHUB_STEP_SUMMARY", nil, "Path to GITHUB_STEP_SUMMARY"],
+    ])
     raise Error, "unexpected arguments: #{argv.join(' ')}" unless argv.empty?
 
     tag_image(**opts, runner: runner, out: out)
   end
 
-  def run_comment(argv, env: ENV, runner: default_runner, out: $stdout)
-    opts = {
-      image: env.fetch("IMAGE", nil),
-      pr_number: env.fetch("PR_NUMBER", nil),
-      commit_sha: env.fetch("COMMIT_SHA", nil),
-      repository: env.fetch("GITHUB_REPOSITORY", nil),
-      fit_workflow: env.fetch("FIT_WORKFLOW", nil),
-      server_url: env_or_default(env, "GITHUB_SERVER_URL", DEFAULT_SERVER_URL),
-      bot_login: env.fetch("BOT_LOGIN", DEFAULT_BOT_LOGIN),
-    }
-
-    OptionParser.new do |o|
-      o.banner = "usage: bin/fit-performer-pr.rb comment [OPTIONS]"
-      o.on("--image IMAGE", "Full tagged image URI (ghcr.io/...:<TAG>)") { |v| opts[:image] = v }
-      o.on("--pr-number N", "Pull request number") { |v| opts[:pr_number] = v }
-      o.on("--commit-sha SHA", "Pull request head commit SHA") { |v| opts[:commit_sha] = v }
-      o.on("--repository OWNER/REPO", "GitHub repository") { |v| opts[:repository] = v }
-      o.on("--fit-workflow FILE", "FIT workflow filename (e.g. fit-test.yml)") { |v| opts[:fit_workflow] = v }
-      o.on("--server-url URL", "GitHub server URL (default: https://github.com)") { |v| opts[:server_url] = v }
-      o.on("--bot-login LOGIN", "Comment author login filter (empty disables filter)") { |v| opts[:bot_login] = v }
-    end.parse!(argv)
-
+  def run_comment(argv, env: ENV, runner: DEFAULT_RUNNER, out: $stdout)
+    opts = parse_options(argv, env, "usage: bin/fit-performer-pr.rb comment [OPTIONS]", [
+      [:image, "--image IMAGE", "IMAGE", nil, "Full tagged image URI (ghcr.io/...:<TAG>)"],
+      [:pr_number, "--pr-number N", "PR_NUMBER", nil, "Pull request number"],
+      [:commit_sha, "--commit-sha SHA", "COMMIT_SHA", nil, "Pull request head commit SHA"],
+      [:repository, "--repository OWNER/REPO", "GITHUB_REPOSITORY", nil, "GitHub repository"],
+      [:fit_workflow, "--fit-workflow FILE", "FIT_WORKFLOW", nil, "FIT workflow filename"],
+      [:server_url, "--server-url URL", "GITHUB_SERVER_URL", DEFAULT_SERVER_URL, "GitHub server URL"],
+      [:bot_login, "--bot-login LOGIN", "BOT_LOGIN", nil, "Comment author login filter"],
+    ])
+    opts[:bot_login] = DEFAULT_BOT_LOGIN if opts[:bot_login].nil?
     raise Error, "unexpected arguments: #{argv.join(' ')}" unless argv.empty?
 
     upsert_comment(**opts, runner: runner, out: out)
   end
 
-  module SelfTest
-    module_function
+  class SelfTest
+    def initialize
+      @failures = []
+      @io = StringIO.new
+    end
 
-    def check(failures, name, cond)
+    def run
+      test_ticket_extraction
+      test_resolve_tag
+      test_prepare_workflow_run
+      test_validation_and_tag
+      test_comment_rendering
+      test_comment_upsert
+      test_cli_and_errors
+      puts @failures.empty? ? "ok" : "#{@failures.size} failures"
+      @failures.empty? ? 0 : 1
+    end
+
+    private
+
+    def assert(name, cond)
       return if cond
 
       warn "FAIL: #{name}"
-      failures << name
+      @failures << name
     end
 
-    def check_error(failures, name)
+    def assert_error(name)
       yield
-      check(failures, name, false)
+      assert(name, false)
     rescue Error
-      check(failures, name, true)
-    end
-
-    def test_ticket_extraction(failures)
-      title_cases = {
-        ["CXXCBC", "CXXCBC-1234: implement feature"] => "CXXCBC-1234",
-        ["CXXCBC", "[cxxcbc-42] lowercase title"] => "CXXCBC-42",
-        ["CXXCBC", "Fix crash (CxxCbc-900)"] => "CXXCBC-900",
-        ["CXXCBC", "CXXCBC-100 and CXXCBC-200: multiple tickets"] => "CXXCBC-100",
-        ["CXXCBC", "docs: update README"] => nil,
-        ["CXXCBC", "NCBC-4484: wrong project key"] => nil,
-        ["CXXCBC", "GOCBC-999: another project key"] => nil,
-        ["CXXCBC", "MYCXXCBC-123: partial prefix match"] => nil,
-        ["CXXCBC", "CXXCBC-123abc: trailing letters"] => nil,
-        ["CXXCBC", "CXXCBC-: missing digits"] => nil,
-        ["RCBC", "RCBC-555: Ruby ticket"] => "RCBC-555",
-        ["PCBC", "pcbc-77: PHP ticket"] => "PCBC-77",
-      }
-      title_cases.each do |(prefix, title), expected|
-        check(failures, "title #{prefix} / #{title.inspect}", FitPerformerPr.extract_ticket(title, prefix) == expected)
-      end
-
-      branch_cases = {
-        ["CXXCBC", "chore: no ticket in title", "30-CXXCBC-915-fit-performer-caps"] => "CXXCBC-915",
-        ["CXXCBC", "fix build", "avsej/cxxcbc-1234"] => "CXXCBC-1234",
-        ["CXXCBC", "fix build", "feature_cxxcbc-77_retry"] => "CXXCBC-77",
-        ["CXXCBC", "NCBC-4484: wrong title key", "avsej/cxxcbc-88-fix"] => "CXXCBC-88",
-        ["CXXCBC", "CXXCBC-10: title wins", "avsej/cxxcbc-20-branch"] => "CXXCBC-10",
-        ["CXXCBC", "chore: docs", "main"] => nil,
-        ["CXXCBC", "chore: docs", "avsej/cleanup"] => nil,
-      }
-      branch_cases.each do |(prefix, title, branch), expected|
-        actual = FitPerformerPr.resolve_ticket(prefix: prefix, title: title, branch: branch)
-        check(failures, "resolve #{prefix} / #{title.inspect} / #{branch.inspect}", actual == expected)
-      end
-    end
-
-    def test_resolve_tag(failures)
-      io = StringIO.new
-      Dir.mktmpdir("fit-performer-pr-test") do |dir|
-        out_file = File.join(dir, "output")
-        sum_file = File.join(dir, "summary")
-        rc = FitPerformerPr.resolve_tag(
-          prefix: "CXXCBC", title: "CXXCBC-1399: add PR image", branch: "main",
-          pr_number: "42", commit_sha: "ABCDEF0123456789abcdef0123456789abcdef01",
-          github_output: out_file, step_summary: sum_file, out: io
-        )
-        check(failures, "resolve_tag matched exit 0", rc.zero?)
-        out_text = File.read(out_file)
-        check(failures, "resolve_tag skip=false", out_text.include?("skip=false\n"))
-        check(failures, "resolve_tag tag=CXXCBC-1399", out_text.include?("tag=CXXCBC-1399\n"))
-        check(failures, "resolve_tag pr-number=42", out_text.include?("pr-number=42\n"))
-        check(failures, "resolve_tag commit-sha lowercased", out_text.include?("commit-sha=abcdef0123456789abcdef0123456789abcdef01\n"))
-        check(failures, "resolve_tag no skip summary when matched", !File.exist?(sum_file))
-
-        skip_out = File.join(dir, "skip_output")
-        skip_sum = File.join(dir, "skip_summary")
-        rc_skip = FitPerformerPr.resolve_tag(
-          prefix: "CXXCBC", title: "docs: fix typo", branch: "avsej/typo",
-          pr_number: "   ", commit_sha: " ",
-          github_output: skip_out, step_summary: skip_sum, out: io
-        )
-        check(failures, "resolve_tag skipped exit 0", rc_skip.zero?)
-        check(failures, "resolve_tag skip=true", File.read(skip_out).include?("skip=true\n"))
-        check(failures, "resolve_tag summary records skip", File.read(skip_sum).include?("CXXCBC-<digits>"))
-
-        edit_same_out = File.join(dir, "edit_same_output")
-        rc_same = FitPerformerPr.resolve_tag(
-          prefix: "CXXCBC", title: "CXXCBC-1399: fix title typo", previous_title: "CXXCBC-1399: fix tpyo",
-          event_action: "edited", github_output: edit_same_out, out: io
-        )
-        check(failures, "edited unchanged ticket skips", rc_same.zero? && File.read(edit_same_out).include?("skip=true\n"))
-
-        edit_new_out = File.join(dir, "edit_new_output")
-        rc_new = FitPerformerPr.resolve_tag(
-          prefix: "CXXCBC", title: "CXXCBC-1399: add ticket", previous_title: "add ticket",
-          event_action: "edited", github_output: edit_new_out, out: io
-        )
-        check(failures, "edited added ticket builds", rc_new.zero? && File.read(edit_new_out).include?("skip=false\n"))
-
-        check_error(failures, "write_outputs rejects newline") do
-          FitPerformerPr.write_outputs(File.join(dir, "bad"), { "k" => "a\nb" })
-        end
-      end
+      assert(name, true)
     end
 
     def sample_pr(overrides = {})
@@ -609,95 +494,120 @@ module FitPerformerPr
       }.merge(overrides)
     end
 
-    def run_prepare_case(dir, name, pr_json, meta_files: { "pr-number" => "1407\n" }, **overrides)
-      meta_dir = File.join(dir, name)
-      Dir.mkdir(meta_dir)
-      meta_files.each { |k, v| File.binwrite(File.join(meta_dir, k), v) }
-      out_file = File.join(dir, "#{name}.out")
-      runner = lambda { |_, stdin_data: nil| [JSON.generate(pr_json), "", true] }
-      params = {
-        meta_dir: meta_dir,
-        prefix: "CXXCBC",
-        repository: "couchbase/couchbase-cxx-client",
-        head_sha: "0123456789abcdef0123456789abcdef01234567",
-        head_repo: "avsej/couchbase-cxx-client",
-        head_branch: "fix-branch",
-        actor: "avsej",
-        triggering_actor: "avsej",
-        github_output: out_file,
-        runner: runner,
-        out: StringIO.new,
-      }.merge(overrides)
-      rc = FitPerformerPr.prepare_workflow_run(**params)
-      [rc, File.read(out_file)]
+    def test_ticket_extraction
+      {
+        ["CXXCBC", "CXXCBC-1234: implement feature"] => "CXXCBC-1234",
+        ["CXXCBC", "[cxxcbc-42] lowercase title"] => "CXXCBC-42",
+        ["CXXCBC", "Fix crash (CxxCbc-900)"] => "CXXCBC-900",
+        ["CXXCBC", "CXXCBC-100 and CXXCBC-200: multiple"] => "CXXCBC-100",
+        ["CXXCBC", "docs: update README"] => nil,
+        ["CXXCBC", "NCBC-4484: wrong project key"] => nil,
+        ["CXXCBC", "MYCXXCBC-123: partial prefix"] => nil,
+        ["CXXCBC", "CXXCBC-123abc: trailing letters"] => nil,
+        ["CXXCBC", "CXXCBC-: missing digits"] => nil,
+        ["RCBC", "RCBC-555: Ruby ticket"] => "RCBC-555",
+        ["PCBC", "pcbc-77: PHP ticket"] => "PCBC-77",
+      }.each do |(prefix, title), expected|
+        assert("title #{prefix}/#{title}", FitPerformerPr.extract_ticket(title, prefix) == expected)
+      end
+
+      {
+        ["CXXCBC", "chore: no ticket", "30-CXXCBC-915-fit-performer-caps"] => "CXXCBC-915",
+        ["CXXCBC", "fix build", "avsej/cxxcbc-1234"] => "CXXCBC-1234",
+        ["CXXCBC", "fix build", "feature_cxxcbc-77_retry"] => "CXXCBC-77",
+        ["CXXCBC", "NCBC-4484: wrong key", "avsej/cxxcbc-88-fix"] => "CXXCBC-88",
+        ["CXXCBC", "CXXCBC-10: title wins", "avsej/cxxcbc-20-branch"] => "CXXCBC-10",
+        ["CXXCBC", "chore: docs", "main"] => nil,
+      }.each do |(prefix, title, branch), expected|
+        assert("resolve #{title}/#{branch}", FitPerformerPr.resolve_ticket(prefix: prefix, title: title, branch: branch) == expected)
+      end
     end
 
-    def test_prepare_workflow_run(failures)
+    def test_resolve_tag
+      Dir.mktmpdir("fit-performer-pr-test") do |dir|
+        out_file = File.join(dir, "output")
+        sum_file = File.join(dir, "summary")
+        rc = FitPerformerPr.resolve_tag(
+          prefix: "CXXCBC", title: "CXXCBC-1399: add PR image", branch: "main",
+          pr_number: "42", commit_sha: "ABCDEF0123456789abcdef0123456789abcdef01",
+          github_output: out_file, step_summary: sum_file, out: @io
+        )
+        out_text = File.read(out_file)
+        assert("resolve_tag matched", rc.zero? && out_text.include?("skip=false\n") &&
+                                      out_text.include?("tag=CXXCBC-1399\n") &&
+                                      out_text.include?("pr-number=42\n") &&
+                                      out_text.include?("commit-sha=abcdef0123456789abcdef0123456789abcdef01\n") &&
+                                      !File.exist?(sum_file))
+
+        skip_out = File.join(dir, "skip_output")
+        skip_sum = File.join(dir, "skip_summary")
+        rc_skip = FitPerformerPr.resolve_tag(
+          prefix: "CXXCBC", title: "docs: fix typo", branch: "avsej/typo",
+          pr_number: "  ", commit_sha: " ", github_output: skip_out, step_summary: skip_sum, out: @io
+        )
+        assert("resolve_tag skipped", rc_skip.zero? && File.read(skip_out).include?("skip=true\n") &&
+                                      File.read(skip_sum).include?("CXXCBC-<digits>"))
+
+        edit_same = File.join(dir, "edit_same")
+        rc_same = FitPerformerPr.resolve_tag(
+          prefix: "CXXCBC", title: "CXXCBC-1399: fix typo", previous_title: "CXXCBC-1399: fix tpyo",
+          event_action: "edited", github_output: edit_same, out: @io
+        )
+        assert("edited unchanged ticket skips", rc_same.zero? && File.read(edit_same).include?("skip=true\n"))
+
+        edit_new = File.join(dir, "edit_new")
+        rc_new = FitPerformerPr.resolve_tag(
+          prefix: "CXXCBC", title: "CXXCBC-1399: add ticket", previous_title: "add ticket",
+          event_action: "edited", github_output: edit_new, out: @io
+        )
+        assert("edited added ticket builds", rc_new.zero? && File.read(edit_new).include?("skip=false\n"))
+
+        assert_error("write_outputs rejects newline") { FitPerformerPr.write_outputs(File.join(dir, "bad"), { "k" => "a\nb" }) }
+      end
+    end
+
+    def test_prepare_workflow_run
+      same_repo_head = sample_pr["head"].merge("repo" => { "full_name" => "couchbase/couchbase-cxx-client", "owner" => { "login" => "couchbase" } })
+      shared_fork_head = sample_pr["head"].merge("repo" => { "full_name" => "shared/couchbase-cxx-client", "owner" => { "login" => "shared" } })
+
+      cases = [
+        ["member personal fork", {}, { "pr-number" => "1407\n" }, {}, false],
+        ["empty previous-title", {}, { "pr-number" => "1407\n", "event-action" => "synchronize\n", "previous-title" => "" }, {}, false],
+        ["empty pr-number", {}, { "pr-number" => "" }, {}, true],
+        ["owner personal fork", { "author_association" => "OWNER" }, { "pr-number" => "1407\n" }, {}, false],
+        ["same-repo PR", { "author_association" => "CONTRIBUTOR", "head" => same_repo_head }, { "pr-number" => "1407\n" },
+         { head_repo: "couchbase/couchbase-cxx-client", actor: "anyone", triggering_actor: "anyone" }, false],
+        ["non-personal fork", { "head" => shared_fork_head }, { "pr-number" => "1407\n" }, { head_repo: "shared/couchbase-cxx-client" }, true],
+        ["collaborator fork", { "author_association" => "COLLABORATOR" }, { "pr-number" => "1407\n" }, {}, true],
+        ["mismatched actor", {}, { "pr-number" => "1407\n" }, { actor: "other" }, true],
+        ["mismatched triggering_actor", {}, { "pr-number" => "1407\n" }, { triggering_actor: "other" }, true],
+        ["superseded SHA", {}, { "pr-number" => "1407\n" }, { head_sha: "fedcba9876543210" }, true],
+        ["mismatched head repo", {}, { "pr-number" => "1407\n" }, { head_repo: "evil/couchbase-cxx-client" }, true],
+        ["mismatched head branch", {}, { "pr-number" => "1407\n" }, { head_branch: "other-branch" }, true],
+        ["empty head repo", {}, { "pr-number" => "1407\n" }, { head_repo: "" }, true],
+        ["closed PR", { "state" => "closed" }, { "pr-number" => "1407\n" }, {}, true],
+        ["malformed pr-number", {}, { "pr-number" => "abc\n" }, {}, true],
+        ["invalid/truncated UTF-8 artifact", {},
+         { "pr-number" => "1407\n", "event-action" => "edited\n", "previous-title" => "CXXCBC-1407 \xFF\xFE #{'é' * 3000}".b }, {}, true],
+      ]
+
       Dir.mktmpdir("fit-performer-pr-prepare") do |dir|
-        rc, out = run_prepare_case(dir, "member_fork", sample_pr)
-        check(failures, "prepare allows MEMBER personal fork",
-              rc.zero? && out.include?("skip=false\n") && out.include?("tag=CXXCBC-1407\n") && out.include?("pr-number=1407\n"))
-
-        rc_owner, out_owner = run_prepare_case(dir, "owner_fork", sample_pr("author_association" => "OWNER"))
-        check(failures, "prepare allows OWNER personal fork", rc_owner.zero? && out_owner.include?("skip=false\n"))
-
-        same_repo_pr = sample_pr(
-          "author_association" => "CONTRIBUTOR",
-          "head" => sample_pr["head"].merge(
-            "repo" => { "full_name" => "couchbase/couchbase-cxx-client", "owner" => { "login" => "couchbase" } }
+        cases.each_with_index do |(name, pr_overrides, meta_files, call_overrides, expect_skip), idx|
+          meta_dir = File.join(dir, "case_#{idx}")
+          Dir.mkdir(meta_dir)
+          meta_files.each { |k, v| File.binwrite(File.join(meta_dir, k), v) }
+          out_file = File.join(dir, "case_#{idx}.out")
+          runner = ->(_, stdin_data: nil) { [JSON.generate(sample_pr(pr_overrides)), "", true] }
+          rc = FitPerformerPr.prepare_workflow_run(
+            meta_dir: meta_dir, prefix: "CXXCBC", repository: "couchbase/couchbase-cxx-client",
+            head_sha: "0123456789abcdef0123456789abcdef01234567", head_repo: "avsej/couchbase-cxx-client",
+            head_branch: "fix-branch", actor: "avsej", triggering_actor: "avsej",
+            github_output: out_file, runner: runner, out: @io, **call_overrides
           )
-        )
-        rc_same, out_same = run_prepare_case(dir, "same_repo", same_repo_pr,
-                                             head_repo: "couchbase/couchbase-cxx-client", actor: "anyone", triggering_actor: "anyone")
-        check(failures, "prepare allows same-repo PR", rc_same.zero? && out_same.include?("skip=false\n"))
+          assert("prepare #{name}", rc.zero? && File.read(out_file).include?("skip=#{expect_skip}\n"))
+        end
 
-        third_party_fork = sample_pr(
-          "head" => sample_pr["head"].merge(
-            "repo" => { "full_name" => "shared/couchbase-cxx-client", "owner" => { "login" => "shared" } }
-          )
-        )
-        rc_third, out_third = run_prepare_case(dir, "third_party_fork", third_party_fork, head_repo: "shared/couchbase-cxx-client")
-        check(failures, "prepare skips non-personal fork", rc_third.zero? && out_third.include?("skip=true\n"))
-
-        rc_collab, out_collab = run_prepare_case(dir, "collab_fork", sample_pr("author_association" => "COLLABORATOR"))
-        check(failures, "prepare skips COLLABORATOR fork", rc_collab.zero? && out_collab.include?("skip=true\n"))
-
-        rc_actor, out_actor = run_prepare_case(dir, "spoofed_actor", sample_pr, actor: "other-user")
-        check(failures, "prepare skips mismatched actor", rc_actor.zero? && out_actor.include?("skip=true\n"))
-
-        rc_trig, out_trig = run_prepare_case(dir, "spoofed_trig_actor", sample_pr, triggering_actor: "other-user")
-        check(failures, "prepare skips mismatched triggering_actor", rc_trig.zero? && out_trig.include?("skip=true\n"))
-
-        rc_sha, out_sha = run_prepare_case(dir, "superseded_sha", sample_pr, head_sha: "fedcba9876543210")
-        check(failures, "prepare skips superseded SHA", rc_sha.zero? && out_sha.include?("skip=true\n"))
-
-        rc_repo, out_repo = run_prepare_case(dir, "mismatched_repo", sample_pr, head_repo: "evil/couchbase-cxx-client")
-        check(failures, "prepare skips mismatched head repo", rc_repo.zero? && out_repo.include?("skip=true\n"))
-
-        rc_branch, out_branch = run_prepare_case(dir, "mismatched_branch", sample_pr, head_branch: "other-branch")
-        check(failures, "prepare skips mismatched head branch", rc_branch.zero? && out_branch.include?("skip=true\n"))
-
-        rc_empty_repo, out_empty_repo = run_prepare_case(dir, "empty_head_repo", sample_pr, head_repo: "")
-        check(failures, "prepare skips empty head repo", rc_empty_repo.zero? && out_empty_repo.include?("skip=true\n"))
-
-        rc_closed, out_closed = run_prepare_case(dir, "closed_pr", sample_pr("state" => "closed"))
-        check(failures, "prepare skips closed PR", rc_closed.zero? && out_closed.include?("skip=true\n"))
-
-        rc_bad_pr, out_bad_pr = run_prepare_case(dir, "malformed_pr", sample_pr, meta_files: { "pr-number" => "abc\n" })
-        check(failures, "prepare skips malformed pr-number", rc_bad_pr.zero? && out_bad_pr.include?("skip=true\n"))
-
-        rc_bad_utf8, out_bad_utf8 = run_prepare_case(
-          dir, "invalid_utf8_prev", sample_pr,
-          meta_files: {
-            "pr-number" => "1407\n",
-            "event-action" => "edited\n",
-            "previous-title" => "CXXCBC-1407 \xFF\xFE #{'é' * 3000}".b,
-          }
-        )
-        check(failures, "prepare scrubs invalid/truncated UTF-8 artifact",
-              rc_bad_utf8.zero? && out_bad_utf8.include?("skip=true\n"))
-
-        symlink_dir = File.join(dir, "symlink_meta")
+        symlink_dir = File.join(dir, "symlink")
         Dir.mkdir(symlink_dir)
         target = File.join(dir, "secret")
         File.write(target, "1407\n")
@@ -706,74 +616,70 @@ module FitPerformerPr
         rc_sym = FitPerformerPr.prepare_workflow_run(
           meta_dir: symlink_dir, prefix: "CXXCBC", repository: "couchbase/couchbase-cxx-client",
           head_sha: "0123456789abcdef", head_repo: "avsej/couchbase-cxx-client", head_branch: "fix-branch",
-          actor: "avsej", triggering_actor: "avsej",
-          github_output: sym_out, runner: lambda { |_, stdin_data: nil| raise "should not call gh" },
-          out: StringIO.new
+          actor: "avsej", triggering_actor: "avsej", github_output: sym_out,
+          runner: ->(_, stdin_data: nil) { raise "should not invoke gh" }, out: @io
         )
-        check(failures, "prepare ignores symlinked artifact files", rc_sym.zero? && File.read(sym_out).include?("skip=true\n"))
+        assert("prepare ignores symlinks", rc_sym.zero? && File.read(sym_out).include?("skip=true\n"))
       end
     end
 
-    def test_validation_and_tag(failures)
-      io = StringIO.new
+    def test_validation_and_tag
       digest = "a" * 64
       pinned = "ghcr.io/couchbase/cxx-fit-performer@sha256:#{digest}"
 
-      check_error(failures, "reject non-ghcr image") { FitPerformerPr.match!("docker.io/foo/bar@sha256:#{digest}", PINNED_IMAGE, "image") }
-      check_error(failures, "reject single-segment ghcr image") { FitPerformerPr.match!("ghcr.io/foo@sha256:#{digest}", PINNED_IMAGE, "image") }
-      check_error(failures, "reject traversal ghcr image") { FitPerformerPr.match!("ghcr.io/a/../b@sha256:#{digest}", PINNED_IMAGE, "image") }
-      check_error(failures, "reject unpinned image") { FitPerformerPr.match!("ghcr.io/couchbase/cxx-fit-performer:main", PINNED_IMAGE, "image") }
-      check_error(failures, "reject dot repository") { FitPerformerPr.validate!("../..", REPOSITORY, "repository") }
-      check_error(failures, "reject lowercase tag") { FitPerformerPr.validate!("cxxcbc-123", TICKET_TAG, "tag") }
-      check_error(failures, "reject tag suffix") { FitPerformerPr.validate!("CXXCBC-123-extra", TICKET_TAG, "tag") }
-      check_error(failures, "reject zero PR number") { FitPerformerPr.validate!("0", PR_NUMBER, "pr") }
-      check_error(failures, "reject invalid SHA") { FitPerformerPr.validate!("not-a-sha", COMMIT_SHA, "sha") }
+      [
+        ["non-ghcr image", "docker.io/foo/bar@sha256:#{digest}", PINNED_IMAGE],
+        ["single-segment image", "ghcr.io/foo@sha256:#{digest}", PINNED_IMAGE],
+        ["traversal image", "ghcr.io/a/../b@sha256:#{digest}", PINNED_IMAGE],
+        ["unpinned image", "ghcr.io/couchbase/cxx-fit-performer:main", PINNED_IMAGE],
+        ["dot repository", "../..", REPOSITORY],
+        ["lowercase tag", "cxxcbc-123", TICKET_TAG],
+        ["tag suffix", "CXXCBC-123-extra", TICKET_TAG],
+        ["zero PR number", "0", PR_NUMBER],
+        ["non-string PR number", 42, PR_NUMBER],
+        ["nil PR number", nil, PR_NUMBER],
+        ["invalid SHA", "not-a-sha", COMMIT_SHA],
+      ].each do |label, val, pat|
+        assert_error("reject #{label}") { FitPerformerPr.validate!(val, pat, label) }
+      end
 
       Dir.mktmpdir("fit-performer-pr-tag") do |dir|
         out_file = File.join(dir, "output")
         sum_file = File.join(dir, "summary")
         calls = []
-        mock = lambda { |argv, stdin_data: nil| calls << [argv, stdin_data]; ["", "", true] }
+        mock = ->(argv, stdin_data: nil) { calls << [argv, stdin_data]; ["", "", true] }
         rc = FitPerformerPr.tag_image(
           pinned: pinned, tag: "CXXCBC-1234",
-          github_output: out_file, step_summary: sum_file, runner: mock, out: io
+          github_output: out_file, step_summary: sum_file, runner: mock, out: @io
         )
         expected = [
           "docker", "buildx", "imagetools", "create", "--prefer-index=false",
           "--tag", "ghcr.io/couchbase/cxx-fit-performer:CXXCBC-1234", pinned,
         ]
-        check(failures, "tag_image exit 0", rc.zero?)
-        check(failures, "tag_image docker command", calls == [[expected, nil]])
-        check(failures, "tag_image output", File.read(out_file) == "image=ghcr.io/couchbase/cxx-fit-performer:CXXCBC-1234\n")
-        check(failures, "tag_image summary", File.read(sum_file).include?("ghcr.io/couchbase/cxx-fit-performer:CXXCBC-1234"))
+        assert("tag_image", rc.zero? && calls == [[expected, nil]] &&
+                            File.read(out_file) == "image=ghcr.io/couchbase/cxx-fit-performer:CXXCBC-1234\n" &&
+                            File.read(sum_file).include?("ghcr.io/couchbase/cxx-fit-performer:CXXCBC-1234"))
 
-        fail_runner = lambda { |_, stdin_data: nil| ["stdout err", "", false] }
-        check_error(failures, "tag_image raises on failure") do
-          FitPerformerPr.tag_image(pinned: pinned, tag: "CXXCBC-1234", runner: fail_runner, out: io)
+        assert_error("tag_image failure") do
+          FitPerformerPr.tag_image(pinned: pinned, tag: "CXXCBC-1234", runner: ->(_, stdin_data: nil) { ["err", "", false] }, out: @io)
         end
       end
     end
 
-    def test_comment_rendering(failures)
+    def test_comment_rendering
       body = FitPerformerPr.render_comment(
         image: "ghcr.io/couchbase/cxx-fit-performer:CXXCBC-1234",
         commit_sha: "0123456789abcdef0123456789abcdef01234567",
         repository: "couchbase/couchbase-cxx-client",
         fit_workflow: "fit-test.yml"
       )
-      check(failures, "comment starts with marker", body.start_with?("#{MARKER}\n"))
-      check(failures, "comment includes short sha", body.include?("Published for `0123456789ab`:"))
-      check(failures, "comment includes full image", body.include?("\nghcr.io/couchbase/cxx-fit-performer:CXXCBC-1234\n"))
-      check(failures, "comment includes short performer", body.include?("--performer cxx-fit-performer:CXXCBC-1234"))
-      check(
-        failures,
-        "comment includes workflow link and performer_tag",
-        body.include?(
-          "[here](https://github.com/couchbase/couchbase-cxx-client/actions/workflows/fit-test.yml) " \
-          "with `performer_tag: CXXCBC-1234`."
-        )
-      )
-      check(failures, "comment includes 7-day note", body.include?("> [!NOTE]") && body.include?("7 days after the last push"))
+      assert("comment marker", body.start_with?("#{MARKER}\n"))
+      assert("comment short sha", body.include?("Published for `0123456789ab`:"))
+      assert("comment full image", body.include?("\nghcr.io/couchbase/cxx-fit-performer:CXXCBC-1234\n"))
+      assert("comment performer", body.include?("--performer cxx-fit-performer:CXXCBC-1234"))
+      assert("comment workflow link",
+             body.include?("[here](https://github.com/couchbase/couchbase-cxx-client/actions/workflows/fit-test.yml) with `performer_tag: CXXCBC-1234`."))
+      assert("comment retention note", body.include?("> [!NOTE]") && body.include?("7 days after the last push"))
 
       ruby_body = FitPerformerPr.render_comment(
         image: "ghcr.io/couchbase/ruby-fit-performer:RCBC-555",
@@ -781,63 +687,49 @@ module FitPerformerPr
         repository: "couchbase/couchbase-ruby-client",
         fit_workflow: "fit-tests.yml"
       )
-      check(
-        failures,
-        "ruby comment parameterized",
-        ruby_body.include?("--performer ruby-fit-performer:RCBC-555") &&
-          ruby_body.include?("/actions/workflows/fit-tests.yml")
-      )
+      assert("ruby comment parameterized",
+             ruby_body.include?("--performer ruby-fit-performer:RCBC-555") && ruby_body.include?("/actions/workflows/fit-tests.yml"))
     end
 
-    def test_comment_upsert(failures)
-      io = StringIO.new
+    def test_comment_upsert
       common = {
         image: "ghcr.io/couchbase/cxx-fit-performer:CXXCBC-1234",
         pr_number: "99",
         commit_sha: "0123456789abcdef",
         repository: "couchbase/couchbase-cxx-client",
         fit_workflow: "fit-test.yml",
-        out: io,
+        out: @io,
       }
 
       empty_calls = []
-      empty_runner = lambda { |argv, stdin_data: nil| empty_calls << [argv, stdin_data]; [argv.include?("--slurp") ? "[[]]" : "{}", "", true] }
-      check(failures, "upsert empty POST", FitPerformerPr.upsert_comment(**common, runner: empty_runner).zero? &&
-                                           empty_calls[1][0].include?("POST"))
+      empty_runner = ->(argv, stdin_data: nil) { empty_calls << argv; [argv.include?("--slurp") ? "[[]]" : "{}", "", true] }
+      assert("upsert empty POST", FitPerformerPr.upsert_comment(**common, runner: empty_runner).zero? && empty_calls[1].include?("POST"))
 
       spoof_calls = []
-      spoof_runner = lambda do |argv, stdin_data: nil|
-        spoof_calls << [argv, stdin_data]
-        body = argv.include?("--slurp") ? JSON.generate([[{ "id" => 111, "user" => { "login" => "user" }, "body" => "#{MARKER}\nspoof" }]]) : "{}"
-        [body, "", true]
-      end
-      check(failures, "upsert ignores non-bot marker", FitPerformerPr.upsert_comment(**common, runner: spoof_runner).zero? &&
-                                                       spoof_calls[1][0].include?("POST"))
+      spoof_json = JSON.generate([[{ "id" => 111, "user" => { "login" => "user" }, "body" => "#{MARKER}\nspoof" }]])
+      spoof_runner = ->(argv, stdin_data: nil) { spoof_calls << argv; [argv.include?("--slurp") ? spoof_json : "{}", "", true] }
+      assert("upsert ignores non-bot marker",
+             FitPerformerPr.upsert_comment(**common, runner: spoof_runner).zero? && spoof_calls[1].include?("POST"))
 
       patch_calls = []
-      patch_runner = lambda do |argv, stdin_data: nil|
-        patch_calls << [argv, stdin_data]
-        pages = [
-          [{ "id" => 10, "user" => { "login" => "reviewer" }, "body" => "LGTM" }],
-          [{ "id" => 777, "user" => { "login" => DEFAULT_BOT_LOGIN }, "body" => "#{MARKER}\nold" }],
-        ]
-        [argv.include?("--slurp") ? JSON.generate(pages) : "{}", "", true]
-      end
+      pages = [
+        [{ "id" => 10, "user" => { "login" => "reviewer" }, "body" => "LGTM" }],
+        [{ "id" => 777, "user" => { "login" => DEFAULT_BOT_LOGIN }, "body" => "#{MARKER}\nold" }],
+      ]
+      patch_runner = ->(argv, stdin_data: nil) { patch_calls << argv; [argv.include?("--slurp") ? JSON.generate(pages) : "{}", "", true] }
       rc_patch = FitPerformerPr.upsert_comment(**common, server_url: "https://ghe.example.com", runner: patch_runner)
-      check(failures, "upsert paginated PATCH", rc_patch.zero? &&
-                                                patch_calls[1][0].include?("PATCH") &&
-                                                patch_calls[1][0].include?("--hostname") &&
-                                                patch_calls[1][0].include?("/repos/couchbase/couchbase-cxx-client/issues/comments/777"))
+      assert("upsert paginated PATCH",
+             rc_patch.zero? && patch_calls[1].include?("PATCH") && patch_calls[1].include?("--hostname") &&
+             patch_calls[1].include?("/repos/couchbase/couchbase-cxx-client/issues/comments/777"))
 
-      hash_runner = lambda { |_, stdin_data: nil| ['{"message":"Not Found"}', "", true] }
-      check_error(failures, "upsert rejects JSON object response") do
-        FitPerformerPr.upsert_comment(**common, runner: hash_runner)
+      assert_error("upsert rejects JSON object") do
+        FitPerformerPr.upsert_comment(**common, runner: ->(_, stdin_data: nil) { ['{"message":"Not Found"}', "", true] })
       end
 
-      test_stub_gh_executable(failures, io)
+      test_stub_gh_executable
     end
 
-    def test_stub_gh_executable(failures, io)
+    def test_stub_gh_executable
       Dir.mktmpdir("fit-performer-pr-gh") do |dir|
         log_file = File.join(dir, "gh.log")
         gh_stub = File.join(dir, "gh")
@@ -860,78 +752,51 @@ module FitPerformerPr
           ENV["PATH"] = "#{dir}#{File::PATH_SEPARATOR}#{old_path}"
           rc = FitPerformerPr.upsert_comment(
             image: "ghcr.io/couchbase/php-fit-performer:PCBC-88",
-            pr_number: "12",
-            commit_sha: "1234567890abcdef",
-            repository: "couchbase/couchbase-php-client",
-            fit_workflow: "fit-test.yml",
-            out: io
+            pr_number: "12", commit_sha: "1234567890abcdef",
+            repository: "couchbase/couchbase-php-client", fit_workflow: "fit-test.yml", out: @io
           )
-          check(failures, "stub gh PATCH", rc.zero? && File.read(log_file).include?("PATCH /repos/couchbase/couchbase-php-client/issues/comments/505"))
-          payload = JSON.parse(File.read(File.join(dir, "payload.json")))
-          check(failures, "stub gh payload", payload["body"].include?("php-fit-performer:PCBC-88"))
+          assert("stub gh PATCH", rc.zero? && File.read(log_file).include?("PATCH /repos/couchbase/couchbase-php-client/issues/comments/505"))
+          assert("stub gh payload", JSON.parse(File.read(File.join(dir, "payload.json")))["body"].include?("php-fit-performer:PCBC-88"))
         ensure
           ENV["PATH"] = old_path
         end
       end
     end
 
-    def test_cli_and_errors(failures)
-      io = StringIO.new
-      rc = FitPerformerPr.run_resolve_tag(["--ticket-prefix", "CXXCBC", "--pr-title", "CXXCBC-7: ok"], env: {}, out: io)
-      check(failures, "CLI resolve-tag", rc.zero?)
+    def test_cli_and_errors
+      assert("CLI resolve-tag",
+             FitPerformerPr.run_resolve_tag(["--ticket-prefix", "CXXCBC", "--pr-title", "CXXCBC-7: ok"], env: {}, out: @io).zero?)
 
       Dir.mktmpdir("fit-performer-pr-cli") do |dir|
         File.write(File.join(dir, "pr-number"), "1407\n")
-        pr_mock = lambda { |_, stdin_data: nil| [JSON.generate(sample_pr), "", true] }
         rc_prep = FitPerformerPr.run_prepare(
           [dir],
           env: {
-            "TICKET_PREFIX" => "CXXCBC",
-            "GITHUB_REPOSITORY" => "couchbase/couchbase-cxx-client",
-            "HEAD_SHA" => "0123456789abcdef0123456789abcdef01234567",
-            "HEAD_REPO" => "avsej/couchbase-cxx-client",
-            "HEAD_BRANCH" => "fix-branch",
-            "RUN_ACTOR" => "avsej",
-            "TRIGGERING_ACTOR" => "avsej",
+            "TICKET_PREFIX" => "CXXCBC", "GITHUB_REPOSITORY" => "couchbase/couchbase-cxx-client",
+            "HEAD_SHA" => "0123456789abcdef0123456789abcdef01234567", "HEAD_REPO" => "avsej/couchbase-cxx-client",
+            "HEAD_BRANCH" => "fix-branch", "RUN_ACTOR" => "avsej", "TRIGGERING_ACTOR" => "avsej",
           },
-          runner: pr_mock, out: io
+          runner: ->(_, stdin_data: nil) { [JSON.generate(sample_pr), "", true] }, out: @io
         )
-        check(failures, "CLI prepare", rc_prep.zero?)
+        assert("CLI prepare", rc_prep.zero?)
       end
 
       calls = []
-      mock = lambda { |argv, stdin_data: nil| calls << argv; [argv.include?("--slurp") ? "[[]]" : "{}", "", true] }
+      mock = ->(argv, stdin_data: nil) { calls << argv; [argv.include?("--slurp") ? "[[]]" : "{}", "", true] }
       rc_comment = FitPerformerPr.run_comment(
         ["--image", "ghcr.io/couchbase/cxx-fit-performer:CXXCBC-7", "--pr-number", "3",
          "--commit-sha", "abcdef1", "--repository", "couchbase/couchbase-cxx-client", "--fit-workflow", "fit-test.yml"],
-        env: { "GITHUB_SERVER_URL" => "" }, runner: mock, out: io
+        env: { "GITHUB_SERVER_URL" => "" }, runner: mock, out: @io
       )
-      check(failures, "CLI comment handles empty GITHUB_SERVER_URL", rc_comment.zero? && calls.size == 2)
-
-      check_error(failures, "missing binary raises Error") do
-        FitPerformerPr.default_runner.call(["definitely-nonexistent-binary-fit-pr-test"])
-      end
-    end
-
-    def run
-      failures = []
-      test_ticket_extraction(failures)
-      test_resolve_tag(failures)
-      test_prepare_workflow_run(failures)
-      test_validation_and_tag(failures)
-      test_comment_rendering(failures)
-      test_comment_upsert(failures)
-      test_cli_and_errors(failures)
-      puts failures.empty? ? "ok" : "#{failures.size} failures"
-      failures.empty? ? 0 : 1
+      assert("CLI comment empty GITHUB_SERVER_URL", rc_comment.zero? && calls.size == 2)
+      assert_error("missing binary raises Error") { DEFAULT_RUNNER.call(["definitely-nonexistent-binary-fit-pr-test"]) }
     end
   end
 
   def main(argv)
-    return SelfTest.run if argv == ["--self-test"]
+    return SelfTest.new.run if argv == ["--self-test"]
 
-    cmd = argv.shift
-    case cmd
+    case argv.shift
     when "prepare" then run_prepare(argv)
     when "resolve-tag" then run_resolve_tag(argv)
     when "tag" then run_tag(argv)

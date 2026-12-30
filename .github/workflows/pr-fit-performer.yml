@@ -51,7 +51,9 @@ jobs:
           mkdir -p pr-meta
           printf '%s\n' "${PR_NUMBER}" > pr-meta/pr-number
           printf '%s\n' "${EVENT_ACTION}" > pr-meta/event-action
-          printf '%s' "${PREVIOUS_PR_TITLE}" > pr-meta/previous-title
+          if [ -n "${PREVIOUS_PR_TITLE}" ]; then
+            printf '%s' "${PREVIOUS_PR_TITLE}" > pr-meta/previous-title
+          fi
 
       - name: Upload pull request metadata
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
