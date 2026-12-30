@@ -2139,20 +2139,22 @@ a_deadline_discards_a_subscription_registered_as_the_session_stops([[maybe_unuse
   fixture.session().unit_test_api().on_before_subscribe(nullptr);
 
   assert_true(entered, "the dispatch reached registration");
-  assert_eq(completions.count(), std::size_t{ 0 }, "the command is still awaiting its deadline");
+  assert_eq(completions.count(),
+            std::size_t{ 1 },
+            "write_and_subscribe() rejects the late registration on a stopped session");
+  assert_eq(completions.first(),
+            std::error_code{ couchbase::errc::common::request_canceled },
+            "rejected registration reports request_canceled");
+  assert_false(fixture.session().discard(cmd->opaque_.value()),
+               "stopped session retains no stranded subscription");
 
-  // session_->cancel() returns false once stopped_; cancel() discards the late entry directly.
+  // A subsequent deadline cancel on the already-completed command is a no-op.
   cmd->cancel(couchbase::retry_reason::do_not_retry);
 
-  assert_eq(completions.count(), std::size_t{ 1 }, "the deadline completes the command");
-  assert_eq(completions.first(),
-            std::error_code{ couchbase::errc::common::ambiguous_timeout },
-            "the write was committed before the deadline");
-  assert_false(fixture.session().discard(cmd->opaque_.value()),
-               "cancel() discarded the subscription from the stopped session");
+  assert_eq(completions.count(), std::size_t{ 1 }, "the command still completes once");
   assert_eq(fixture.orphan_count(),
             std::size_t{ 1 },
-            "the discarded document subscription is reported as an orphan");
+            "the canceled non-idempotent attempt is reported as one orphan");
 }
 
 void

@@ -261,6 +261,7 @@ protected:
   asio::strand<asio::io_context::executor_type> strand_;
   bool tls_;
   std::string id_{};
+  std::atomic<std::uint64_t> generation_{ 1 };
   // Identifies the process that opened this socket. close() compares it against
   // the process running at that moment to tell a socket inherited across fork(2)
   // apart from one this process opened itself, because an inherited socket must not
@@ -268,6 +269,11 @@ protected:
   // shares, so it would tear down a connection the parent is still using.
   std::int64_t owner_pid_;
   tcp_socket_options socket_options_{};
+
+  void advance_generation() noexcept
+  {
+    generation_.fetch_add(1, std::memory_order_acq_rel);
+  }
 
 public:
   stream_impl(asio::io_context& ctx, bool is_tls, tcp_socket_options socket_options = {});
@@ -282,6 +288,11 @@ public:
   }
 
   [[nodiscard]] auto id() const -> const std::string&;
+
+  [[nodiscard]] auto generation() const noexcept -> std::uint64_t
+  {
+    return generation_.load(std::memory_order_acquire);
+  }
 
   [[nodiscard]] auto socket_options() const noexcept -> const tcp_socket_options&
   {

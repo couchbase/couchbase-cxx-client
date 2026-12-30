@@ -481,6 +481,89 @@ soft_error_on_first_attempt_allows_second_staggered_attempt_to_win([[maybe_unuse
   accepted_peer.close(ec);
   acceptor.close(ec);
 }
+
+void
+tls_staggered_connect_reports_tls_stage_and_closed_stream_posts_async([[maybe_unused]] context& ctx)
+{
+  // Closed plain_stream_impl must deliver bad_descriptor asynchronously on its strand, never
+  // synchronously inline inside async_read_some / async_write.
+  {
+    asio::io_context io{};
+    plain_stream_impl closed_stream{ io };
+    std::array<std::byte, 8> buf{};
+    bool read_ran_inline = false;
+    bool write_ran_inline = false;
+    std::error_code read_ec{};
+    std::error_code write_ec{};
+    bool in_call = true;
+
+    closed_stream.async_read_some(asio::buffer(buf), [&](std::error_code ec, std::size_t) {
+      read_ran_inline = in_call;
+      read_ec = ec;
+    });
+    const asio::const_buffer cbuf = asio::buffer(buf);
+    closed_stream.async_write(couchbase::core::io::const_buffer_span{ &cbuf, 1 },
+                              [&](std::error_code ec, std::size_t) {
+                                write_ran_inline = in_call;
+                                write_ec = ec;
+                              });
+    in_call = false;
+    io.run();
+
+    assert_false(read_ran_inline, "closed async_read_some posts asynchronously");
+    assert_false(write_ran_inline, "closed async_write posts asynchronously");
+    assert_eq(
+      read_ec, asio::error::bad_descriptor, "closed async_read_some reports bad_descriptor");
+    assert_eq(write_ec, asio::error::bad_descriptor, "closed async_write reports bad_descriptor");
+  }
+
+  // Loopback peer accepts TCP and immediately sends non-TLS bytes so TLS handshake fails.
+  asio::io_context server_io{};
+  asio::ip::tcp::acceptor acceptor{
+    server_io, asio::ip::tcp::endpoint{ asio::ip::make_address("127.0.0.1"), 0 }
+  };
+  const auto port = acceptor.local_endpoint().port();
+  std::thread server_thread([&]() {
+    asio::ip::tcp::socket peer{ server_io };
+    std::error_code accept_ec{};
+    acceptor.accept(peer, accept_ec);
+    if (!accept_ec) {
+      const std::string garbage = "NOT_A_TLS_SERVER_HELLO\r\n";
+      std::error_code write_ec{};
+      asio::write(peer, asio::buffer(garbage), write_ec);
+      peer.shutdown(asio::ip::tcp::socket::shutdown_both, write_ec);
+      peer.close(write_ec);
+    }
+  });
+
+  asio::io_context client_io{};
+  couchbase::core::tls_context_provider tls{};
+  auto tls_ctx = std::make_shared<asio::ssl::context>(asio::ssl::context::tls_client);
+  tls_ctx->set_verify_mode(asio::ssl::verify_none);
+  tls.set_ctx(std::move(tls_ctx));
+
+  couchbase::core::io::tls_stream_impl stream{ client_io, tls };
+  std::error_code connect_ec{};
+  bool reached_tls = false;
+  stream.async_connect_staggered(
+    asio::ip::tcp::endpoint{ asio::ip::make_address("127.0.0.1"), port },
+    "127.0.0.1",
+    staggered_connect_options{ 2, 50ms, 5000ms },
+    [&](std::error_code ec) {
+      connect_ec = ec;
+      reached_tls = stream.reached_tls();
+    });
+  client_io.run();
+  if (server_thread.joinable()) {
+    server_thread.join();
+  }
+
+  assert_true(static_cast<bool>(connect_ec), "garbage server reply fails TLS handshake");
+  assert_true(reached_tls, "staggered TLS connect records reached_tls before handshake");
+  const auto desc = couchbase::core::io::describe_connect_failure(connect_ec, reached_tls);
+  assert_true(desc.find("tls") != std::string::npos,
+              "describe_connect_failure reports tls stage when reached_tls is true");
+}
 } // namespace
 
 auto
@@ -499,6 +582,9 @@ tests() -> test_suite
         {},
         timeout::network },
       { CASE(soft_error_on_first_attempt_allows_second_staggered_attempt_to_win),
+        {},
+        timeout::network },
+      { CASE(tls_staggered_connect_reports_tls_stage_and_closed_stream_posts_async),
         {},
         timeout::network },
     },

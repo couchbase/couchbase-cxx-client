@@ -35,7 +35,9 @@
 #include "core/io/mcbp_session_unit_test_api.hxx"
 #include "core/io/streams.hxx"
 #include "core/logger/logger.hxx"
+#include "core/mcbp/queue_request.hxx"
 #include "core/origin.hxx"
+#include "core/ping_reporter.hxx"
 #include "core/platform/base64.h"
 #include "core/protocol/client_opcode.hxx"
 #include "core/protocol/cmd_sasl_auth.hxx"
@@ -43,6 +45,7 @@
 #include "core/protocol/cmd_sasl_step.hxx"
 #include "core/protocol/hello_feature.hxx"
 #include "core/protocol/magic.hxx"
+#include "core/response_handler.hxx"
 #include "core/sasl/client.h"
 #include "core/sasl/error.h"
 #include "core/utils/byteswap.hxx"
@@ -132,6 +135,7 @@ make_session(asio::io_context& io, std::vector<hello_feature> known_features = {
 void
 stop_and_drain(mcbp_session& session, asio::io_context& io)
 {
+  io.restart();
   session.stop(couchbase::retry_reason::do_not_retry);
   io.run();
 }
@@ -1699,6 +1703,873 @@ concurrent_priority_submission_cannot_overtake_pending_bootstrap_drain(
                 "concurrent priority frame flushed before concurrent regular frame");
   }
 }
+
+class stop_cancel_response_handler : public couchbase::core::response_handler
+{
+public:
+  void handle_response(
+    std::shared_ptr<couchbase::core::mcbp::queue_request> req,
+    std::optional<couchbase::core::io::mcbp_session> /* session */,
+    std::error_code error,
+    couchbase::retry_reason /* reason */,
+    couchbase::core::io::mcbp_message /* msg */,
+    std::optional<couchbase::core::key_value_error_map_info> /* error_info */) override
+  {
+    if (req) {
+      req->try_callback({}, error);
+    }
+  }
+};
+
+// Reusable in-memory stream_impl for MCBP session lifecycle tests.
+class fake_mcbp_stream : public couchbase::core::io::stream_impl
+{
+public:
+  explicit fake_mcbp_stream(asio::io_context& ctx, std::uint16_t local_port = 40000)
+    : stream_impl(ctx, false)
+    , local_port_(local_port)
+  {
+  }
+
+  [[nodiscard]] auto local_endpoint() const -> asio::ip::tcp::endpoint override
+  {
+    return { asio::ip::make_address("127.0.0.1"), local_port_ };
+  }
+
+  [[nodiscard]] auto is_open() const -> bool override
+  {
+    return open_.load(std::memory_order_acquire);
+  }
+
+  void close(couchbase::core::utils::movable_function<void(std::error_code)>&& handler) override
+  {
+    open_.store(false, std::memory_order_release);
+    advance_generation();
+    id_ = "fake-stream-" + std::to_string(++close_count_);
+    if (pending_read_handler_) {
+      auto rh = std::move(pending_read_handler_);
+      asio::post(strand_, [rh = std::move(rh)]() mutable {
+        rh(asio::error::operation_aborted, 0);
+      });
+    }
+    asio::post(strand_, [handler = std::move(handler)]() mutable {
+      handler({});
+    });
+  }
+
+  void async_connect(
+    const asio::ip::tcp::resolver::results_type::endpoint_type& /* endpoint */,
+    const std::string& /* hostname */,
+    couchbase::core::utils::movable_function<void(std::error_code)>&& handler) override
+  {
+    open_.store(true, std::memory_order_release);
+    asio::post(strand_, [handler = std::move(handler)]() mutable {
+      handler({});
+    });
+  }
+
+  void async_write(
+    couchbase::core::io::const_buffer_span buffers,
+    couchbase::core::utils::movable_function<void(std::error_code, std::size_t)>&& handler) override
+  {
+    std::size_t total_bytes = 0;
+    std::vector<std::uint8_t> raw;
+    for (const auto& buf : buffers) {
+      total_bytes += buf.size();
+      const auto* ptr = static_cast<const std::uint8_t*>(buf.data());
+      raw.insert(raw.end(), ptr, ptr + buf.size());
+    }
+
+    std::size_t offset = 0;
+    while (offset + 24 <= raw.size()) {
+      const std::uint8_t opcode = raw[offset + 1];
+      const std::uint32_t bodylen = (static_cast<std::uint32_t>(raw[offset + 8]) << 24U) |
+                                    (static_cast<std::uint32_t>(raw[offset + 9]) << 16U) |
+                                    (static_cast<std::uint32_t>(raw[offset + 10]) << 8U) |
+                                    static_cast<std::uint32_t>(raw[offset + 11]);
+      const std::uint32_t opaque = (static_cast<std::uint32_t>(raw[offset + 12]) << 24U) |
+                                   (static_cast<std::uint32_t>(raw[offset + 13]) << 16U) |
+                                   (static_cast<std::uint32_t>(raw[offset + 14]) << 8U) |
+                                   static_cast<std::uint32_t>(raw[offset + 15]);
+      offset += 24 + bodylen;
+      if (!bootstrap_done_) {
+        on_bootstrap_frame(opcode, opaque);
+      } else {
+        on_post_bootstrap_frame(opcode, opaque);
+      }
+    }
+
+    deliver_pending_read();
+    asio::post(strand_, [handler = std::move(handler), total_bytes]() mutable {
+      handler({}, total_bytes);
+    });
+  }
+
+  void async_read_some(
+    asio::mutable_buffer buffer,
+    couchbase::core::utils::movable_function<void(std::error_code, std::size_t)>&& handler) override
+  {
+    pending_read_buf_ = buffer;
+    pending_read_handler_ = std::move(handler);
+    deliver_pending_read();
+  }
+
+protected:
+  virtual void on_bootstrap_frame(std::uint8_t opcode, std::uint32_t opaque)
+  {
+    if (opcode == 0x20) {
+      enqueue_response(opcode, 0, opaque, "PLAIN");
+    } else if (opcode == 0xb5) {
+      bootstrap_done_ = true;
+      enqueue_response(
+        opcode,
+        0,
+        opaque,
+        R"({"revEpoch":1,"rev":1,"nodesExt":[{"thisNode":true,"hostname":"127.0.0.1","services":{"kv":11210}}]})",
+        0x01);
+    } else {
+      enqueue_response(opcode, 0, opaque);
+    }
+  }
+
+  virtual void on_post_bootstrap_frame(std::uint8_t opcode, std::uint32_t opaque)
+  {
+    enqueue_response(opcode, 0, opaque);
+  }
+
+  void enqueue_response(std::uint8_t opcode,
+                        std::uint16_t status,
+                        std::uint32_t opaque,
+                        std::string_view value = {},
+                        std::uint8_t datatype = 0)
+  {
+    const auto blen = static_cast<std::uint32_t>(value.size());
+    std::vector<std::uint8_t> pkt(24 + blen, 0);
+    pkt[0] = 0x81;
+    pkt[1] = opcode;
+    pkt[5] = datatype;
+    pkt[6] = static_cast<std::uint8_t>((status >> 8U) & 0xffU);
+    pkt[7] = static_cast<std::uint8_t>(status & 0xffU);
+    pkt[8] = static_cast<std::uint8_t>((blen >> 24U) & 0xffU);
+    pkt[9] = static_cast<std::uint8_t>((blen >> 16U) & 0xffU);
+    pkt[10] = static_cast<std::uint8_t>((blen >> 8U) & 0xffU);
+    pkt[11] = static_cast<std::uint8_t>(blen & 0xffU);
+    pkt[12] = static_cast<std::uint8_t>((opaque >> 24U) & 0xffU);
+    pkt[13] = static_cast<std::uint8_t>((opaque >> 16U) & 0xffU);
+    pkt[14] = static_cast<std::uint8_t>((opaque >> 8U) & 0xffU);
+    pkt[15] = static_cast<std::uint8_t>(opaque & 0xffU);
+    for (std::size_t i = 0; i < value.size(); ++i) {
+      pkt[24 + i] = static_cast<std::uint8_t>(value[i]);
+    }
+    inbound_.insert(inbound_.end(), pkt.begin(), pkt.end());
+  }
+
+  void deliver_pending_read()
+  {
+    if (!pending_read_handler_ || inbound_.empty()) {
+      return;
+    }
+    const std::size_t n = std::min(pending_read_buf_.size(), inbound_.size());
+    std::memcpy(pending_read_buf_.data(), inbound_.data(), n);
+    inbound_.erase(inbound_.begin(), inbound_.begin() + static_cast<std::ptrdiff_t>(n));
+    auto handler = std::move(pending_read_handler_);
+    asio::post(strand_, [handler = std::move(handler), n]() mutable {
+      handler({}, n);
+    });
+  }
+
+  std::uint16_t local_port_{ 40000 };
+  std::atomic<bool> open_{ false };
+  std::uint64_t close_count_{ 0 };
+  bool bootstrap_done_{ false };
+  std::vector<std::uint8_t> inbound_{};
+  asio::mutable_buffer pending_read_buf_{};
+  couchbase::core::utils::movable_function<void(std::error_code, std::size_t)>
+    pending_read_handler_{};
+};
+
+auto
+make_plain_session(asio::io_context& io,
+                   std::unique_ptr<couchbase::core::io::stream_impl> stream,
+                   const std::string& connstr = "couchbase://127.0.0.1:11210",
+                   const std::function<void(couchbase::core::cluster_options&)>& configure = {},
+                   const std::string& node_uuid = "test-node-uuid") -> mcbp_session
+{
+  couchbase::core::cluster_credentials creds{ "user", "pass" };
+  creds.allowed_sasl_mechanisms = { "PLAIN" };
+  auto origin =
+    couchbase::core::origin(creds, couchbase::core::utils::parse_connection_string(connstr));
+  origin.options().enable_dns_srv = false;
+  origin.options().enable_tls = false;
+  if (configure) {
+    configure(origin.options());
+  }
+  return couchbase::core::io::mcbp_session_unit_test_api::make_session_with_stream(
+    "test-client-id",
+    node_uuid,
+    io,
+    std::move(stream),
+    std::move(origin),
+    std::make_shared<stub_bootstrap_listener>());
+}
+
+class scoped_io_threads
+{
+public:
+  scoped_io_threads(asio::io_context& io, std::size_t count)
+    : work_(asio::make_work_guard(io))
+  {
+    threads_.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+      threads_.emplace_back([&io]() {
+        io.run();
+      });
+    }
+  }
+
+  void release_work()
+  {
+    work_.reset();
+  }
+
+  void join()
+  {
+    work_.reset();
+    for (auto& t : threads_) {
+      if (t.joinable()) {
+        t.join();
+      }
+    }
+  }
+
+  ~scoped_io_threads()
+  {
+    join();
+  }
+
+  scoped_io_threads(const scoped_io_threads&) = delete;
+  auto operator=(const scoped_io_threads&) -> scoped_io_threads& = delete;
+
+private:
+  asio::executor_work_guard<asio::io_context::executor_type> work_;
+  std::vector<std::thread> threads_{};
+};
+
+void
+stopping_session_with_pending_queue_request_does_not_deadlock_with_cancel(
+  [[maybe_unused]] context& ctx)
+{
+  constexpr std::size_t iterations = 50;
+  constexpr std::size_t per_iteration = 16;
+  for (std::size_t i = 0; i < iterations; ++i) {
+    asio::io_context io{};
+    auto session = make_session(io);
+    auto handler = std::make_shared<stop_cancel_response_handler>();
+    std::atomic_size_t callbacks{ 0 };
+    std::vector<std::shared_ptr<couchbase::core::mcbp::queue_request>> requests;
+    requests.reserve(per_iteration);
+    for (std::size_t j = 0; j < per_iteration; ++j) {
+      auto req = std::make_shared<couchbase::core::mcbp::queue_request>(
+        couchbase::core::protocol::magic::client_request,
+        couchbase::core::protocol::client_opcode::noop,
+        [&callbacks](std::shared_ptr<couchbase::core::mcbp::queue_response>,
+                     std::shared_ptr<couchbase::core::mcbp::queue_request>,
+                     std::error_code) {
+          callbacks.fetch_add(1, std::memory_order_acq_rel);
+        });
+      req->opaque_ = session.next_opaque();
+      session.write_and_subscribe(req, handler);
+      requests.push_back(std::move(req));
+    }
+
+    std::atomic_size_t arrived{ 0 };
+    std::thread canceller([&]() {
+      arrived.fetch_add(1, std::memory_order_acq_rel);
+      while (arrived.load(std::memory_order_acquire) < 2) {
+        std::this_thread::yield();
+      }
+      for (auto& req : requests) {
+        req->cancel();
+      }
+    });
+
+    arrived.fetch_add(1, std::memory_order_acq_rel);
+    while (arrived.load(std::memory_order_acquire) < 2) {
+      std::this_thread::yield();
+    }
+    session.stop(couchbase::retry_reason::do_not_retry);
+    canceller.join();
+    io.run();
+    assert_eq(callbacks.load(std::memory_order_acquire),
+              per_iteration,
+              "every queued request completed once across concurrent stop and cancel");
+  }
+}
+
+// Holds connection 1's second write (after do_read() is armed) and connection 1's pending read
+// across close() and reconnect, then delivers both stale completions on connection 2.
+class reconnect_lifetime_stream : public fake_mcbp_stream
+{
+public:
+  struct state {
+    std::atomic_size_t connect_count{ 0 };
+    std::atomic_bool deferred_write_verified{ false };
+    std::atomic_bool stale_read_delivered{ false };
+  };
+
+  reconnect_lifetime_stream(asio::io_context& ctx, std::shared_ptr<state> st)
+    : fake_mcbp_stream(ctx, 40000)
+    , state_(std::move(st))
+  {
+  }
+
+  void close(couchbase::core::utils::movable_function<void(std::error_code)>&& handler) override
+  {
+    open_.store(false, std::memory_order_release);
+    advance_generation();
+    id_ = "reconnect-stream-" + std::to_string(++close_count_);
+    inbound_.clear();
+    // Retain stale_read_handler_ for delivery after connection 2 opens.
+    if (state_->connect_count.load(std::memory_order_acquire) == 1 && pending_read_handler_) {
+      stale_read_buf_ = pending_read_buf_;
+      stale_read_handler_ = std::move(pending_read_handler_);
+    } else if (pending_read_handler_) {
+      auto rh = std::move(pending_read_handler_);
+      asio::post(strand_, [rh = std::move(rh)]() mutable {
+        rh(asio::error::operation_aborted, 0);
+      });
+    }
+    asio::post(strand_, [handler = std::move(handler)]() mutable {
+      handler({});
+    });
+  }
+
+  void async_connect(
+    const asio::ip::tcp::resolver::results_type::endpoint_type& /* endpoint */,
+    const std::string& /* hostname */,
+    couchbase::core::utils::movable_function<void(std::error_code)>&& handler) override
+  {
+    const auto attempt = state_->connect_count.fetch_add(1, std::memory_order_acq_rel) + 1;
+    open_.store(true, std::memory_order_release);
+    asio::post(strand_, [this, attempt, handler = std::move(handler)]() mutable {
+      handler({});
+      if (attempt == 2) {
+        if (deferred_write_handler_) {
+          std::size_t sum = 0;
+          for (const auto& buf : deferred_write_bufs_) {
+            const auto* p = static_cast<const unsigned char*>(buf.data());
+            for (std::size_t i = 0; i < buf.size(); ++i) {
+              sum += p[i];
+            }
+          }
+          state_->deferred_write_verified.store(sum > 0, std::memory_order_release);
+          auto wh = std::move(deferred_write_handler_);
+          deferred_write_bufs_.clear();
+          // Deliver with non-error status so do_write()'s stream_id check is exercised too.
+          wh({}, 24);
+        }
+        if (stale_read_handler_) {
+          auto* p = static_cast<unsigned char*>(stale_read_buf_.data());
+          std::memset(p, 0xff, std::min<std::size_t>(stale_read_buf_.size(), 24));
+          auto rh = std::move(stale_read_handler_);
+          state_->stale_read_delivered.store(true, std::memory_order_release);
+          rh({}, 24);
+        }
+      }
+    });
+  }
+
+  void async_write(
+    couchbase::core::io::const_buffer_span buffers,
+    couchbase::core::utils::movable_function<void(std::error_code, std::size_t)>&& handler) override
+  {
+    if (state_->connect_count.load(std::memory_order_acquire) == 1) {
+      ++conn1_writes_;
+      // Complete write 1 so do_read() arms on connection 1, then stall write 2 until login timeout.
+      if (conn1_writes_ == 2) {
+        deferred_write_bufs_.assign(buffers.begin(), buffers.end());
+        deferred_write_handler_ = std::move(handler);
+        return;
+      }
+    }
+    fake_mcbp_stream::async_write(buffers, std::move(handler));
+  }
+
+private:
+  std::shared_ptr<state> state_;
+  std::size_t conn1_writes_{ 0 };
+  std::vector<asio::const_buffer> deferred_write_bufs_{};
+  couchbase::core::utils::movable_function<void(std::error_code, std::size_t)>
+    deferred_write_handler_{};
+  asio::mutable_buffer stale_read_buf_{};
+  couchbase::core::utils::movable_function<void(std::error_code, std::size_t)>
+    stale_read_handler_{};
+};
+
+void
+aborted_write_buffers_and_stale_reads_are_safe_across_reconnect([[maybe_unused]] context& ctx)
+{
+  asio::io_context io{};
+  auto st = std::make_shared<reconnect_lifetime_stream::state>();
+  auto session =
+    make_plain_session(io,
+                       std::make_unique<reconnect_lifetime_stream>(io, st),
+                       "couchbase://127.0.0.1:11210,127.0.0.1:11210",
+                       [](couchbase::core::cluster_options& opts) {
+                         opts.key_value_timeout = scaled_budget(std::chrono::milliseconds(30));
+                         opts.bootstrap_timeout = scaled_budget(std::chrono::seconds(2));
+                       });
+  std::atomic_bool done{ false };
+  std::error_code boot_ec{};
+  const drain_on_exit drain{ session, io };
+
+  session.bootstrap([&](std::error_code ec, const couchbase::core::topology::configuration&) {
+    boot_ec = ec;
+    done.store(true, std::memory_order_release);
+  });
+
+  const auto deadline = std::chrono::steady_clock::now() + scaled_budget(std::chrono::seconds(2));
+  while (!done.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
+    io.run_one_for(std::chrono::milliseconds(10));
+  }
+
+  assert_true(done.load(std::memory_order_acquire), "bootstrap completed on second connection");
+  assert_false(static_cast<bool>(boot_ec), "bootstrap succeeded despite stale read and write");
+  assert_true(st->deferred_write_verified.load(std::memory_order_acquire),
+              "deferred write payload remained valid after reconnect reset");
+  assert_true(st->stale_read_delivered.load(std::memory_order_acquire),
+              "stale read completion from closed connection 1 was delivered and ignored");
+  assert_true(session.is_bootstrapped(), "session stayed bootstrapped");
+  assert_false(session.is_stopped(), "session stayed open");
+}
+
+// Holds the strand past bootstrap/connection deadlines during 0xb5 so queued ec == {} timer
+// completions execute after bootstrap finishes.
+class delayed_bootstrap_stream : public fake_mcbp_stream
+{
+public:
+  delayed_bootstrap_stream(asio::io_context& ctx, std::chrono::milliseconds stall)
+    : fake_mcbp_stream(ctx, 40001)
+    , stall_(stall)
+  {
+  }
+
+protected:
+  void on_bootstrap_frame(std::uint8_t opcode, std::uint32_t opaque) override
+  {
+    fake_mcbp_stream::on_bootstrap_frame(opcode, opaque);
+    if (opcode == 0xb5) {
+      std::this_thread::sleep_for(stall_);
+    }
+  }
+
+private:
+  std::chrono::milliseconds stall_;
+};
+
+void
+queued_connection_and_bootstrap_deadlines_do_not_stop_bootstrapped_session(
+  [[maybe_unused]] context& ctx)
+{
+  asio::io_context io{};
+  const auto timer_budget = scaled_budget(std::chrono::milliseconds(40));
+  auto session = make_plain_session(
+    io,
+    std::make_unique<delayed_bootstrap_stream>(io, timer_budget + std::chrono::milliseconds(25)),
+    "couchbase://127.0.0.1:11210",
+    [timer_budget](couchbase::core::cluster_options& opts) {
+      opts.key_value_timeout = timer_budget;
+      opts.bootstrap_timeout = timer_budget;
+    });
+  std::error_code boot_ec{};
+  bool boot_called = false;
+  const drain_on_exit drain{ session, io };
+
+  session.bootstrap([&](std::error_code ec, const couchbase::core::topology::configuration&) {
+    boot_ec = ec;
+    boot_called = true;
+  });
+
+  const auto run_until =
+    std::chrono::steady_clock::now() + timer_budget + scaled_budget(std::chrono::milliseconds(100));
+  while (std::chrono::steady_clock::now() < run_until) {
+    if (io.run_one_for(std::chrono::milliseconds(10)) == 0 && boot_called) {
+      break;
+    }
+  }
+
+  assert_true(boot_called, "bootstrap callback ran");
+  assert_false(static_cast<bool>(boot_ec), "bootstrap succeeded");
+  assert_true(session.is_bootstrapped(), "queued timer completions did not un-bootstrap session");
+  assert_false(session.is_stopped(), "queued bootstrap_deadline_ did not stop live session");
+}
+
+class capturing_ping_reporter : public couchbase::core::diag::ping_reporter
+{
+public:
+  void report(couchbase::core::diag::endpoint_ping_info&& info) override
+  {
+    {
+      const std::scoped_lock lock(mutex_);
+      result_ = std::move(info);
+    }
+    cv_.notify_all();
+  }
+
+  auto wait_for(std::chrono::milliseconds budget)
+    -> std::optional<couchbase::core::diag::endpoint_ping_info>
+  {
+    std::unique_lock lock(mutex_);
+    if (!cv_.wait_for(lock, budget, [this] {
+          return result_.has_value();
+        })) {
+      return std::nullopt;
+    }
+    return result_;
+  }
+
+private:
+  std::mutex mutex_{};
+  std::condition_variable cv_{};
+  std::optional<couchbase::core::diag::endpoint_ping_info> result_{};
+};
+
+// Drops the first post-bootstrap noop and answers subsequent ones.
+class selective_ping_stream : public fake_mcbp_stream
+{
+public:
+  explicit selective_ping_stream(asio::io_context& ctx)
+    : fake_mcbp_stream(ctx, 40002)
+  {
+  }
+
+protected:
+  void on_post_bootstrap_frame(std::uint8_t opcode, std::uint32_t opaque) override
+  {
+    if (opcode == 0x0a && ++pings_seen_ == 1) {
+      return;
+    }
+    fake_mcbp_stream::on_post_bootstrap_frame(opcode, opaque);
+  }
+
+private:
+  std::size_t pings_seen_{ 0 };
+};
+
+void
+concurrent_pings_time_out_independently_and_cancel_timers_on_reply([[maybe_unused]] context& ctx)
+{
+  auto boot_promise = std::make_shared<std::promise<std::error_code>>();
+  auto boot_future = boot_promise->get_future();
+  auto r1 = std::make_shared<capturing_ping_reporter>();
+  auto r2 = std::make_shared<capturing_ping_reporter>();
+
+  asio::io_context io{};
+  auto session = make_plain_session(io, std::make_unique<selective_ping_stream>(io));
+  const drain_on_exit drain{ session, io };
+  session.bootstrap(
+    [boot_promise](std::error_code ec, const couchbase::core::topology::configuration&) mutable {
+      boot_promise->set_value(ec);
+    });
+
+  scoped_io_threads pool{ io, 1 };
+
+  assert_eq(boot_future.wait_for(scaled_budget(std::chrono::seconds(2))),
+            std::future_status::ready,
+            "session bootstrapped");
+  assert_false(static_cast<bool>(boot_future.get()), "bootstrap succeeded");
+
+  session.ping(r1, scaled_budget(std::chrono::milliseconds(60)));
+  session.ping(r2, scaled_budget(std::chrono::seconds(30)));
+
+  const auto p2 = r2->wait_for(scaled_budget(std::chrono::seconds(2)));
+  const auto p1 = r1->wait_for(scaled_budget(std::chrono::seconds(2)));
+
+  const auto drain_start = std::chrono::steady_clock::now();
+  pool.join();
+  const auto drain_elapsed = std::chrono::steady_clock::now() - drain_start;
+
+  assert_true(p2.has_value(), "second ping reported");
+  assert_eq(p2->state, couchbase::core::diag::ping_state::ok, "second ping succeeded");
+  assert_true(p1.has_value(), "first ping timed out independently");
+  assert_eq(p1->state, couchbase::core::diag::ping_state::timeout, "first ping timed out");
+  assert_true(drain_elapsed < scaled_budget(std::chrono::milliseconds(1500)),
+              "replied second ping cancelled its timer so io_context drained promptly");
+}
+
+// Fails the first N connects, then returns an initial config with empty node_uuid and a second
+// config update on request so concurrent metadata readers exercise both pre-bootstrap and
+// config-update publication under TSan.
+class flaky_metadata_stream : public fake_mcbp_stream
+{
+public:
+  flaky_metadata_stream(asio::io_context& ctx, int failures_before_ok)
+    : fake_mcbp_stream(ctx, 40003)
+    , remaining_failures_(failures_before_ok)
+  {
+  }
+
+  void async_connect(
+    const asio::ip::tcp::resolver::results_type::endpoint_type& endpoint,
+    const std::string& hostname,
+    couchbase::core::utils::movable_function<void(std::error_code)>&& handler) override
+  {
+    if (remaining_failures_ > 0) {
+      --remaining_failures_;
+      asio::post(strand_, [handler = std::move(handler)]() mutable {
+        handler(asio::error::connection_refused);
+      });
+      return;
+    }
+    fake_mcbp_stream::async_connect(endpoint, hostname, std::move(handler));
+  }
+
+protected:
+  void on_bootstrap_frame(std::uint8_t opcode, std::uint32_t opaque) override
+  {
+    if (opcode == 0xb5) {
+      bootstrap_done_ = true;
+      enqueue_response(
+        opcode,
+        0,
+        opaque,
+        R"({"revEpoch":1,"rev":1,"nodesExt":[{"thisNode":true,"hostname":"127.0.0.1","nodeUUID":"uuid-initial","services":{"kv":11210}}]})",
+        0x01);
+      return;
+    }
+    fake_mcbp_stream::on_bootstrap_frame(opcode, opaque);
+  }
+
+private:
+  int remaining_failures_{ 0 };
+};
+
+void
+diag_info_and_endpoint_accessors_are_safe_under_concurrent_traffic([[maybe_unused]] context& ctx)
+{
+  auto boot_promise = std::make_shared<std::promise<std::error_code>>();
+  auto boot_future = boot_promise->get_future();
+  auto answered = std::make_shared<std::atomic_int>(0);
+  auto all_done = std::make_shared<std::promise<void>>();
+  auto all_done_future = all_done->get_future();
+
+  asio::io_context io{};
+  auto session = make_plain_session(
+    io,
+    std::make_unique<flaky_metadata_stream>(io, 3),
+    "couchbase://127.0.0.1:11210,127.0.0.1:11211",
+    [](couchbase::core::cluster_options& opts) {
+      opts.bootstrap_timeout = scaled_budget(std::chrono::seconds(5));
+    },
+    "");
+  const drain_on_exit drain{ session, io };
+
+  // Start the off-strand reader before bootstrap() so it races pre-bootstrap reconnects and
+  // initial configuration publication (session_info_mutex_ + configured_ release/acquire).
+  std::atomic_bool stop_readers{ false };
+  struct reader_join_guard {
+    std::atomic_bool& stop;
+    std::thread thread;
+    ~reader_join_guard()
+    {
+      stop.store(true, std::memory_order_release);
+      if (thread.joinable()) {
+        thread.join();
+      }
+    }
+  };
+  reader_join_guard reader{ stop_readers, std::thread([&]() {
+                              while (!stop_readers.load(std::memory_order_acquire)) {
+                                static_cast<void>(session.diag_info());
+                                static_cast<void>(session.remote_address());
+                                static_cast<void>(session.local_address());
+                                static_cast<void>(session.bootstrap_address());
+                                static_cast<void>(session.log_prefix());
+                                static_cast<void>(session.node_uuid());
+                                static_cast<void>(session.canonical_hostname());
+                                static_cast<void>(session.canonical_port_number());
+                                // Pace iterations so single-core emulation schedules io_context
+                                // workers while still exercising concurrent reads under TSan.
+                                std::this_thread::sleep_for(std::chrono::microseconds(200));
+                              }
+                            }) };
+
+  session.bootstrap(
+    [boot_promise](std::error_code ec, const couchbase::core::topology::configuration&) mutable {
+      boot_promise->set_value(ec);
+    });
+
+  scoped_io_threads pool{ io, 2 };
+
+  assert_eq(boot_future.wait_for(scaled_budget(std::chrono::seconds(5))),
+            std::future_status::ready,
+            "session bootstrapped after reconnects");
+  assert_false(static_cast<bool>(boot_future.get()), "bootstrap succeeded");
+
+  constexpr int ops = 200;
+  for (int i = 0; i < ops; ++i) {
+    const auto opaque = session.next_opaque();
+    session.write_and_subscribe(
+      opaque,
+      make_minimal_mcbp_frame(0x00, opaque),
+      [answered, all_done](std::error_code,
+                           couchbase::retry_reason,
+                           couchbase::core::io::mcbp_message&&,
+                           const std::optional<couchbase::core::key_value_error_map_info>&) {
+        if (answered->fetch_add(1, std::memory_order_acq_rel) + 1 == ops) {
+          all_done->set_value();
+        }
+      });
+  }
+
+  const auto status = all_done_future.wait_for(scaled_budget(std::chrono::seconds(2)));
+  stop_readers.store(true, std::memory_order_release);
+  if (reader.thread.joinable()) {
+    reader.thread.join();
+  }
+
+  session.stop(couchbase::retry_reason::do_not_retry);
+  pool.join();
+
+  assert_eq(status, std::future_status::ready, "all concurrent operations answered");
+  assert_eq(answered->load(std::memory_order_acquire), ops, "exact count answered");
+  assert_eq(session.node_uuid(), std::string{ "uuid-initial" }, "node_uuid published cleanly");
+}
+
+void
+ping_racing_off_strand_stop_completes_and_releases_session([[maybe_unused]] context& ctx)
+{
+  for (int iter = 0; iter < 40; ++iter) {
+    auto boot_promise = std::make_shared<std::promise<std::error_code>>();
+    auto boot_future = boot_promise->get_future();
+
+    asio::io_context io{};
+    auto session = make_plain_session(io, std::make_unique<fake_mcbp_stream>(io, 40004));
+    const drain_on_exit drain{ session, io };
+    session.bootstrap(
+      [boot_promise](std::error_code ec, const couchbase::core::topology::configuration&) mutable {
+        boot_promise->set_value(ec);
+      });
+
+    scoped_io_threads pool{ io, 4 };
+    assert_eq(boot_future.wait_for(scaled_budget(std::chrono::seconds(2))),
+              std::future_status::ready,
+              "session bootstrapped");
+    assert_false(static_cast<bool>(boot_future.get()), "bootstrap succeeded");
+
+    auto r1 = std::make_shared<capturing_ping_reporter>();
+    auto r2 = std::make_shared<capturing_ping_reporter>();
+    std::atomic<int> ready{ 0 };
+    std::thread pinger([&]() {
+      ready.fetch_add(1, std::memory_order_acq_rel);
+      while (ready.load(std::memory_order_acquire) < 2) {
+        std::this_thread::yield();
+      }
+      session.ping(r1, scaled_budget(std::chrono::seconds(5)));
+      session.ping(r2, scaled_budget(std::chrono::seconds(5)));
+    });
+    std::thread stopper([&]() {
+      ready.fetch_add(1, std::memory_order_acq_rel);
+      while (ready.load(std::memory_order_acquire) < 2) {
+        std::this_thread::yield();
+      }
+      session.stop(couchbase::retry_reason::do_not_retry);
+    });
+    pinger.join();
+    stopper.join();
+    pool.join();
+
+    // Every ping initiated across the stop race must report (ok or error), never hang or leak.
+    assert_true(r1->wait_for(scaled_budget(std::chrono::seconds(2))).has_value(),
+                "first racing ping reported");
+    assert_true(r2->wait_for(scaled_budget(std::chrono::seconds(2))).has_value(),
+                "second racing ping reported");
+  }
+}
+
+// Stalls the first pre-bootstrap read until connection_deadline_ expires and injects an IO error
+// on that read so stop(socket_closed_while_in_flight) races the queued login timeout.
+class login_timeout_race_stream : public fake_mcbp_stream
+{
+public:
+  login_timeout_race_stream(asio::io_context& ctx,
+                            std::chrono::milliseconds stall,
+                            std::shared_ptr<std::atomic_int> connects)
+    : fake_mcbp_stream(ctx, 40005)
+    , stall_(stall)
+    , connects_(std::move(connects))
+  {
+  }
+
+  void async_connect(
+    const asio::ip::tcp::resolver::results_type::endpoint_type& endpoint,
+    const std::string& hostname,
+    couchbase::core::utils::movable_function<void(std::error_code)>&& handler) override
+  {
+    const int attempt = connects_->fetch_add(1, std::memory_order_acq_rel) + 1;
+    first_attempt_ = (attempt == 1);
+    fake_mcbp_stream::async_connect(endpoint, hostname, std::move(handler));
+  }
+
+  void async_write(
+    couchbase::core::io::const_buffer_span buffers,
+    couchbase::core::utils::movable_function<void(std::error_code, std::size_t)>&& handler) override
+  {
+    if (first_attempt_) {
+      // Stall past connection_deadline_ so its timeout queues before the IO error triggers
+      // pre-bootstrap stop(socket_closed_while_in_flight).
+      first_attempt_ = false;
+      std::this_thread::sleep_for(stall_);
+      asio::post(strand_, [handler = std::move(handler)]() mutable {
+        handler(asio::error::connection_reset, 0);
+      });
+      return;
+    }
+    fake_mcbp_stream::async_write(buffers, std::move(handler));
+  }
+
+private:
+  std::chrono::milliseconds stall_;
+  std::shared_ptr<std::atomic_int> connects_;
+  bool first_attempt_{ false };
+};
+
+void
+pre_bootstrap_io_error_with_queued_login_timeout_reconnects_once([[maybe_unused]] context& ctx)
+{
+  auto connects = std::make_shared<std::atomic_int>(0);
+  const auto kv_timeout = scaled_budget(std::chrono::milliseconds(30));
+
+  asio::io_context io{};
+  auto session = make_plain_session(io,
+                                    std::make_unique<login_timeout_race_stream>(
+                                      io, kv_timeout + std::chrono::milliseconds(20), connects),
+                                    "couchbase://127.0.0.1:11210,127.0.0.1:11210",
+                                    [kv_timeout](couchbase::core::cluster_options& opts) {
+                                      opts.key_value_timeout = kv_timeout;
+                                      opts.bootstrap_timeout =
+                                        scaled_budget(std::chrono::seconds(2));
+                                    });
+  bool boot_called = false;
+  std::error_code boot_ec{};
+  const drain_on_exit drain{ session, io };
+
+  session.bootstrap([&](std::error_code ec, const couchbase::core::topology::configuration&) {
+    boot_called = true;
+    boot_ec = ec;
+  });
+
+  const auto deadline = std::chrono::steady_clock::now() + scaled_budget(std::chrono::seconds(2));
+  while (!boot_called && std::chrono::steady_clock::now() < deadline) {
+    io.run_one_for(std::chrono::milliseconds(10));
+  }
+
+  assert_true(boot_called, "bootstrap completed on reconnect");
+  assert_false(static_cast<bool>(boot_ec), "bootstrap succeeded");
+  assert_eq(connects->load(std::memory_order_acquire),
+            2,
+            "queued login timeout did not trigger a duplicate third connect");
+}
 } // namespace
 
 auto
@@ -1732,6 +2603,13 @@ tests() -> test_suite
       { CASE(concurrent_priority_submission_cannot_overtake_pending_bootstrap_drain),
         {},
         timeout::network },
+      { CASE(stopping_session_with_pending_queue_request_does_not_deadlock_with_cancel) },
+      { CASE(aborted_write_buffers_and_stale_reads_are_safe_across_reconnect) },
+      { CASE(queued_connection_and_bootstrap_deadlines_do_not_stop_bootstrapped_session) },
+      { CASE(concurrent_pings_time_out_independently_and_cancel_timers_on_reply) },
+      { CASE(diag_info_and_endpoint_accessors_are_safe_under_concurrent_traffic) },
+      { CASE(ping_racing_off_strand_stop_completes_and_releases_session) },
+      { CASE(pre_bootstrap_io_error_with_queued_login_timeout_reconnects_once) },
     },
   };
 }

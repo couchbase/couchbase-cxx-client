@@ -970,14 +970,13 @@ private:
     inherited_.add(sock);
     sockets_.push_back(sock);
 
-    auto on_done = [self = shared_from_this(), sock](std::error_code ec) mutable {
-      auto strand = self->strand_;
-      asio::post(strand, [self = std::move(self), sock = std::move(sock), ec]() mutable {
-        self->on_attempt_done(std::move(sock), ec);
-      });
-    };
-
     if (dialer_) {
+      auto on_done = [self = shared_from_this(), sock](std::error_code ec) mutable {
+        auto strand = self->strand_;
+        asio::post(strand, [self = std::move(self), sock = std::move(sock), ec]() mutable {
+          self->on_attempt_done(std::move(sock), ec);
+        });
+      };
       dialer_(sock, endpoint_, attempt_index, std::move(on_done));
       return;
     }
@@ -985,12 +984,14 @@ private:
     std::error_code open_ec{};
     sock->open(endpoint_.protocol(), open_ec);
     if (open_ec) {
-      asio::post(strand_, [on_done = std::move(on_done), open_ec]() mutable {
-        on_done(open_ec);
+      asio::post(strand_, [self = shared_from_this(), sock = std::move(sock), open_ec]() mutable {
+        self->on_attempt_done(std::move(sock), open_ec);
       });
       return;
     }
-    sock->async_connect(endpoint_, std::move(on_done));
+    sock->async_connect(endpoint_, [self = shared_from_this(), sock](std::error_code ec) mutable {
+      self->on_attempt_done(std::move(sock), ec);
+    });
   }
 
   void on_attempt_done(std::shared_ptr<asio::ip::tcp::socket> sock, std::error_code ec)
@@ -1123,7 +1124,9 @@ plain_stream_impl::close(utils::movable_function<void(std::error_code)>&& handle
   const auto target_gen = slot_->generation.load(std::memory_order_acquire);
   slot_->closed_generation.store(target_gen, std::memory_order_release);
   slot_->open.store(false, std::memory_order_release);
-  // A read pending on the closed socket captured the old id, so mcbp_session ignores its error.
+  // A read or write pending on the closed socket captured the old generation, so mcbp_session
+  // ignores its completion.
+  advance_generation();
   id_ = utils::random_hex_id();
   return asio::post(
     strand_,
@@ -1285,7 +1288,9 @@ plain_stream_impl::async_write(
   utils::movable_function<void(std::error_code, std::size_t)>&& handler)
 {
   if (!is_open() || !slot_->stream || !slot_->stream->is_open()) {
-    return handler(asio::error::bad_descriptor, {});
+    return asio::post(strand_, [handler = std::move(handler)]() mutable {
+      handler(asio::error::bad_descriptor, {});
+    });
   }
   auto stream = slot_->stream;
   return asio::async_write(
@@ -1302,7 +1307,9 @@ plain_stream_impl::async_read_some(
   utils::movable_function<void(std::error_code, std::size_t)>&& handler)
 {
   if (!is_open() || !slot_->stream || !slot_->stream->is_open()) {
-    return handler(asio::error::bad_descriptor, {});
+    return asio::post(strand_, [handler = std::move(handler)]() mutable {
+      handler(asio::error::bad_descriptor, {});
+    });
   }
   auto stream = slot_->stream;
   return stream->async_read_some(
@@ -1359,7 +1366,9 @@ tls_stream_impl::close(utils::movable_function<void(std::error_code)>&& handler)
   const auto target_gen = slot_->generation.load(std::memory_order_acquire);
   slot_->closed_generation.store(target_gen, std::memory_order_release);
   slot_->open.store(false, std::memory_order_release);
-  // A read pending on the closed socket captured the old id, so mcbp_session ignores its error.
+  // A read or write pending on the closed socket captured the old generation, so mcbp_session
+  // ignores its completion.
+  advance_generation();
   id_ = utils::random_hex_id();
   return asio::post(
     strand_,
@@ -1499,6 +1508,7 @@ tls_stream_impl::async_connect_staggered(
         slot->open.store(false, std::memory_order_release);
         return handler(asio::error::operation_aborted);
       }
+      slot->reached_tls = false;
       if (auto prev = slot->active_connect.lock(); prev) {
         slot->active_connect.reset();
         prev->cancel();
@@ -1543,6 +1553,7 @@ tls_stream_impl::async_connect_staggered(
           inherited.add(ssl_stream, std::shared_ptr<std::atomic<bool>>(slot, &slot->open));
           slot->open.store(ssl_stream->lowest_layer().is_open(), std::memory_order_release);
           apply_tcp_socket_options(ssl_stream->lowest_layer(), socket_options, prefix);
+          slot->reached_tls = true;
           if (auto ec_identity = configure_tls_handshake(*ssl_stream, hostname); ec_identity) {
             return handler(ec_identity);
           }
@@ -1565,7 +1576,9 @@ tls_stream_impl::async_write(const_buffer_span buffers,
                              utils::movable_function<void(std::error_code, std::size_t)>&& handler)
 {
   if (!is_open() || !slot_->stream || !slot_->stream->lowest_layer().is_open()) {
-    return handler(asio::error::bad_descriptor, {});
+    return asio::post(strand_, [handler = std::move(handler)]() mutable {
+      handler(asio::error::bad_descriptor, {});
+    });
   }
   auto stream = slot_->stream;
   return asio::async_write(
@@ -1582,7 +1595,9 @@ tls_stream_impl::async_read_some(
   utils::movable_function<void(std::error_code, std::size_t)>&& handler)
 {
   if (!is_open() || !slot_->stream || !slot_->stream->lowest_layer().is_open()) {
-    return handler(asio::error::bad_descriptor, {});
+    return asio::post(strand_, [handler = std::move(handler)]() mutable {
+      handler(asio::error::bad_descriptor, {});
+    });
   }
   auto stream = slot_->stream;
   return stream->async_read_some(

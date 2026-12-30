@@ -43,6 +43,7 @@
 #include <couchbase/durability_level.hxx>
 #include <couchbase/error_codes.hxx>
 
+#include <asio/defer.hpp>
 #include <asio/dispatch.hpp>
 #include <asio/io_context.hpp>
 #include <asio/steady_timer.hpp>
@@ -426,14 +427,14 @@ struct mcbp_command
         if (self->strand_.running_in_this_thread()) {
           return handler(ec, reason, std::move(msg), std::move(error_info));
         }
-        asio::dispatch(self->strand_,
-                       [handler = std::move(handler),
-                        ec,
-                        reason,
-                        msg = std::move(msg),
-                        error_info = std::move(error_info)]() mutable {
-                         handler(ec, reason, std::move(msg), std::move(error_info));
-                       });
+        asio::defer(self->strand_,
+                    [handler = std::move(handler),
+                     ec,
+                     reason,
+                     msg = std::move(msg),
+                     error_info = std::move(error_info)]() mutable {
+                      handler(ec, reason, std::move(msg), std::move(error_info));
+                    });
       };
     } else {
       return std::forward<Handler>(handler);
@@ -1145,7 +1146,7 @@ private:
     if (handler) {
       if (!telemetry_recorder) {
         telemetry_recorder = manager_->app_telemetry_meter()->value_recorder(
-          session_readable && session_ ? session_->node_uuid() : "", manager_->name());
+          session_readable && session_ ? session_->node_uuid() : std::string{}, manager_->name());
       }
       telemetry_recorder->update_counter(app_telemetry_counter::kv_r_total);
       if (ec == errc::common::unambiguous_timeout || ec == errc::common::ambiguous_timeout) {

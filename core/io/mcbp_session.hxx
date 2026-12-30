@@ -145,7 +145,7 @@ public:
   [[nodiscard]] auto supported_features() const -> std::vector<protocol::hello_feature>;
   [[nodiscard]] auto unit_test_api() const -> mcbp_session_unit_test_api;
   [[nodiscard]] auto id() const -> const std::string&;
-  [[nodiscard]] auto node_uuid() const -> const std::string&;
+  [[nodiscard]] auto node_uuid() const -> std::string;
   // Resolve the app_telemetry recorder for this connection, cached per connection and re-resolved
   // only when the meter's generation changes (see app_telemetry_recorder_cache).
   [[nodiscard]] auto app_telemetry_recorder(app_telemetry_meter& meter,
@@ -159,11 +159,11 @@ public:
   [[nodiscard]] auto remote_hostname() const -> std::string;
   [[nodiscard]] auto remote_port() const -> std::uint16_t;
   [[nodiscard]] auto local_address() const -> std::string;
-  [[nodiscard]] auto bootstrap_address() const -> const std::string&;
-  [[nodiscard]] auto bootstrap_hostname() const -> const std::string&;
-  [[nodiscard]] auto bootstrap_port() const -> const std::string&;
+  [[nodiscard]] auto bootstrap_address() const -> std::string;
+  [[nodiscard]] auto bootstrap_hostname() const -> std::string;
+  [[nodiscard]] auto bootstrap_port() const -> std::string;
   [[nodiscard]] auto bootstrap_port_number() const -> std::uint16_t;
-  [[nodiscard]] auto canonical_hostname() const -> const std::string&;
+  [[nodiscard]] auto canonical_hostname() const -> std::string;
   [[nodiscard]] auto canonical_port_number() const -> std::uint16_t;
   void write_and_flush(std::vector<std::byte>&& buffer);
   void write_and_subscribe(const std::shared_ptr<mcbp::queue_request>& request,

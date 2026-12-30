@@ -261,6 +261,26 @@ stage_priority_preserves_order_ahead_of_regular_and_later_priority_enqueues(
   assert_eq(queue.writing()[0][0], std::byte{ 0x01 }, "regular KV frame R trails");
   assert_false(queue.finish_writing(), "queue returns to idle");
 }
+
+void
+writing_batch_keeps_payload_storage_alive_across_reset([[maybe_unused]] context& ctx)
+{
+  mcbp_output_queue queue;
+  static_cast<void>(queue.enqueue(byte_buffer(std::byte{ 0x5a }, 256)));
+  auto retained = queue.begin_writing_batch();
+  assert_true(retained != nullptr, "first batch claimed");
+
+  const auto* original_ptr = retained->at(0).data();
+
+  queue.reset();
+  static_cast<void>(queue.enqueue(byte_buffer(std::byte{ 0x3c }, 256)));
+  assert_true(queue.begin_writing(), "new batch claimed after reset");
+
+  assert_eq(retained->size(), std::size_t{ 1 }, "retained batch keeps its entry across reset");
+  assert_eq(retained->at(0).data(), original_ptr, "retained payload buffer address is unchanged");
+  assert_eq(retained->at(0).front(), std::byte{ 0x5a }, "retained payload bytes stay intact");
+  assert_eq(queue.writing()[0].front(), std::byte{ 0x3c }, "new batch uses distinct storage");
+}
 } // namespace
 
 auto
@@ -281,6 +301,7 @@ tests() -> test_suite
       { CASE(priority_buffers_flush_ahead_of_unsent_regular_buffers_without_cutting_in_flight) },
       { CASE(priority_enqueue_arms_idle_queue_and_reset_clears_priority_buffers) },
       { CASE(stage_priority_preserves_order_ahead_of_regular_and_later_priority_enqueues) },
+      { CASE(writing_batch_keeps_payload_storage_alive_across_reset) },
     },
   };
 }
