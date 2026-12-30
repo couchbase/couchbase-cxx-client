@@ -32,7 +32,11 @@
 
 #include "core/operations.hxx"
 
+#include "core/analytics_stream.hxx"
 #include "core/cluster.hxx"
+#include "core/impl/observability_recorder.hxx"
+#include "core/impl/query.hxx"
+#include "core/query_stream.hxx"
 
 #include "core/cluster_credentials.hxx"
 #include "core/origin.hxx"
@@ -43,6 +47,7 @@
 
 #include <couchbase/admin/bucket/v1/bucket.grpc.pb.h>
 #include <couchbase/best_effort_retry_strategy.hxx>
+#include <couchbase/fail_fast_retry_strategy.hxx>
 
 #include <asio/executor_work_guard.hpp>
 #include <asio/io_context.hpp>
@@ -87,6 +92,7 @@ class retry_query_service final : public query_v1::QueryService::Service
 {
 public:
   std::atomic<int> retry_calls{ 0 };
+  std::atomic<int> retry_with_row_calls{ 0 };
   std::atomic<int> fatal_calls{ 0 };
   std::atomic<int> stream_calls{ 0 };
   std::atomic<int> always_fail_calls{ 0 };
@@ -135,6 +141,18 @@ public:
       batch.add_rows("{\"row\":1}");
       writer->Write(batch);
       return { grpc::StatusCode::UNAVAILABLE, "dropped mid-stream" };
+    }
+    if (request->statement() == "retry-with-row") {
+      if (++retry_with_row_calls == 1) {
+        return { grpc::StatusCode::UNAVAILABLE, "try again" };
+      }
+      query_v1::QueryResponse batch;
+      batch.add_rows("{\"row\":42}");
+      auto* meta = batch.mutable_meta_data();
+      meta->set_request_id("req-row");
+      meta->set_status(query_v1::QueryResponse_MetaData_Status_STATUS_SUCCESS);
+      writer->Write(batch);
+      return grpc::Status::OK;
     }
     if (++retry_calls == 1) {
       return { grpc::StatusCode::UNAVAILABLE, "try again" };
@@ -1534,6 +1552,261 @@ non_kv_timer_expiry_after_stopped_does_not_redispatch_rpc([[maybe_unused]] conte
             "expired query timer after stopped_ dispatches zero new RPCs");
 }
 
+void
+per_operation_retry_strategy_and_streaming_guard_on_couchbase2([[maybe_unused]] context& ctx)
+{
+  class recording_strategy final : public couchbase::retry_strategy
+  {
+  public:
+    struct call_info {
+      std::string identifier{};
+      bool idempotent{ false };
+      std::size_t attempts{ 0 };
+      couchbase::retry_reason reason{ couchbase::retry_reason::do_not_retry };
+    };
+
+    auto retry_after(const couchbase::retry_request& request, couchbase::retry_reason reason)
+      -> couchbase::retry_action override
+    {
+      const std::scoped_lock lock(mutex_);
+      calls_.push_back({
+        request.identifier(),
+        request.idempotent(),
+        request.retry_attempts(),
+        reason,
+      });
+      return couchbase::retry_action{ 1ms };
+    }
+
+    [[nodiscard]] auto to_string() const -> std::string override
+    {
+      return "recording_strategy";
+    }
+
+    [[nodiscard]] auto calls() const -> std::vector<call_info>
+    {
+      const std::scoped_lock lock(mutex_);
+      return calls_;
+    }
+
+  private:
+    mutable std::mutex mutex_{};
+    std::vector<call_info> calls_{};
+  };
+
+  retry_query_service service;
+  pin_callback_queue();
+  grpc::ServerBuilder builder;
+  int port = 0;
+  builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+  builder.RegisterService(&service);
+  auto server = builder.BuildAndStart();
+
+  asio::io_context io;
+  auto guard = asio::make_work_guard(io);
+  std::thread io_thread([&io]() {
+    io.run();
+  });
+
+  std::error_code open_ec_1{};
+  ops::query_response res_1{};
+  std::vector<recording_strategy::call_info> calls_1{};
+  ops::query_response row_cb_res{};
+  std::vector<std::string> delivered_rows{};
+  ops::search_response search_res{};
+  couchbase::core::error_context::query qctx{};
+  couchbase::error prepared_qstream_err{};
+  couchbase::core::error_context::analytics actx{};
+  std::error_code open_ec_2{};
+  ops::query_response res_2{};
+  int fail_fast_calls = 0;
+
+  // 1. Cluster default is fail_fast; per-op custom strategy overrides it and observes
+  // idempotency + client_context_id.
+  {
+    couchbase::core::cluster cluster{ io };
+    auto conn = parse_connection_string("couchbase2://127.0.0.1:" + std::to_string(port));
+    origin cluster_origin{ cluster_credentials{}, conn };
+    cluster_origin.options().enable_tls = false;
+    cluster_origin.options().default_retry_strategy_ = couchbase::make_fail_fast_retry_strategy();
+
+    auto opened = std::make_shared<std::promise<std::error_code>>();
+    cluster.open(cluster_origin, [opened](std::error_code ec) {
+      opened->set_value(ec);
+    });
+    open_ec_1 = opened->get_future().get();
+
+    auto custom = std::make_shared<recording_strategy>();
+    ops::query_request req{};
+    req.statement = "retry";
+    req.readonly = true;
+    req.client_context_id = "ps-per-op-1";
+    req.retry_strategy = custom;
+    req.timeout = 5s;
+
+    auto done = std::make_shared<std::promise<ops::query_response>>();
+    cluster.execute(std::move(req), [done](ops::query_response r) {
+      done->set_value(std::move(r));
+    });
+    res_1 = done->get_future().get();
+    calls_1 = custom->calls();
+
+    // Retrying query_request with row_callback preserves the callback across attempts.
+    {
+      ops::query_request row_req{};
+      row_req.statement = "retry-with-row";
+      row_req.readonly = true;
+      row_req.retry_strategy = std::make_shared<recording_strategy>();
+      row_req.timeout = 5s;
+      row_req.row_callback = [&delivered_rows](std::string row) {
+        delivered_rows.push_back(std::move(row));
+        return stream_control::next_row;
+      };
+      auto rdone = std::make_shared<std::promise<ops::query_response>>();
+      cluster.execute(std::move(row_req), [rdone](ops::query_response r) {
+        rdone->set_value(std::move(r));
+      });
+      row_cb_res = rdone->get_future().get();
+    }
+
+    // search_request does not transmit client_context_id over Protostellar, so
+    // execute_protostellar_http must not fabricate one onto the request/error context.
+    {
+      ops::search_request sreq{};
+      sreq.index_name = "idx";
+      sreq.query = "{}";
+      sreq.timeout = 5s;
+      auto sdone = std::make_shared<std::promise<ops::search_response>>();
+      cluster.execute(std::move(sreq), [sdone](ops::search_response r) {
+        sdone->set_value(std::move(r));
+      });
+      search_res = sdone->get_future().get();
+    }
+
+    // Streaming query/analytics reject upfront with feature_not_available on couchbase2://,
+    // including public dispatch_query_stream with adhoc(false).
+    {
+      ops::query_request qstream{};
+      qstream.statement = "SELECT 1";
+      qstream.client_context_id = "ps-qs-1";
+      auto qdone = std::make_shared<std::promise<couchbase::core::error_context::query>>();
+      cluster.query_stream(
+        std::move(qstream),
+        [qdone](couchbase::core::query_stream, couchbase::core::error_context::query err_ctx) {
+          qdone->set_value(std::move(err_ctx));
+        });
+      qctx = qdone->get_future().get();
+    }
+    {
+      ops::query_request qstream_prepared{};
+      qstream_prepared.statement = "SELECT 1";
+      qstream_prepared.adhoc = false;
+      qstream_prepared.client_context_id = "ps-qs-prep";
+      auto obs_rec = couchbase::core::impl::observability_recorder::create(
+        "query", {}, cluster.tracer(), cluster.meter());
+      auto pdone = std::make_shared<std::promise<couchbase::error>>();
+      couchbase::core::impl::dispatch_query_stream(
+        cluster,
+        std::move(qstream_prepared),
+        std::move(obs_rec),
+        [pdone](couchbase::error err, couchbase::query_stream_result) {
+          pdone->set_value(std::move(err));
+        });
+      prepared_qstream_err = pdone->get_future().get();
+    }
+    {
+      ops::analytics_request astream{};
+      astream.statement = "SELECT 1";
+      astream.client_context_id = "ps-as-1";
+      auto adone = std::make_shared<std::promise<couchbase::core::error_context::analytics>>();
+      cluster.analytics_query_stream(std::move(astream),
+                                     [adone](couchbase::core::analytics_stream,
+                                             couchbase::core::error_context::analytics err_ctx) {
+                                       adone->set_value(std::move(err_ctx));
+                                     });
+      actx = adone->get_future().get();
+    }
+
+    auto closed = std::make_shared<std::promise<void>>();
+    cluster.close([closed]() {
+      closed->set_value();
+    });
+    closed->get_future().get();
+  }
+
+  // 2. Per-op fail_fast overrides cluster best_effort default on couchbase2://.
+  {
+    service.always_fail_calls.store(0);
+    couchbase::core::cluster cluster{ io };
+    auto conn = parse_connection_string("couchbase2://127.0.0.1:" + std::to_string(port));
+    origin cluster_origin{ cluster_credentials{}, conn };
+    cluster_origin.options().enable_tls = false;
+    cluster_origin.options().default_retry_strategy_ = couchbase::make_best_effort_retry_strategy();
+
+    auto opened = std::make_shared<std::promise<std::error_code>>();
+    cluster.open(cluster_origin, [opened](std::error_code ec) {
+      opened->set_value(ec);
+    });
+    open_ec_2 = opened->get_future().get();
+
+    ops::query_request req{};
+    req.statement = "always-fail";
+    req.retry_strategy = couchbase::make_fail_fast_retry_strategy();
+    req.timeout = 5s;
+
+    auto done = std::make_shared<std::promise<ops::query_response>>();
+    cluster.execute(std::move(req), [done](ops::query_response r) {
+      done->set_value(std::move(r));
+    });
+    res_2 = done->get_future().get();
+    fail_fast_calls = service.always_fail_calls.load();
+
+    auto closed = std::make_shared<std::promise<void>>();
+    cluster.close([closed]() {
+      closed->set_value();
+    });
+    closed->get_future().get();
+  }
+
+  guard.reset();
+  io_thread.join();
+  server->Shutdown();
+  server->Wait();
+
+  assert_false(static_cast<bool>(open_ec_1), "open(couchbase2://) succeeds");
+  assert_false(static_cast<bool>(res_1.ctx.ec),
+               "per-op custom strategy overrides fail_fast cluster default on couchbase2://");
+  assert_eq(res_1.ctx.retry_attempts, std::size_t{ 1 }, "one retry recorded");
+  assert_eq(calls_1.size(), std::size_t{ 1 }, "custom strategy called once");
+  assert_true(calls_1[0].idempotent, "readonly=true query propagates idempotent()=true");
+  assert_eq(calls_1[0].identifier, std::string{ "ps-per-op-1" }, "identifier matches context id");
+  assert_false(static_cast<bool>(row_cb_res.ctx.ec),
+               "query_request with row_callback retries and succeeds on couchbase2://");
+  assert_eq(row_cb_res.ctx.retry_attempts, std::size_t{ 1 }, "row_callback query recorded 1 retry");
+  assert_eq(delivered_rows.size(), std::size_t{ 1 }, "row_callback delivered row on retry");
+  assert_eq(delivered_rows[0], std::string{ "{\"row\":42}" }, "row_callback payload intact");
+  assert_true(search_res.ctx.client_context_id.empty(),
+              "search_request without client_context_id does not receive a fabricated UUID");
+  assert_eq(qctx.ec,
+            std::error_code{ couchbase::errc::common::feature_not_available },
+            "query_stream rejects couchbase2:// upfront");
+  assert_eq(qctx.client_context_id, std::string{ "ps-qs-1" }, "query_stream keeps context id");
+  assert_eq(prepared_qstream_err.ec(),
+            std::error_code{ couchbase::errc::common::feature_not_available },
+            "public dispatch_query_stream with adhoc(false) rejects couchbase2:// upfront");
+  assert_eq(actx.ec,
+            std::error_code{ couchbase::errc::common::feature_not_available },
+            "analytics_query_stream rejects couchbase2:// upfront");
+  assert_eq(
+    actx.client_context_id, std::string{ "ps-as-1" }, "analytics_query_stream keeps context id");
+  assert_false(static_cast<bool>(open_ec_2), "second open(couchbase2://) succeeds");
+  assert_eq(res_2.ctx.ec,
+            std::error_code{ couchbase::errc::common::temporary_failure },
+            "per-op fail_fast declines retry on couchbase2://");
+  assert_eq(res_2.ctx.retry_attempts, std::size_t{ 0 }, "per-op fail_fast records 0 retries");
+  assert_eq(fail_fast_calls, 1, "per-op fail_fast dispatches exactly one RPC");
+}
+
 } // namespace
 
 auto
@@ -1558,6 +1831,7 @@ tests() -> test_suite
       { CASE(non_kv_execute_after_close_preserves_client_context_id), {}, timeout::slow },
       { CASE(non_kv_huge_and_negative_retry_delays_are_clamped_safely), {}, timeout::slow },
       { CASE(non_kv_timer_expiry_after_stopped_does_not_redispatch_rpc), {}, timeout::slow },
+      { CASE(per_operation_retry_strategy_and_streaming_guard_on_couchbase2), {}, timeout::slow },
     },
   };
 }
