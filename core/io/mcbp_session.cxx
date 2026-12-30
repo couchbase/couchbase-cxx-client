@@ -2550,6 +2550,28 @@ public:
       }
       return std::nullopt;
     }
+    const auto rev = config.revision();
+    // Claim the revision only while listener delivery is in flight and only when the bucket can
+    // apply the map (ketama or non-empty vbmap). An empty map was rejected above.
+    const bool bucket_applicable = usable(config);
+    // Keep config_ on a bucket session when an inapplicable mapless config arrives, so a valid
+    // config of the same revision still passes the checks above. Deliver each newer mapless
+    // revision once so the bucket rejects it and schedules a poll.
+    const bool keep_existing_map =
+      config_ && bucket_name_.has_value() && usable(*config_) && !bucket_applicable;
+    if (keep_existing_map) {
+      if (!notify_listeners) {
+        return std::nullopt;
+      }
+      if (last_mapless_rev_ && !(*last_mapless_rev_ < rev)) {
+        const auto rev_str = config.rev_str();
+        lock.unlock();
+        CB_LOG_TRACE("{} received a configuration without a vbucket map again (rev={}), ignoring",
+                     log_prefix_,
+                     rev_str);
+        return std::nullopt;
+      }
+    }
     bool this_node_found = false;
     for (auto& node : config.nodes) {
       if (node.hostname.empty()) {
@@ -2576,27 +2598,14 @@ public:
         }
       }
     }
-    const auto received = std::make_shared<const topology::configuration>(std::move(config));
-    const auto rev = received->revision();
-    // Claim the revision only while listener delivery is in flight and only when the bucket can
-    // apply the map (ketama or non-empty vbmap). An empty map was rejected above.
-    const bool bucket_applicable =
-      received->node_locator == topology::configuration::node_locator_type::ketama ||
-      received->vbmap;
-    if (config_ && config_->vbmap && !bucket_applicable) {
-      // The bucket rejects this config and schedules a poll. It does not replace config_, or the
-      // valid config of the same revision would be ignored as a duplicate. The checks above compare
-      // with config_, so last_mapless_rev_ prevents a repeated delivery.
-      if (last_mapless_rev_ && !(*last_mapless_rev_ < rev)) {
-        CB_LOG_TRACE("{} received a configuration without a vbucket map again (rev={}), ignoring",
-                     log_prefix_,
-                     received->rev_str());
-        return std::nullopt;
-      }
-      last_mapless_rev_ = rev;
+    const topology::configuration* delivered{ nullptr };
+    if (keep_existing_map) {
+      delivered = &config;
     } else {
-      config_ = received;
+      config_ = std::make_shared<const topology::configuration>(std::move(config));
       last_rejected_network_rev_.reset();
+      last_mapless_rev_.reset();
+      delivered = config_.get();
     }
     const auto applied = applied_revision_;
     const auto applied_gen = applied_revision_generation_;
@@ -2606,11 +2615,14 @@ public:
       configured_ = true;
     }
     if (!notify_listeners) {
-      return *received;
+      return *delivered;
     }
     {
       const std::scoped_lock listeners_lock(session_info_mutex_);
       if (!stopped_) {
+        if (keep_existing_map && !config_listeners_.empty()) {
+          last_mapless_rev_ = rev;
+        }
         pending_revision_claims_.erase(std::remove_if(pending_revision_claims_.begin(),
                                                       pending_revision_claims_.end(),
                                                       [](const auto& entry) {
@@ -2626,7 +2638,7 @@ public:
           asio::post(ctx_,
                      [weak_self = weak_from_this(),
                       listener,
-                      c = *received,
+                      c = *delivered,
                       claim = std::move(claim)]() mutable {
                        if (auto self = weak_self.lock(); self != nullptr && !self->stopped_) {
                          listener->update_config(std::move(c));
@@ -2638,7 +2650,7 @@ public:
         }
       }
     }
-    return *received;
+    return *delivered;
   }
 
   void handle_not_my_vbucket(const io::mcbp_message& msg)
