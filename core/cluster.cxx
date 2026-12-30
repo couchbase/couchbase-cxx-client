@@ -4254,6 +4254,7 @@ private:
       stats_collector_ = std::make_shared<stats::periodic_stats_collector>(
         ctx_, id_, origin_.options().periodic_stats);
       stats_collector_->start();
+      session_manager_->set_stats_collector(stats_collector_);
     }
     return true;
   }
