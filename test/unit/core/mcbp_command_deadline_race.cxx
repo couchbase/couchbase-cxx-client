@@ -361,10 +361,12 @@ public:
   {
     other_session_.emplace(make_session("127.0.0.2", "other-node-uuid"));
     other_session_->update_collection_uid(named_collection_key().collection_path(), collection_uid);
-    // Configured, so map_and_send() sends instead of deferring. Distinct addresses tell the
-    // attempts apart in an error context.
-    session_.unit_test_api().update_configuration({});
-    other_session_->unit_test_api().update_configuration({});
+    // Configured with a vbucket map, so map_and_send() sends instead of deferring. Distinct
+    // addresses tell the attempts apart in an error context.
+    couchbase::core::topology::configuration config{};
+    config.vbmap = couchbase::core::topology::configuration::vbucket_map{ { 0 } };
+    session_.unit_test_api().update_configuration(config);
+    other_session_->unit_test_api().update_configuration(config);
     session_.unit_test_api().set_bootstrap_address("127.0.0.1:11210");
     other_session_->unit_test_api().set_bootstrap_address("127.0.0.2:11210");
     bucket_->unit_test_api().add_session(0, session_);
@@ -3052,6 +3054,7 @@ a_deadline_racing_a_dispatch_reports_one_attempt_or_none([[maybe_unused]] contex
 
   assert_eq(not_completed_once, std::size_t{ 0 }, "every round completes its command once");
   assert_eq(mixed, std::size_t{ 0 }, "every context reports one attempt or none");
+  assert_true(fixture.upserts_written() > 0, "the commands are sent, not deferred");
 }
 
 void
