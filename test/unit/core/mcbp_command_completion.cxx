@@ -934,7 +934,8 @@ unknown_collection_with_short_timeout_retries_and_caps_backoff([[maybe_unused]] 
     cmd->cancel(couchbase::retry_reason::do_not_retry);
   }
 
-  // Expired deadline (remaining <= 0) with milliseconds::max() schedules a 1 ms wait.
+  // Expired deadline (remaining <= 0) with milliseconds::max() cancels directly with timeout,
+  // recording no retry attempt and constructing no timer.
   {
     std::vector<std::error_code> completions{};
     command_fixture fixture{};
@@ -959,17 +960,49 @@ unknown_collection_with_short_timeout_retries_and_caps_backoff([[maybe_unused]] 
     cmd->session_ = fixture.session();
     cmd->deadline_expiry_ = std::chrono::steady_clock::now() - std::chrono::milliseconds{ 10 };
 
-    const auto before = std::chrono::steady_clock::now();
     cmd->handle_unknown_collection();
-    const auto after = std::chrono::steady_clock::now();
-    const auto expiry = cmd->retry_backoff.expiry();
-    assert_true(expiry >= before + std::chrono::milliseconds{ 1 } &&
-                  expiry <= after + std::chrono::milliseconds{ 10 },
-                "expired deadline schedules a bounded 1 ms wait without overflow");
-    cmd->cancel(couchbase::retry_reason::do_not_retry);
+    assert_eq(completions.size(), std::size_t{ 1 }, "expired deadline completes immediately");
+    assert_eq(completions.front(),
+              std::error_code{ couchbase::errc::common::unambiguous_timeout },
+              "expired deadline reports unambiguous_timeout");
+    assert_eq(cmd->request.retries.retry_attempts(),
+              std::size_t{ 0 },
+              "expired deadline records no phantom retry attempt");
+    assert_false(cmd->retry_backoff.is_constructed(),
+                 "expired deadline constructs no backoff timer");
   }
 
-  // Negative strategy duration clamps to 0 ms while deadline remains in the future.
+  // Expired deadline in maybe_retry() cancels directly with timeout and records no retry attempt.
+  {
+    std::vector<std::error_code> completions{};
+    command_fixture fixture{};
+    couchbase::core::operations::upsert_request request{};
+    request.id = named_collection_key();
+    request.timeout = std::chrono::milliseconds{ 5'000 };
+    auto cmd = fixture.make_command(std::move(request));
+
+    cmd->start([&completions](std::error_code ec, std::optional<mcbp_message>&& /* msg */) {
+      completions.push_back(ec);
+    });
+    cmd->deadline_expiry_ = std::chrono::steady_clock::now() - std::chrono::milliseconds{ 10 };
+
+    couchbase::core::io::retry_orchestrator::maybe_retry(
+      fixture.manager(),
+      cmd,
+      couchbase::retry_reason::key_value_not_my_vbucket,
+      couchbase::errc::common::temporary_failure);
+    assert_eq(completions.size(), std::size_t{ 1 }, "expired maybe_retry completes immediately");
+    assert_eq(completions.front(),
+              std::error_code{ couchbase::errc::common::unambiguous_timeout },
+              "expired maybe_retry reports unambiguous_timeout");
+    assert_eq(cmd->request.retries.retry_attempts(),
+              std::size_t{ 0 },
+              "expired maybe_retry records no phantom retry attempt");
+    assert_false(cmd->retry_backoff.is_constructed(),
+                 "expired maybe_retry constructs no backoff timer");
+  }
+
+  // Negative strategy duration clamps to 0 ms and defers immediately without constructing a timer.
   {
     std::vector<std::error_code> completions{};
     command_fixture fixture{};
@@ -993,12 +1026,15 @@ unknown_collection_with_short_timeout_retries_and_caps_backoff([[maybe_unused]] 
     });
     cmd->session_ = fixture.session();
 
-    const auto before = std::chrono::steady_clock::now();
     cmd->handle_unknown_collection();
-    const auto after = std::chrono::steady_clock::now();
-    assert_true(cmd->retry_backoff.expiry() >= before &&
-                  cmd->retry_backoff.expiry() <= after + std::chrono::milliseconds{ 5 },
-                "negative duration clamps to zero");
+    assert_eq(completions.size(), std::size_t{ 0 }, "zero-backoff retry defers asynchronously");
+    assert_eq(cmd->request.retries.retry_attempts(),
+              std::size_t{ 1 },
+              "zero-backoff retry records the attempt");
+    assert_false(cmd->retry_backoff.is_constructed(),
+                 "zero-backoff retry skips steady_timer construction");
+    fixture.io().poll();
+    assert_true(cmd->opaque_.has_value(), "deferred retry dispatched GetCollectionID on poll");
     cmd->cancel(couchbase::retry_reason::do_not_retry);
   }
 }
@@ -1117,15 +1153,15 @@ always_retry_reason_caps_backoff_at_deadline([[maybe_unused]] context& ctx)
   }
 
   const auto before = std::chrono::steady_clock::now();
-  const auto backoff = couchbase::core::io::retry_orchestrator::decide_retry(
+  const auto decision = couchbase::core::io::retry_orchestrator::decide_retry(
     fixture.manager(), cmd, couchbase::retry_reason::key_value_not_my_vbucket);
   const auto after = std::chrono::steady_clock::now();
 
-  assert_true(backoff.has_value(), "always_retry reason schedules a retry");
-  assert_true(*backoff <= std::chrono::milliseconds{ 505 },
+  assert_true(decision.should_retry(), "always_retry reason schedules a retry");
+  assert_true(decision.backoff <= std::chrono::milliseconds{ 505 },
               "always_retry backoff is capped to the remaining deadline");
-  assert_true(after + *backoff >= cmd->deadline_expiry_ &&
-                before + *backoff <= cmd->deadline_expiry_ + std::chrono::milliseconds{ 1 },
+  assert_true(after + decision.backoff >= cmd->deadline_expiry_ &&
+                before + decision.backoff <= cmd->deadline_expiry_ + std::chrono::milliseconds{ 1 },
               "capped expiry aligns with deadline regardless of thread preemption");
   cmd->cancel(couchbase::retry_reason::do_not_retry);
 }

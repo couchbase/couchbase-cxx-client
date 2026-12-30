@@ -19,6 +19,7 @@
 
 #include "collections_component.hxx"
 #include "core/error_context/key_value_status_code.hxx"
+#include "core/io/steady_clock_utils.hxx"
 #include "core/mcbp/buffer_writer.hxx"
 #include "core/pending_operation.hxx"
 #include "core/protocol/client_opcode.hxx"
@@ -277,7 +278,7 @@ public:
 
     if (options.timeout != std::chrono::milliseconds::zero()) {
       auto timer = std::make_shared<asio::steady_timer>(io_);
-      timer->expires_after(options.timeout);
+      timer->expires_at(io::saturating_steady_expiry(options.timeout));
       timer->async_wait([req](auto error) {
         if (error == asio::error::operation_aborted) {
           return;
@@ -345,7 +346,7 @@ public:
 
     if (options.timeout != std::chrono::milliseconds::zero()) {
       auto timer = std::make_shared<asio::steady_timer>(io_);
-      timer->expires_after(options.timeout);
+      timer->expires_at(io::saturating_steady_expiry(options.timeout));
       timer->async_wait([req](auto error) {
         if (error == asio::error::operation_aborted) {
           return;
@@ -396,7 +397,7 @@ public:
 
     if (options.timeout != std::chrono::milliseconds::zero()) {
       auto timer = std::make_shared<asio::steady_timer>(io_);
-      timer->expires_after(options.timeout);
+      timer->expires_at(io::saturating_steady_expiry(options.timeout));
       timer->async_wait([req](auto error) {
         if (error == asio::error::operation_aborted) {
           return;

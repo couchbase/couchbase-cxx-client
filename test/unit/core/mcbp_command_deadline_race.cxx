@@ -2198,10 +2198,7 @@ an_unknown_collection_answer_losing_the_claim_records_no_retry_reason([[maybe_un
     }
     auto& outcome = rounds.emplace_back();
     auto cmd = std::make_shared<mcbp_command<bucket, upsert_request>>(
-      fixture.io(),
-      fixture.manager(),
-      upsert_with(nullptr, std::chrono::milliseconds{ 300 }),
-      command_timeout);
+      fixture.io(), fixture.manager(), upsert_with(nullptr), command_timeout);
     cmd->start([&outcome, weak_cmd = cmd->weak_from_this()](std::error_code ec,
                                                             std::optional<mcbp_message>&& /* m */) {
       std::set<couchbase::retry_reason> reasons{};
@@ -3101,6 +3098,37 @@ a_deadline_completing_while_a_retry_decision_logs_the_command_shares_its_id(
   }
 }
 
+void
+expired_retry_answer_reports_no_false_orphan([[maybe_unused]] context& ctx)
+{
+  completion_log completions{};
+  command_fixture fixture{};
+  auto cmd = fixture.start_upsert(completions);
+  cmd->send_to(fixture.session());
+  static_cast<void>(fixture.orphan_count());
+
+  // Expire the command budget before delivering a retryable server error so retry_orchestrator
+  // cancels the command directly from within the wire response handler.
+  cmd->deadline_expiry_ = std::chrono::steady_clock::now() - std::chrono::milliseconds{ 10 };
+  assert_true(
+    fixture.session().unit_test_api().deliver_response(
+      couchbase::core::protocol::client_opcode::upsert,
+      static_cast<std::uint16_t>(couchbase::core::key_value_status_code::temporary_failure),
+      cmd->request.opaque),
+    "temporary_failure delivered to subscribed command");
+
+  assert_eq(completions.count(), std::size_t{ 1 }, "expired retry answer completes the command");
+  assert_eq(completions.first(),
+            std::error_code{ couchbase::errc::common::ambiguous_timeout },
+            "expired retry answer completes with ambiguous_timeout");
+  assert_eq(cmd->request.retries.retry_attempts(),
+            std::size_t{ 0 },
+            "expired retry records no phantom retry attempt");
+  assert_eq(fixture.orphan_count(),
+            std::size_t{ 0 },
+            "completing wire response is not falsely reported as an orphan");
+}
+
 } // namespace
 
 auto
@@ -3229,6 +3257,7 @@ tests() -> test_suite
       { CASE(a_deadline_completing_while_a_retry_decision_logs_the_command_shares_its_id),
         {},
         timeout::fast },
+      { CASE(expired_retry_answer_reports_no_false_orphan), {}, timeout::fast },
     },
   };
 }

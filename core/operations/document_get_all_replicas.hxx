@@ -23,6 +23,7 @@
 #include "core/document_id_redaction.hxx"
 #include "core/error_context/key_value.hxx"
 #include "core/impl/replica_utils.hxx"
+#include "core/io/steady_clock_utils.hxx"
 #include "core/logger/logger.hxx"
 #include "core/logger/redaction.hxx"
 #include "core/operations/document_get.hxx"
@@ -69,8 +70,8 @@ struct get_all_replicas_request {
   template<typename Core, typename Handler>
   void execute(Core core, Handler handler)
   {
-    const auto deadline = std::chrono::steady_clock::now() +
-                          timeout.value_or(core->default_timeout_for(service_type::key_value));
+    const auto deadline = io::saturating_steady_expiry(
+      timeout.value_or(core->default_timeout_for(service_type::key_value)));
     core->with_bucket_configuration(
       id.bucket(),
       deadline,

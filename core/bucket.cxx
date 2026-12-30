@@ -32,6 +32,7 @@
 #include "core/io/mcbp_message.hxx"
 #include "core/io/reconnect_backoff.hxx"
 #include "core/io/reconnect_schedule.hxx"
+#include "core/io/steady_clock_utils.hxx"
 #include "core/logger/logger.hxx"
 #include "core/logger/redaction.hxx"
 #include "core/mcbp/codec.hxx"
@@ -62,6 +63,7 @@
 #include <couchbase/retry_reason.hxx>
 #include <couchbase/retry_strategy.hxx>
 
+#include <asio/defer.hpp>
 #include <asio/error.hpp>
 #include <asio/io_context.hpp>
 #include <asio/post.hpp>
@@ -527,12 +529,19 @@ public:
       return true;
     }
 
-    constexpr auto max_steady_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-      std::chrono::steady_clock::duration::max());
-    const auto backoff =
-      std::clamp(action.duration(), std::chrono::milliseconds::zero(), max_steady_ms);
+    const auto backoff = action.duration();
+    if (backoff <= std::chrono::milliseconds::zero()) {
+      asio::defer(ctx_, [self = shared_from_this(), request]() {
+        if (!self->retry_backoff_queue_.remove(request)) {
+          return;
+        }
+        self->direct_re_queue(request, true);
+      });
+      return true;
+    }
+
     auto timer = std::make_shared<asio::steady_timer>(ctx_);
-    timer->expires_after(backoff);
+    timer->expires_at(io::saturating_steady_expiry(backoff));
     timer->async_wait([self = shared_from_this(), request](auto error) {
       if (!self->retry_backoff_queue_.remove(request)) {
         // close() completed it, or it was cancelled: either way it is done.
@@ -1321,7 +1330,7 @@ public:
     if (!interval.has_value()) {
       return;
     }
-    arm_heartbeat_timer_locked(std::chrono::steady_clock::now() + *interval, /*is_followup=*/false);
+    arm_heartbeat_timer_locked(io::saturating_steady_expiry(*interval), /*is_followup=*/false);
   }
 
   void update_poll_interval(bool rebalancing, std::uint64_t seq)
@@ -1338,7 +1347,7 @@ public:
     if (!interval.has_value() || !heartbeat_timer_armed_) {
       return;
     }
-    const auto target = std::chrono::steady_clock::now() + *interval;
+    const auto target = io::saturating_steady_expiry(*interval);
     if (rebalancing) {
       if (heartbeat_timer_.expiry() > target) {
         arm_heartbeat_timer_locked(target, /*is_followup=*/false);
@@ -1549,8 +1558,8 @@ public:
           }
         }
         if (schedule_followup) {
-          const auto target = std::chrono::steady_clock::now() +
-                              followup_config_poll_delay(origin_.options().config_poll_floor);
+          const auto target = io::saturating_steady_expiry(
+            followup_config_poll_delay(origin_.options().config_poll_floor));
           if (!heartbeat_timer_armed_ || heartbeat_timer_.expiry() > target) {
             arm_heartbeat_timer_locked(target, /*is_followup=*/true);
           }
@@ -1692,9 +1701,8 @@ public:
               post_push_followup =
                 self->finish_push_pass_locked(state->push_plan, state->saw_answer);
               if (schedule_followup) {
-                const auto target =
-                  std::chrono::steady_clock::now() +
-                  followup_config_poll_delay(self->origin_.options().config_poll_floor);
+                const auto target = io::saturating_steady_expiry(
+                  followup_config_poll_delay(self->origin_.options().config_poll_floor));
                 if (!self->heartbeat_timer_armed_ || self->heartbeat_timer_.expiry() > target) {
                   self->arm_heartbeat_timer_locked(target, /*is_followup=*/true);
                 }
@@ -1746,7 +1754,7 @@ public:
         state->active_session = session;
         state->active_opaque = opaque;
         const auto fetch_timeout = config_fetch_timeout(current_poll_interval_locked());
-        state->timer.expires_after(fetch_timeout);
+        state->timer.expires_at(io::saturating_steady_expiry(fetch_timeout));
         state->timer.async_wait(
           [self = shared_from_this(), state, session = *session, opaque, attempt_done](
             std::error_code timer_ec) mutable {
@@ -1916,7 +1924,7 @@ public:
       pending_followup_poll_ = true;
       return;
     }
-    const auto target = std::chrono::steady_clock::now() + delay;
+    const auto target = io::saturating_steady_expiry(delay);
     if (heartbeat_timer_armed_ && heartbeat_timer_.expiry() <= target) {
       return;
     }
@@ -1937,7 +1945,7 @@ public:
         return;
       }
       if (const auto interval = current_poll_interval_locked(); interval.has_value()) {
-        arm_heartbeat_timer_locked(std::chrono::steady_clock::now() + *interval,
+        arm_heartbeat_timer_locked(io::saturating_steady_expiry(*interval),
                                    /*is_followup=*/false);
       } else {
         heartbeat_timer_armed_ = false;

@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include "core/io/steady_clock_utils.hxx"
+
 #include <algorithm>
 #include <chrono>
 
@@ -27,8 +29,8 @@ namespace couchbase::core::utils
 inline auto
 remaining_until(std::chrono::steady_clock::time_point deadline) -> std::chrono::milliseconds
 {
-  return std::max(std::chrono::duration_cast<std::chrono::milliseconds>(
-                    deadline - std::chrono::steady_clock::now()),
+  const auto remaining = io::saturating_steady_remaining(deadline);
+  return std::max(std::chrono::duration_cast<std::chrono::milliseconds>(remaining),
                   std::chrono::milliseconds{ 1 });
 }
 } // namespace couchbase::core::utils

@@ -22,6 +22,7 @@
 
 #include "configuration_belongs_to_session.hxx"
 #include "opaque_ring_table.hxx"
+#include "steady_clock_utils.hxx"
 
 #include "core/app_telemetry_meter.hxx"
 #include "core/config_listener.hxx"
@@ -1328,7 +1329,8 @@ public:
             std::optional<std::chrono::milliseconds> timeout)
   {
     const auto start = std::chrono::steady_clock::now();
-    const auto deadline = start + timeout.value_or(origin_.options().key_value_timeout);
+    const auto deadline =
+      saturating_steady_expiry(start, timeout.value_or(origin_.options().key_value_timeout));
     asio::dispatch(
       stream_->get_executor(), [self = this->shared_from_this(), handler, start, deadline]() {
         if (!self->bootstrapped_ || self->stopped_) {
@@ -1465,7 +1467,8 @@ public:
       CB_LOG_TRACE("{} starting reauthentication (opaque={}).", self->log_prefix_, req.opaque());
 
       const auto gen = ++self->reauth_gen_;
-      self->reauth_deadline_.expires_after(self->origin_.options().key_value_timeout);
+      self->reauth_deadline_.expires_at(
+        saturating_steady_expiry(self->origin_.options().key_value_timeout));
       self->reauth_deadline_.async_wait([self, opaque = req.opaque(), gen](std::error_code ec) {
         if (ec == asio::error::operation_aborted || self->stopped_ || !self->reauth_in_progress_ ||
             gen != self->reauth_gen_) {
@@ -1558,7 +1561,7 @@ public:
                      req.opaque());
 
         auto backoff = std::chrono::milliseconds(300);
-        self->retry_backoff_.expires_after(backoff);
+        self->retry_backoff_.expires_at(saturating_steady_expiry(backoff));
         self->retry_backoff_.async_wait([self, req = req, gen](std::error_code ec) -> void {
           if (ec == asio::error::operation_aborted || self->stopped_ ||
               !self->reauth_in_progress_ || gen != self->reauth_gen_) {
@@ -1620,7 +1623,7 @@ public:
       }
       bootstrap_callback_ = std::move(callback);
     }
-    const auto deadline = std::chrono::steady_clock::now() + origin_.options().bootstrap_timeout;
+    const auto deadline = saturating_steady_expiry(origin_.options().bootstrap_timeout);
     asio::dispatch(
       stream_->get_executor(), [self = shared_from_this(), retry_on_bucket_not_found, deadline]() {
         if (self->stopped_) {
@@ -1680,7 +1683,7 @@ public:
       CB_LOG_DEBUG("{} reached the end of list of bootstrap nodes, waiting for {}ms before restart",
                    log_prefix_,
                    backoff.count());
-      retry_backoff_.expires_after(backoff);
+      retry_backoff_.expires_at(saturating_steady_expiry(backoff));
       retry_backoff_.async_wait([self = shared_from_this(), gen](std::error_code ec) mutable {
         if (ec == asio::error::operation_aborted || self->stopped_ || gen != self->attempt_gen_) {
           return;
@@ -1717,7 +1720,7 @@ public:
     stage_ = connection_stage::tcp;
     stage_since_ = std::chrono::steady_clock::now();
 
-    resolve_deadline_.expires_after(origin_.options().resolve_timeout);
+    resolve_deadline_.expires_at(saturating_steady_expiry(origin_.options().resolve_timeout));
     resolve_deadline_.async_wait([self = shared_from_this(), gen](const auto ec) {
       if (ec == asio::error::operation_aborted || self->stopped_ || gen != self->attempt_gen_) {
         return;
@@ -3234,7 +3237,7 @@ private:
                    logger::system_data(fmt::format("{}:{}", hostname, port)),
                    logger::system_data(bootstrap_address_),
                    origin_.options().connect_timeout.count());
-      connection_deadline_.expires_after(origin_.options().connect_timeout);
+      connection_deadline_.expires_at(saturating_steady_expiry(origin_.options().connect_timeout));
       connection_deadline_.async_wait(
         [self = shared_from_this(), hostname, port, gen](const auto timer_ec) {
           if (timer_ec == asio::error::operation_aborted || self->stopped_ ||
@@ -3383,15 +3386,16 @@ private:
       // position in the list.
       auto login_bound = origin_.options().key_value_timeout;
       if (reconnect_attempts_ > 0) {
-        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
-          bootstrap_deadline_.expiry() - std::chrono::steady_clock::now());
+        const auto left =
+          std::chrono::duration_cast<std::chrono::milliseconds>(saturating_steady_remaining(
+            bootstrap_deadline_.expiry(), std::chrono::steady_clock::now()));
         const auto share = left / static_cast<std::int64_t>(origin_.remaining_addresses() + 1);
         login_bound = std::clamp(
           share,
           origin_.options().key_value_timeout,
           std::max(origin_.options().connect_timeout, origin_.options().key_value_timeout));
       }
-      connection_deadline_.expires_after(login_bound);
+      connection_deadline_.expires_at(saturating_steady_expiry(login_bound));
       connection_deadline_.async_wait([self = shared_from_this(), login_gen](const auto timer_ec) {
         if (timer_ec == asio::error::operation_aborted || self->stopped_ || self->bootstrapped_ ||
             login_gen != self->attempt_gen_) {

@@ -25,6 +25,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <utility>
 
@@ -114,7 +115,7 @@ private:
   // visit each of them.
   std::set<std::pair<std::chrono::steady_clock::time_point, std::chrono::steady_clock::duration>>
     heads_{};
-  std::chrono::steady_clock::time_point armed_{ std::chrono::steady_clock::time_point::max() };
+  std::optional<std::chrono::steady_clock::time_point> armed_{};
   bool stopped_{ false };
 };
 } // namespace couchbase::core::io

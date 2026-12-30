@@ -20,6 +20,13 @@
 
 #include "benchmark/fake_server.hxx"
 
+#include "core/cluster.hxx"
+#include "core/operations/document_get.hxx"
+#include "core/origin.hxx"
+#include "core/utils/connection_string.hxx"
+
+#include <asio/io_context.hpp>
+
 #include <couchbase/cluster.hxx>
 #include <couchbase/cluster_options.hxx>
 #include <couchbase/collection.hxx>
@@ -27,11 +34,13 @@
 #include <couchbase/node_id.hxx>
 #include <couchbase/transactions/transaction_keyspace.hxx>
 
+#include <atomic>
 #include <chrono>
 #include <future>
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -195,6 +204,207 @@ connect_and_immediate_destroy_completes_in_flight_operations([[maybe_unused]] co
     }
   }
 }
+
+class io_thread_pool
+{
+public:
+  io_thread_pool(asio::io_context& io, std::size_t count)
+    : work_(asio::make_work_guard(io))
+  {
+    threads_.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+      threads_.emplace_back([&io]() {
+        io.run();
+      });
+    }
+  }
+
+  void join()
+  {
+    work_.reset();
+    for (auto& t : threads_) {
+      if (t.joinable()) {
+        t.join();
+      }
+    }
+  }
+
+  ~io_thread_pool()
+  {
+    join();
+  }
+
+  io_thread_pool(const io_thread_pool&) = delete;
+  auto operator=(const io_thread_pool&) -> io_thread_pool& = delete;
+
+private:
+  asio::executor_work_guard<asio::io_context::executor_type> work_;
+  std::vector<std::thread> threads_{};
+};
+
+// Declared after io_thread_pool so any throwing assertion stops io before ~io_thread_pool joins.
+struct stop_io_on_exit {
+  asio::io_context* io{ nullptr };
+
+  void disarm() noexcept
+  {
+    io = nullptr;
+  }
+
+  ~stop_io_on_exit()
+  {
+    if (io != nullptr) {
+      io->stop();
+    }
+  }
+};
+
+auto
+make_core_origin(const bench::fake_server& server) -> couchbase::core::origin
+{
+  auto connstr = couchbase::core::utils::parse_connection_string(server.connection_string());
+  connstr.options.bootstrap_timeout = scaled_budget(5s);
+  connstr.options.connect_timeout = scaled_budget(5s);
+  connstr.options.enable_dns_srv = false;
+  return couchbase::core::origin(
+    couchbase::core::cluster_credentials{ server.username(), server.password() }, connstr);
+}
+
+void
+deferred_requests_with_deadlines_are_safe_on_multithreaded_io_context([[maybe_unused]] context& ctx)
+{
+  auto open_promise = std::make_shared<std::promise<std::error_code>>();
+  auto open_future = open_promise->get_future();
+  auto completed = std::make_shared<std::atomic<int>>(0);
+  auto all_done = std::make_shared<std::promise<void>>();
+  auto all_done_future = all_done->get_future();
+  auto close_promise = std::make_shared<std::promise<void>>();
+  auto close_future = close_promise->get_future();
+
+  bench::fake_server server{};
+  asio::io_context io{};
+  auto cluster = couchbase::core::cluster(io);
+  io_thread_pool pool{ io, 4 };
+  stop_io_on_exit unwind{ &io };
+
+  auto origin = make_core_origin(server);
+  cluster.open(origin, [open_promise](std::error_code ec) mutable {
+    open_promise->set_value(ec);
+  });
+
+  static constexpr int total_ops = 48;
+  for (int i = 0; i < total_ops; ++i) {
+    couchbase::core::operations::get_request req{
+      couchbase::core::document_id{
+        "nonexistent_bucket", "_default", "_default", "k" + std::to_string(i) },
+    };
+    if (i % 6 == 0) {
+      req.timeout = std::chrono::milliseconds::max();
+    } else {
+      req.timeout = std::chrono::milliseconds{ (i % 5) + 1 };
+    }
+    cluster.execute(std::move(req), [completed, all_done](const auto& /*resp*/) {
+      if (completed->fetch_add(1, std::memory_order_acq_rel) + 1 == total_ops) {
+        all_done->set_value();
+      }
+    });
+  }
+
+  assert_eq(open_future.wait_for(scaled_budget(5s)),
+            std::future_status::ready,
+            "core::cluster::open() completed");
+  assert_false(static_cast<bool>(open_future.get()), "core::cluster::open() succeeded");
+
+  cluster.close([close_promise]() mutable {
+    close_promise->set_value();
+  });
+  assert_eq(close_future.wait_for(scaled_budget(5s)),
+            std::future_status::ready,
+            "core::cluster::close() completed");
+  assert_eq(all_done_future.wait_for(scaled_budget(5s)),
+            std::future_status::ready,
+            "all deferred requests completed exactly once");
+
+  unwind.disarm();
+  pool.join();
+}
+
+void
+wait_until_off_io_thread_cancel_is_tsan_clean([[maybe_unused]] context& ctx)
+{
+  bench::fake_server server{};
+  for (int iter = 0; iter < 16; ++iter) {
+    auto open_promise = std::make_shared<std::promise<std::error_code>>();
+    auto open_future = open_promise->get_future();
+    auto close_promise = std::make_shared<std::promise<void>>();
+    auto close_future = close_promise->get_future();
+    static constexpr int total_ops = 16;
+    auto completed = std::make_shared<std::atomic<int>>(0);
+    auto all_done = std::make_shared<std::promise<void>>();
+    auto all_done_future = all_done->get_future();
+
+    asio::io_context io{};
+    auto cluster = couchbase::core::cluster(io);
+    io_thread_pool pool{ io, 4 };
+    stop_io_on_exit unwind{ &io };
+
+    cluster.open(make_core_origin(server), [open_promise](std::error_code ec) mutable {
+      open_promise->set_value(ec);
+    });
+    assert_eq(open_future.wait_for(scaled_budget(5s)),
+              std::future_status::ready,
+              "cluster opened before racing wait_until()");
+    assert_false(static_cast<bool>(open_future.get()), "cluster open succeeded");
+
+    // Issue execute() on an already-open cluster from a non-IO thread against distinct unopened
+    // buckets while another thread calls cluster.close(), exercising wait_until()'s off-IO-thread
+    // complete_off_io_thread() + cancel_deadline() path under TSan for every request.
+    std::atomic<int> ready{ 0 };
+    std::thread issuer([&]() {
+      ready.fetch_add(1, std::memory_order_acq_rel);
+      while (ready.load(std::memory_order_acquire) < 2) {
+        std::this_thread::yield();
+      }
+      for (int i = 0; i < total_ops; ++i) {
+        couchbase::core::operations::get_request req{
+          couchbase::core::document_id{ "nonexistent_bucket_" + std::to_string(i),
+                                        "_default",
+                                        "_default",
+                                        "w" + std::to_string(i) },
+        };
+        req.timeout = std::chrono::milliseconds{ (i % 2) + 1 };
+        cluster.execute(std::move(req), [completed, all_done](const auto& /*resp*/) {
+          if (completed->fetch_add(1, std::memory_order_acq_rel) + 1 == total_ops) {
+            all_done->set_value();
+          }
+        });
+      }
+    });
+    std::thread closer([&]() {
+      ready.fetch_add(1, std::memory_order_acq_rel);
+      while (ready.load(std::memory_order_acquire) < 2) {
+        std::this_thread::yield();
+      }
+      cluster.close([close_promise]() mutable {
+        close_promise->set_value();
+      });
+    });
+
+    issuer.join();
+    closer.join();
+
+    const auto close_status = close_future.wait_for(scaled_budget(5s));
+    const auto ops_status = all_done_future.wait_for(scaled_budget(5s));
+    if (close_status != std::future_status::ready || ops_status != std::future_status::ready) {
+      io.stop();
+    }
+    unwind.disarm();
+    pool.join();
+
+    assert_eq(close_status, std::future_status::ready, "cluster::close() completed");
+    assert_eq(ops_status, std::future_status::ready, "all wait_until() requests completed once");
+  }
+}
 } // namespace
 
 auto
@@ -214,6 +424,10 @@ tests() -> test_suite
         timeout::network },
       { CASE(connect_failure_tears_down_without_deadlock), {}, timeout::network },
       { CASE(connect_and_immediate_destroy_completes_in_flight_operations), {}, timeout::network },
+      { CASE(deferred_requests_with_deadlines_are_safe_on_multithreaded_io_context),
+        {},
+        timeout::network },
+      { CASE(wait_until_off_io_thread_cancel_is_tsan_clean), {}, timeout::network },
     },
   };
 }

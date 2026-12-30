@@ -61,6 +61,7 @@
 #include "core/io/mcbp_traits.hxx"
 #include "core/io/reconnect_backoff.hxx"
 #include "core/io/reconnect_schedule.hxx"
+#include "core/io/steady_clock_utils.hxx"
 #include "core/logger/logger.hxx"
 #include "core/logger/redaction.hxx"
 #include "core/management/analytics_link_azure_blob_external.hxx"
@@ -367,24 +368,49 @@ runtime_platform() -> std::string
 // whichever thread drops the last reference.
 struct deferred_request {
   utils::movable_function<void(std::error_code)> resume{};
+  std::mutex deadline_mutex_{};
   std::unique_ptr<asio::steady_timer> deadline{};
   std::atomic_bool completed{ false };
   // Where the entry sits in cluster_impl::deferred_until_open_, while it is there. Guarded by
   // deferred_until_open_mutex_.
   std::optional<std::list<std::shared_ptr<deferred_request>>::iterator> queued{};
 
+  template<typename Handler>
+  void arm_deadline(asio::io_context& ctx,
+                    std::chrono::steady_clock::time_point expiry,
+                    Handler&& on_fire)
+  {
+    const std::scoped_lock lock(deadline_mutex_);
+    if (completed.load(std::memory_order_acquire)) {
+      return;
+    }
+    deadline = std::make_unique<asio::steady_timer>(ctx, expiry);
+    deadline->async_wait(std::forward<Handler>(on_fire));
+  }
+
+  void cancel_deadline()
+  {
+    const std::scoped_lock lock(deadline_mutex_);
+    if (deadline) {
+      deadline->cancel();
+    }
+  }
+
   void complete(std::error_code ec)
   {
     if (completed.exchange(true)) {
       return;
     }
-    if (deadline) {
-      // An armed timer keeps the entry and the io_context's work alive until it expires.
-      deadline->cancel();
-      // The deadline can pass while the IO thread is busy, before the timer callback runs. A
-      // request resumed after it would be dispatched with remaining_until()'s floor.
-      if (!ec && deadline->expiry() <= std::chrono::steady_clock::now()) {
-        ec = errc::common::unambiguous_timeout;
+    {
+      const std::scoped_lock lock(deadline_mutex_);
+      if (deadline) {
+        // An armed timer keeps the entry and the io_context's work alive until it expires.
+        deadline->cancel();
+        // The deadline can pass while the IO thread is busy, before the timer callback runs. A
+        // request resumed after it would be dispatched with remaining_until()'s floor.
+        if (!ec && deadline->expiry() <= std::chrono::steady_clock::now()) {
+          ec = errc::common::unambiguous_timeout;
+        }
       }
     }
     auto handler = std::move(resume);
@@ -577,12 +603,12 @@ capped_retry_time(std::chrono::steady_clock::time_point now,
   if (deadline <= now) {
     return deadline;
   }
-  const auto remaining = deadline - now;
+  const auto remaining = io::saturating_steady_remaining(deadline, now);
   const auto remaining_ms = std::chrono::duration_cast<std::chrono::milliseconds>(remaining);
   if (delay > remaining_ms) {
     return deadline;
   }
-  return std::min(now + delay, deadline);
+  return std::min(io::saturating_steady_expiry(now, delay), deadline);
 }
 
 template<class Request>
@@ -977,8 +1003,7 @@ public:
     }
     auto entry = std::make_shared<deferred_request>();
     entry->resume = std::move(resume);
-    entry->deadline = std::make_unique<asio::steady_timer>(ctx_, deadline);
-    entry->deadline->async_wait([entry](std::error_code ec) {
+    entry->arm_deadline(ctx_, deadline, [entry](std::error_code ec) {
       if (ec != asio::error::operation_aborted) {
         entry->complete(errc::common::unambiguous_timeout);
       }
@@ -1002,7 +1027,7 @@ public:
           // The armed timer would keep the io_context busy until the deadline; dropped if it
           // stopped.
           return asio::post(self->ctx_, [entry] {
-            entry->deadline->cancel();
+            entry->cancel_deadline();
           });
         }
         asio::post(self->ctx_, [entry, ec] {
@@ -1405,9 +1430,8 @@ public:
         }
       }
     }
-    execute_until(std::move(request),
-                  std::chrono::steady_clock::now() + timeout,
-                  std::forward<Handler>(handler));
+    execute_until(
+      std::move(request), io::saturating_steady_expiry(timeout), std::forward<Handler>(handler));
   }
 
   // A key-value request's timeout counts from when it was issued: waiting for the bootstrap or for
@@ -1485,8 +1509,8 @@ public:
     }
 #endif
     // The request's timeout counts from now, not from the end of the bootstrap.
-    if (const auto deadline = std::chrono::steady_clock::now() +
-                              request.timeout.value_or(default_timeout_for(request.type));
+    if (const auto deadline =
+          io::saturating_steady_expiry(request.timeout.value_or(default_timeout_for(request.type)));
         defer_until_open(
           [&] {
             return [self = shared_from_this(),
@@ -1546,8 +1570,8 @@ public:
     // The waits for the bootstrap and for the bucket's configuration spend the request's timeout;
     // the request gets what is left. The timed hold comes first: open_bucket() would hold the
     // request without a deadline, and it would stay queued after timing out.
-    const auto deadline = std::chrono::steady_clock::now() +
-                          request.timeout.value_or(default_timeout_for(request.type));
+    const auto deadline =
+      io::saturating_steady_expiry(request.timeout.value_or(default_timeout_for(request.type)));
     if (defer_until_open(
           [&] {
             return [self = shared_from_this(),
@@ -1835,11 +1859,10 @@ public:
     // own path.
     static_assert(protostellar::component_supports_v<Request>,
                   "execute_protostellar resolves the key-value timeout");
-    const auto deadline =
-      std::chrono::steady_clock::now() +
+    const auto deadline = io::saturating_steady_expiry(
       protostellar::resolve_kv_timeout(request.timeout,
                                        protostellar::requested_durability(request),
-                                       make_component_timeouts(origin_.options()));
+                                       make_component_timeouts(origin_.options())));
     // Held by shared_ptr and re-issued from there. The request owns the document body for a
     // mutation, so copying it to keep a re-issue possible charged every operation on the data plane
     // for a retry that in normal operation never happens.
@@ -1861,7 +1884,7 @@ public:
     // special-cased, and is in fact how the loop ends: the component rejects an exhausted budget
     // as a timeout instead of dispatching a call with no deadline.
     request->timeout = std::chrono::duration_cast<std::chrono::milliseconds>(
-      deadline - std::chrono::steady_clock::now());
+      io::saturating_steady_remaining(deadline));
     // Re-read through the locked accessor on every attempt: a retry re-enters this
     // function from a timer, long after the caller checked.
     auto component = protostellar_component();
@@ -1959,8 +1982,7 @@ public:
   void execute_protostellar_http(Request request, Handler&& handler)
   {
     const auto default_timeout = timeout_for<Request>(make_component_timeouts(origin_.options()));
-    const auto deadline =
-      std::chrono::steady_clock::now() + request.timeout.value_or(default_timeout);
+    const auto deadline = io::saturating_steady_expiry(request.timeout.value_or(default_timeout));
     execute_protostellar_http(
       std::move(request),
       std::forward<Handler>(handler),
@@ -2025,7 +2047,7 @@ public:
                     case protostellar_retry_wait_outcome::expired: {
                       auto next_request = *request_ptr;
                       next_request.timeout = std::chrono::duration_cast<std::chrono::milliseconds>(
-                        deadline - std::chrono::steady_clock::now());
+                        io::saturating_steady_remaining(deadline));
                       self->execute_protostellar_http(
                         std::move(next_request), std::move(handler), std::move(retries), deadline);
                       return;
@@ -2856,7 +2878,7 @@ public:
       gcccp_poll_timer_.emplace(ctx_);
     }
     gcccp_poll_timer_armed_ = true;
-    gcccp_poll_timer_->expires_after(*interval);
+    gcccp_poll_timer_->expires_at(io::saturating_steady_expiry(*interval));
     gcccp_poll_timer_->async_wait([weak_self = weak_from_this()](std::error_code ec) {
       if (ec == asio::error::operation_aborted) {
         return;
@@ -2888,7 +2910,7 @@ public:
         gcccp_poll_timer_.emplace(ctx_);
       }
       gcccp_poll_timer_armed_ = true;
-      gcccp_poll_timer_->expires_after(*interval);
+      gcccp_poll_timer_->expires_at(io::saturating_steady_expiry(*interval));
       gcccp_poll_timer_->async_wait([weak_self = weak_from_this()](std::error_code ec) {
         if (ec == asio::error::operation_aborted) {
           return;
@@ -3046,7 +3068,7 @@ public:
         if (!gcccp_fetch_timer_.has_value()) {
           gcccp_fetch_timer_.emplace(ctx_);
         }
-        gcccp_fetch_timer_->expires_after(fetch_timeout);
+        gcccp_fetch_timer_->expires_at(io::saturating_steady_expiry(fetch_timeout));
         gcccp_fetch_timer_->async_wait(
           [weak_self = weak_from_this(), session = *session, opaque, attempt_done, push_plan](
             std::error_code timer_ec) mutable {
@@ -3766,22 +3788,22 @@ public:
     auto entry = std::make_shared<deferred_request>();
     entry->resume = std::forward<MakeResume>(make_resume)();
     if (deadline) {
-      entry->deadline = std::make_unique<asio::steady_timer>(ctx_, deadline.value());
-      entry->deadline->async_wait([weak_self = weak_from_this(), entry](std::error_code ec) {
-        if (ec == asio::error::operation_aborted) {
-          return;
-        }
-        // Removed now, or each request that times out during a slow bootstrap stays queued
-        // until the bootstrap ends.
-        if (auto self = weak_self.lock()) {
-          const std::scoped_lock lock(self->deferred_until_open_mutex_);
-          if (entry->queued) {
-            self->deferred_until_open_.erase(*entry->queued);
-            entry->queued.reset();
+      entry->arm_deadline(
+        ctx_, deadline.value(), [weak_self = weak_from_this(), entry](std::error_code ec) {
+          if (ec == asio::error::operation_aborted) {
+            return;
           }
-        }
-        entry->complete(errc::common::unambiguous_timeout);
-      });
+          // Removed now, or each request that times out during a slow bootstrap stays queued
+          // until the bootstrap ends.
+          if (auto self = weak_self.lock()) {
+            const std::scoped_lock lock(self->deferred_until_open_mutex_);
+            if (entry->queued) {
+              self->deferred_until_open_.erase(*entry->queued);
+              entry->queued.reset();
+            }
+          }
+          entry->complete(errc::common::unambiguous_timeout);
+        });
     }
     entry->queued = deferred_until_open_.insert(deferred_until_open_.end(), entry);
     return true;
@@ -4092,9 +4114,8 @@ defer_replica_read(const cluster& self,
                    Handler& handler,
                    MakeError make_error) -> bool
 {
-  const auto deadline =
-    std::chrono::steady_clock::now() +
-    request.timeout.value_or(impl->default_timeout_for(service_type::key_value));
+  const auto deadline = io::saturating_steady_expiry(
+    request.timeout.value_or(impl->default_timeout_for(service_type::key_value)));
   return impl->defer_until_open(
     [&] {
       return [self,
@@ -4441,9 +4462,8 @@ cluster::query_stream(operations::query_request request,
                       utils::movable_function<void(couchbase::core::query_stream,
                                                    error_context::query)>&& handler) const
 {
-  if (const auto deadline =
-        std::chrono::steady_clock::now() +
-        request.timeout.value_or(impl_->default_timeout_for(service_type::query));
+  if (const auto deadline = io::saturating_steady_expiry(
+        request.timeout.value_or(impl_->default_timeout_for(service_type::query)));
       impl_->defer_until_open(
         [&, self = *this] {
           return [self, deadline, request = std::move(request), handler = std::move(handler)](
@@ -4516,7 +4536,7 @@ run_conversational(std::shared_ptr<cluster_impl> impl,
   }
   const auto default_timeout = impl->default_timeout_for(service_type::query);
   if (const auto deadline =
-        std::chrono::steady_clock::now() + request.controls.timeout.value_or(default_timeout);
+        io::saturating_steady_expiry(request.controls.timeout.value_or(default_timeout));
       impl->defer_until_open(
         [&] {
           return [impl,
@@ -4597,9 +4617,8 @@ cluster::analytics_query_stream(
   utils::movable_function<void(couchbase::core::analytics_stream, error_context::analytics)>&&
     handler) const
 {
-  if (const auto deadline =
-        std::chrono::steady_clock::now() +
-        request.timeout.value_or(impl_->default_timeout_for(service_type::analytics));
+  if (const auto deadline = io::saturating_steady_expiry(
+        request.timeout.value_or(impl_->default_timeout_for(service_type::analytics)));
       impl_->defer_until_open(
         [&, self = *this] {
           return [self, deadline, request = std::move(request), handler = std::move(handler)](

@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include "core/io/steady_clock_utils.hxx"
 #include "core/logger/logger.hxx"
 #include "core/logger/redaction.hxx"
 #include "core/protocol/client_opcode_fmt.hxx"
@@ -31,13 +32,33 @@
 #include <algorithm>
 #include <chrono>
 #include <memory>
-#include <optional>
 #include <system_error>
 #include <type_traits>
 #include <utility>
 
 namespace couchbase::core::io::retry_orchestrator
 {
+
+struct retry_decision {
+  enum class action {
+    do_not_retry,
+    retry,
+    timed_out,
+  };
+
+  action kind{ action::do_not_retry };
+  std::chrono::milliseconds backoff{ std::chrono::milliseconds::zero() };
+
+  [[nodiscard]] auto should_retry() const noexcept -> bool
+  {
+    return kind == action::retry;
+  }
+
+  [[nodiscard]] auto is_timed_out() const noexcept -> bool
+  {
+    return kind == action::timed_out;
+  }
+};
 
 namespace priv
 {
@@ -55,23 +76,15 @@ struct has_accept_retry<Command, std::void_t<decltype(std::declval<Command&>().a
 template<class Command>
 [[nodiscard]] auto
 cap_duration(std::chrono::milliseconds uncapped, const std::shared_ptr<Command>& command)
-  -> std::chrono::milliseconds
+  -> retry_decision
 {
-  const auto absolute_deadline = [&command]() {
-    if constexpr (has_accept_retry<Command>::value) {
-      return command->deadline_expiry_;
-    } else {
-      return command->deadline.expiry();
-    }
-  }();
-  const auto remaining = absolute_deadline - std::chrono::steady_clock::now();
+  const auto remaining =
+    saturating_steady_remaining(command->deadline_expiry_, std::chrono::steady_clock::now());
   if (remaining <= std::chrono::steady_clock::duration::zero()) {
-    // Deadline already passed; a 1 ms wait keeps the timer ordered after the deadline without
-    // overflowing steady_clock::duration.
-    return std::chrono::milliseconds{ 1 };
+    return { retry_decision::action::timed_out, std::chrono::milliseconds::zero() };
   }
   if (uncapped <= std::chrono::milliseconds::zero()) {
-    return std::chrono::milliseconds::zero();
+    return { retry_decision::action::retry, std::chrono::milliseconds::zero() };
   }
   constexpr auto max_steady_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
     std::chrono::steady_clock::duration::max());
@@ -79,7 +92,7 @@ cap_duration(std::chrono::milliseconds uncapped, const std::shared_ptr<Command>&
   const auto remaining_ms = remaining >= max_steady_ms
                               ? max_steady_ms
                               : std::chrono::ceil<std::chrono::milliseconds>(remaining);
-  return std::min(clamped_uncapped, remaining_ms);
+  return { retry_decision::action::retry, std::min(clamped_uncapped, remaining_ms) };
 }
 
 template<class Manager, class Command>
@@ -117,7 +130,7 @@ template<class Manager, class Command>
 [[nodiscard]] auto
 decide_retry(const std::shared_ptr<Manager>& manager,
              const std::shared_ptr<Command>& command,
-             retry_reason reason) -> std::optional<std::chrono::milliseconds>
+             retry_reason reason) -> retry_decision
 {
   if (always_retry(reason)) {
     return priv::cap_duration(controlled_backoff(command->request.retries.retry_attempts()),
@@ -129,13 +142,13 @@ decide_retry(const std::shared_ptr<Manager>& manager,
     retry_strategy = manager->default_retry_strategy();
   }
   if (retry_strategy == nullptr) {
-    return std::nullopt;
+    return {};
   }
   if (const retry_action action = retry_strategy->retry_after(command->request.retries, reason);
       action.need_to_retry()) {
     return priv::cap_duration(action.duration(), command);
   }
-  return std::nullopt;
+  return {};
 }
 
 template<class Manager, class Command>
@@ -145,8 +158,13 @@ maybe_retry(std::shared_ptr<Manager> manager,
             retry_reason reason,
             std::error_code ec)
 {
-  if (const auto backoff = decide_retry(manager, command, reason); backoff.has_value()) {
-    return priv::retry_with_duration(std::move(manager), std::move(command), reason, *backoff);
+  const auto decision = decide_retry(manager, command, reason);
+  if (decision.should_retry()) {
+    return priv::retry_with_duration(
+      std::move(manager), std::move(command), reason, decision.backoff);
+  }
+  if (decision.is_timed_out()) {
+    return command->cancel(retry_reason::do_not_retry, /* is_timeout = */ true);
   }
 
   CB_LOG_TRACE(R"({} not retrying operation {} (id="{}", reason={}, attempts={}, ec={} ({})))",

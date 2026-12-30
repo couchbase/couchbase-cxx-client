@@ -17,6 +17,8 @@
 
 #include "deadline_queue.hxx"
 
+#include "steady_clock_utils.hxx"
+
 #include <asio/post.hpp>
 
 #include <exception>
@@ -69,7 +71,8 @@ deadline_queue::add(std::shared_ptr<deadline_target> target,
 {
   std::unique_lock lock(mutex_);
   // Read under the lock, so that within one list expiry order is insertion order.
-  const auto expiry = std::chrono::steady_clock::now() + timeout;
+  const auto clamped_timeout = std::max(timeout, std::chrono::steady_clock::duration::zero());
+  const auto expiry = saturating_steady_expiry(std::chrono::steady_clock::now(), clamped_timeout);
   if (expiry_out != nullptr) {
     *expiry_out = expiry;
   }
@@ -82,19 +85,19 @@ deadline_queue::add(std::shared_ptr<deadline_target> target,
   }
   auto& hook = target->deadline_hook_;
   hook.expiry = expiry;
-  hook.timeout = timeout;
+  hook.timeout = clamped_timeout;
   hook.next = nullptr;
-  auto& list = lists_[timeout];
+  auto& list = lists_[clamped_timeout];
   hook.prev = list.tail;
   if (list.tail != nullptr) {
     list.tail->deadline_hook_.next = target.get();
   } else {
     list.head = target.get();
-    heads_.emplace(expiry, timeout);
+    heads_.emplace(expiry, clamped_timeout);
   }
   list.tail = target.get();
   hook.self = std::move(target);
-  if (expiry < armed_) {
+  if (!armed_.has_value() || expiry < *armed_) {
     arm(expiry);
   }
   return expiry;
@@ -114,7 +117,7 @@ deadline_queue::remove(deadline_target& target) noexcept
       // Nothing left to wait for. Without this, io_context::run() would not return before the
       // timer's expiry.
       timer_.cancel();
-      armed_ = std::chrono::steady_clock::time_point::max();
+      armed_.reset();
     }
   }
   // `released` may hold the last reference; it is dropped here, outside the lock.
@@ -128,7 +131,7 @@ deadline_queue::stop()
     const std::scoped_lock lock(mutex_);
     stopped_ = true;
     timer_.cancel();
-    armed_ = std::chrono::steady_clock::time_point::max();
+    armed_.reset();
     while (!lists_.empty()) {
       auto& head = *lists_.begin()->second.head;
       pending.emplace_back();
@@ -204,7 +207,7 @@ deadline_queue::on_timer()
   std::vector<std::shared_ptr<deadline_target>> expired{};
   {
     const std::scoped_lock lock(mutex_);
-    armed_ = std::chrono::steady_clock::time_point::max();
+    armed_.reset();
     const auto now = std::chrono::steady_clock::now();
     while (!heads_.empty() && heads_.begin()->first <= now) {
       auto& head = *lists_.find(heads_.begin()->second)->second.head;

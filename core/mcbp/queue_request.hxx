@@ -213,6 +213,18 @@ private:
   std::shared_ptr<asio::steady_timer> deadline_{};
   std::shared_ptr<asio::steady_timer> retry_backoff_{};
 
+  // Guards persistent callback_ lifetimes against concurrent terminal cancel() / try_callback().
+  auto claim_terminal(std::error_code reason,
+                      bool deliver_callback,
+                      std::shared_ptr<queue_response> response,
+                      queue_callback& immediate_cb) -> bool;
+
+  std::size_t active_persistent_callbacks_{ 0 };
+  bool terminal_callback_pending_{ false };
+  bool clear_callback_on_idle_{ false };
+  std::shared_ptr<queue_response> terminal_response_{};
+  std::error_code terminal_error_{};
+
   friend operation_queue;
 };
 } // namespace couchbase::core::mcbp
