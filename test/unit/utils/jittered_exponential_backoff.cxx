@@ -112,6 +112,95 @@ serves_as_the_backoff_calculator_of_a_retry_strategy([[maybe_unused]] context& c
               "draws after one retry in [" + std::to_string(range.lowest.count()) + ", " +
                 std::to_string(range.highest.count()) + "]ms, outside [200, 400)ms");
 }
+
+void
+clamps_non_positive_and_sub_floor_bounds([[maybe_unused]] context& ctx)
+{
+  const std::vector<std::size_t> attempts{
+    0, 1, 2, 10, 64, 1024, 2000, std::numeric_limits<std::size_t>::max(),
+  };
+
+  struct expectation {
+    std::chrono::milliseconds initial;
+    std::chrono::milliseconds max_base;
+    std::chrono::milliseconds expected_base;
+  };
+  const std::vector<expectation> cases{
+    { 100ms, std::chrono::milliseconds::min(), 0ms },
+    { 100ms, -5ms, 0ms },
+    { 100ms, 0ms, 0ms },
+    { 100ms, 1ms, 1ms },
+    { 100ms, 20ms, 20ms },
+    { 100ms, 99ms, 99ms },
+    { 100ms, 100ms, 100ms },
+    { 0ms, 500ms, 0ms },
+    { -10ms, 500ms, 0ms },
+  };
+
+  for (const auto& entry : cases) {
+    const jittered_exponential_backoff backoff{ entry.initial, entry.max_base, 2.0, { 0.5, 1.0 } };
+    for (const auto attempt : attempts) {
+      const auto base = backoff.base_delay(attempt);
+      assert_eq(base,
+                entry.expected_base,
+                "base delay for initial=" + std::to_string(entry.initial.count()) + "ms max=" +
+                  std::to_string(entry.max_base.count()) + "ms attempt=" + std::to_string(attempt));
+      const auto delay = backoff(attempt);
+      assert_true(delay >= 0ms && delay <= entry.expected_base,
+                  "jittered delay " + std::to_string(delay.count()) + "ms outside [0, " +
+                    std::to_string(entry.expected_base.count()) + "]ms");
+    }
+  }
+}
+
+void
+normalizes_invalid_growth_factor_and_jitter_window([[maybe_unused]] context& ctx)
+{
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+
+  for (const double bad_factor : { -2.0, 0.0, 0.5, nan, inf, -inf }) {
+    const jittered_exponential_backoff backoff{ 100ms, 500ms, bad_factor, { 1.0, 1.0 } };
+    assert_eq(backoff.base_delay(5), 100ms, "invalid growth factor clamps to 1.0");
+    assert_eq(backoff(5), 100ms, "delay stays at initial_delay");
+  }
+
+  constexpr jittered_exponential_backoff inverted{ 100ms, 500ms, 2.0, { 1.5, 0.5 } };
+  assert_eq(inverted(0), 150ms, "inverted jitter window uses low");
+
+  for (const core::utils::jitter_window bad_window : {
+         core::utils::jitter_window{ -1.0, -0.5 },
+         core::utils::jitter_window{ nan, nan },
+         core::utils::jitter_window{ -inf, inf },
+       }) {
+    const jittered_exponential_backoff backoff{ 100ms, 500ms, 2.0, bad_window };
+    assert_eq(backoff(2), 0ms, "invalid jitter window clamps to zero");
+  }
+}
+
+void
+caps_large_delays_to_steady_clock_duration([[maybe_unused]] context& ctx)
+{
+  constexpr jittered_exponential_backoff backoff{
+    100ms, std::chrono::milliseconds::max(), 2.0, { 1.0, 2.0 }
+  };
+  for (const std::size_t attempt : { std::size_t{ 0 },
+                                     std::size_t{ 1 },
+                                     std::size_t{ 10 },
+                                     std::size_t{ 40 },
+                                     std::size_t{ 64 },
+                                     std::size_t{ 1024 },
+                                     std::size_t{ 2000 },
+                                     std::numeric_limits<std::size_t>::max() }) {
+    const auto delay = backoff(attempt);
+    assert_true(delay >= 100ms && delay <= jittered_exponential_backoff::max_delay(),
+                "attempt=" + std::to_string(attempt) + " delay=" + std::to_string(delay.count()) +
+                  "ms stays within steady_clock bounds");
+    assert_true(delay <= std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::duration::max()),
+                "delay fits steady_clock::duration");
+  }
+}
 } // namespace
 
 auto
@@ -124,6 +213,9 @@ tests() -> test_suite
       { CASE(delays_are_drawn_from_the_jitter_window_of_the_capped_base_delay) },
       { CASE(a_jitter_window_of_one_value_gives_the_base_delay) },
       { CASE(serves_as_the_backoff_calculator_of_a_retry_strategy) },
+      { CASE(clamps_non_positive_and_sub_floor_bounds) },
+      { CASE(normalizes_invalid_growth_factor_and_jitter_window) },
+      { CASE(caps_large_delays_to_steady_clock_duration) },
     },
   };
 }
