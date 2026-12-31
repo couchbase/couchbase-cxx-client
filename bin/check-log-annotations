@@ -20,12 +20,16 @@
 #
 #   <ud> couchbase::core::logger::user_data()    document keys and bodies, query statements,
 #                                                usernames, e-mail addresses, xattrs, HTTP request
-#                                                paths, connection strings and user agents
+#                                                paths and user agents
 #   <md> couchbase::core::logger::metadata()     bucket / scope / collection names, index and
 #                                                design document names, cluster names
-#   <sd> couchbase::core::logger::system_data()  hostnames, IP addresses, ports, DNS topology, and
-#                                                a cluster configuration payload, as RFC 0087
-#                                                specifies for the topology lines
+#   <sd> couchbase::core::logger::system_data()  hostnames, IP addresses, ports, DNS topology,
+#                                                connection strings and cluster configuration
+#                                                payloads, the last two as RFC 0087 specifies.
+#                                                core/cluster.cxx passes a connection string
+#                                                through its tagged_connection_string(), which
+#                                                tags one that does not parse cleanly as user
+#                                                data
 #
 # A composite value whose parts do not share one category is wrapped by a helper that applies
 # several tags at once, and counts as annotated here without a category of its own:
@@ -135,10 +139,10 @@ module LogAnnotations
   # exclusions: the argument inside really is annotated, just not at the position it appears in.
   LIST_WRAPPERS = %w[user_data_list metadata_list system_data_list].freeze
 
-  # Helpers that tag on one branch and print the value in the clear on another, for an argument
-  # that is sensitive only some of the time. The branch is a run-time condition this script cannot
-  # evaluate, so it counts the argument as annotated and leaves the choice to review.
-  CONDITIONAL_WRAPPERS = %w[user_data_if].freeze
+  # Helpers that choose the tag at run time: user_data_if() prints a value that is not sensitive in
+  # the clear, and tagged_connection_string() picks between two categories. This script cannot
+  # evaluate the condition, so it counts the argument as annotated and leaves the choice to review.
+  CONDITIONAL_WRAPPERS = %w[user_data_if tagged_connection_string].freeze
 
   # Markers that record a reviewed exclusion rather than applying a tag. They annotate nothing,
   # but an argument inside one has been looked at, which is all this script can ask for.
@@ -206,7 +210,6 @@ module LogAnnotations
       xattr xattrs
       username user_name user email e_mail
       user_agent user_agent_extra
-      connection_string
       path
     ].freeze,
     "metadata" => %w[
@@ -224,6 +227,7 @@ module LogAnnotations
       port ports remote_port local_port
       ip ip_address node nodes get_nodes node_address node_addresses get_node_addresses
       dns srv srv_record nameserver nameservers dns_server dns_servers
+      connection_string connection_string_for_log
       config_text
     ].freeze,
   }.freeze
@@ -704,6 +708,8 @@ module LogAnnotations
       CB_LOG_DEBUG("prep={}", logger::user_data_if(prep.is_string(), generate(prep)));
       CB_LOG_DEBUG("hex={:a}", logger::user_data(spdlog::to_hex(msg.body)));
       CB_LOG_DEBUG("hex={:a}", logger::not_redacted(spdlog::to_hex(msg.body)));
+      CB_LOG_DEBUG("cs={}", origin.connection_string_for_log());
+      CB_LOG_DEBUG("cs={}", tagged_connection_string(origin.connection_string_for_log()));
       /* CB_LOG_DEBUG("host={}", hostname); */
       // CB_LOG_DEBUG("host={}", hostname);
     }
@@ -738,11 +744,13 @@ module LogAnnotations
     26 => ["hostname<sd>", "json::generate<document>"], # per-argument, as everywhere else
     27 => [],                              # std::to_string is not a serialiser
     28 => ["path<ud>"],                    # an HTTP path carries usernames and query values
-    29 => ["connection_string<ud>"],       # ... and a connection string carries user_agent_extra
-    30 => ["user_agent<ud>"],              # ... which the user agent folds in as well
+    29 => ["connection_string<sd>"],       # RFC 0087 defines it as system data
+    30 => ["user_agent<ud>"],              # it carries user_agent_extra, text from the application
     31 => [],                              # a conditional wrapper annotates, like every other
     32 => ["to_hex<multiline>"],           # a tag cannot survive a value that renders as a grid
     33 => [],                              # ... and not_redacted() is how that is recorded
+    34 => ["connection_string_for_log<sd>"],     # the accessor that the log lines use
+    35 => [],                              # a helper that picks the category annotates
   }.freeze
 
   # A suppression that matches more than it names removes coverage without saying so, which is the

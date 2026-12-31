@@ -185,6 +185,7 @@
 #include "core/tracing/noop_tracer.hxx"
 #include "core/tracing/threshold_logging_tracer.hxx"
 #include "core/tracing/tracer_wrapper.hxx"
+#include "core/utils/connection_string.hxx"
 #include "core/utils/deadline.hxx"
 #include "core/utils/instance_id.hxx"
 #include "core/utils/jwt.hxx"
@@ -344,6 +345,20 @@ private:
 
 namespace
 {
+// RFC 0087 defines the connection string as system data. One that does not parse cleanly stays user
+// data, because open() accepts it, and it can hold a misplaced username or password.
+auto
+tagged_connection_string(const origin& origin) -> std::string
+{
+  const auto parsed = utils::parse_connection_string(origin.connection_string());
+  const auto text = origin.connection_string_for_log();
+  // An origin built from a host and a port has no connection string, which is a parse error.
+  if (!text.empty() && (parsed.error.has_value() || !parsed.warnings.empty())) {
+    return fmt::format("{}", logger::user_data(text));
+  }
+  return fmt::format("{}", logger::system_data(text));
+}
+
 // Cluster objects open in this process. cluster_impl::open() adds one. close(), a failed open or
 // the destructor takes it away again.
 std::atomic_size_t open_cluster_count{ 0 };
@@ -899,7 +914,7 @@ public:
                 cpus == 0 ? std::string{ "unknown" } : std::to_string(cpus),
                 id_,
                 open_clusters.value(),
-                logger::user_data(origin_.connection_string_for_log()),
+                tagged_connection_string(origin_),
                 logger::user_data(origin_.to_json()));
     if (const auto limit = origin_.options().max_allowed_instances;
         limit > 0 && open_clusters.value() > limit) {
@@ -926,7 +941,7 @@ public:
         "(COUCHBASE_CXX_CLIENT_BUILD_COUCHBASE2 is off), so the couchbase2:// scheme cannot be "
         "served.",
         id_,
-        logger::user_data(origin_.connection_string_for_log()));
+        tagged_connection_string(origin_));
       release_open_count();
       mark_stopped_without_open();
       return handler(errc::common::feature_not_available);
@@ -1713,8 +1728,8 @@ public:
     auto endpoint = hostname + ":" + port;
     // Several nodes reach here from an origin assembled programmatically (set_nodes(), or the
     // hostname/port constructors), and from a connection string naming more than one host:
-    // parse_connection_string() records that as an error on the connection_string, but no caller
-    // reads that field, so the origin is built with every host regardless. Kept as a log rather
+    // parse_connection_string() records that as an error on the connection_string, but open() does
+    // not reject it, so the origin is built with every host regardless. Kept as a log rather
     // than a rejection: one endpoint is as good as another here, and since the node list is
     // shuffled unless preserve_bootstrap_nodes_order is set, the message is what says which one
     // this process picked.

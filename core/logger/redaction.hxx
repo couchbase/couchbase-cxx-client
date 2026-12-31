@@ -91,11 +91,12 @@
  * legitimate answer, and it is the one the configuration dumps below take.
  *
  * The same holds outside a serialized document: a value that mixes categories takes one tag,
- * around the whole value, at the strictest category it contains. A connection string carries a
- * hostname, a bucket name and a username at once, and an HTTP request path can carry a view's
- * start_key, so both are tagged whole as user data. Reaching inside a value to tag only the part
- * of it that is sensitive is where this feature gets implemented wrong: the boundaries move with
- * the format, and a miss is silent.
+ * around the whole value, at the strictest category it contains. An HTTP request path can carry a
+ * view's start_key, so it is tagged whole as user data. The connection string is the exception:
+ * RFC 0087 defines it as system data, although an option such as user_agent_extra can hold text
+ * from the application. One that does not parse cleanly is tagged whole as user data. Reaching
+ * inside a value to tag only the part of it that is sensitive is where this feature gets
+ * implemented wrong: the boundaries move with the format, and a miss is silent.
  *
  * Two things must never appear inside a tagged value, and the wrappers remove both while redaction
  * is enabled, so that no call site has to remember.
