@@ -781,6 +781,7 @@ class mcbp_session_impl
                 if (!session_->has_usable_network_address(cfg)) {
                   session_->log_dropped_bootstrap_configuration(with_source(
                     cfg, info, false, resp.body().config_text().value_or(std::string_view{})));
+                  session_->warn_missing_network(cfg);
                   auto error_msg = fmt::format(
                     R"(bootstrap configuration rev={} has no usable address on network "{}", available networks: [{}])",
                     cfg.rev_str(),
@@ -2755,6 +2756,38 @@ public:
     }
   }
 
+  void enable_missing_network_warning()
+  {
+    warn_missing_network_ = true;
+  }
+
+  // RFC 0087 "Network type selection". The bootstrap repeats, so only a config newer than the last
+  // one warned about logs the line. A logging failure does not change how the bootstrap ends.
+  void warn_missing_network(const topology::configuration& config)
+  {
+    if (!warn_missing_network_ || stopped_) {
+      return;
+    }
+    {
+      const auto rev = config.revision();
+      const std::scoped_lock lock(config_mutex_);
+      if (last_missing_network_rev_ && !(*last_missing_network_rev_ < rev)) {
+        return;
+      }
+      last_missing_network_rev_ = rev;
+    }
+    try {
+      const auto setting = network();
+      const auto names = config.network_names();
+      topology::log_network_selection(log_prefix_,
+                                      { setting,
+                                        setting,
+                                        topology::network_selection_reason::not_in_config,
+                                        { names.begin(), names.end() } });
+    } catch (...) { // NOLINT(bugprone-empty-catch)
+    }
+  }
+
   auto update_configuration(topology::configuration config,
                             bool allow_blank_network = false,
                             bool notify_listeners = true) -> std::optional<topology::configuration>
@@ -3813,6 +3846,7 @@ private:
   std::shared_ptr<applied_revision> applied_revision_{ std::make_shared<applied_revision>() };
   std::uint64_t applied_revision_generation_{ 0 };
   std::atomic_bool configured_{ false };
+  std::atomic_bool warn_missing_network_{ false };
   std::optional<error_map> error_map_;
   collection_cache collection_cache_;
 
@@ -3836,6 +3870,7 @@ private:
   std::atomic<diag::endpoint_state> state_{ diag::endpoint_state::disconnected };
   std::optional<topology::configuration::revision_id> last_rejected_network_rev_{};
   std::optional<topology::configuration::revision_id> last_mapless_rev_{};
+  std::optional<topology::configuration::revision_id> last_missing_network_rev_{};
   std::function<void(std::uint32_t)> before_subscribe_{};
 
   // Both are null when periodic statistics are disabled.
@@ -4104,6 +4139,12 @@ void
 mcbp_session::set_network(std::string network)
 {
   return impl_->set_network(std::move(network));
+}
+
+void
+mcbp_session::enable_missing_network_warning()
+{
+  return impl_->enable_missing_network_warning();
 }
 
 void

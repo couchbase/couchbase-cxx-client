@@ -243,6 +243,14 @@ public:
     ignored_.insert(opcode);
   }
 
+  // While enabled, the node pushes the cluster configuration right before it answers
+  // get_cluster_config on a connection without a bucket. Both carry the same revision.
+  void push_before_cluster_config(bool enabled)
+  {
+    const std::scoped_lock lock(mutex_);
+    push_before_cluster_config_ = enabled;
+  }
+
   // While enabled, a connection that selected the bucket is closed once it has been sent the bucket
   // configuration: the node accepts every session and then drops it.
   void close_bucket_sessions_after_bootstrap(bool enabled)
@@ -467,10 +475,27 @@ private:
       output_.append(value);
     }
 
+    // A cluster_map_change_notification that names no bucket.
+    void push(std::string_view config)
+    {
+      output_.push_back(static_cast<char>(0x82));
+      output_.push_back(0x01);
+      put_be<std::uint16_t>(output_, 0); // key
+      output_.push_back(4);              // extras
+      output_.push_back(0x01);           // JSON
+      put_be<std::uint16_t>(output_, 0); // vbucket
+      put_be(output_, static_cast<std::uint32_t>(4 + config.size()));
+      put_be<std::uint32_t>(output_, 0); // opaque
+      put_be<std::uint64_t>(output_, 0); // cas
+      put_be<std::uint32_t>(output_, 1); // extras: protocol revision
+      output_.append(config);
+    }
+
     void handle(const frame& req)
     {
       std::chrono::milliseconds login_delay{};
       bool close_after_bootstrap{ false };
+      bool push_before_config{ false };
       {
         const std::scoped_lock lock(node_.mutex_);
         ++node_.received_[req.opcode];
@@ -502,6 +527,7 @@ private:
         }
         login_delay = node_.login_delay_;
         close_after_bootstrap = node_.close_bucket_sessions_after_bootstrap_;
+        push_before_config = node_.push_before_cluster_config_;
       }
       switch (req.opcode) {
         case 0x1f: { // HELLO: accept xerror, select_bucket, json and collections
@@ -538,6 +564,9 @@ private:
           return respond(req, bucket_selected_ ? 0x00 : 0x24);
         case 0xb5: // GET_CLUSTER_CONFIG
           closing_ = bucket_selected_ && close_after_bootstrap;
+          if (push_before_config && !bucket_selected_) {
+            push(node_.cluster_config_);
+          }
           return respond(
             req, 0x00, bucket_selected_ ? node_.bucket_config_ : node_.cluster_config_, 0x01);
         case 0x00: // GET
@@ -619,6 +648,7 @@ private:
   std::set<std::uint8_t> held_opcodes_{};
   std::map<std::uint8_t, std::vector<held_request>> held_requests_{};
   std::map<std::uint8_t, std::size_t> received_{};
+  bool push_before_cluster_config_{ false };
   bool close_bucket_sessions_after_bootstrap_{ false };
   std::size_t accepted_{ 0 };
   std::size_t bootstrapped_{ 0 };
