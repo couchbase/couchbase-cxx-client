@@ -50,6 +50,14 @@
 
 #include <couchbase/error_codes.hxx>
 
+#include "include_ssl/bio.h"
+#include "include_ssl/ec.h"
+#include "include_ssl/evp.h"
+#include "include_ssl/pem.h"
+#include "include_ssl/ssl.h"
+#include "include_ssl/x509.h"
+#include "include_ssl/x509v3.h"
+
 #include <asio/io_context.hpp>
 #include <asio/ip/tcp.hpp>
 #include <asio/read.hpp>
@@ -57,13 +65,6 @@
 #include <asio/ssl.hpp>
 #include <asio/streambuf.hpp>
 #include <asio/write.hpp>
-#include <openssl/bio.h>
-#include <openssl/ec.h>
-#include <openssl/evp.h>
-#include <openssl/pem.h>
-#include <openssl/ssl.h>
-#include <openssl/x509.h>
-#include <openssl/x509v3.h>
 
 #include <algorithm>
 #include <cctype>

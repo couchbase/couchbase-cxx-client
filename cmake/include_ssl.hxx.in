@@ -17,13 +17,18 @@
 
 #pragma once
 
+#include <couchbase/build_config.hxx>
+
 #if defined(COUCHBASE_CXX_CLIENT_STATIC_BORINGSSL)
 
 #include <openssl/is_boringssl.h>
 
 #if defined(__GNUC__) || defined(__clang__)
+// BoringSSL is on a non-system include path, so its warnings are reported.
+// Keep -Wpragmas first and -Wunknown-warning-option second to silence unknown names below.
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wpragmas"
+#pragma GCC diagnostic ignored "-Wunknown-warning-option"
 #pragma GCC diagnostic ignored "-Wpedantic"
 #pragma GCC diagnostic ignored "-Wuseless-cast"
 #pragma GCC diagnostic ignored "-Wgnu-anonymous-struct"

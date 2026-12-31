@@ -363,14 +363,19 @@ mozilla_ca_certs_sha256() -> std::string_view
 ")
 
 set(OPENSSL_HEADERS_TO_PROXY
+    bio.h
     crypto.h
+    ec.h
     evp.h
     hmac.h
     md5.h
+    obj_mac.h
+    pem.h
     rand.h
     sha.h
     ssl.h
-    x509.h)
+    x509.h
+    x509v3.h)
 foreach(HEADER_NAME IN LISTS OPENSSL_HEADERS_TO_PROXY)
   configure_file("${PROJECT_SOURCE_DIR}/cmake/include_ssl.hxx.in"
                  "${CMAKE_CURRENT_BINARY_DIR}/generated/include_ssl/${HEADER_NAME}" @ONLY)
