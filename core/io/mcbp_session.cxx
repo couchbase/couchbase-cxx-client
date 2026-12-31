@@ -2600,7 +2600,11 @@ public:
     }
     const auto applied = applied_revision_;
     const auto applied_gen = applied_revision_generation_;
-    configured_ = true;
+    if (!bucket_name_.has_value() || bucket_applicable) {
+      // The bucket sends operations to a session once has_config() is true. It stops a session that
+      // bootstraps with a config it cannot apply, and the stop cancels the operations sent to it.
+      configured_ = true;
+    }
     if (!notify_listeners) {
       return *received;
     }

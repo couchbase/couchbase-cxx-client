@@ -796,6 +796,9 @@ public:
                                 std::uint64_t expected_rollback_generation)
   {
     const auto session_id = session.id();
+    const bool missing_vbmap =
+      cfg.node_locator != topology::configuration::node_locator_type::ketama &&
+      (!cfg.vbmap || cfg.vbmap->empty());
     bool active{ false };
     bool already_stopped{ false };
     {
@@ -804,6 +807,8 @@ public:
           has_session_locked(session_id)) {
         if (session.is_stopped()) {
           already_stopped = true;
+        } else if (missing_vbmap) {
+          active = true;
         } else {
           ++session_bootstrap_seq_;
           reconnect_schedule_.session_bootstrapped(session.bootstrap_address(),
@@ -824,6 +829,13 @@ public:
     }
     if (!active) {
       session.stop(retry_reason::do_not_retry, "session superseded");
+      return;
+    }
+    if (missing_vbmap) {
+      static_cast<void>(
+        apply_config(std::move(cfg), std::nullopt, std::nullopt, expected_rollback_generation));
+      session.stop(retry_reason::node_not_available, "configuration without a vbucket map");
+      remove_session(session_id);
       return;
     }
     if (session.is_stopped()) {

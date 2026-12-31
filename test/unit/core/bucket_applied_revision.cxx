@@ -29,6 +29,7 @@
 #include "core/io/mcbp_session_unit_test_api.hxx"
 #include "core/metrics/meter_wrapper.hxx"
 #include "core/metrics/noop_meter.hxx"
+#include "core/operations/document_get.hxx"
 #include "core/origin.hxx"
 #include "core/orphan_reporter.hxx"
 #include "core/protocol/cmd_get_cluster_config.hxx"
@@ -281,6 +282,12 @@ public:
     push_before_config_ = std::move(bytes);
   }
 
+  // Announces collections in HELLO and resolves every collection name.
+  void enable_collections()
+  {
+    collections_ = true;
+  }
+
   void send_raw_to_latest(std::vector<std::uint8_t> bytes)
   {
     std::promise<void> done;
@@ -290,6 +297,23 @@ public:
         std::error_code ec;
         asio::write(*sockets_.back(), asio::buffer(bytes), ec);
       }
+      p.set_value();
+    });
+    f.get();
+  }
+
+  void drop_connections()
+  {
+    std::promise<void> done;
+    auto f = done.get_future();
+    asio::post(io_, [this, p = std::move(done)]() mutable {
+      std::error_code ec;
+      for (const auto& s : sockets_) {
+        if (s != nullptr) {
+          s->close(ec);
+        }
+      }
+      sockets_.clear();
       p.set_value();
     });
     f.get();
@@ -385,7 +409,8 @@ private:
     };
     switch (opcode) {
       case 0x1f: // HELLO
-        send(build_mcbp_response(opcode, 0x0000, opaque));
+        send(build_mcbp_response(
+          opcode, 0x0000, opaque, {}, collections_ ? std::string("\x00\x12", 2) : std::string{}));
         break;
       case 0x20: // SASL_LIST_MECHS
         send(build_mcbp_response(opcode, 0x0000, opaque, {}, "PLAIN"));
@@ -411,6 +436,9 @@ private:
         }
         send(build_mcbp_response(opcode, 0x0000, opaque, {}, cfg, 0x01));
       } break;
+      case 0xbb: // GET_COLLECTION_ID: manifest id and collection id
+        send(build_mcbp_response(opcode, 0x0000, opaque, std::string(11, '\0') + '\x08'));
+        break;
       default:
         send(build_mcbp_response(opcode, 0x0001, opaque));
         break;
@@ -425,6 +453,7 @@ private:
   std::vector<std::uint8_t> push_before_config_{};
   std::vector<std::shared_ptr<asio::ip::tcp::socket>> sockets_{};
   std::atomic_bool stopping_{ false };
+  std::atomic_bool collections_{ false };
   std::thread io_thread_{};
 };
 
@@ -436,8 +465,15 @@ public:
     couchbase::logger::register_log_callback([state = state_](std::string_view msg,
                                                               couchbase::logger::log_level level,
                                                               auto /* location */) {
-      const std::scoped_lock lock(state->mutex);
-      state->entries.emplace_back(level, std::string{ msg });
+      std::function<void(std::string_view)> observer{};
+      {
+        const std::scoped_lock lock(state->mutex);
+        state->entries.emplace_back(level, std::string{ msg });
+        observer = state->observer;
+      }
+      if (observer) {
+        observer(msg);
+      }
     });
     couchbase::logger::set_level(couchbase::logger::log_level::trace);
   }
@@ -451,6 +487,13 @@ public:
   {
     couchbase::logger::unregister_log_callback();
     couchbase::logger::set_level(couchbase::logger::log_level::info);
+  }
+
+  // Calls the observer with each line, on the thread that logs it.
+  void observe(std::function<void(std::string_view)> observer)
+  {
+    const std::scoped_lock lock(state_->mutex);
+    state_->observer = std::move(observer);
   }
 
   [[nodiscard]] auto count(couchbase::logger::log_level level, std::string_view text) const
@@ -489,6 +532,7 @@ private:
   struct state {
     mutable std::mutex mutex{};
     std::vector<std::pair<couchbase::logger::log_level, std::string>> entries{};
+    std::function<void(std::string_view)> observer{};
   };
   std::shared_ptr<state> state_{ std::make_shared<state>() };
 };
@@ -1246,6 +1290,223 @@ ketama_config_replaces_a_config_with_a_vbucket_map([[maybe_unused]] context& ctx
   assert_eq(bucket_rev, std::string{ "1.2" }, "the bucket applied the config");
 }
 
+// The poll that follows a rejection waits for config_poll_floor, so only a new session can deliver
+// 1.2 in time.
+void
+reconnecting_session_without_a_vbucket_map_does_not_hide_the_valid_one(
+  [[maybe_unused]] context& ctx)
+{
+  kv_node node{};
+  node.set_config(make_bucket_config_json(1, 1, { node.port() }, 0, "[[0]]"));
+  node.start();
+
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  const captured_log log;
+  auto options = options_with_poll_interval(30s);
+  options.config_poll_floor = 30s;
+  auto bucket = make_bucket(io, tls, node.port(), options);
+  bucket_io_guard io_guard{ bucket, io };
+  assert_success(bootstrap_bucket(bucket), "bucket bootstrapped");
+  assert_true(wait_for_sessions(bucket, 1), "session ready");
+
+  node.set_config(make_mapless_config_json(2, node.port(), "vbucket"));
+  node.drop_connections();
+  const bool rejected = wait_until(
+    [&log]() {
+      return log.count(couchbase::logger::log_level::warn, "has no non-empty partition map") >= 1;
+    },
+    scaled_budget(2s));
+
+  node.set_config(make_bucket_config_json(1, 2, { node.port() }, 0, "[[0]]"));
+  const bool applied = wait_until(
+    [&bucket]() {
+      const auto cfg = get_bucket_config(bucket);
+      return cfg != nullptr && cfg->rev.value_or(0) == 2;
+    },
+    scaled_budget(2s));
+  const auto session = bucket->unit_test_api().find_session_by_index(0);
+  const auto session_cfg = session.has_value() ? session->config() : std::nullopt;
+  io_guard.close_now();
+  node.stop();
+
+  assert_true(rejected, "the bucket rejected the mapless bootstrap config");
+  assert_true(applied, "the bucket applied the valid config of the same revision");
+  assert_true(session_cfg.has_value() && session_cfg->vbmap.has_value(),
+              "the active session holds a vbucket map");
+  assert_eq(session_cfg->rev_str(), std::string{ "1.2" }, "the session is at revision 1.2");
+}
+
+void
+secondary_session_without_a_vbucket_map_does_not_hide_the_valid_one([[maybe_unused]] context& ctx)
+{
+  kv_node node0{};
+  kv_node node1{};
+  const std::vector<std::uint16_t> ports{ node0.port(), node1.port() };
+  node0.set_config(make_bucket_config_json(1, 1, ports, 0, "[[0],[0]]"));
+  node1.set_config(make_bucket_config_json(1, 2, ports, 1, "null"));
+  node0.start();
+  node1.start();
+
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  const captured_log log;
+  auto bucket = make_bucket(io, tls, node0.port(), options_with_poll_interval(30s));
+  bucket_io_guard io_guard{ bucket, io };
+  assert_success(bootstrap_bucket(bucket), "bucket bootstrapped");
+
+  const bool rejected = wait_until(
+    [&log]() {
+      return log.count(couchbase::logger::log_level::warn, "has no non-empty partition map") >= 1;
+    },
+    scaled_budget(2s));
+
+  node1.set_config(make_bucket_config_json(1, 2, ports, 1, "[[0],[1]]"));
+  const bool applied = wait_until(
+    [&bucket]() {
+      const auto cfg = get_bucket_config(bucket);
+      const auto s1 = bucket->unit_test_api().find_session_by_index(1);
+      return cfg != nullptr && cfg->rev.value_or(0) == 2 && s1.has_value() &&
+             s1->is_bootstrapped() && !s1->is_stopped();
+    },
+    scaled_budget(2s));
+  assert_true(rejected, "the bucket rejected the mapless secondary bootstrap config");
+  assert_true(applied, "the secondary session reconnected and delivered the valid config");
+
+  const auto session1 = bucket->unit_test_api().find_session_by_index(1);
+  assert_true(session1.has_value(), "secondary session present");
+  session1->handle_not_my_vbucket(
+    make_nmvb_message(make_bucket_config_json(1, 3, ports, 1, "[[0]]")));
+  drain_io(io);
+  const auto session1_cfg = session1->config();
+  const auto bucket_cfg = get_bucket_config(bucket);
+  io_guard.close_now();
+  node0.stop();
+  node1.stop();
+
+  assert_true(session1_cfg.has_value() && session1_cfg->vbmap.has_value(),
+              "the secondary session kept its vbucket map");
+  assert_eq(session1_cfg->rev_str(),
+            std::string{ "1.2" },
+            "the secondary session dropped the config with a different vbucket count");
+  assert_true(bucket_cfg != nullptr, "bucket config present");
+  assert_eq(bucket_cfg->rev_str(), std::string{ "1.2" }, "the bucket kept revision 1.2");
+}
+
+void
+reconnecting_ketama_session_bootstraps_without_a_vbucket_map([[maybe_unused]] context& ctx)
+{
+  kv_node node{};
+  node.set_config(make_mapless_config_json(1, node.port(), "ketama"));
+  node.start();
+
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  auto bucket = make_bucket(io, tls, node.port(), options_with_poll_interval(30s));
+  bucket_io_guard io_guard{ bucket, io };
+  assert_success(bootstrap_bucket(bucket), "ketama bucket bootstrapped");
+  assert_true(wait_for_sessions(bucket, 1), "ketama session ready");
+  const auto initial_session_id = bucket->unit_test_api().find_session_by_index(0)->id();
+
+  node.set_config(make_mapless_config_json(2, node.port(), "ketama"));
+  node.drop_connections();
+  const bool applied = wait_until(
+    [&bucket, &initial_session_id]() {
+      const auto cfg = get_bucket_config(bucket);
+      const auto session = bucket->unit_test_api().find_session_by_index(0);
+      return cfg != nullptr && cfg->rev.value_or(0) == 2 && session.has_value() &&
+             session->id() != initial_session_id && session->is_bootstrapped() &&
+             !session->is_stopped();
+    },
+    scaled_budget(2s));
+  io_guard.close_now();
+  node.stop();
+
+  assert_true(applied, "reconnecting ketama session bootstrapped without a vbucket map");
+}
+
+void
+on_demand_session_without_a_vbucket_map_does_not_hide_the_valid_one([[maybe_unused]] context& ctx)
+{
+  kv_node node0{};
+  kv_node node1{};
+  const std::vector<std::uint16_t> ports{ node0.port(), node1.port() };
+  node0.set_config(make_bucket_config_json(1, 1, ports, 0, "[[0],[0]]"));
+  node1.set_config(make_bucket_config_json(1, 2, ports, 1, "null"));
+  node0.start();
+  node1.start();
+
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  const captured_log log;
+  auto options = options_with_poll_interval(0ms);
+  options.enable_lazy_connections = true;
+  auto bucket = make_bucket(io, tls, node0.port(), options);
+  bucket_io_guard io_guard{ bucket, io };
+  assert_success(bootstrap_bucket(bucket), "bucket bootstrapped");
+  assert_true(bucket->connect_session(1), "the second session was opened");
+  const bool rejected = wait_until(
+    [&log]() {
+      return log.count(couchbase::logger::log_level::warn, "has no non-empty partition map") >= 1;
+    },
+    scaled_budget(2s));
+
+  node1.set_config(make_bucket_config_json(1, 2, ports, 1, "[[0],[1]]"));
+  const bool applied = wait_until(
+    [&bucket]() {
+      const auto cfg = get_bucket_config(bucket);
+      return cfg != nullptr && cfg->rev.value_or(0) == 2;
+    },
+    scaled_budget(2s));
+
+  assert_true(rejected, "the bucket rejected the mapless config of the on-demand session");
+  assert_true(applied, "the bucket applied the valid config of the same revision");
+}
+
+// The bucket logs the rejection before it stops the session. An operation sent at that moment must
+// wait for the next session. On the rejected one, its collection lookup would be canceled.
+void
+operation_sent_while_a_mapless_session_is_rejected_completes([[maybe_unused]] context& ctx)
+{
+  kv_node node{};
+  node.enable_collections();
+  node.set_config(make_bucket_config_json(1, 1, { node.port() }, 0, "[[0]]"));
+  node.start();
+
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  captured_log log;
+  auto options = options_with_poll_interval(0ms);
+  options.key_value_timeout = scaled_budget(2500ms);
+  auto bucket = make_bucket(io, tls, node.port(), options);
+  std::promise<std::error_code> get_result;
+  std::atomic_bool sent{ false };
+  bucket_io_guard io_guard{ bucket, io };
+  assert_success(bootstrap_bucket(bucket), "bucket bootstrapped");
+
+  log.observe([&](std::string_view line) {
+    if (line.find("has no non-empty partition map") == std::string_view::npos ||
+        sent.exchange(true)) {
+      return;
+    }
+    node.set_config(make_bucket_config_json(1, 2, { node.port() }, 0, "[[0]]"));
+    bucket->execute(couchbase::core::operations::get_request{ couchbase::core::document_id{
+                      "default", "scope", "collection", "key" } },
+                    [&get_result](const couchbase::core::operations::get_response& resp) {
+                      get_result.set_value(resp.ctx.ec());
+                    });
+  });
+  node.set_config(make_mapless_config_json(2, node.port(), "vbucket"));
+  node.drop_connections();
+
+  auto result = get_result.get_future();
+  assert_true(result.wait_for(scaled_budget(4s)) == std::future_status::ready,
+              "the operation completed");
+  assert_eq(result.get(),
+            std::error_code{ couchbase::errc::key_value::document_not_found },
+            "the node answered the operation");
+}
+
 void
 polled_config_without_a_vbucket_map_is_logged_in_full([[maybe_unused]] context& ctx)
 {
@@ -1688,6 +1949,17 @@ tests() -> test_suite
       { CASE(config_without_a_vbucket_map_is_delivered_once), {}, timeout::network },
       { CASE(config_without_a_vbucket_map_makes_the_bucket_poll), {}, timeout::network },
       { CASE(ketama_config_replaces_a_config_with_a_vbucket_map), {}, timeout::network },
+      { CASE(reconnecting_session_without_a_vbucket_map_does_not_hide_the_valid_one),
+        {},
+        timeout::network },
+      { CASE(secondary_session_without_a_vbucket_map_does_not_hide_the_valid_one),
+        {},
+        timeout::network },
+      { CASE(reconnecting_ketama_session_bootstraps_without_a_vbucket_map), {}, timeout::network },
+      { CASE(on_demand_session_without_a_vbucket_map_does_not_hide_the_valid_one),
+        {},
+        timeout::network },
+      { CASE(operation_sent_while_a_mapless_session_is_rejected_completes), {}, timeout::network },
       { CASE(polled_config_without_a_vbucket_map_is_logged_in_full), {}, timeout::network },
       { CASE(session_without_a_bucket_accepts_a_newer_config), {}, timeout::network },
       { CASE(pushed_config_that_does_not_name_the_bucket_is_logged_in_full), {}, timeout::network },
