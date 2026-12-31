@@ -828,7 +828,6 @@ public:
                                                     origin_.options().app_telemetry_ping_interval,
                                                     origin_.options().app_telemetry_ping_timeout);
       apply_backoff_ = false;
-      ++next_address_index_;
     }
     log_quietly([&] {
       CB_LOG_DEBUG("connected app telemetry endpoint.  {}",
