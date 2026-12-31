@@ -28,8 +28,11 @@
 #include "core/impl/public_cluster.hxx"
 #include "core/logger/logger.hxx"
 #include "core/meta/version.hxx"
+#include "core/operations/http_noop.hxx"
 #include "core/origin.hxx"
+#include "core/platform/uuid.h"
 #include "core/protostellar/tls_version.hxx"
+#include "core/service_type.hxx"
 #include "core/utils/connection_string.hxx"
 
 #include <couchbase/build_config.hxx>
@@ -40,11 +43,16 @@
 #include <couchbase/retry_strategy.hxx>
 
 #include <asio/io_context.hpp>
+#include <asio/ip/address.hpp>
+#include <asio/ip/tcp.hpp>
+#include <asio/ssl/context.hpp>
 
 #include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <future>
 #include <limits>
@@ -715,74 +723,421 @@ a_dns_srv_target_on_capella_without_tls_warns_once([[maybe_unused]] context& ctx
             "one warning at WARN for the open");
 }
 
-// Opens over TLS with a JWT and tls_verify=none. The connection string names a Capella host, and
-// the cluster configuration that the node serves replaces it.
+// Counts the connections it accepts. A tls_relay connects here only after a completed handshake.
+class connection_counter
+{
+public:
+  connection_counter()
+  {
+    accept();
+    thread_ = std::thread([this]() {
+      io_.run();
+    });
+  }
+
+  connection_counter(const connection_counter&) = delete;
+  connection_counter(connection_counter&&) = delete;
+  auto operator=(const connection_counter&) -> connection_counter& = delete;
+  auto operator=(connection_counter&&) -> connection_counter& = delete;
+
+  ~connection_counter()
+  {
+    io_.stop();
+    thread_.join();
+  }
+
+  [[nodiscard]] auto port() const -> std::uint16_t
+  {
+    return port_;
+  }
+
+  [[nodiscard]] auto count() const -> std::size_t
+  {
+    return count_;
+  }
+
+private:
+  void accept()
+  {
+    acceptor_.async_accept([this](std::error_code ec, const asio::ip::tcp::socket& /* socket */) {
+      if (ec) {
+        return;
+      }
+      ++count_;
+      accept();
+    });
+  }
+
+  asio::io_context io_{ 1 };
+  asio::ip::tcp::acceptor acceptor_{ io_, { asio::ip::make_address("127.0.0.1"), 0 } };
+  std::uint16_t port_{ acceptor_.local_endpoint().port() };
+  std::atomic_size_t count_{ 0 };
+  std::thread thread_{};
+};
+
+constexpr std::string_view capella_hostname{ "cb.startup-lines.cloud.couchbase.com" };
+
+auto
+jwt_credentials(const std::string& token) -> core::cluster_credentials
+{
+  core::cluster_credentials credentials;
+  credentials.jwt_token = token;
+  return credentials;
+}
+
+// Opens over TLS, with a JWT by default. The connection string lists the relay and then
+// `other_seeds`. The configuration that the node serves lists the relay and then `other_nodes`. A
+// relay listens on IPv4 only, and localhost can resolve to ::1 first.
 void
-open_with_jwt_and_leave_capella(core_cluster& cluster, fake_kv_node& node, const tls_relay& relay)
+open_over_tls(
+  core_cluster& cluster,
+  fake_kv_node& node,
+  const tls_relay& relay,
+  const std::string& other_seeds,
+  const std::string& other_nodes,
+  const std::string& tls_verify,
+  const core::cluster_credentials& credentials = jwt_credentials("first.startup-lines.jwt"))
 {
   constexpr std::uint8_t get_cluster_config{ 0xb5 };
-  const auto address = "127.0.0.1:" + std::to_string(relay.port());
+  const auto port = std::to_string(relay.port());
   node.answer(
     get_cluster_config,
     0x00,
-    R"({"rev":1,"nodesExt":[{"thisNode":true,"hostname":"127.0.0.1","services":{"kvSSL":)" +
-      std::to_string(relay.port()) + "}}]}");
+    R"({"rev":1,"nodesExt":[{"thisNode":true,"hostname":"127.0.0.1","services":{"kvSSL":)" + port +
+      "}}" + other_nodes + "]}");
   auto parsed = core::utils::parse_connection_string(
-    "couchbases://" + address +
-    ",cb.startup-lines.cloud.couchbase.com?tls_verify=none&preserve_bootstrap_nodes_order=true");
+    "couchbases://127.0.0.1:" + port + other_seeds + "?tls_verify=" + tls_verify +
+    "&ip_protocol=force_ipv4&preserve_bootstrap_nodes_order=true");
   parsed.options.trust_certificate_value = std::string{ tls_relay::certificate };
-  core::cluster_credentials credentials;
-  credentials.jwt_token = "first.startup-lines.jwt";
+  parsed.options.bootstrap_timeout = scaled_budget(10s);
+  parsed.options.connect_timeout = scaled_budget(2s);
   wait_for_success(cluster.open(core::origin{ credentials, parsed }));
 }
 
-// Regression: the open reported verification as enforced, and a later credential update turned it
-// off with no warning.
+// The connection string names a Capella host, and the cluster configuration replaces it.
 void
-a_credential_update_that_turns_verification_off_warns_once([[maybe_unused]] context& ctx)
+open_over_tls_and_leave_capella(core_cluster& cluster,
+                                fake_kv_node& node,
+                                const tls_relay& relay,
+                                const std::string& other_nodes = {},
+                                const std::string& tls_verify = "none")
+{
+  open_over_tls(
+    cluster, node, relay, "," + std::string{ capella_hostname }, other_nodes, tls_verify);
+}
+
+auto
+management_node(const std::string& hostname, const tls_relay& relay) -> std::string
+{
+  return R"(,{"hostname":")" + hostname + R"(","services":{"mgmtSSL":)" +
+         std::to_string(relay.port()) + "}}";
+}
+
+void
+update_jwt(const core_cluster& cluster, const std::string& token)
+{
+  assert_success(cluster.core().update_credentials(jwt_credentials(token)).ec, "credential update");
+}
+
+// Sends a request to `service`, and returns once a handshake with `relay` has failed or `target`
+// has a connection. Fails when neither happens in time. Closing the cluster cancels the request.
+void
+request_through(const core_cluster& cluster,
+                core::service_type service,
+                const tls_relay& relay,
+                const connection_counter& target)
+{
+  cluster.core().execute(core::operations::http_noop_request{ service },
+                         [](const core::operations::http_noop_response& /* resp */) {
+                         });
+  const auto deadline = std::chrono::steady_clock::now() + scaled_budget(3s);
+  while (relay.failed_handshakes() == 0 && target.count() == 0 &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(5ms);
+  }
+  assert_true(relay.failed_handshakes() > 0 || target.count() > 0,
+              "a handshake completes or fails before the deadline");
+}
+
+// Regression: the update looked for a Capella host in the cluster configuration, and accepted any
+// certificate afterwards.
+void
+a_credential_update_keeps_the_verification_enforced_for_capella([[maybe_unused]] context& ctx)
 {
   fake_kv_node node;
   const tls_relay relay{ node.port() };
+  const connection_counter management;
+  // The certificate of the relay names 127.0.0.1 and not localhost.
+  const tls_relay mismatched{ management.port() };
   const captured_log log;
   core_cluster cluster;
-  open_with_jwt_and_leave_capella(cluster, node, relay);
+  open_over_tls_and_leave_capella(cluster, node, relay, management_node("localhost", mismatched));
+
+  update_jwt(cluster, "second.startup-lines.jwt");
+  request_through(cluster, core::service_type::management, mismatched, management);
+
+  assert_true(mismatched.failed_handshakes() > 0, "the client refuses the certificate");
+  assert_eq(management.count(), std::size_t{ 0 }, "no handshake completes");
   assert_eq(warnings_containing(log, "enforcing peer verification").size(),
             std::size_t{ 1 },
-            "the open reports the setting as overridden");
+            "one warning that the setting is overridden");
   assert_true(warnings_containing(log, "verification is disabled").empty(),
-              "the open does not report verification as disabled");
+              "no warning that verification is disabled");
+}
 
-  for (const auto* token : { "second.startup-lines.jwt", "third.startup-lines.jwt" }) {
-    core::cluster_credentials credentials;
-    credentials.jwt_token = token;
-    assert_success(cluster.core().update_credentials(credentials).ec, "credential update");
-    assert_eq(warnings_containing(log, "verification is disabled").size(),
-              std::size_t{ 1 },
-              "only the first update warns that verification is disabled");
+// Regression: the update looked for a Capella host in the cluster configuration, and offered TLS
+// 1.2 afterwards.
+void
+a_credential_update_keeps_tls_v1_2_disabled_for_capella([[maybe_unused]] context& ctx)
+{
+  fake_kv_node node;
+  const tls_relay relay{ node.port() };
+  const connection_counter management;
+  const tls_relay without_tls_v1_3{ management.port(), [](asio::ssl::context& tls) {
+                                     tls.set_options(asio::ssl::context::no_tlsv1_3);
+                                   } };
+  const connection_counter query;
+  // BoringSSL uses no version above a disabled one that follows an enabled one, so the older
+  // versions are disabled as well.
+  const tls_relay only_tls_v1_3{ query.port(), [](asio::ssl::context& tls) {
+                                  tls.set_options(asio::ssl::context::no_tlsv1 |
+                                                  asio::ssl::context::no_tlsv1_1 |
+                                                  asio::ssl::context::no_tlsv1_2);
+                                } };
+  core_cluster cluster;
+  open_over_tls_and_leave_capella(cluster,
+                                  node,
+                                  relay,
+                                  management_node("127.0.0.1", without_tls_v1_3) +
+                                    R"(,{"hostname":"127.0.0.1","services":{"n1qlSSL":)" +
+                                    std::to_string(only_tls_v1_3.port()) + "}}",
+                                  "peer");
+
+  update_jwt(cluster, "second.startup-lines.jwt");
+  request_through(cluster, core::service_type::management, without_tls_v1_3, management);
+
+  assert_true(without_tls_v1_3.failed_handshakes() > 0, "the client does not offer TLS 1.2");
+  assert_eq(management.count(), std::size_t{ 0 }, "no handshake completes");
+
+  request_through(cluster, core::service_type::query, only_tls_v1_3, query);
+  assert_true(query.count() > 0, "the client still offers TLS 1.3");
+}
+
+// The open and the update overlap: the update reads whether a bootstrap host is on Capella before
+// the open records it, and installs its TLS context after that.
+void
+a_credential_update_during_the_open_keeps_the_verification_enforced_for_capella(
+  [[maybe_unused]] context& ctx)
+{
+  fake_kv_node node;
+  const tls_relay relay{ node.port() };
+  const connection_counter management;
+  const tls_relay mismatched{ management.port() };
+
+  // Declared before the cluster: its threads use them until the cluster is destroyed.
+  std::promise<void> open_paused;
+  std::promise<void> resume_open;
+  std::promise<void> update_paused;
+  std::promise<void> resume_update;
+  std::atomic_bool pause_open{ true };
+  std::atomic_bool pause_update{ true };
+  const captured_log log{ [&](std::string_view msg) {
+    if (msg.find("enforcing peer verification") != std::string_view::npos &&
+        pause_open.exchange(false)) {
+      open_paused.set_value();
+      resume_open.get_future().wait();
+    } else if (msg.find("use TLS certificate passed through") != std::string_view::npos &&
+               pause_update.exchange(false)) {
+      update_paused.set_value();
+      resume_update.get_future().wait();
+    }
+  } };
+  core_cluster cluster;
+
+  auto opened = std::async(std::launch::async, [&]() {
+    open_over_tls_and_leave_capella(cluster, node, relay, management_node("localhost", mismatched));
+  });
+  const auto open_status = open_paused.get_future().wait_for(scaled_budget(3s));
+  auto updated = std::async(std::launch::async, [&]() {
+    return cluster.core().update_credentials(jwt_credentials("second.startup-lines.jwt")).ec;
+  });
+  const auto update_status = update_paused.get_future().wait_for(scaled_budget(3s));
+  // The open logs the same line as the update, and must not pause there.
+  pause_update = false;
+  resume_open.set_value();
+  opened.wait();
+  resume_update.set_value();
+  const auto update_ec = updated.get();
+
+  opened.get();
+  assert_eq(open_status, std::future_status::ready, "the open pauses before it records the host");
+  assert_eq(update_status, std::future_status::ready, "the update pauses in its TLS setup");
+  assert_success(update_ec, "credential update");
+
+  request_through(cluster, core::service_type::management, mismatched, management);
+  assert_true(mismatched.failed_handshakes() > 0, "the client refuses the certificate");
+  assert_eq(management.count(), std::size_t{ 0 }, "no handshake completes");
+}
+
+// The update installs its TLS context before the open records whether a bootstrap host is on
+// Capella. The open replaces that context with its own.
+void
+the_open_enforces_the_verification_for_capella_after_an_earlier_credential_update(
+  [[maybe_unused]] context& ctx)
+{
+  fake_kv_node node;
+  const tls_relay relay{ node.port() };
+  const connection_counter management;
+  const tls_relay mismatched{ management.port() };
+  // Declared before the cluster: its IO thread uses them until the cluster is destroyed.
+  std::atomic_bool update{ true };
+  std::error_code update_ec{ errc::common::request_canceled };
+  const core_cluster* target{ nullptr };
+  const captured_log log{ [&](std::string_view msg) {
+    if (msg.find("enforcing peer verification") != std::string_view::npos &&
+        update.exchange(false)) {
+      update_ec = target->core().update_credentials(jwt_credentials("second.startup-lines.jwt")).ec;
+    }
+  } };
+  core_cluster cluster;
+  target = &cluster;
+  open_over_tls_and_leave_capella(cluster, node, relay, management_node("localhost", mismatched));
+  assert_success(update_ec, "credential update");
+
+  request_through(cluster, core::service_type::management, mismatched, management);
+  assert_true(mismatched.failed_handshakes() > 0, "the client refuses the certificate");
+  assert_eq(management.count(), std::size_t{ 0 }, "no handshake completes");
+}
+
+// The certificate and key of tls_relay as files, which client certificate credentials need.
+class client_certificate_files
+{
+public:
+  client_certificate_files()
+  {
+    std::filesystem::create_directories(directory_);
+    std::ofstream{ directory_ / "client.pem" } << tls_relay::certificate;
+    std::ofstream{ directory_ / "client.key" } << tls_relay::private_key;
   }
+
+  client_certificate_files(const client_certificate_files&) = delete;
+  client_certificate_files(client_certificate_files&&) = delete;
+  auto operator=(const client_certificate_files&) -> client_certificate_files& = delete;
+  auto operator=(client_certificate_files&&) -> client_certificate_files& = delete;
+
+  ~client_certificate_files()
+  {
+    std::error_code ignored;
+    std::filesystem::remove_all(directory_, ignored);
+  }
+
+  [[nodiscard]] auto credentials() const -> core::cluster_credentials
+  {
+    core::cluster_credentials credentials;
+    credentials.certificate_path = (directory_ / "client.pem").string();
+    credentials.key_path = (directory_ / "client.key").string();
+    return credentials;
+  }
+
+private:
+  std::filesystem::path directory_{ std::filesystem::temp_directory_path() /
+                                    ("startup-lines-" +
+                                     core::uuid::to_string(core::uuid::random())) };
+};
+
+void
+a_client_certificate_update_keeps_the_verification_enforced_for_capella(
+  [[maybe_unused]] context& ctx)
+{
+  const client_certificate_files files;
+  fake_kv_node node;
+  const tls_relay relay{ node.port() };
+  const connection_counter management;
+  const tls_relay mismatched{ management.port() };
+  core_cluster cluster;
+  open_over_tls(cluster,
+                node,
+                relay,
+                "," + std::string{ capella_hostname },
+                management_node("localhost", mismatched),
+                "none",
+                files.credentials());
+
+  assert_success(cluster.core().update_credentials(files.credentials()).ec, "credential update");
+  request_through(cluster, core::service_type::management, mismatched, management);
+
+  assert_true(mismatched.failed_handshakes() > 0, "the client refuses the certificate");
+  assert_eq(management.count(), std::size_t{ 0 }, "no handshake completes");
+}
+
+// A Capella host that only the cluster configuration lists does not change the setting.
+void
+a_credential_update_keeps_the_verification_disabled_without_a_capella_seed(
+  [[maybe_unused]] context& ctx)
+{
+  fake_kv_node node;
+  const tls_relay relay{ node.port() };
+  const connection_counter management;
+  const tls_relay mismatched{ management.port() };
+  core_cluster cluster;
+  open_over_tls(cluster,
+                node,
+                relay,
+                "",
+                R"(,{"hostname":")" + std::string{ capella_hostname } +
+                  R"(","services":{"kvSSL":11207}})" + management_node("localhost", mismatched),
+                "none");
+
+  update_jwt(cluster, "second.startup-lines.jwt");
+  request_through(cluster, core::service_type::management, mismatched, management);
+
+  assert_true(management.count() > 0, "the client accepts the certificate");
+}
+
+void
+a_credential_update_keeps_tls_v1_2_enabled_without_a_capella_seed([[maybe_unused]] context& ctx)
+{
+  fake_kv_node node;
+  const tls_relay relay{ node.port() };
+  const connection_counter management;
+  const tls_relay without_tls_v1_3{ management.port(), [](asio::ssl::context& tls) {
+                                     tls.set_options(asio::ssl::context::no_tlsv1_3);
+                                   } };
+  core_cluster cluster;
+  open_over_tls(cluster,
+                node,
+                relay,
+                "",
+                R"(,{"hostname":")" + std::string{ capella_hostname } +
+                  R"(","services":{"kvSSL":11207}})" +
+                  management_node("127.0.0.1", without_tls_v1_3),
+                "peer");
+
+  update_jwt(cluster, "second.startup-lines.jwt");
+  request_through(cluster, core::service_type::management, without_tls_v1_3, management);
+
+  assert_true(management.count() > 0, "the client still offers TLS 1.2");
 }
 
 // The update has been applied when the log callback throws.
 void
-a_log_callback_that_throws_on_the_warning_does_not_stop_the_reauthentication(
+a_log_callback_that_throws_on_the_update_line_does_not_stop_the_reauthentication(
   [[maybe_unused]] context& ctx)
 {
   fake_kv_node node;
   const tls_relay relay{ node.port() };
   const captured_log log{ [](std::string_view msg) {
-    if (msg.find("verification is disabled") != std::string_view::npos) {
+    if (msg.find("Credentials updated:") != std::string_view::npos) {
       throw std::runtime_error("from the log callback");
     }
   } };
   core_cluster cluster;
-  open_with_jwt_and_leave_capella(cluster, node, relay);
+  open_over_tls_and_leave_capella(cluster, node, relay);
 
-  core::cluster_credentials credentials;
-  credentials.jwt_token = "second.startup-lines.jwt";
-  assert_success(cluster.core().update_credentials(credentials).ec, "credential update");
-  assert_eq(warnings_containing(log, "verification is disabled").size(),
+  update_jwt(cluster, "second.startup-lines.jwt");
+  assert_eq(log.lines(couchbase::logger::log_level::info, "Credentials updated:").size(),
             std::size_t{ 1 },
-            "the callback received the warning");
+            "the callback received the line");
 
   const auto deadline = std::chrono::steady_clock::now() + scaled_budget(1s);
   while (log.lines(couchbase::logger::log_level::trace, "starting reauthentication").empty() &&
@@ -794,10 +1149,9 @@ a_log_callback_that_throws_on_the_warning_does_not_stop_the_reauthentication(
             "the session reauthenticates");
 }
 
-// Regression: the update logged the warning before it was known to be applied. The log callback
-// closes the cluster while the update builds its TLS context.
+// The log callback closes the cluster while the update builds its TLS context.
 void
-a_credential_update_rejected_by_a_close_does_not_warn([[maybe_unused]] context& ctx)
+a_credential_update_rejected_by_a_close_logs_no_line([[maybe_unused]] context& ctx)
 {
   fake_kv_node node;
   const tls_relay relay{ node.port() };
@@ -813,7 +1167,7 @@ a_credential_update_rejected_by_a_close_does_not_warn([[maybe_unused]] context& 
   } };
   core_cluster cluster;
   target = &cluster;
-  open_with_jwt_and_leave_capella(cluster, node, relay);
+  open_over_tls_and_leave_capella(cluster, node, relay);
 
   updating = true;
   core::cluster_credentials credentials;
@@ -821,8 +1175,8 @@ a_credential_update_rejected_by_a_close_does_not_warn([[maybe_unused]] context& 
   assert_error(cluster.core().update_credentials(credentials).ec,
                errc::network::cluster_closed,
                "the close rejects the update");
-  assert_true(warnings_containing(log, "verification is disabled").empty(),
-              "no warning for an update that was not applied");
+  assert_true(log.lines(couchbase::logger::log_level::info, "Credentials updated:").empty(),
+              "no line for an update that was not applied");
 }
 
 #ifdef COUCHBASE_CXX_CLIENT_BUILD_COUCHBASE2
@@ -1274,8 +1628,8 @@ a_jwt_update_logs_one_line_whatever_the_expiry([[maybe_unused]] context& ctx)
   }
 }
 
-// The log callback holds the update at its line and at the warning that follows it, so a session
-// told to reauthenticate before either has time to start.
+// The log callback holds the update at its line, so a session told to reauthenticate before the
+// line has time to start.
 void
 the_credential_update_line_precedes_the_reauthentication([[maybe_unused]] context& ctx)
 {
@@ -1283,35 +1637,31 @@ the_credential_update_line_precedes_the_reauthentication([[maybe_unused]] contex
   const tls_relay relay{ node.port() };
   // Declared before the cluster: its IO thread uses them until the cluster is destroyed.
   std::atomic_bool reauthentication_started{ false };
-  std::atomic_bool started_before_the_lines{ false };
+  std::atomic_bool started_before_the_line{ false };
   const captured_log log{ [&](std::string_view msg) {
     if (msg.find("starting reauthentication") != std::string_view::npos) {
       reauthentication_started = true;
-    } else if (msg.find("Credentials updated:") != std::string_view::npos ||
-               msg.find("verification is disabled") != std::string_view::npos) {
+    } else if (msg.find("Credentials updated:") != std::string_view::npos) {
       std::this_thread::sleep_for(100ms);
       if (reauthentication_started) {
-        started_before_the_lines = true;
+        started_before_the_line = true;
       }
     }
   } };
   core_cluster cluster;
-  open_with_jwt_and_leave_capella(cluster, node, relay);
+  open_over_tls_and_leave_capella(cluster, node, relay);
 
   core::cluster_credentials credentials;
   credentials.jwt_token = "second.startup-lines.jwt";
   assert_success(cluster.core().update_credentials(credentials).ec, "credential update");
   assert_eq(credential_update_lines(log).size(), std::size_t{ 1 }, "one line for the update");
-  assert_eq(warnings_containing(log, "verification is disabled").size(),
-            std::size_t{ 1 },
-            "one warning for the update");
-  assert_true(!started_before_the_lines, "no reauthentication before the lines");
+  assert_true(!started_before_the_line, "no reauthentication before the line");
 
   const auto deadline = std::chrono::steady_clock::now() + scaled_budget(1s);
   while (!reauthentication_started && std::chrono::steady_clock::now() < deadline) {
     std::this_thread::sleep_for(5ms);
   }
-  assert_true(reauthentication_started, "the session reauthenticates after the lines");
+  assert_true(reauthentication_started, "the session reauthenticates after the line");
 }
 
 #ifdef COUCHBASE_CXX_CLIENT_BUILD_COUCHBASE2
@@ -1384,11 +1734,17 @@ tests() -> test_suite
         {},
         timeout::fast },
       { CASE(a_dns_srv_target_on_capella_without_tls_warns_once), {}, timeout::fast },
-      { CASE(a_credential_update_that_turns_verification_off_warns_once), {}, timeout::fast },
-      { CASE(a_log_callback_that_throws_on_the_warning_does_not_stop_the_reauthentication),
+      { CASE(a_credential_update_keeps_the_verification_enforced_for_capella) },
+      { CASE(a_credential_update_keeps_tls_v1_2_disabled_for_capella) },
+      { CASE(a_credential_update_during_the_open_keeps_the_verification_enforced_for_capella) },
+      { CASE(the_open_enforces_the_verification_for_capella_after_an_earlier_credential_update) },
+      { CASE(a_client_certificate_update_keeps_the_verification_enforced_for_capella) },
+      { CASE(a_credential_update_keeps_tls_v1_2_enabled_without_a_capella_seed) },
+      { CASE(a_credential_update_keeps_the_verification_disabled_without_a_capella_seed) },
+      { CASE(a_log_callback_that_throws_on_the_update_line_does_not_stop_the_reauthentication),
         {},
         timeout::fast },
-      { CASE(a_credential_update_rejected_by_a_close_does_not_warn), {}, timeout::fast },
+      { CASE(a_credential_update_rejected_by_a_close_logs_no_line), {}, timeout::fast },
 #ifndef COUCHBASE_CXX_CLIENT_BUILD_COUCHBASE2
       { CASE(the_error_for_a_build_without_couchbase2_tags_the_connection_string_by_how_it_parses),
         {},
