@@ -1583,7 +1583,9 @@ concurrent_rebootstrap_and_credential_updates_are_race_and_deadlock_free(
     while (!cred_guard.stop.load(std::memory_order_acquire)) {
       static_cast<void>(
         cluster.update_credentials(make_credentials(fmt::format("pass-{}", ++iter))));
-      std::this_thread::yield();
+      // Without a pause, this loop can starve the I/O threads under valgrind. Config fetches and
+      // bootstraps then time out.
+      std::this_thread::sleep_for(1ms);
     }
   });
 
@@ -1608,11 +1610,16 @@ concurrent_rebootstrap_and_credential_updates_are_race_and_deadlock_free(
                              fmt::format("uuid-rev{}", rev),
                              (rev % 2) == 0));
     new_node.push_brief_gcccp(1, rev);
-    assert_true(wait_until([&]() {
-                  return mgr->configuration().config.rev.value_or(0) == rev &&
-                         labels->cluster_labels().cluster_name == fmt::format("new-rev{}", rev);
-                }),
-                "consumers advanced monotonically to pushed revision");
+    const bool reached = wait_until([&]() {
+      return mgr->configuration().config.rev.value_or(0) == rev &&
+             labels->cluster_labels().cluster_name == fmt::format("new-rev{}", rev);
+    });
+    assert_true(reached,
+                fmt::format("consumers advanced monotonically to pushed revision {} (HTTP session "
+                            "manager at {}, cluster labels at \"{}\")",
+                            rev,
+                            mgr->configuration().config.rev.value_or(0),
+                            labels->cluster_labels().cluster_name.value_or("")));
   }
 
   cred_guard.stop_and_join();
