@@ -2275,6 +2275,7 @@ public:
       return handler(errc::network::cluster_closed);
     }
     initial_session->on_config_push(make_config_push_router());
+    initial_session->enable_missing_network_warning();
     initial_session->bootstrap(
       [self = shared_from_this(), initial_session = *initial_session, handler = std::move(handler)](
         std::error_code ec, const topology::configuration& config) mutable {
