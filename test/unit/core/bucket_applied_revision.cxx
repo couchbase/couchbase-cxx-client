@@ -1198,8 +1198,11 @@ revisions_after(const std::function<std::vector<std::string>(std::uint16_t)>& ma
     session->handle_not_my_vbucket(make_nmvb_message(json));
     drain_io(io);
   }
-  auto revisions =
-    std::make_pair(session->config()->rev_str(), get_bucket_config(bucket)->rev_str());
+  const auto session_cfg = session->config();
+  const auto bucket_cfg = get_bucket_config(bucket);
+  assert_true(session_cfg.has_value(), "session config present");
+  assert_true(bucket_cfg != nullptr, "bucket config present");
+  auto revisions = std::make_pair(session_cfg->rev_str(), bucket_cfg->rev_str());
   io_guard.close_now();
   node.stop();
   return revisions;
@@ -1508,6 +1511,117 @@ operation_sent_while_a_mapless_session_is_rejected_completes([[maybe_unused]] co
 }
 
 void
+ketama_session_keeps_config_when_mapless_unknown_config_arrives([[maybe_unused]] context& ctx)
+{
+  kv_node node{};
+  node.set_config(make_mapless_config_json(1, node.port(), "ketama"));
+  node.start();
+
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  const captured_log log;
+  auto bucket = make_bucket(io, tls, node.port(), options_with_poll_interval(30s));
+  bucket_io_guard io_guard{ bucket, io };
+  assert_success(bootstrap_bucket(bucket), "ketama bucket bootstrapped");
+  assert_true(wait_for_sessions(bucket, 1), "ketama session ready");
+  drain_io(io);
+
+  const auto session = bucket->unit_test_api().find_session_by_index(0);
+  assert_true(session.has_value(), "session present");
+  const auto unknown_locator_json = fmt::format(
+    R"({{"revEpoch":1,"rev":2,"name":"default","nodesExt":[{{"services":{{"kv":{},"mgmt":8091}},"hostname":"127.0.0.1","thisNode":true}}]}})",
+    node.port());
+  session->handle_not_my_vbucket(make_nmvb_message(unknown_locator_json));
+  drain_io(io);
+  session->handle_not_my_vbucket(
+    make_nmvb_message(make_mapless_config_json(2, node.port(), "ketama")));
+  drain_io(io);
+
+  const auto session_cfg = session->config();
+  const auto bucket_cfg = get_bucket_config(bucket);
+  io_guard.close_now();
+  node.stop();
+
+  assert_eq(log.count(couchbase::logger::log_level::warn, "has no non-empty partition map"),
+            std::size_t{ 1 },
+            "the bucket rejected the mapless config with unknown locator");
+  assert_true(session_cfg.has_value(), "session config present");
+  assert_eq(session_cfg->rev_str(), std::string{ "1.2" }, "the session applied the ketama config");
+  assert_true(session_cfg->node_locator == configuration::node_locator_type::ketama,
+              "the session kept the ketama locator");
+  assert_true(bucket_cfg != nullptr, "bucket config present");
+  assert_eq(bucket_cfg->rev_str(), std::string{ "1.2" }, "the bucket applied the ketama config");
+}
+
+void
+mapless_revision_watermark_resets_when_session_advances([[maybe_unused]] context& ctx)
+{
+  const captured_log log;
+  const auto [session_rev, bucket_rev] = revisions_after([](std::uint16_t port) {
+    return std::vector<std::string>{
+      make_mapless_config_json(3, port, "vbucket"),
+      make_bucket_config_json(1, 2, { port }, 0, "[[0],[0]]"),
+      make_mapless_config_json(3, port, "vbucket"),
+    };
+  });
+  assert_eq(session_rev, std::string{ "1.2" }, "the session advanced to the valid config");
+  assert_eq(bucket_rev, std::string{ "1.2" }, "the bucket applied the valid config");
+  assert_eq(log.count(couchbase::logger::log_level::warn, "has no non-empty partition map"),
+            std::size_t{ 2 },
+            "the second mapless 1.3 was delivered after config_ advanced");
+}
+
+void
+pushed_mapless_config_is_delivered_once_and_does_not_hide_the_valid_one(
+  [[maybe_unused]] context& ctx)
+{
+  kv_node node{};
+  node.set_config(make_bucket_config_json(1, 1, { node.port() }, 0, "[[0],[0]]"));
+  node.start();
+
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  const captured_log log;
+  auto bucket = make_bucket(io, tls, node.port(), options_with_poll_interval(30s));
+  bucket_io_guard io_guard{ bucket, io };
+  assert_success(bootstrap_bucket(bucket), "bucket bootstrapped");
+  assert_true(wait_for_sessions(bucket, 1), "session ready");
+  drain_io(io);
+
+  const auto mapless_push =
+    build_cluster_map_push(1, 2, "default", make_mapless_config_json(2, node.port(), "vbucket"));
+  node.send_raw_to_latest(mapless_push);
+  node.send_raw_to_latest(mapless_push);
+  const bool rejected = wait_until(
+    [&log]() {
+      return log.count(couchbase::logger::log_level::warn, "has no non-empty partition map") >= 1;
+    },
+    scaled_budget(2s));
+
+  node.send_raw_to_latest(build_cluster_map_push(
+    1, 2, "default", make_bucket_config_json(1, 2, { node.port() }, 0, "[[0],[-1]]")));
+  const bool applied = wait_until(
+    [&bucket]() {
+      const auto cfg = get_bucket_config(bucket);
+      return cfg != nullptr && cfg->rev.value_or(0) == 2;
+    },
+    scaled_budget(2s));
+  const auto session = bucket->unit_test_api().find_session_by_index(0);
+  const auto session_cfg = session.has_value() ? session->config() : std::nullopt;
+  io_guard.close_now();
+  node.stop();
+
+  assert_true(rejected, "the bucket rejected the pushed mapless config");
+  assert_true(applied, "the bucket applied the pushed valid config of the same revision");
+  assert_eq(log.count(couchbase::logger::log_level::warn, "has no non-empty partition map"),
+            std::size_t{ 1 },
+            "the repeated pushed mapless config was delivered once");
+  assert_true(session_cfg.has_value() && session_cfg->vbmap.has_value(),
+              "the session holds the valid vbucket map");
+  assert_eq(session_cfg->rev_str(), std::string{ "1.2" }, "the session is at revision 1.2");
+}
+
+void
 polled_config_without_a_vbucket_map_is_logged_in_full([[maybe_unused]] context& ctx)
 {
   kv_node node{};
@@ -1610,6 +1724,59 @@ session_without_a_bucket_accepts_a_newer_config([[maybe_unused]] context& ctx)
   assert_success(ec, "session bootstrapped");
   assert_true(config.has_value(), "the session has a config");
   assert_eq(config->rev_str(), std::string{ "1.2" }, "the session applied the newer config");
+}
+
+void
+mapless_config_before_listener_attach_does_not_suppress_later_delivery(
+  [[maybe_unused]] context& ctx)
+{
+  class recording_listener : public couchbase::core::config_listener
+  {
+  public:
+    void update_config(configuration config) override
+    {
+      if (config.rev.value_or(0) == 2 && !config.vbmap.has_value()) {
+        mapless_deliveries.fetch_add(1, std::memory_order_acq_rel);
+      }
+    }
+
+    std::atomic<std::size_t> mapless_deliveries{ 0 };
+  };
+
+  kv_node node{};
+  node.set_config(make_bucket_config_json(1, 1, { node.port() }, 0, "[[0]]"));
+  node.start();
+  asio::io_context io{};
+  auto session = make_standalone_session(io, node);
+  auto work = asio::make_work_guard(io);
+  std::thread io_thread([&io]() {
+    io.run();
+  });
+
+  const auto ec = bootstrap_session(session);
+  const auto mapless = make_mapless_config_json(2, node.port(), "vbucket");
+  session.handle_not_my_vbucket(make_nmvb_message(mapless));
+
+  auto listener = std::make_shared<recording_listener>();
+  session.on_configuration_update(listener);
+  session.handle_not_my_vbucket(make_nmvb_message(mapless));
+  session.handle_not_my_vbucket(make_nmvb_message(mapless));
+  const bool delivered = wait_until(
+    [&listener]() {
+      return listener->mapless_deliveries.load(std::memory_order_acquire) >= 1;
+    },
+    scaled_budget(2s));
+  drain_io(io);
+  const auto count = listener->mapless_deliveries.load(std::memory_order_acquire);
+
+  session.stop(couchbase::retry_reason::do_not_retry);
+  work.reset();
+  io_thread.join();
+  node.stop();
+
+  assert_success(ec, "session bootstrapped");
+  assert_true(delivered, "the mapless config was delivered after listener attach");
+  assert_eq(count, std::size_t{ 1 }, "the repeated mapless config was delivered once");
 }
 
 void
@@ -1960,8 +2127,18 @@ tests() -> test_suite
         {},
         timeout::network },
       { CASE(operation_sent_while_a_mapless_session_is_rejected_completes), {}, timeout::network },
+      { CASE(ketama_session_keeps_config_when_mapless_unknown_config_arrives),
+        {},
+        timeout::network },
+      { CASE(mapless_revision_watermark_resets_when_session_advances), {}, timeout::network },
+      { CASE(pushed_mapless_config_is_delivered_once_and_does_not_hide_the_valid_one),
+        {},
+        timeout::network },
       { CASE(polled_config_without_a_vbucket_map_is_logged_in_full), {}, timeout::network },
       { CASE(session_without_a_bucket_accepts_a_newer_config), {}, timeout::network },
+      { CASE(mapless_config_before_listener_attach_does_not_suppress_later_delivery),
+        {},
+        timeout::network },
       { CASE(pushed_config_that_does_not_name_the_bucket_is_logged_in_full), {}, timeout::network },
       { CASE(bootstrap_config_with_an_empty_vbucket_map_is_logged_in_full), {}, timeout::network },
       { CASE(bootstrap_config_without_a_usable_address_is_logged_in_full), {}, timeout::network },
