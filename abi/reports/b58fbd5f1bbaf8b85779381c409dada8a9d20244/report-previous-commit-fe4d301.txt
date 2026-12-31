@@ -1,0 +1,15 @@
+libcouchbase_cxx_client.so.1.6 against previous commit fe4d301: no ABI change
+
+Leaf changes summary: 0 artifact changed
+Changed leaf types summary: 0 leaf type changed
+Removed/Changed/Added functions summary: 0 Removed, 0 Changed, 0 Added function
+Removed/Changed/Added variables summary: 0 Removed, 0 Changed, 0 Added variable
+Unreachable types summary: 4 removed, 0 changed, 0 added types
+
+4 removed types unreachable from any public interface:
+
+  [D] 'class backoff_calculator' at app_telemetry_reporter.cxx:724:1
+  [D] 'class exponential_backoff_with_jitter' at app_telemetry_reporter.cxx:748:1
+  [D] 'class no_backoff' at app_telemetry_reporter.cxx:738:1
+  [D] 'struct couchbase::core::utils::jitter_window' at jittered_exponential_backoff.hxx:31:1
+
