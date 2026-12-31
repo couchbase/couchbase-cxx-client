@@ -479,10 +479,11 @@ a_close_during_open_leaves_the_count_unchanged([[maybe_unused]] context& ctx)
   assert_contains(lines.back(), "open_clusters=1", "the closed cluster is not counted");
 }
 
-// Regression: the startup line tagged the connection string and the options as system data,
-// although both carry user_agent_extra, which the application supplies.
+// RFC 0087 defines the connection string as system data. The options are a JSON document that
+// carries user_agent_extra, which the application supplies, so they are user data.
 void
-the_startup_line_tags_the_connection_string_and_options_as_user_data([[maybe_unused]] context& ctx)
+the_startup_line_tags_the_connection_string_as_system_data_and_options_as_user_data(
+  [[maybe_unused]] context& ctx)
 {
   fake_kv_node node;
   const log_redaction_guard redaction;
@@ -494,18 +495,87 @@ the_startup_line_tags_the_connection_string_and_options_as_user_data([[maybe_unu
   const auto lines = startup_lines(log);
   assert_eq(lines.size(), std::size_t{ 1 }, "one startup line at INFO for the open");
   const auto& line = lines.front();
-  std::size_t occurrences = 0;
-  for (auto pos = line.find("private-marker"); pos != std::string::npos;
-       pos = line.find("private-marker", pos + 1)) {
-    ++occurrences;
-    const auto open_tag = line.rfind("<ud>", pos);
-    const auto close_tag = line.rfind("</ud>", pos);
-    assert_true(open_tag != std::string::npos &&
-                  (close_tag == std::string::npos || close_tag < open_tag),
-                "user_agent_extra lies inside <ud>...</ud>");
-  }
-  assert_eq(occurrences, std::size_t{ 2 }, "in the connection string and in the options");
+  assert_contains(line,
+                  "connection_string=\"<sd>" + node.connection_string() +
+                    "?log_redaction=true&user_agent_extra=private-marker</sd>\"",
+                  "the whole connection string is system data");
+  const auto options = line.find("config=<ud>{");
+  assert_true(options != std::string::npos, "the options are user data");
+  const auto options_end = line.find("</ud>", options);
+  assert_true(options_end != std::string::npos, "the tag around the options is closed");
+  assert_true(line.find("private-marker", options) < options_end,
+              "user_agent_extra lies inside <ud>...</ud>");
 }
+
+void
+the_startup_line_tags_an_absent_connection_string_as_system_data([[maybe_unused]] context& ctx)
+{
+  const fake_kv_node node;
+  const log_redaction_guard redaction;
+  core::logger::set_log_redaction(true);
+  const captured_log log;
+  core_cluster cluster;
+  [[maybe_unused]] const auto opened =
+    cluster.open(core::origin{ credentials_for("password"), "127.0.0.1", node.port(), {} });
+
+  const auto lines = startup_lines(log);
+  assert_eq(lines.size(), std::size_t{ 1 }, "one startup line at INFO for the open");
+  assert_contains(
+    lines.front(), "connection_string=\"<sd></sd>\"", "no connection string, no user data");
+}
+
+// open() accepts a connection string that does not parse, and one with an unknown option. Either
+// can hold a misplaced password, which redaction of user data has to remove.
+void
+the_startup_line_tags_a_connection_string_that_does_not_parse_cleanly_as_user_data(
+  [[maybe_unused]] context& ctx)
+{
+  const fake_kv_node node;
+  const log_redaction_guard redaction;
+  core::logger::set_log_redaction(true);
+  for (const std::string& connection_string : {
+         std::string{ "couchbase://alice.invalid:private-marker@127.0.0.1" },
+         node.connection_string() + "?password=private-marker",
+         node.connection_string() + "?query_timeout=private-marker",
+       }) {
+    const captured_log log;
+    core_cluster cluster;
+    const auto opened = cluster.open(connection_string);
+    const auto lines = startup_lines(log);
+    assert_eq(lines.size(), std::size_t{ 1 }, "one startup line for " + connection_string);
+    assert_contains(lines.front(),
+                    "connection_string=\"<ud>" + connection_string + "</ud>\"",
+                    "the whole connection string is user data");
+  }
+}
+
+#ifndef COUCHBASE_CXX_CLIENT_BUILD_COUCHBASE2
+void
+the_error_for_a_build_without_couchbase2_tags_the_connection_string_by_how_it_parses(
+  [[maybe_unused]] context& ctx)
+{
+  const log_redaction_guard redaction;
+  core::logger::set_log_redaction(true);
+  for (const auto& [connection_string, tag] : std::vector<std::pair<std::string, std::string>>{
+         { "couchbase2://127.0.0.1", "sd" },
+         { "couchbase2://127.0.0.1?password=private-marker", "ud" },
+       }) {
+    const captured_log log;
+    core_cluster cluster;
+    auto opened = cluster.open(connection_string);
+    assert_eq(opened.wait_for(scaled_budget(10s)), std::future_status::ready, "open completes");
+    assert_eq(opened.get(),
+              std::error_code{ errc::common::feature_not_available },
+              "the open fails without couchbase2 support");
+    const auto lines =
+      log.lines(couchbase::logger::log_level::error, "this build has no couchbase2 support");
+    assert_eq(lines.size(), std::size_t{ 1 }, "one error for " + connection_string);
+    assert_contains(lines.front(),
+                    "cannot open \"<" + tag + ">" + connection_string + "</" + tag + ">\"",
+                    "the tag on the connection string");
+  }
+}
+#endif
 
 auto
 warnings_containing(const captured_log& log, std::string_view text) -> std::vector<std::string>
@@ -1296,7 +1366,9 @@ tests() -> test_suite
       { CASE(max_allowed_instances_raises_the_limit), {}, timeout::fast },
       { CASE(a_limit_of_zero_disables_the_warning), {}, timeout::fast },
       { CASE(a_close_during_open_leaves_the_count_unchanged), {}, timeout::fast },
-      { CASE(the_startup_line_tags_the_connection_string_and_options_as_user_data),
+      { CASE(the_startup_line_tags_a_connection_string_that_does_not_parse_cleanly_as_user_data) },
+      { CASE(the_startup_line_tags_an_absent_connection_string_as_system_data) },
+      { CASE(the_startup_line_tags_the_connection_string_as_system_data_and_options_as_user_data),
         {},
         timeout::fast },
       { CASE(disabled_verification_warns_once_per_open_and_not_on_a_credential_update),
@@ -1317,6 +1389,11 @@ tests() -> test_suite
         {},
         timeout::fast },
       { CASE(a_credential_update_rejected_by_a_close_does_not_warn), {}, timeout::fast },
+#ifndef COUCHBASE_CXX_CLIENT_BUILD_COUCHBASE2
+      { CASE(the_error_for_a_build_without_couchbase2_tags_the_connection_string_by_how_it_parses),
+        {},
+        timeout::fast },
+#endif
 #ifdef COUCHBASE_CXX_CLIENT_BUILD_COUCHBASE2
       { CASE(couchbase2_warns_about_the_endpoint_it_connects_to), {}, timeout::fast },
       { CASE(couchbase2_warns_when_tls_v1_2_cannot_be_disabled), {}, timeout::fast },
