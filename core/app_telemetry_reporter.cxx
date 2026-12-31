@@ -40,6 +40,7 @@
 #include <tao/json/to_string.hpp>
 #include <tao/json/value.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -809,9 +810,6 @@ public:
       }
       dialer_ = nullptr;
       ready_since_.reset();
-      if (backoff_) {
-        backoff_->cancel();
-      }
       websocket_state_ = connection_state::connected;
       // SDK-RFC 84: a user-set app_telemetry_endpoint is unauthenticated; cluster-configured
       // management endpoints authenticate with the cluster credentials.
@@ -881,7 +879,6 @@ public:
       dial_count = dial_count_;
       if (!addresses_.empty()) {
         attempt = ++connection_attempt_;
-        ++next_address_index_;
         if (next_address_index_ >= addresses_.size()) {
           static thread_local std::default_random_engine gen{ std::random_device{}() };
           std::shuffle(addresses_.begin(), addresses_.end(), gen);
@@ -920,17 +917,18 @@ public:
       return;
     }
     if (backoff == std::chrono::milliseconds::zero()) {
-      return dial(*next_address);
+      return dial();
     }
     backoff_->expires_after(backoff);
-    backoff_->async_wait([self = shared_from_this(), address = *next_address](auto ec) {
+    backoff_->async_wait([self = shared_from_this(), dial_count](auto ec) {
       if (ec == asio::error::operation_aborted) {
         return;
       }
       const std::scoped_lock lock(self->config_mutex_);
-      // A config can have removed every endpoint during the wait.
-      if (self->websocket_state_ == connection_state::disconnected && !self->addresses_.empty()) {
-        self->dial(address);
+      // A config can have removed every endpoint or started a later dial during the wait.
+      if (self->websocket_state_ == connection_state::disconnected && !self->addresses_.empty() &&
+          self->dial_count_ == dial_count) {
+        self->dial();
       }
     });
   }
@@ -960,9 +958,17 @@ public:
       meter_->update_config(config);
 
       if (origin_.options().app_telemetry_endpoint.empty()) {
-        addresses_ = get_app_telemetry_addresses(
+        auto addresses = get_app_telemetry_addresses(
           config, origin_.options().enable_tls, origin_.options().network);
-        next_address_index_ = 0;
+        // The same endpoints continue the current pass and keep its backoff state, so that new
+        // revisions during an outage do not add passes without a backoff.
+        if (!std::is_permutation(
+              addresses.begin(), addresses.end(), addresses_.begin(), addresses_.end())) {
+          addresses_ = std::move(addresses);
+          next_address_index_ = 0;
+          apply_backoff_ = false;
+          backoff_count_ = 0;
+        }
       }
 
       if (addresses_.empty()) {
@@ -972,7 +978,7 @@ public:
       } else {
         meter_->enable();
         if (websocket_state_ == connection_state::disconnected) {
-          dial(addresses_[next_address_index_]);
+          dial();
         }
       }
     }
@@ -986,13 +992,14 @@ private:
     "the cluster does not advertise a telemetry endpoint"
   };
 
-  // Called with config_mutex_ held. The dialer calls back only from the io_context, never from
-  // dial().
-  void dial(const app_telemetry_address& address)
+  // Called with config_mutex_ held, in the disconnected state and with a non-empty addresses_. The
+  // dialer calls back only from the io_context, never from dial().
+  void dial()
   {
     websocket_state_ = connection_state::connecting;
     ++dial_count_;
-    dialer_ = telemetry_dialer::dial(address, origin_.options(), ctx_, tls_, shared_from_this());
+    dialer_ = telemetry_dialer::dial(
+      addresses_[next_address_index_++], origin_.options(), ctx_, tls_, shared_from_this());
   }
 
   [[nodiscard]] auto endpoint_url(const app_telemetry_address& address) const -> std::string
@@ -1092,12 +1099,14 @@ private:
   connection_state websocket_state_{ connection_state::disconnected };
   std::shared_ptr<websocket_session> websocket_session_{};
   std::vector<app_telemetry_address> addresses_{};
+  // The first node that the current pass has not dialled. It equals addresses_.size() from the dial
+  // of the last node until on_error() or a change of the endpoints starts the next pass.
   std::size_t next_address_index_{ 0 };
 
   bool apply_backoff_{ false };
   std::size_t connection_attempt_{ 0 };
-  // The backoffs since the last completed upgrade. Attempts without a backoff do not count, so the
-  // first backoff does not depend on the number of endpoints.
+  // The backoffs since the last completed upgrade or change of the endpoints. Attempts without a
+  // backoff do not count, so the first backoff does not depend on the number of endpoints.
   std::size_t backoff_count_{ 0 };
   // Never reset, unlike connection_attempt_ and backoff_count_, so a late on_error() can tell that
   // a later dial ran.
