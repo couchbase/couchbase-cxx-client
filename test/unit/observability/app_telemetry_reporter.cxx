@@ -42,6 +42,7 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -125,8 +126,9 @@ class telemetry_collector
 public:
   telemetry_collector(asio::io_context& io,
                       captured_exchange& result,
-                      std::function<void()> on_complete)
-    : acceptor_{ io, asio::ip::tcp::endpoint{ asio::ip::make_address("127.0.0.1"), 0 } }
+                      std::function<void()> on_complete,
+                      std::uint16_t port = 0)
+    : acceptor_{ io, asio::ip::tcp::endpoint{ asio::ip::make_address("127.0.0.1"), port } }
     , socket_{ io }
     , result_{ result }
     , on_complete_{ std::move(on_complete) }
@@ -998,7 +1000,7 @@ a_refused_connection_is_logged_as_a_warning_with_the_retry_delay(context& /* ctx
     std::make_shared<couchbase::core::app_telemetry_meter>(), origin, io, tls
   };
   reporter.update_config(cluster_config_with_collector(18091, "/_p/appTelemetry"));
-  // The first retry is at least 100 ms after the failure, so stopping at the first WARN sees one.
+  // The first retry is at least 50 ms after the failure, so stopping at the first WARN sees one.
   const auto give_up = std::chrono::steady_clock::now() + 15s;
   while (
     logs.at(couchbase::core::logger::level::warn, "Failed to connect to app telemetry").empty() &&
@@ -1451,15 +1453,33 @@ a_failure_logged_late_does_not_bypass_the_backoff_of_a_later_attempt(context& /*
     std::mutex mutex{};
     std::condition_variable changed{};
     std::vector<std::chrono::steady_clock::time_point> seen{};
+    std::optional<std::chrono::steady_clock::time_point> connected{};
+    asio::io_context acceptor_io{};
+    std::optional<asio::ip::tcp::acceptor> acceptor{};
   };
   const auto failures = std::make_shared<failure_times>();
-  // Holds the first failure in its log line until the third one is logged.
-  const log_capture logs{ [failures](std::string_view message) {
+  asio::io_context io{};
+  const auto port = closed_port(io);
+  // Holds the first failure in its log line until the third one is logged. The port opens at the
+  // third failure: Windows takes about 2 s to refuse a connection, which would hide a missing
+  // backoff, but an open port accepts one at once.
+  const log_capture logs{ [failures, port](std::string_view message) {
+    if (message.find("connected app telemetry endpoint") != std::string_view::npos) {
+      const std::scoped_lock lock(failures->mutex);
+      failures->connected = std::chrono::steady_clock::now();
+      failures->changed.notify_all();
+      return;
+    }
     if (message.find("error from app telemetry endpoint") == std::string_view::npos) {
       return;
     }
     std::unique_lock lock(failures->mutex);
     failures->seen.push_back(std::chrono::steady_clock::now());
+    if (failures->seen.size() == 3) {
+      failures->acceptor.emplace(
+        failures->acceptor_io,
+        asio::ip::tcp::endpoint{ asio::ip::make_address("127.0.0.1"), port });
+    }
     failures->changed.notify_all();
     if (failures->seen.size() == 1) {
       failures->changed.wait_for(lock, scaled_budget(10s), [&]() {
@@ -1467,22 +1487,19 @@ a_failure_logged_late_does_not_bypass_the_backoff_of_a_later_attempt(context& /*
       });
     }
   } };
-  const auto wait_for_failures = [failures](std::size_t count) {
+  const auto wait_until_holds = [failures](const std::function<bool()>& holds) {
     std::unique_lock lock(failures->mutex);
-    return failures->changed.wait_for(lock, scaled_budget(10s), [&]() {
-      return failures->seen.size() >= count;
-    });
+    return failures->changed.wait_for(lock, scaled_budget(10s), holds);
   };
 
-  asio::io_context io{};
   couchbase::core::tls_context_provider tls{};
   couchbase::core::cluster_options options{};
   options.enable_app_telemetry = true;
   options.connect_timeout = 20s;
   couchbase::core::origin origin{ password_credentials(), "127.0.0.1", 11210, options };
   // With two nodes the first failure asks for an immediate attempt.
-  auto config = cluster_config_with_collector(closed_port(io), "/first");
-  config.nodes.push_back(cluster_config_with_collector(closed_port(io), "/second").nodes[0]);
+  auto config = cluster_config_with_collector(port, "/first");
+  config.nodes.push_back(cluster_config_with_collector(port, "/second").nodes[0]);
   config.nodes[1].node_uuid = "node-2";
   config.rev = 1;
   couchbase::core::app_telemetry_reporter reporter{
@@ -1495,20 +1512,25 @@ a_failure_logged_late_does_not_bypass_the_backoff_of_a_later_attempt(context& /*
       io.run();
     });
   }
-  const bool held = wait_for_failures(1);
-  // Starts the second attempt. The third one fails on the last node, so the fourth has a delay of
-  // at least 400 ms: 100 ms * 2^3, less the 50% jitter.
+  const bool held = wait_until_holds([&]() {
+    return !failures->seen.empty();
+  });
+  // Starts the second attempt. The third one fails on the last node, so the fourth has the first
+  // backoff: 100 ms, less at most 50% jitter.
   config.rev = 2;
   reporter.update_config(config);
-  const bool retried = wait_for_failures(4);
+  const bool connected = wait_until_holds([&]() {
+    return failures->connected.has_value();
+  });
   reporter.stop();
   for (auto& thread : threads) {
     thread.join();
   }
 
   assert_true(held, "the first attempt failed");
-  assert_true(retried, "four attempts failed");
-  assert_true(failures->seen[3] - failures->seen[2] >= 400ms, "the fourth attempt was delayed");
+  assert_true(connected, "the fourth attempt connected");
+  assert_eq(failures->seen.size(), std::size_t{ 3 }, "three attempts failed");
+  assert_true(*failures->connected - failures->seen[2] >= 50ms, "the fourth attempt was delayed");
 }
 
 enum class race : std::uint8_t {
@@ -1607,6 +1629,31 @@ a_stop_racing_with_the_upgrade_leaves_no_connection_without_a_disconnect(context
   race_stop_with(race::stop_with_upgrade);
 }
 
+// Checks the delay that follows `marker` in a logged line.
+void
+assert_logged_delay(const std::string& line,
+                    std::string_view marker,
+                    std::chrono::milliseconds::rep min_ms,
+                    std::chrono::milliseconds::rep max_ms,
+                    const std::string& what,
+                    source_location loc = source_location::current())
+{
+  const auto pos = line.find(marker);
+  assert_true(pos != std::string::npos, "backoff schedules a timer: " + line, loc);
+  const auto ms_start = pos + marker.size();
+  const auto ms_end = line.find("ms", ms_start);
+  assert_true(ms_end != std::string::npos, "delay logged in milliseconds: " + line, loc);
+  std::chrono::milliseconds::rep delay_ms{};
+  const auto* const digits_end = line.data() + ms_end;
+  const auto parsed = std::from_chars(line.data() + ms_start, digits_end, delay_ms);
+  assert_true(parsed.ec == std::errc{} && parsed.ptr == digits_end,
+              "the delay is a whole number of milliseconds: " + line,
+              loc);
+  assert_true(delay_ms >= min_ms && delay_ms <= max_ms,
+              fmt::format("{}: delay={}ms stays within [{}, {}]ms", what, delay_ms, min_ms, max_ms),
+              loc);
+}
+
 void
 a_backoff_interval_below_100ms_retries_without_overflow(context& /* ctx */)
 {
@@ -1617,8 +1664,8 @@ a_backoff_interval_below_100ms_retries_without_overflow(context& /* ctx */)
     std::chrono::milliseconds::rep max_delay_ms;
   };
   const std::vector<interval_expectation> cases{
-    { -5ms, 1U, 100, 199 }, { 0ms, 1U, 100, 199 },   { 1ms, 2U, 1, 1 },
-    { 20ms, 1U, 10, 19 },   { 500ms, 1U, 100, 199 },
+    { -5ms, 1U, 50, 99 }, { 0ms, 1U, 50, 99 },   { 1ms, 2U, 1, 1 },
+    { 20ms, 1U, 10, 19 }, { 500ms, 1U, 50, 99 },
   };
 
   for (const auto& entry : cases) {
@@ -1653,24 +1700,18 @@ a_backoff_interval_below_100ms_retries_without_overflow(context& /* ctx */)
     io.run_for(1s);
 
     const auto lines = failed();
-    constexpr std::string_view marker{ "; retrying in " };
-    const auto pos = lines[0].find(marker);
-    assert_true(pos != std::string::npos, "backoff schedules a timer: " + lines[0]);
-    const auto ms_start = pos + marker.size();
-    const auto ms_end = lines[0].find("ms", ms_start);
-    assert_true(ms_end != std::string::npos, "delay logged in milliseconds: " + lines[0]);
-    const auto delay_ms = std::stoll(lines[0].substr(ms_start, ms_end - ms_start));
-    assert_true(delay_ms >= entry.min_delay_ms && delay_ms <= entry.max_delay_ms,
-                fmt::format("interval={}ms delay={}ms stays within [{}, {}]ms",
-                            entry.interval.count(),
-                            delay_ms,
-                            entry.min_delay_ms,
-                            entry.max_delay_ms));
+    for (std::size_t i = 0; i < entry.expected_attempts; ++i) {
+      assert_logged_delay(lines[i],
+                          "; retrying in ",
+                          entry.min_delay_ms,
+                          entry.max_delay_ms,
+                          fmt::format("interval={}ms attempt={}", entry.interval.count(), i + 1));
+    }
   }
 }
 
 void
-a_connection_that_drops_before_the_upgrade_restores_the_immediate_pass(context& /* ctx */)
+a_connection_that_drops_before_the_upgrade_restores_only_the_immediate_pass(context& /* ctx */)
 {
   const log_capture logs;
   asio::io_context io{};
@@ -1705,15 +1746,112 @@ a_connection_that_drops_before_the_upgrade_restores_the_immediate_pass(context& 
   asio::ip::tcp::acceptor acceptor{
     io, asio::ip::tcp::endpoint{ asio::ip::make_address("127.0.0.1"), port }
   };
-  acceptor.async_accept([](std::error_code /* ec */, asio::ip::tcp::socket socket) {
+  acceptor.async_accept([&acceptor](std::error_code /* ec */, asio::ip::tcp::socket socket) {
+    acceptor.close();
     socket.close();
   });
-  assert_true(failures_reach(4), "the accepted connection dropped");
+  assert_true(failures_reach(5), "the accepted connection dropped, and the last node refused");
   reporter.stop();
 
   const auto lines = failed();
-  assert_contains(lines[2], "; retrying in ", "the first pass ended, so the next dial waits");
+  assert_logged_delay(
+    lines[2], "; retrying in ", 50, 99, "the first pass ended, so the next dial waits");
   assert_contains(lines[3], "; retrying immediately", "a connection restarts the immediate pass");
+  assert_logged_delay(lines[4], "; retrying in ", 100, 199, "the backoff keeps growing");
+}
+
+// Without jitter the first two backoffs are 100 and 200 ms. The jitter takes off up to half, so
+// their ranges do not overlap.
+void
+the_first_backoff_does_not_depend_on_the_number_of_nodes(context& /* ctx */)
+{
+  for (const std::size_t nodes : { std::size_t{ 1 }, std::size_t{ 3 } }) {
+    const log_capture logs;
+    asio::io_context io{};
+    couchbase::core::tls_context_provider tls{};
+    couchbase::core::cluster_options options{};
+    options.enable_app_telemetry = true;
+    options.connect_timeout = 20s;
+    couchbase::core::origin origin{ password_credentials(), "127.0.0.1", 11210, options };
+    couchbase::core::app_telemetry_reporter reporter{
+      std::make_shared<couchbase::core::app_telemetry_meter>(), origin, io, tls
+    };
+    const auto port = closed_port(io);
+    auto config = cluster_config_with_collector(port, "/node-1");
+    for (std::size_t i = 2; i <= nodes; ++i) {
+      config.nodes.push_back(
+        cluster_config_with_collector(port, fmt::format("/node-{}", i)).nodes[0]);
+      config.nodes.back().node_uuid = fmt::format("node-{}", i);
+    }
+    reporter.update_config(config);
+    const auto failed = [&]() {
+      return logs.at(couchbase::core::logger::level::warn, "Failed to connect to app telemetry");
+    };
+    assert_true(run_until(
+                  io,
+                  [&]() {
+                    return failed().size() > nodes;
+                  },
+                  20s),
+                "every node refused, and then one more attempt did");
+    reporter.stop();
+
+    const auto lines = failed();
+    const auto what = fmt::format("nodes={}", nodes);
+    for (std::size_t i = 0; i + 1 < nodes; ++i) {
+      assert_contains(lines[i], "; retrying immediately", "no backoff in the first pass, " + what);
+    }
+    assert_logged_delay(lines[nodes - 1], "; retrying in ", 50, 99, "first backoff, " + what);
+    assert_logged_delay(lines[nodes], "; retrying in ", 100, 199, "second backoff, " + what);
+  }
+}
+
+void
+a_completed_upgrade_restarts_the_backoff(context& /* ctx */)
+{
+  const log_capture logs;
+  captured_exchange result{};
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  const auto port = closed_port(io);
+  couchbase::core::cluster_options options{};
+  options.enable_app_telemetry = true;
+  options.app_telemetry_endpoint = fmt::format("ws://127.0.0.1:{}/collect", port);
+  options.connect_timeout = 20s;
+  couchbase::core::origin origin{ password_credentials(), "127.0.0.1", 11210, options };
+  couchbase::core::app_telemetry_reporter reporter{
+    std::make_shared<couchbase::core::app_telemetry_meter>(), origin, io, tls
+  };
+  reporter.update_config(cluster_config_with_collector(18091, "/_p/appTelemetry"));
+  assert_true(run_until(
+                io,
+                [&]() {
+                  return logs.contains("Failed to connect to app telemetry");
+                },
+                15s),
+              "the first attempt was refused, so the first backoff is used");
+
+  telemetry_collector collector{ io,
+                                 result,
+                                 [&]() {
+                                   collector.close();
+                                 },
+                                 port };
+  collector.accept();
+  const auto disconnected = [&]() {
+    return logs.at(couchbase::core::logger::level::info, "Disconnected from app telemetry");
+  };
+  assert_true(run_until(
+                io,
+                [&]() {
+                  return !disconnected().empty();
+                },
+                10s),
+              "the collector dropped the connection after the upgrade");
+  reporter.stop();
+
+  assert_logged_delay(
+    disconnected()[0], "; reconnecting in ", 50, 99, "the backoff after a completed upgrade");
 }
 } // namespace
 
@@ -1765,9 +1903,11 @@ tests() -> test_suite
         {},
         timeout::slow },
       { CASE(a_backoff_interval_below_100ms_retries_without_overflow), {}, timeout::slow },
-      { CASE(a_connection_that_drops_before_the_upgrade_restores_the_immediate_pass),
+      { CASE(a_connection_that_drops_before_the_upgrade_restores_only_the_immediate_pass),
         {},
         timeout::slow },
+      { CASE(the_first_backoff_does_not_depend_on_the_number_of_nodes), {}, timeout::slow },
+      { CASE(a_completed_upgrade_restarts_the_backoff), {}, timeout::slow },
     },
   };
 }

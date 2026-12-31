@@ -87,10 +87,13 @@ public:
   }
 
   /**
-   * How long should the SDK wait between connection attempts to the collector to avoid performance
-   * and stability issues on the collector side.
+   * The longest time the SDK waits between connection attempts to the collector, to avoid
+   * performance and stability issues on the collector side.
    *
-   * @param interval backoff interval in milliseconds
+   * The backoff starts at 100 ms and grows exponentially up to this value.
+   *
+   * @param interval maximum backoff interval in milliseconds. A value of zero or below selects
+   * @ref default_backoff_interval.
    *
    * @since 1.1.0
    */
