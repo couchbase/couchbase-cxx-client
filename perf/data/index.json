@@ -1,5 +1,12 @@
 [
   {
+    "id": "5980a3340c49b4cd49f79b9bea96b0e153e46cee-20261231T192903Z",
+    "sha": "5980a3340c49b4cd49f79b9bea96b0e153e46cee",
+    "date": "2026-12-31T18:27:35Z",
+    "run": "2026-12-31T19:29:03Z",
+    "cpu_model": "INTEL(R) XEON(R) PLATINUM 8573C"
+  },
+  {
     "id": "e7e427fae9b601874e9ef6795c8b75c52f9c50d6-20261231T190240Z",
     "sha": "e7e427fae9b601874e9ef6795c8b75c52f9c50d6",
     "date": "2026-12-31T18:08:13Z",
