@@ -30,6 +30,7 @@
 #include "couchbase/scope.hxx"
 #include "utils/movable_function.hxx"
 
+#include <asio/experimental/channel_error.hpp>
 #include <asio/experimental/concurrent_channel.hpp>
 #include <asio/io_context.hpp>
 #include <asio/post.hpp>
@@ -179,6 +180,11 @@ public:
 
   void start()
   {
+    if (should_cancel_.load(std::memory_order_acquire)) {
+      end_partition_span();
+      return;
+    }
+
     // Fail the stream if more time than the timeout has elapsed since the stream was first
     // attempted (if this is a retry)
     if (first_attempt_timestamp_.has_value()) {
@@ -222,8 +228,9 @@ public:
       [self = shared_from_this(), span = create_options.parent_span](auto res, auto ec) {
         end_span(span);
         if (ec) {
-          // A busy partition is retried under the same partition span.
-          if (ec != errc::common::temporary_failure) {
+          // A busy partition is retried under the same partition span unless cancelled.
+          if (ec != errc::common::temporary_failure ||
+              self->should_cancel_.load(std::memory_order_acquire)) {
             self->end_partition_span();
           }
           if (ec == errc::key_value::document_not_found) {
@@ -235,6 +242,9 @@ public:
               mgr->stream_failed(self->node_id_, self->vbucket_id_, ec, self->error_is_fatal());
             }
           } else if (ec == errc::common::temporary_failure) {
+            if (self->should_cancel_.load(std::memory_order_acquire)) {
+              return;
+            }
             // Retryable error - server is overwhelmed, retry after reducing concurrency
             CB_LOG_DEBUG("received busy status during scan from vbucket with ID {} - reducing "
                          "concurrency & retrying",
@@ -273,7 +283,7 @@ public:
 
   void should_cancel()
   {
-    should_cancel_ = true;
+    should_cancel_.store(true, std::memory_order_release);
   }
 
   [[nodiscard]] auto node_id() const -> std::int16_t
@@ -373,7 +383,7 @@ private:
     if (!is_running()) {
       return;
     }
-    if (should_cancel_) {
+    if (should_cancel_.load(std::memory_order_acquire)) {
       cancel();
       return;
     }
@@ -398,7 +408,7 @@ private:
         continue_options,
         [self](auto item) {
           // The scan has already been cancelled, no need to send items
-          if (self->should_cancel_) {
+          if (self->should_cancel_.load(std::memory_order_acquire)) {
             return;
           }
           self->last_seen_key_ = item.key;
@@ -660,7 +670,7 @@ public:
         options_.span_tracker);
       streams_[vbucket] = stream;
     }
-    open_streams_ = streams_.size();
+    open_streams_.store(streams_.size(), std::memory_order_release);
     start_streams(concurrency_);
     // Transferring ownership of the range_scan_orchestrator impl to the scan_result
     return cb({}, scan_result(shared_from_this()));
@@ -668,16 +678,24 @@ public:
 
   void cancel() override
   {
-    cancelled_ = true;
-    const std::scoped_lock<std::mutex> lock{ stream_map_mutex_ };
-    for (const auto& [vbucket_id, stream] : streams_) {
-      stream->should_cancel();
+    cancelled_.store(true, std::memory_order_release);
+    std::map<std::uint16_t, std::shared_ptr<range_scan_stream>> released_streams{};
+    {
+      const std::scoped_lock<std::mutex> lock{ stream_map_mutex_ };
+      for (const auto& [vbucket_id, stream] : streams_) {
+        stream->should_cancel();
+      }
+      streams_stopped_.store(true, std::memory_order_release);
+      released_streams.swap(streams_);
+      open_streams_.store(0, std::memory_order_release);
     }
+    close_items();
+    released_streams.clear();
   }
 
   auto is_cancelled() -> bool override
   {
-    return cancelled_;
+    return cancelled_.load(std::memory_order_acquire);
   }
 
   auto next() -> std::future<tl::expected<range_scan_item, std::error_code>> override
@@ -696,8 +714,8 @@ public:
   void next(utils::movable_function<void(range_scan_item, std::error_code)> callback) override
   {
     if (item_limit_ == 0) {
-      callback({}, errc::key_value::range_scan_completed);
       cancel();
+      callback({}, errc::key_value::range_scan_completed);
       return;
     }
     --item_limit_;
@@ -707,31 +725,47 @@ public:
   template<typename Handler>
   void next_item(Handler&& handler)
   {
-    if (open_streams_ == 0 || cancelled_) {
-      items_.cancel();
-      items_.close();
+    if (open_streams_.load(std::memory_order_acquire) == 0 ||
+        cancelled_.load(std::memory_order_acquire)) {
+      close_items();
       return handler({}, errc::key_value::range_scan_completed);
     }
     items_.async_receive([self = shared_from_this(), handler = std::forward<Handler>(handler)](
                            std::error_code ec,
                            std::variant<range_scan_item, scan_stream_end_signal> it) mutable {
       if (ec) {
+        self.reset();
+        if (ec == asio::experimental::error::channel_cancelled ||
+            ec == asio::experimental::error::channel_closed) {
+          return handler({}, errc::key_value::range_scan_completed);
+        }
         return handler({}, ec);
       }
 
       if (std::holds_alternative<range_scan_item>(it)) {
+        const bool cancelled = self->cancelled_.load(std::memory_order_acquire);
+        self.reset();
+        if (cancelled) {
+          return handler({}, errc::key_value::range_scan_completed);
+        }
         handler(std::get<range_scan_item>(it), {});
       } else {
         auto signal = std::get<scan_stream_end_signal>(it);
         if (signal.error.has_value()) {
           // Fatal error
+          const bool already_cancelled = self->cancelled_.exchange(true, std::memory_order_acq_rel);
+          self->cancel();
+          self.reset();
+          if (already_cancelled) {
+            return handler({}, errc::key_value::range_scan_completed);
+          }
           handler({}, signal.error.value());
         } else {
           // Empty signal means that stream has completed
           {
             const std::scoped_lock<std::mutex> lock{ self->stream_map_mutex_ };
             self->streams_.erase(signal.vbucket_id);
-            self->open_streams_ = self->streams_.size();
+            self->open_streams_.store(self->streams_.size(), std::memory_order_release);
           }
           return asio::post(self->io_, [self, handler = std::forward<Handler>(handler)]() mutable {
             self->next_item(std::forward<Handler>(handler));
@@ -743,8 +777,8 @@ public:
 
   void start_streams(std::uint16_t stream_count)
   {
-    if (cancelled_) {
-      CB_LOG_TRACE("scan has been cancelled, do not start another stream");
+    if (streams_stopped_.load(std::memory_order_acquire)) {
+      CB_LOG_TRACE("scan has been stopped, do not start another stream");
       return;
     }
 
@@ -760,7 +794,11 @@ public:
       std::shared_ptr<range_scan_stream> stream{};
       {
         const std::scoped_lock<std::mutex> lock{ stream_map_mutex_ };
-        stream = streams_.at(v);
+        const auto it = streams_.find(v);
+        if (it == streams_.end()) {
+          return;
+        }
+        stream = it->second;
       }
       CB_LOG_TRACE("scanning vbucket {} at node {}", vbucket_id.value(), stream->node_id());
       active_stream_count_++;
@@ -773,6 +811,9 @@ public:
 
   void stream_received_item(range_scan_item item) override
   {
+    if (cancelled_.load(std::memory_order_acquire)) {
+      return;
+    }
     items_.async_send({}, std::move(item), [](std::error_code ec) {
       if (ec && ec != asio::experimental::error::channel_closed &&
           ec != asio::experimental::error::channel_cancelled) {
@@ -793,20 +834,24 @@ public:
 
     load_balancer_.notify_stream_ended(node_id);
     active_stream_count_--;
-    items_.async_send({}, scan_stream_end_signal{ vbucket_id, ec }, [](std::error_code ec) {
-      if (ec && ec != asio::experimental::error::channel_closed &&
-          ec != asio::experimental::error::channel_cancelled) {
-        CB_LOG_WARNING(
-          "unexpected error while sending to scan item channel: {} ({})", ec.value(), ec.message());
+    stop_streams();
+    items_.async_send({}, scan_stream_end_signal{ vbucket_id, ec }, [](std::error_code send_ec) {
+      if (send_ec && send_ec != asio::experimental::error::channel_closed &&
+          send_ec != asio::experimental::error::channel_cancelled) {
+        CB_LOG_WARNING("unexpected error while sending to scan item channel: {} ({})",
+                       send_ec.value(),
+                       send_ec.message());
       }
     });
-    return cancel();
   }
 
   void stream_completed(std::int16_t node_id, std::uint16_t vbucket_id) override
   {
     load_balancer_.notify_stream_ended(node_id);
     active_stream_count_--;
+    if (cancelled_.load(std::memory_order_acquire)) {
+      return;
+    }
     items_.async_send({}, scan_stream_end_signal{ vbucket_id }, [](std::error_code ec) {
       if (ec && ec != asio::experimental::error::channel_closed &&
           ec != asio::experimental::error::channel_cancelled) {
@@ -829,6 +874,25 @@ public:
   }
 
 private:
+  void stop_streams()
+  {
+    const std::scoped_lock<std::mutex> lock{ stream_map_mutex_ };
+    for (const auto& [vbucket_id, stream] : streams_) {
+      stream->should_cancel();
+    }
+    streams_stopped_.store(true, std::memory_order_release);
+  }
+
+  // Close items_ and drain buffered entries and queued sends until the channel reaches closed.
+  void close_items()
+  {
+    items_.close();
+    while (items_.try_receive(
+      [](std::error_code /* ec */, std::variant<range_scan_item, scan_stream_end_signal> /* it */) {
+      })) {
+    }
+  }
+
   asio::io_context& io_;
   agent agent_;
   topology::configuration::vbucket_map vbucket_map_;
@@ -851,6 +915,7 @@ private:
   std::atomic_uint16_t active_stream_count_{ 0 };
   std::uint16_t concurrency_{ 1 };
   std::size_t item_limit_{ std::numeric_limits<std::size_t>::max() };
+  std::atomic<bool> streams_stopped_{ false };
   std::atomic<bool> cancelled_{ false };
 };
 
