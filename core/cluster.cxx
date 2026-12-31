@@ -2337,6 +2337,7 @@ public:
     if (stopped_ || !open_completed_.load(std::memory_order_acquire) || nodes.empty()) {
       return;
     }
+    bool already_running{ false };
     std::optional<io::mcbp_session> new_session_opt{};
     std::optional<io::mcbp_session> prev_rebootstrap{};
     std::optional<io::mcbp_session> prev_gcccp_connecting{};
@@ -2346,20 +2347,30 @@ public:
       if (stopped_) {
         return;
       }
-      couchbase::core::origin seed_origin = origin_;
-      seed_origin.set_nodes(nodes);
-      new_session_opt.emplace(
-        seed_origin.options().enable_tls
-          ? io::mcbp_session(
-              id_, {}, ctx_, tls_, seed_origin, dns_srv_tracker_, {}, {}, stats_collector_)
-          : io::mcbp_session(
-              id_, {}, ctx_, seed_origin, dns_srv_tracker_, {}, {}, stats_collector_));
-      generation = ++rebootstrap_generation_;
-      prev_rebootstrap = std::exchange(rebootstrap_session_, *new_session_opt);
-      prev_gcccp_connecting = std::exchange(gcccp_connecting_session_, std::nullopt);
-      if (gcccp_reconnect_timer_.has_value()) {
-        gcccp_reconnect_timer_->cancel();
+      // A running rebootstrap to the same nodes keeps its progress.
+      already_running =
+        rebootstrap_session_.has_value() && impl::same_nodes(nodes, rebootstrap_seeds_);
+      if (!already_running) {
+        couchbase::core::origin seed_origin = origin_;
+        seed_origin.set_nodes(nodes);
+        new_session_opt.emplace(
+          seed_origin.options().enable_tls
+            ? io::mcbp_session(
+                id_, {}, ctx_, tls_, seed_origin, dns_srv_tracker_, {}, {}, stats_collector_)
+            : io::mcbp_session(
+                id_, {}, ctx_, seed_origin, dns_srv_tracker_, {}, {}, stats_collector_));
+        generation = ++rebootstrap_generation_;
+        prev_rebootstrap = std::exchange(rebootstrap_session_, *new_session_opt);
+        rebootstrap_seeds_ = nodes;
+        prev_gcccp_connecting = std::exchange(gcccp_connecting_session_, std::nullopt);
+        if (gcccp_reconnect_timer_.has_value()) {
+          gcccp_reconnect_timer_->cancel();
+        }
       }
+    }
+    if (already_running) {
+      CB_LOG_DEBUG("[{}]: DNS SRV returned the nodes of the running rebootstrap, keeping it", id_);
+      return;
     }
     if (prev_rebootstrap) {
       prev_rebootstrap->stop(retry_reason::do_not_retry);
@@ -4337,6 +4348,8 @@ private:
   std::optional<io::mcbp_session> session_{};
   bool gcccp_session_is_seed_{ false };
   std::optional<io::mcbp_session> rebootstrap_session_{};
+  // The nodes that rebootstrap_session_ was started with. Guarded by update_credentials_mutex_.
+  origin::node_list rebootstrap_seeds_{};
   // Written under (update_credentials_mutex_, origin_mutex_); read under either mutex.
   std::uint64_t rebootstrap_generation_{ 0 };
   // Guarded by origin_mutex_. Each rebootstrap generation commits at most one forced reset.

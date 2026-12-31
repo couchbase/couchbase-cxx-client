@@ -35,6 +35,10 @@
 
 namespace couchbase::core::impl
 {
+// Whether both lists name the same nodes. Order, case and repeated entries do not matter.
+[[nodiscard]] auto
+same_nodes(const origin::node_list& lhs, const origin::node_list& rhs) -> bool;
+
 class dns_srv_tracker
   : public std::enable_shared_from_this<dns_srv_tracker>
   , public bootstrap_state_listener

@@ -29,6 +29,7 @@
 #include "core/error_context/key_value_status_code.hxx"
 #include "core/io/dns_config.hxx"
 #include "core/io/http_session_manager.hxx"
+#include "core/logger/logger.hxx"
 #include "core/origin.hxx"
 #include "core/topology/configuration.hxx"
 
@@ -446,6 +447,22 @@ public:
     silent_.store(silent, std::memory_order_release);
   }
 
+  // New connections get no answer until release_connections(). Call it before start().
+  void hold_connections()
+  {
+    hold_connections_ = true;
+  }
+
+  void release_connections()
+  {
+    asio::post(io_, [this]() {
+      hold_connections_ = false;
+      for (auto& [sock, conn] : std::exchange(held_connections_, {})) {
+        read_header(sock, std::move(conn));
+      }
+    });
+  }
+
   void drop_active_connections()
   {
     asio::post(io_, [this]() {
@@ -562,10 +579,14 @@ private:
       if (ec || stopped_.load(std::memory_order_acquire)) {
         return;
       }
+      // Read before the count: a test can call set_silent() as soon as it sees the connection.
+      const bool silent = silent_.load(std::memory_order_acquire);
       accepted_.fetch_add(1, std::memory_order_acq_rel);
       auto flags = std::make_shared<conn_flags>();
       conn_sockets_.emplace_back(sock, flags);
-      if (!silent_.load(std::memory_order_acquire)) {
+      if (hold_connections_) {
+        held_connections_.emplace_back(sock, std::move(flags));
+      } else if (!silent) {
         read_header(sock, std::move(flags));
       }
       do_accept();
@@ -746,6 +767,10 @@ private:
   std::uint16_t port_;
   std::atomic_bool stopped_{ false };
   std::atomic_bool silent_{ false };
+  // After start() only the thread of the node uses these two.
+  bool hold_connections_{ false };
+  std::vector<std::pair<std::shared_ptr<asio::ip::tcp::socket>, std::shared_ptr<conn_flags>>>
+    held_connections_{};
   std::atomic<std::size_t> accepted_{ 0 };
   std::atomic<std::size_t> bucket_bootstrap_waiting_{ 0 };
   std::atomic<std::size_t> failed_gcccp_bootstraps_{ 0 };
@@ -1741,6 +1766,326 @@ stale_open_bucket_bootstrap_does_not_consume_pending_reset([[maybe_unused]] cont
   new_node.stop();
 }
 
+// Counts the DNS SRV refreshes that left a running rebootstrap alone.
+class kept_rebootstrap_counter
+{
+public:
+  kept_rebootstrap_counter()
+  {
+    couchbase::core::logger::register_log_callback(
+      [count = count_](std::string_view msg,
+                       couchbase::core::logger::level /* lvl */,
+                       const couchbase::core::logger::log_location& /* loc */) {
+        if (msg.find("DNS SRV returned the nodes of the running rebootstrap") !=
+            std::string_view::npos) {
+          count->fetch_add(1, std::memory_order_acq_rel);
+        }
+      });
+  }
+
+  ~kept_rebootstrap_counter()
+  {
+    couchbase::core::logger::unregister_log_callback();
+  }
+
+  kept_rebootstrap_counter(const kept_rebootstrap_counter&) = delete;
+  kept_rebootstrap_counter(kept_rebootstrap_counter&&) = delete;
+  auto operator=(const kept_rebootstrap_counter&) -> kept_rebootstrap_counter& = delete;
+  auto operator=(kept_rebootstrap_counter&&) -> kept_rebootstrap_counter& = delete;
+
+  [[nodiscard]] auto count() const -> std::size_t
+  {
+    return count_->load(std::memory_order_acquire);
+  }
+
+private:
+  std::shared_ptr<std::atomic<std::size_t>> count_{ std::make_shared<std::atomic<std::size_t>>(0) };
+};
+
+// A cluster opened at an old node, which then goes away while DNS SRV returns other nodes.
+class moved_cluster
+{
+public:
+  explicit moved_cluster(couchbase::core::cluster_options options,
+                         bool with_open_bucket = false,
+                         bool with_gcccp = true)
+  {
+    old_node_.set_non_gcccp_mode(!with_gcccp);
+    new_node.set_non_gcccp_mode(!with_gcccp);
+    const std::vector<std::uint16_t> modern_features{ 0x001d, 0x001f };
+    old_node_.set_supported_hello_features(modern_features);
+    old_node_.set_gcccp_bootstrap_config(
+      make_gcccp_config_json(50, old_node_.port(), 8093, "old-cluster", "uuid-old", false));
+    old_node_.set_bucket_bootstrap_config(
+      "default",
+      make_bucket_config_json(
+        50, old_node_.port(), 8093, "default", "old-cluster", "uuid-old", false));
+    new_node.set_supported_hello_features(modern_features);
+    new_node.set_gcccp_bootstrap_config(
+      make_gcccp_config_json(1, new_node.port(), 18093, "new-cluster", "uuid-new", false));
+    new_node.set_bucket_bootstrap_config(
+      "default",
+      make_bucket_config_json(
+        1, new_node.port(), 18093, "default", "new-cluster", "uuid-new", false));
+    old_node_.start();
+    dns_.start();
+    io_guard_.io_threads.emplace_back([this]() {
+      io_.run();
+    });
+
+    options.enable_tls = false;
+    options.enable_dns_srv = true;
+    options.preserve_bootstrap_nodes_order = true;
+    options.connect_timeout = scaled_budget(2s);
+    options.config_poll_interval = 50ms;
+    options.config_poll_floor = 50ms;
+    options.dns_config =
+      couchbase::core::io::dns::dns_config{ "127.0.0.1", dns_.port(), scaled_budget(500ms) };
+    std::promise<std::error_code> open_promise;
+    cluster_.open(
+      couchbase::core::origin{ make_credentials(), "cluster.test.local", "11210", options },
+      [&](std::error_code ec) {
+        open_promise.set_value(ec);
+      });
+    assert_success(open_promise.get_future().get(), "cluster opens at the old node");
+    if (with_open_bucket) {
+      std::promise<std::error_code> bucket_promise;
+      cluster_.open_bucket("default", [&](std::error_code ec) {
+        bucket_promise.set_value(ec);
+      });
+      assert_success(bucket_promise.get_future().get(), "bucket opens at the old node");
+    }
+  }
+
+  void set_srv_ports(const std::vector<std::uint16_t>& ports)
+  {
+    std::vector<std::pair<std::string, std::uint16_t>> targets{};
+    targets.reserve(ports.size());
+    for (const auto port : ports) {
+      targets.emplace_back("127.0.0.1", port);
+    }
+    dns_.set_targets(std::move(targets));
+  }
+
+  void stop_old_node()
+  {
+    old_node_.stop();
+  }
+
+  [[nodiscard]] auto recovered() const -> bool
+  {
+    return cluster_.cluster_label_listener()->cluster_labels().cluster_name == "new-cluster";
+  }
+
+  [[nodiscard]] auto close() -> std::future<void>
+  {
+    auto closed = std::make_shared<std::promise<void>>();
+    auto result = closed->get_future();
+    cluster_.close([closed]() {
+      closed->set_value();
+    });
+    return result;
+  }
+
+  // The node that works. The caller starts it.
+  loopback_kv_node new_node{};
+
+private:
+  loopback_kv_node old_node_{};
+  loopback_dns_srv_server dns_{ "127.0.0.1", old_node_.port() };
+  asio::io_context io_{};
+  couchbase::core::cluster cluster_{ io_ };
+  cluster_io_guard io_guard_{ cluster_ };
+};
+
+// A port that refuses connections. The socket is bound and does not listen, so nothing else gets
+// the port.
+class refusing_port
+{
+public:
+  [[nodiscard]] auto port() const -> std::uint16_t
+  {
+    return socket_.local_endpoint().port();
+  }
+
+private:
+  asio::io_context io_{};
+  asio::ip::tcp::socket socket_{
+    io_,
+    asio::ip::tcp::endpoint{ asio::ip::address_v4::loopback(), 0 },
+  };
+};
+
+// The SDK queries DNS SRV again after 10 s at the earliest. The login limit keeps a rebootstrap at
+// a silent node for longer than that, so an error at the node after it triggers a refresh.
+auto
+options_for_refresh_during_rebootstrap() -> couchbase::core::cluster_options
+{
+  couchbase::core::cluster_options options{};
+  options.key_value_timeout = 11s;
+  options.bootstrap_timeout = scaled_budget(60s);
+  return options;
+}
+
+void
+check_refresh_with_the_same_nodes(bool with_open_bucket)
+{
+  const kept_rebootstrap_counter kept{};
+  loopback_kv_node silent_node{};
+  silent_node.set_silent(true);
+  silent_node.start();
+  const refusing_port refusing{};
+  moved_cluster cluster{ options_for_refresh_during_rebootstrap(), with_open_bucket };
+  // The rebootstrap must not complete before the SDK has handled the refresh.
+  cluster.new_node.hold_connections();
+  cluster.new_node.start();
+
+  cluster.set_srv_ports({ silent_node.port(), refusing.port(), cluster.new_node.port() });
+  cluster.stop_old_node();
+  assert_true(wait_until(
+                [&]() {
+                  return silent_node.accepted_count() >= 1;
+                },
+                5s),
+              "the rebootstrap starts at the silent node");
+  cluster.set_srv_ports({ silent_node.port(), cluster.new_node.port(), refusing.port() });
+
+  static_cast<void>(wait_until(
+    [&]() {
+      return kept.count() >= 1 || silent_node.accepted_count() > 1;
+    },
+    20s));
+  assert_eq(silent_node.accepted_count(), std::size_t{ 1 }, "connections to the silent node");
+  assert_true(kept.count() >= 1, "a refresh during the rebootstrap leaves it alone");
+
+  cluster.new_node.release_connections();
+  assert_true(wait_until(
+                [&]() {
+                  return cluster.recovered();
+                },
+                5s),
+              "the cluster applies the config of the new node");
+  assert_eq(silent_node.accepted_count(), std::size_t{ 1 }, "connections after the recovery");
+  if (with_open_bucket) {
+    assert_true(wait_until(
+                  [&]() {
+                    return cluster.new_node.bucket_poll_count("default") >= 1;
+                  },
+                  5s),
+                "the bucket applies the config of the new node");
+  }
+}
+
+void
+srv_refresh_with_the_same_nodes_keeps_the_running_rebootstrap([[maybe_unused]] context& ctx)
+{
+  check_refresh_with_the_same_nodes(/* with_open_bucket */ true);
+}
+
+// Only the node that refuses the connection can trigger the refresh.
+void
+srv_refresh_with_the_same_nodes_keeps_the_rebootstrap_without_open_buckets(
+  [[maybe_unused]] context& ctx)
+{
+  check_refresh_with_the_same_nodes(/* with_open_bucket */ false);
+}
+
+void
+check_refresh_with_other_nodes(bool keep_previous_nodes)
+{
+  loopback_kv_node silent_node{};
+  silent_node.set_silent(true);
+  silent_node.start();
+  const refusing_port refusing{};
+  moved_cluster cluster{ options_for_refresh_during_rebootstrap() };
+  cluster.new_node.start();
+
+  cluster.set_srv_ports({ silent_node.port(), refusing.port() });
+  cluster.stop_old_node();
+  assert_true(wait_until(
+                [&]() {
+                  return silent_node.accepted_count() >= 1;
+                },
+                5s),
+              "the rebootstrap starts at the silent node");
+  std::vector<std::uint16_t> ports{ cluster.new_node.port() };
+  if (keep_previous_nodes) {
+    ports.insert(ports.end(), { silent_node.port(), refusing.port() });
+  }
+  cluster.set_srv_ports(ports);
+
+  assert_true(wait_until(
+                [&]() {
+                  return cluster.recovered();
+                },
+                20s),
+              "the cluster applies the config of the new node");
+}
+
+void
+srv_refresh_with_an_added_node_replaces_the_running_rebootstrap([[maybe_unused]] context& ctx)
+{
+  check_refresh_with_other_nodes(/* keep_previous_nodes */ true);
+}
+
+void
+srv_refresh_with_none_of_the_nodes_replaces_the_running_rebootstrap([[maybe_unused]] context& ctx)
+{
+  check_refresh_with_other_nodes(/* keep_previous_nodes */ false);
+}
+
+// Without GCCCP the cluster does not connect again by itself after a failed rebootstrap. The bucket
+// dials only the old node, and its errors trigger the next refresh.
+void
+srv_refresh_with_the_same_nodes_replaces_a_failed_rebootstrap([[maybe_unused]] context& ctx)
+{
+  couchbase::core::cluster_options options{};
+  options.bootstrap_timeout = scaled_budget(500ms);
+  options.key_value_timeout = scaled_budget(1s); // one connection for each bootstrap
+  moved_cluster cluster{ options, /* with_open_bucket */ true, /* with_gcccp */ false };
+  cluster.new_node.set_silent(true);
+  cluster.new_node.start();
+
+  cluster.set_srv_ports({ cluster.new_node.port() });
+  cluster.stop_old_node();
+  assert_true(wait_until(
+                [&]() {
+                  return cluster.new_node.accepted_count() >= 2;
+                },
+                10s),
+              "the rebootstrap fails, then the bucket connects to the new node");
+  cluster.new_node.set_silent(false);
+
+  assert_true(wait_until(
+                [&]() {
+                  return cluster.new_node.bucket_poll_count("default") >= 1;
+                },
+                30s),
+              "the bucket applies the config of the new node");
+}
+
+void
+closing_the_cluster_during_a_rebootstrap_completes([[maybe_unused]] context& ctx)
+{
+  loopback_kv_node silent_node{};
+  silent_node.set_silent(true);
+  silent_node.start();
+  moved_cluster cluster{ options_for_refresh_during_rebootstrap() };
+
+  cluster.set_srv_ports({ silent_node.port() });
+  cluster.stop_old_node();
+  assert_true(wait_until(
+                [&]() {
+                  return silent_node.accepted_count() >= 1;
+                },
+                5s),
+              "the rebootstrap starts at the silent node");
+
+  assert_true(cluster.close().wait_for(scaled_budget(2s)) == std::future_status::ready,
+              "the cluster closes before the rebootstrap ends");
+  assert_eq(silent_node.accepted_count(), std::size_t{ 1 }, "connections to the silent node");
+}
+
 } // namespace
 
 auto
@@ -1763,6 +2108,12 @@ tests() -> test_suite
         {},
         timeout::network },
       { CASE(stale_open_bucket_bootstrap_does_not_consume_pending_reset), {}, timeout::network },
+      { CASE(srv_refresh_with_the_same_nodes_keeps_the_running_rebootstrap), {}, 40s },
+      { CASE(srv_refresh_with_the_same_nodes_keeps_the_rebootstrap_without_open_buckets), {}, 40s },
+      { CASE(srv_refresh_with_an_added_node_replaces_the_running_rebootstrap), {}, 40s },
+      { CASE(srv_refresh_with_none_of_the_nodes_replaces_the_running_rebootstrap), {}, 40s },
+      { CASE(srv_refresh_with_the_same_nodes_replaces_a_failed_rebootstrap), {}, 50s },
+      { CASE(closing_the_cluster_during_a_rebootstrap_completes), {}, 10s },
       { CASE(concurrent_rebootstrap_and_credential_updates_are_race_and_deadlock_free),
         {},
         timeout::network },
