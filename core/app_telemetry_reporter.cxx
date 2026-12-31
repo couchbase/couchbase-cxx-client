@@ -847,6 +847,7 @@ public:
         return;
       }
       connection_attempt_ = 0;
+      backoff_count_ = 0;
       ready_since_ = std::chrono::steady_clock::now();
     }
     log_quietly([&] {
@@ -889,7 +890,7 @@ public:
           apply_backoff_ = true;
         }
         next_address = addresses_[next_address_index_];
-        backoff = apply_backoff_ ? std::max(exponential_backoff_calculator_(attempt),
+        backoff = apply_backoff_ ? std::max(exponential_backoff_calculator_(backoff_count_++),
                                             std::chrono::milliseconds{ 1 })
                                  : std::chrono::milliseconds::zero();
       }
@@ -1096,7 +1097,11 @@ private:
 
   bool apply_backoff_{ false };
   std::size_t connection_attempt_{ 0 };
-  // Never reset, unlike connection_attempt_, so a late on_error() can tell that a later dial ran.
+  // The backoffs since the last completed upgrade. Attempts without a backoff do not count, so the
+  // first backoff does not depend on the number of endpoints.
+  std::size_t backoff_count_{ 0 };
+  // Never reset, unlike connection_attempt_ and backoff_count_, so a late on_error() can tell that
+  // a later dial ran.
   std::uint64_t dial_count_{ 0 };
   std::optional<std::chrono::steady_clock::time_point> ready_since_{};
   std::atomic<bool> off_logged_{ false };
