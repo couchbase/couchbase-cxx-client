@@ -81,6 +81,8 @@ configuration_belongs_to_session(const std::optional<std::string>& config_bucket
  * what the handler or update_configuration() would discard after the parse: a bucket other
  * than the session's (an empty key is the global configuration), and a revision no newer
  * than the current one. A notification without a revision is parsed if its key matches.
+ * update_configuration() would accept a revision that is not newer if the bucket cannot use the
+ * current configuration. This check does not cover that case.
  *
  * @param notification_bucket   the notification's key
  * @param notification_revision (epoch, revision) from the extras, if they carry one

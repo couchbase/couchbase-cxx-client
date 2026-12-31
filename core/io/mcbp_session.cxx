@@ -2495,7 +2495,18 @@ public:
       CB_LOG_DEBUG("{} received a configuration with an empty vbucket map, ignoring", log_prefix_);
       return std::nullopt;
     }
-    if (config_) {
+    // The bucket can use a config only with a vbucket map, or with the ketama locator. A config
+    // that it can use replaces a stored one that it cannot, even if the revision is not newer.
+    // Pushed and not_my_vbucket configs that are not newer are dropped before they are parsed.
+    const auto usable = [](const topology::configuration& c) {
+      return c.node_locator == topology::configuration::node_locator_type::ketama || c.vbmap;
+    };
+    if (bucket_name_ && config_ && !usable(*config_) && usable(config)) {
+      CB_LOG_DEBUG("{} replacing a configuration without a vbucket map (new={}, old={})",
+                   log_prefix_,
+                   config.rev_str(),
+                   config_->rev_str());
+    } else if (config_) {
       if (config_->vbmap && config.vbmap && config_->vbmap->size() != config.vbmap->size()) {
         log_dropped_configuration(std::move(lock), config);
         CB_LOG_DEBUG("{} received a configuration with a different number of vbuckets, ignoring",

@@ -1491,6 +1491,100 @@ config_pushed_during_bootstrap_does_not_hide_the_failing_one([[maybe_unused]] co
   }
 }
 
+// Bootstraps a bucket from a node that pushes this revision without a vbucket map before it answers
+// GET_CLUSTER_CONFIG. The reply has revision 1.2.
+void
+assert_bootstraps_after_mapless_push(kv_node& node, std::int64_t pushed_rev, std::string reply)
+{
+  node.set_push_before_config(build_cluster_map_push(
+    1, pushed_rev, "default", make_mapless_config_json(pushed_rev, node.port(), "vbucket")));
+  node.set_config(std::move(reply));
+  node.start();
+
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  auto bucket = make_bucket(io, tls, node.port(), options_with_poll_interval(30s));
+  bucket_io_guard io_guard{ bucket, io };
+  const auto ec = bootstrap_bucket(bucket);
+  assert_success(ec, "the bucket opens");
+  const auto config = get_bucket_config(bucket);
+  io_guard.close_now();
+  node.stop();
+
+  assert_true(config != nullptr, "the bucket has a config");
+  assert_eq(config->rev_str(), std::string{ "1.2" }, "the bucket uses the valid reply");
+}
+
+void
+first_bootstrap_applies_the_valid_reply_after_an_older_mapless_push([[maybe_unused]] context& ctx)
+{
+  kv_node node{};
+  assert_bootstraps_after_mapless_push(
+    node, 1, make_bucket_config_json(1, 2, { node.port() }, 0, "[[0]]"));
+}
+
+void
+first_bootstrap_applies_the_valid_reply_after_a_mapless_push_of_the_same_revision(
+  [[maybe_unused]] context& ctx)
+{
+  kv_node node{};
+  assert_bootstraps_after_mapless_push(
+    node, 2, make_bucket_config_json(1, 2, { node.port() }, 0, "[[0]]"));
+}
+
+void
+first_bootstrap_applies_the_valid_reply_after_a_newer_mapless_push([[maybe_unused]] context& ctx)
+{
+  kv_node node{};
+  assert_bootstraps_after_mapless_push(
+    node, 3, make_bucket_config_json(1, 2, { node.port() }, 0, "[[0]]"));
+}
+
+void
+first_bootstrap_applies_a_ketama_reply_after_a_mapless_push_of_the_same_revision(
+  [[maybe_unused]] context& ctx)
+{
+  kv_node node{};
+  assert_bootstraps_after_mapless_push(node, 2, make_mapless_config_json(2, node.port(), "ketama"));
+}
+
+void
+first_bootstrap_fails_when_neither_push_nor_reply_has_a_vbucket_map([[maybe_unused]] context& ctx)
+{
+  kv_node node{};
+  const auto json = make_bucket_config_json(1, 2, { node.port() }, 0, "null");
+  node.set_push_before_config(build_cluster_map_push(1, 2, "default", json));
+  assert_dropped_at_bootstrap(node, json);
+}
+
+void
+rebootstrap_applies_the_valid_reply_after_a_mapless_push([[maybe_unused]] context& ctx)
+{
+  kv_node node{};
+  node.set_config(make_bucket_config_json(1, 1, { node.port() }, 0, "[[0]]"));
+  node.start();
+
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  auto bucket = make_bucket(io, tls, node.port(), options_with_poll_interval(30s));
+  bucket_io_guard io_guard{ bucket, io };
+  assert_success(bootstrap_bucket(bucket), "bucket bootstrapped");
+
+  node.set_push_before_config(
+    build_cluster_map_push(1, 2, "default", make_mapless_config_json(2, node.port(), "vbucket")));
+  node.set_config(make_bucket_config_json(1, 2, { node.port() }, 0, "[[0]]"));
+  bucket->rebootstrap({ { "127.0.0.1", std::to_string(node.port()) } });
+  const bool applied = wait_until(
+    [&bucket]() {
+      return get_bucket_config(bucket)->rev_str() == "1.2";
+    },
+    scaled_budget(2s));
+  io_guard.close_now();
+  node.stop();
+
+  assert_true(applied, "the bucket applied the valid reply");
+}
+
 void
 successful_bootstrap_does_not_log_a_dropped_config([[maybe_unused]] context& ctx)
 {
@@ -1601,6 +1695,22 @@ tests() -> test_suite
       { CASE(bootstrap_config_without_a_usable_address_is_logged_in_full), {}, timeout::network },
       { CASE(bootstrap_config_without_a_bucket_is_logged_in_full), {}, timeout::network },
       { CASE(config_pushed_during_bootstrap_does_not_hide_the_failing_one), {}, timeout::network },
+      { CASE(first_bootstrap_applies_the_valid_reply_after_an_older_mapless_push),
+        {},
+        timeout::network },
+      { CASE(first_bootstrap_applies_the_valid_reply_after_a_mapless_push_of_the_same_revision),
+        {},
+        timeout::network },
+      { CASE(first_bootstrap_applies_the_valid_reply_after_a_newer_mapless_push),
+        {},
+        timeout::network },
+      { CASE(first_bootstrap_applies_a_ketama_reply_after_a_mapless_push_of_the_same_revision),
+        {},
+        timeout::network },
+      { CASE(first_bootstrap_fails_when_neither_push_nor_reply_has_a_vbucket_map),
+        {},
+        timeout::network },
+      { CASE(rebootstrap_applies_the_valid_reply_after_a_mapless_push), {}, timeout::network },
       { CASE(successful_bootstrap_does_not_log_a_dropped_config), {}, timeout::network },
       { CASE(stopped_session_does_not_log_a_dropped_config), {}, timeout::network },
     },
