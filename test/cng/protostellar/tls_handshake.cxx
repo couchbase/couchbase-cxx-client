@@ -32,6 +32,8 @@
 
 #include <couchbase/kv/v1/kv.grpc.pb.h>
 
+#include "include_ssl/ssl.h"
+
 #include <asio/buffer.hpp>
 #include <asio/ssl/context.hpp>
 #include <grpcpp/channel.h>
@@ -41,7 +43,6 @@
 #if __has_include(<grpcpp/version_info.h>)
 #include <grpcpp/version_info.h>
 #endif
-#include <openssl/ssl.h>
 
 #include <chrono>
 #include <cstdint>
