@@ -1516,8 +1516,8 @@ a_failure_logged_late_does_not_bypass_the_backoff_of_a_later_attempt(context& /*
   const bool held = wait_until_holds([&]() {
     return !failures->seen.empty();
   });
-  // Starts the second attempt. The third one fails on the last node, so the fourth has the first
-  // backoff: 100 ms, less at most 50% jitter.
+  // Starts the second attempt, on the last node. Its failure schedules the first backoff for the
+  // third attempt, so the fourth has the second one: 200 ms, less at most 50% jitter.
   config.rev = 2;
   reporter.update_config(config);
   const bool connected = wait_until_holds([&]() {
@@ -1531,7 +1531,7 @@ a_failure_logged_late_does_not_bypass_the_backoff_of_a_later_attempt(context& /*
   assert_true(held, "the first attempt failed");
   assert_true(connected, "the fourth attempt connected");
   assert_eq(failures->seen.size(), std::size_t{ 3 }, "three attempts failed");
-  assert_true(*failures->connected - failures->seen[2] >= 50ms, "the fourth attempt was delayed");
+  assert_true(*failures->connected - failures->seen[2] >= 100ms, "the fourth attempt was delayed");
 }
 
 enum class race : std::uint8_t {
@@ -1976,6 +1976,301 @@ a_dropped_session_does_not_skip_a_node(context& /* ctx */)
       lines[nodes - 1], "; reconnecting in ", 50, 99, "every node was tried, " + what);
   }
 }
+
+void
+a_new_configuration_restarts_the_immediate_pass(context& /* ctx */)
+{
+  const log_capture logs;
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  couchbase::core::cluster_options options{};
+  options.enable_app_telemetry = true;
+  options.connect_timeout = 20s;
+  couchbase::core::origin origin{ password_credentials(), "127.0.0.1", 11210, options };
+  couchbase::core::app_telemetry_reporter reporter{
+    std::make_shared<couchbase::core::app_telemetry_meter>(), origin, io, tls
+  };
+  const auto failed = [&]() {
+    return logs.at(couchbase::core::logger::level::warn, "Failed to connect to app telemetry");
+  };
+  const auto failures_reach = [&](std::size_t count) {
+    return run_until(
+      io,
+      [&]() {
+        return failed().size() >= count;
+      },
+      15s);
+  };
+  const auto port = closed_port(io);
+  auto config = nodes_on_one_port(port, 1);
+  config.rev = 1;
+  reporter.update_config(config);
+  assert_true(failures_reach(4), "the only node keeps refusing");
+  config = nodes_on_one_port(port, 3);
+  for (auto& node : config.nodes) {
+    node.app_telemetry_path = "/new" + node.app_telemetry_path.value();
+    node.node_uuid = "new-" + node.node_uuid;
+  }
+  config.rev = 2;
+  reporter.update_config(config);
+  assert_true(failures_reach(7), "every new node refused once");
+  reporter.stop();
+
+  const std::vector<std::string> lines{ failed().at(4), failed().at(5), failed().at(6) };
+  assert_eq(nodes_tried(lines, 3).size(), std::size_t{ 3 }, "every new node is dialled once");
+  for (const auto& line : lines) {
+    assert_contains(line, "/new/node-", "a node of the new configuration");
+  }
+  assert_contains(lines[0], "; retrying immediately", "two new nodes are untried");
+  assert_contains(lines[1], "; retrying immediately", "one new node is untried");
+  assert_logged_delay(lines[2], "; retrying in ", 50, 99, "the backoff starts again");
+}
+
+void
+a_new_configuration_during_a_dial_does_not_skip_its_first_node(context& /* ctx */)
+{
+  const log_capture logs;
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  couchbase::core::cluster_options options{};
+  options.enable_app_telemetry = true;
+  options.connect_timeout = 20s;
+  couchbase::core::origin origin{ password_credentials(), "127.0.0.1", 11210, options };
+  couchbase::core::app_telemetry_reporter reporter{
+    std::make_shared<couchbase::core::app_telemetry_meter>(), origin, io, tls
+  };
+  asio::ip::tcp::acceptor acceptor{
+    io, asio::ip::tcp::endpoint{ asio::ip::make_address("127.0.0.1"), 0 }
+  };
+  std::vector<asio::ip::tcp::socket> connections{};
+  std::function<void()> accept = [&]() {
+    acceptor.async_accept([&](std::error_code ec, asio::ip::tcp::socket socket) {
+      if (!ec) {
+        connections.push_back(std::move(socket));
+        accept();
+      }
+    });
+  };
+  accept();
+  auto config = cluster_config_with_collector(closed_port(io), "/old");
+  config.rev = 1;
+  reporter.update_config(config);
+  config = cluster_config_with_collector(acceptor.local_endpoint().port(), "/new");
+  config.nodes[0].node_uuid = "node-2";
+  config.rev = 2;
+  reporter.update_config(config);
+  const auto failed = [&]() {
+    return logs.at(couchbase::core::logger::level::warn, "Failed to connect to app telemetry");
+  };
+  assert_true(run_until(
+                io,
+                [&]() {
+                  return !connections.empty();
+                },
+                15s),
+              "the new node accepted a connection");
+  // A second connection would follow at once.
+  io.restart();
+  io.run_for(50ms);
+  reporter.stop();
+  assert_eq(failed().size(), std::size_t{ 1 }, "only the old node refused");
+  assert_contains(failed()[0], "/old", "the dial that was in progress");
+  assert_contains(failed()[0], "; retrying immediately", "the new node is untried");
+  assert_eq(connections.size(), std::size_t{ 1 }, "one connection to the new node");
+}
+
+void
+a_new_configuration_on_an_open_connection_does_not_skip_its_first_node(context& /* ctx */)
+{
+  const log_capture logs;
+  captured_exchange old_result{};
+  captured_exchange new_result{};
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  bool old_served = false;
+  bool new_served = false;
+  telemetry_collector old_collector{ io, old_result, [&]() {
+                                      old_served = true;
+                                    } };
+  old_collector.accept();
+  telemetry_collector new_collector{ io, new_result, [&]() {
+                                      new_served = true;
+                                    } };
+  new_collector.accept();
+  couchbase::core::cluster_options options{};
+  options.enable_app_telemetry = true;
+  // The old collector does not answer the ping, so a slow host must not reach this timeout.
+  options.app_telemetry_ping_timeout = scaled_budget(20s);
+  couchbase::core::origin origin{ password_credentials(), "127.0.0.1", 11210, options };
+  couchbase::core::app_telemetry_reporter reporter{
+    std::make_shared<couchbase::core::app_telemetry_meter>(), origin, io, tls
+  };
+  auto config = cluster_config_with_collector(old_collector.port(), "/old");
+  config.rev = 1;
+  reporter.update_config(config);
+  assert_true(run_until(
+                io,
+                [&]() {
+                  return old_served;
+                },
+                4s),
+              "the session was served");
+  config = cluster_config_with_collector(new_collector.port(), "/new");
+  config.nodes[0].node_uuid = "node-2";
+  config.rev = 2;
+  reporter.update_config(config);
+  io.restart();
+  io.run_for(50ms);
+  assert_false(new_served, "no second connection while the first is open");
+  old_collector.close();
+  const auto disconnected = [&]() {
+    return logs.at(couchbase::core::logger::level::info, "Disconnected from app telemetry");
+  };
+  assert_true(run_until(
+                io,
+                [&]() {
+                  return new_served && !disconnected().empty();
+                },
+                4s),
+              "the new node served the reconnect");
+  reporter.stop();
+  assert_contains(disconnected()[0], "/old", "the session that was open");
+  assert_contains(disconnected()[0], "; reconnecting immediately", "the new node is untried");
+  assert_contains(new_result.request_line, "GET /new HTTP/1.1", "the reconnect is to the new node");
+}
+
+void
+a_timer_of_an_earlier_backoff_does_not_end_a_later_one(context& /* ctx */)
+{
+  struct failure_state {
+    std::mutex mutex{};
+    std::condition_variable changed{};
+    std::size_t new_failures{ 0 };
+    std::optional<std::size_t> failures_during_hold{};
+  };
+  const auto state = std::make_shared<failure_state>();
+  // Holds the first failure of the new node in its log line for longer than the pending timer of
+  // the old node, which is at most 399 ms.
+  const log_capture logs{ [state](std::string_view message) {
+    if (message.find("Failed to connect to app telemetry") == std::string_view::npos ||
+        message.find("/new") == std::string_view::npos) {
+      return;
+    }
+    std::unique_lock lock(state->mutex);
+    ++state->new_failures;
+    state->changed.notify_all();
+    if (state->new_failures == 1) {
+      state->changed.wait_for(lock, scaled_budget(600ms), [&]() {
+        return state->new_failures > 1;
+      });
+      state->failures_during_hold = state->new_failures - 1;
+      state->changed.notify_all();
+    }
+  } };
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  couchbase::core::cluster_options options{};
+  options.enable_app_telemetry = true;
+  couchbase::core::origin origin{ password_credentials(), "127.0.0.1", 11210, options };
+  couchbase::core::app_telemetry_reporter reporter{
+    std::make_shared<couchbase::core::app_telemetry_meter>(), origin, io, tls
+  };
+  asio::ip::tcp::acceptor acceptor{
+    io, asio::ip::tcp::endpoint{ asio::ip::make_address("127.0.0.1"), 0 }
+  };
+  std::function<void()> accept = [&]() {
+    acceptor.async_accept([&](std::error_code ec, asio::ip::tcp::socket socket) {
+      if (!ec) {
+        socket.close();
+        accept();
+      }
+    });
+  };
+  accept();
+  const auto port = acceptor.local_endpoint().port();
+  auto config = cluster_config_with_collector(port, "/old");
+  config.rev = 1;
+  reporter.update_config(config);
+  assert_true(
+    run_until(
+      io,
+      [&]() {
+        return logs.at(couchbase::core::logger::level::warn, "Failed to connect to app telemetry")
+                 .size() >= 3;
+      },
+      15s),
+    "the third backoff, of 200 to 399 ms, is pending");
+  config = cluster_config_with_collector(port, "/new");
+  config.nodes[0].node_uuid = "node-2";
+  config.rev = 2;
+  reporter.update_config(config);
+
+  io.restart();
+  std::vector<std::thread> threads{};
+  for (int t = 0; t < 2; ++t) {
+    threads.emplace_back([&io]() {
+      io.run();
+    });
+  }
+  std::optional<std::size_t> failures_during_hold{};
+  {
+    std::unique_lock lock(state->mutex);
+    state->changed.wait_for(lock, scaled_budget(10s), [&]() {
+      return state->failures_during_hold.has_value();
+    });
+    failures_during_hold = state->failures_during_hold;
+  }
+  io.stop();
+  for (auto& thread : threads) {
+    thread.join();
+  }
+  reporter.stop();
+  assert_true(failures_during_hold.has_value(), "the new node refused");
+  assert_eq(*failures_during_hold, std::size_t{ 0 }, "the timer of the old node started no dial");
+}
+
+void
+a_new_revision_with_the_same_endpoints_does_not_restart_the_pass(context& /* ctx */)
+{
+  const log_capture logs;
+  asio::io_context io{};
+  couchbase::core::tls_context_provider tls{};
+  couchbase::core::cluster_options options{};
+  options.enable_app_telemetry = true;
+  options.connect_timeout = 20s;
+  couchbase::core::origin origin{ password_credentials(), "127.0.0.1", 11210, options };
+  couchbase::core::app_telemetry_reporter reporter{
+    std::make_shared<couchbase::core::app_telemetry_meter>(), origin, io, tls
+  };
+  const auto failed = [&]() {
+    return logs.at(couchbase::core::logger::level::warn, "Failed to connect to app telemetry");
+  };
+  const auto failures_reach = [&](std::size_t count) {
+    return run_until(
+      io,
+      [&]() {
+        return failed().size() >= count;
+      },
+      15s);
+  };
+  auto config = nodes_on_one_port(closed_port(io), 3);
+  config.rev = 1;
+  reporter.update_config(config);
+  // The first dial is in progress.
+  config.rev = 2;
+  reporter.update_config(config);
+  assert_true(failures_reach(3), "every node refused once");
+  // The first backoff is in progress.
+  config.rev = 3;
+  reporter.update_config(config);
+  assert_true(failures_reach(4), "one more attempt was refused");
+  reporter.stop();
+
+  const auto lines = failed();
+  assert_eq(nodes_tried(lines, 3).size(), std::size_t{ 3 }, "the pass skips no node");
+  assert_logged_delay(lines[2], "; retrying in ", 50, 99, "one pass, then the first backoff");
+  assert_logged_delay(lines[3], "; retrying in ", 100, 199, "the backoff keeps growing");
+}
 } // namespace
 
 auto
@@ -2033,6 +2328,13 @@ tests() -> test_suite
       { CASE(a_completed_upgrade_restarts_the_backoff), {}, timeout::slow },
       { CASE(a_connection_that_drops_before_the_upgrade_does_not_skip_a_node), {}, timeout::slow },
       { CASE(a_dropped_session_does_not_skip_a_node), {}, timeout::slow },
+      { CASE(a_new_configuration_restarts_the_immediate_pass), {}, timeout::slow },
+      { CASE(a_new_configuration_during_a_dial_does_not_skip_its_first_node), {}, timeout::slow },
+      { CASE(a_new_configuration_on_an_open_connection_does_not_skip_its_first_node),
+        {},
+        timeout::slow },
+      { CASE(a_new_revision_with_the_same_endpoints_does_not_restart_the_pass), {}, timeout::slow },
+      { CASE(a_timer_of_an_earlier_backoff_does_not_end_a_later_one), {}, timeout::slow },
     },
   };
 }

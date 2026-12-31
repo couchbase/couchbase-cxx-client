@@ -30,6 +30,17 @@ struct app_telemetry_address {
   std::string service;
   std::string path;
   std::string host_uuid;
+
+  auto operator==(const app_telemetry_address& other) const -> bool
+  {
+    return hostname == other.hostname && service == other.service && path == other.path &&
+           host_uuid == other.host_uuid;
+  }
+
+  auto operator!=(const app_telemetry_address& other) const -> bool
+  {
+    return !(*this == other);
+  }
 };
 
 auto
