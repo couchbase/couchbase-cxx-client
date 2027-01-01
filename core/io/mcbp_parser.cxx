@@ -23,7 +23,6 @@
 #include "core/utils/byteswap.hxx"
 
 #include <snappy.h>
-#include <spdlog/fmt/bin_to_hex.h>
 
 #include <algorithm>
 #include <cstring>
@@ -59,6 +58,17 @@ mcbp_parser::next(mcbp_message& msg) -> mcbp_parser::result
 {
   static const std::size_t header_size = 24;
   const std::size_t avail{ buf.size() - read_offset_ };
+  // Checked before any wait for more data: without a valid magic, bodylen means nothing and the
+  // start of the next frame is unknown.
+  if (avail > 0) {
+    const auto magic = std::to_integer<std::uint8_t>(buf[read_offset_]);
+    if (!protocol::is_valid_magic(magic)) {
+      CB_LOG_WARNING(
+        "rejecting malformed frame: invalid magic {:x}, {} bytes to parse", magic, avail);
+      reset();
+      return result::failure;
+    }
+  }
   if (avail < header_size) {
     if (read_offset_ != 0) {
       buf.erase(buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(read_offset_));
@@ -153,19 +163,6 @@ mcbp_parser::next(mcbp_message& msg) -> mcbp_parser::result
   if (read_offset_ == buf.size()) {
     buf.clear();
     read_offset_ = 0;
-  } else if (!protocol::is_valid_magic(std::to_integer<std::uint8_t>(buf[read_offset_]))) {
-    CB_LOG_WARNING(
-      "parsed frame for magic={:x}, opcode={:x}, opaque={}, body_len={}. Invalid "
-      "magic of the next frame: {:x}, {} "
-      "bytes to parse{}",
-      msg.header.magic,
-      msg.header.opcode,
-      msg.header.opaque,
-      body_size,
-      buf[read_offset_],
-      buf.size() - read_offset_,
-      spdlog::to_hex(buf.begin() + static_cast<std::ptrdiff_t>(read_offset_), buf.end()));
-    reset();
   }
   return result::ok;
 }

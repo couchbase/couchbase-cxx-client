@@ -33,8 +33,15 @@ public:
 
 private:
   std::vector<hello_feature> supported_features_;
+  bool valid_{ true };
 
 public:
+  // False when a successful response has a value of odd size.
+  [[nodiscard]] auto valid() const -> bool
+  {
+    return valid_;
+  }
+
   [[nodiscard]] auto supported_features() const -> const std::vector<hello_feature>&
   {
     return supported_features_;

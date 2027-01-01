@@ -41,7 +41,10 @@ hello_response_body::parse(key_value_status_code status,
     const std::vector<std::uint8_t>::difference_type offset =
       framing_extras_size + key_size + extras_size;
     const size_t value_size = body.size() - static_cast<std::size_t>(offset);
-    Expects(value_size % 2 == 0);
+    if (value_size % 2 != 0) {
+      valid_ = false;
+      return false;
+    }
     const size_t num_features = value_size / 2;
     supported_features_.reserve(num_features);
     const auto* value = body.data() + offset;

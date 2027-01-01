@@ -289,11 +289,11 @@ pipelined_frames_in_a_single_chunk_and_straddling_chunks_are_parsed_in_order(
 }
 
 void
-bytes_with_invalid_magic_after_a_frame_are_discarded([[maybe_unused]] context& ctx)
+bytes_with_invalid_magic_after_a_frame_are_rejected([[maybe_unused]] context& ctx)
 {
-  // The magic checked after a frame is the one at the new read offset. Checking the first byte of
-  // the buffer instead sees the consumed frame's valid magic, keeps the tail, and the next call
-  // parses the 24 zero bytes as a frame with an empty body.
+  // The magic checked is the one at the read offset. Checking the first byte of the buffer instead
+  // sees the consumed frame's valid magic and parses the 24 zero bytes as a frame with an empty
+  // body.
   auto header = frame_builder{}
                   .magic_byte(magic::client_response)
                   .opcode(0x00)
@@ -311,7 +311,23 @@ bytes_with_invalid_magic_after_a_frame_are_discarded([[maybe_unused]] context& c
 
   mcbp_message msg{};
   assert_eq(parser.next(msg), mcbp_parser::result::ok, "the valid frame parses");
-  assert_eq(parser.next(msg), mcbp_parser::result::need_data, "nothing is left to parse");
+  assert_eq(parser.next(msg), mcbp_parser::result::failure, "the bytes after it are rejected");
+}
+
+void
+invalid_magic_is_rejected_before_the_frame_is_complete([[maybe_unused]] context& ctx)
+{
+  // The body length of such a frame means nothing, so the parser must not wait for that body.
+  const auto header = frame_builder{}.magic_byte(magic::invalid).bodylen(1024).bytes;
+
+  for (const std::ptrdiff_t size : { 1, 24 }) {
+    mcbp_parser parser;
+    parser.feed(header.begin(), header.begin() + size);
+
+    mcbp_message msg{};
+    assert_eq(parser.next(msg), mcbp_parser::result::failure, "the frame is rejected");
+    assert_true(parser.buf.empty(), "the bytes are dropped");
+  }
 }
 
 void
@@ -815,7 +831,8 @@ tests() -> test_suite
       { CASE(alt_sizes_splits_the_two_one_byte_header_fields) },
       { CASE(a_large_frame_fed_in_socket_reads_is_copied_a_bounded_number_of_times) },
       { CASE(pipelined_frames_in_a_single_chunk_and_straddling_chunks_are_parsed_in_order) },
-      { CASE(bytes_with_invalid_magic_after_a_frame_are_discarded) },
+      { CASE(bytes_with_invalid_magic_after_a_frame_are_rejected) },
+      { CASE(invalid_magic_is_rejected_before_the_frame_is_complete) },
       { CASE(snappy_compressed_frame_is_decompressed_in_place_preserving_prefix) },
       { CASE(a_snappy_frame_after_another_frame_is_decompressed_from_its_own_offset) },
       { CASE(corrupted_snappy_frame_falls_back_to_raw_body) },

@@ -28,9 +28,11 @@
 #include "core/document_id.hxx"
 #include "core/impl/wait_until_ready.hxx"
 #include "core/io/mcbp_session.hxx"
+#include "core/mcbp/queue_request.hxx"
 #include "core/metrics/meter_wrapper.hxx"
 #include "core/metrics/noop_meter.hxx"
 #include "core/operations/document_get.hxx"
+#include "core/operations/document_increment.hxx"
 #include "core/origin.hxx"
 #include "core/orphan_reporter.hxx"
 #include "core/ping_collector.hxx"
@@ -41,6 +43,7 @@
 #include "core/tracing/noop_tracer.hxx"
 #include "core/tracing/tracer_wrapper.hxx"
 
+#include <couchbase/best_effort_retry_strategy.hxx>
 #include <couchbase/cluster_state.hxx>
 #include <couchbase/error_codes.hxx>
 #include <couchbase/fail_fast_retry_strategy.hxx>
@@ -60,6 +63,8 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -89,8 +94,11 @@ auto
 make_bucket(asio::io_context& io,
             couchbase::core::tls_context_provider& tls,
             std::uint16_t seed_port,
-            couchbase::core::cluster_options options) -> std::shared_ptr<couchbase::core::bucket>
+            couchbase::core::cluster_options options,
+            std::size_t seed_count = 1) -> std::shared_ptr<couchbase::core::bucket>
 {
+  couchbase::core::origin origin{ make_credentials(), "127.0.0.1", seed_port, options };
+  origin.set_nodes({ seed_count, { "127.0.0.1", std::to_string(seed_port) } });
   auto labels = std::make_shared<couchbase::core::cluster_label_listener>();
   return std::make_shared<couchbase::core::bucket>(
     "client-id",
@@ -104,7 +112,7 @@ make_bucket(asio::io_context& io,
                                                        couchbase::core::orphan_reporter_options{}),
     std::make_shared<couchbase::core::app_telemetry_meter>(),
     "default",
-    couchbase::core::origin{ make_credentials(), "127.0.0.1", seed_port, options },
+    origin,
     std::vector<couchbase::core::protocol::hello_feature>{},
     nullptr);
 }
@@ -116,11 +124,12 @@ send_mcbp_response(asio::ip::tcp::socket& sock,
                    std::uint32_t opaque,
                    std::string_view extras = {},
                    std::string_view value = {},
-                   std::uint8_t datatype = 0)
+                   std::uint8_t datatype = 0,
+                   std::uint8_t magic = 0x81)
 {
   const auto total_body = static_cast<std::uint32_t>(extras.size() + value.size());
   std::vector<std::uint8_t> pkt(24 + total_body, 0);
-  pkt[0] = 0x81;
+  pkt[0] = magic;
   pkt[1] = opcode;
   pkt[4] = static_cast<std::uint8_t>(extras.size());
   pkt[5] = datatype;
@@ -150,6 +159,9 @@ class multi_conn_kv_server
 public:
   using get_handler =
     std::function<void(std::size_t conn_idx, asio::ip::tcp::socket& sock, std::uint32_t opaque)>;
+  // Returns true when it has answered the request, and the server then sends nothing.
+  using request_hook = std::function<
+    bool(std::size_t conn_idx, asio::ip::tcp::socket& sock, std::uint8_t opcode, std::uint32_t)>;
 
   multi_conn_kv_server()
     : acceptor_{ io_, asio::ip::tcp::endpoint{ asio::ip::make_address("127.0.0.1"), 0 } }
@@ -185,6 +197,11 @@ public:
   void set_get_handler(get_handler handler)
   {
     get_handler_ = std::move(handler);
+  }
+
+  void set_request_hook(request_hook hook)
+  {
+    request_hook_ = std::move(hook);
   }
 
   [[nodiscard]] auto select_bucket_count() const -> std::size_t
@@ -295,6 +312,9 @@ private:
                      std::uint8_t opcode,
                      std::uint32_t opaque)
   {
+    if (request_hook_ && request_hook_(conn_idx, *sock, opcode, opaque)) {
+      return;
+    }
     if (opcode == 0x1f) { // hello
       std::string features_bytes;
       for (const auto f : hello_features_) {
@@ -332,6 +352,7 @@ private:
   std::string error_map_json_{};
   std::vector<std::uint16_t> hello_features_{};
   get_handler get_handler_{};
+  request_hook request_hook_{};
   std::atomic_bool stopped_{ false };
   std::atomic<std::size_t> select_bucket_count_{ 0 };
   std::atomic<std::size_t> connection_count_{ 0 };
@@ -903,6 +924,470 @@ bucketless_session_does_not_stop_on_no_bucket([[maybe_unused]] context& ctx)
   assert_true(get_done.load(), "bucket-less session delivered no_bucket response to caller");
   assert_true(still_running, "bucket-less session stayed open after receiving no_bucket");
 }
+
+// A frame with a chosen magic, opcode, status and value.
+struct crafted_frame {
+  std::string name;
+  std::uint8_t magic;
+  std::uint8_t opcode;
+  std::string value{};
+  std::uint16_t status{ 0 };
+  bool matches_request{ true };
+  std::uint8_t datatype{ 0 };
+};
+
+void
+send_crafted_frame(asio::ip::tcp::socket& sock, const crafted_frame& frame, std::uint32_t opaque)
+{
+  const auto frame_opaque = frame.matches_request ? opaque : ~opaque;
+  send_mcbp_response(
+    sock, frame.opcode, frame.status, frame_opaque, {}, frame.value, frame.datatype, frame.magic);
+}
+
+// A bucket connected to a multi_conn_kv_server, driven from the test thread.
+class bucket_on_server
+{
+public:
+  multi_conn_kv_server server{};
+  couchbase::core::cluster_options options{ make_options() };
+  std::size_t seed_count{ 1 };
+
+  bucket_on_server()
+  {
+    server.set_config_json(fmt::format(
+      R"({{"revEpoch":1,"rev":1,"name":"default","nodeLocator":"vbucket","nodesExt":[{{"thisNode":true,"hostname":"127.0.0.1","services":{{"kv":{}}}}}],"vBucketServerMap":{{"numReplicas":0,"vBucketMap":[[0]]}}}})",
+      server.port()));
+  }
+
+  bucket_on_server(const bucket_on_server&) = delete;
+  bucket_on_server(bucket_on_server&&) = delete;
+  auto operator=(const bucket_on_server&) -> bucket_on_server& = delete;
+  auto operator=(bucket_on_server&&) -> bucket_on_server& = delete;
+
+  ~bucket_on_server()
+  {
+    if (bucket_) {
+      bucket_->close();
+    }
+    io_.restart();
+    io_.run();
+    server.stop();
+  }
+
+  auto bootstrap() -> std::error_code
+  {
+    server.start();
+    auto result = std::make_shared<std::optional<std::error_code>>();
+    bucket_ = make_bucket(io_, tls_, server.port(), options, seed_count);
+    bucket_->bootstrap([result](std::error_code ec, const configuration& /* config */) {
+      *result = ec;
+    });
+    run_until([result] {
+      return result->has_value();
+    });
+    assert_true(result->has_value(), "the bootstrap completes");
+    return result->value_or(std::error_code{});
+  }
+
+  template<typename Request>
+  auto start(std::chrono::milliseconds timeout) -> std::shared_ptr<std::optional<std::error_code>>
+  {
+    Request request{ couchbase::core::document_id{ "default", "_default", "_default", "doc" } };
+    request.timeout = scaled_budget(timeout);
+    auto result = std::make_shared<std::optional<std::error_code>>();
+    bucket_->execute(std::move(request), [this, result](typename Request::response_type&& resp) {
+      retry_reasons_ = resp.ctx.retry_reasons();
+      *result = resp.ctx.ec();
+    });
+    return result;
+  }
+
+  template<typename Request>
+  auto execute(std::chrono::milliseconds timeout) -> std::error_code
+  {
+    const auto result = start<Request>(timeout);
+    run_until([result] {
+      return result->has_value();
+    });
+    assert_true(result->has_value(), "the operation completes");
+    return result->value_or(std::error_code{});
+  }
+
+  // Of the last operation that completed.
+  [[nodiscard]] auto retry_reasons() const -> const std::set<couchbase::retry_reason>&
+  {
+    return retry_reasons_;
+  }
+
+  // The session that is in use now. The copy stays valid when the bucket replaces it.
+  [[nodiscard]] auto session() const -> std::optional<couchbase::core::io::mcbp_session>
+  {
+    std::optional<couchbase::core::io::mcbp_session> result{};
+    bucket_->for_each_session([&result](couchbase::core::io::mcbp_session& session) {
+      result = session;
+    });
+    return result;
+  }
+
+  auto dispatch(std::shared_ptr<couchbase::core::mcbp::queue_request> request) -> std::error_code
+  {
+    return bucket_->direct_dispatch(std::move(request));
+  }
+
+  template<typename Predicate>
+  void run_until(Predicate&& done, std::chrono::milliseconds budget = 4s)
+  {
+    const auto deadline = std::chrono::steady_clock::now() + scaled_budget(budget);
+    io_.restart();
+    while (!done() && std::chrono::steady_clock::now() < deadline) {
+      io_.run_one_for(10ms);
+    }
+  }
+
+private:
+  static auto make_options() -> couchbase::core::cluster_options
+  {
+    couchbase::core::cluster_options options{};
+    options.config_poll_interval = 30s;
+    // Longer than any wait here, so that the login deadline never causes a reconnect.
+    options.key_value_timeout = scaled_budget(30s);
+    return options;
+  }
+
+  asio::io_context io_{};
+  couchbase::core::tls_context_provider tls_{};
+  std::shared_ptr<couchbase::core::bucket> bucket_{};
+  std::set<couchbase::retry_reason> retry_reasons_{};
+};
+
+void
+unexpected_frame_during_login_fails_the_login([[maybe_unused]] context& ctx)
+{
+  const std::vector<std::pair<crafted_frame, std::error_code>> cases{
+    { { "unknown opcode", 0x81, 0x7f }, couchbase::errc::network::protocol_error },
+    { { "HELLO value of 1 byte", 0x81, 0x1f, "x" }, couchbase::errc::network::protocol_error },
+    { { "HELLO value of 3 bytes", 0x81, 0x1f, { "\0\7x", 3 } },
+      couchbase::errc::network::protocol_error },
+  };
+  for (const auto& [frame, expected] : cases) {
+    bucket_on_server fixture{};
+    fixture.server.set_request_hook([&frame = frame](std::size_t /* conn_idx */,
+                                                     asio::ip::tcp::socket& sock,
+                                                     std::uint8_t opcode,
+                                                     std::uint32_t opaque) {
+      if (opcode != 0x1f) {
+        return false;
+      }
+      send_crafted_frame(sock, frame, opaque);
+      return true;
+    });
+    assert_eq(fixture.bootstrap(), expected, frame.name);
+  }
+}
+
+void
+unknown_magic_during_login_opens_another_connection([[maybe_unused]] context& ctx)
+{
+  for (const bool after_hello_response : { false, true }) {
+    bucket_on_server fixture{};
+    fixture.server.set_request_hook(
+      [after_hello_response, sent = false](std::size_t /* conn_idx */,
+                                           asio::ip::tcp::socket& sock,
+                                           std::uint8_t opcode,
+                                           std::uint32_t opaque) mutable {
+        if (opcode != 0x1f || sent) {
+          return false;
+        }
+        sent = true;
+        if (after_hello_response) {
+          std::array<std::uint8_t, 48> both{};
+          both[0] = 0x81;
+          both[1] = opcode;
+          for (std::size_t i = 0; i < 4; ++i) {
+            both[12 + i] = static_cast<std::uint8_t>((opaque >> (24U - 8U * i)) & 0xffU);
+          }
+          std::error_code ec;
+          asio::write(sock, asio::buffer(both), ec);
+        } else {
+          send_crafted_frame(sock, { "unknown magic", 0x00, opcode }, opaque);
+        }
+        return true;
+      });
+    assert_success(fixture.bootstrap(), "the next connection completes the login");
+    assert_success(fixture.execute<couchbase::core::operations::get_request>(3s), "get succeeds");
+    assert_true(fixture.server.connection_count() >= 2, "the session connects again");
+  }
+}
+
+void
+unknown_magic_on_every_login_ends_at_the_bootstrap_timeout([[maybe_unused]] context& ctx)
+{
+  bucket_on_server fixture{};
+  fixture.options.bootstrap_timeout = scaled_budget(1s);
+  fixture.server.set_request_hook([](std::size_t /* conn_idx */,
+                                     asio::ip::tcp::socket& sock,
+                                     std::uint8_t opcode,
+                                     std::uint32_t opaque) {
+    send_crafted_frame(sock, { "unknown magic", 0x00, opcode }, opaque);
+    return true;
+  });
+  assert_eq(fixture.bootstrap(), couchbase::errc::common::unambiguous_timeout, "bootstrap");
+  assert_true(fixture.server.connection_count() >= 2, "the session connects again");
+}
+
+// The first node has no configuration, so the session moves to the next address. The bytes behind
+// that answer belong to the connection that it has left.
+void
+unknown_magic_after_the_session_left_the_node_does_not_reconnect_twice(
+  [[maybe_unused]] context& ctx)
+{
+  bucket_on_server fixture{};
+  fixture.seed_count = 3; // a second reconnect would use the third address at once
+  fixture.server.set_request_hook([](std::size_t conn_idx,
+                                     asio::ip::tcp::socket& sock,
+                                     std::uint8_t opcode,
+                                     std::uint32_t opaque) {
+    if (conn_idx != 0 || opcode != 0x89) {
+      return false;
+    }
+    std::array<std::uint8_t, 48> both{};
+    both[0] = 0x81;
+    both[1] = opcode;
+    both[7] = 0x01; // not_found
+    for (std::size_t i = 0; i < 4; ++i) {
+      both[12 + i] = static_cast<std::uint8_t>((opaque >> (24U - 8U * i)) & 0xffU);
+    }
+    std::error_code ec;
+    asio::write(sock, asio::buffer(both), ec);
+    return true;
+  });
+  assert_success(fixture.bootstrap(), "the second address completes the login");
+  fixture.run_until(
+    [] {
+      return false;
+    },
+    200ms);
+  assert_eq(fixture.server.connection_count(), std::size_t{ 2 }, "connections");
+}
+
+void
+unknown_server_request_during_login_is_ignored([[maybe_unused]] context& ctx)
+{
+  bucket_on_server fixture{};
+  fixture.server.set_request_hook([](std::size_t /* conn_idx */,
+                                     asio::ip::tcp::socket& sock,
+                                     std::uint8_t opcode,
+                                     std::uint32_t /* opaque */) {
+    if (opcode == 0x1f) {
+      send_crafted_frame(sock, { "unknown server request", 0x82, 0x02 }, 0);
+    }
+    return false;
+  });
+  assert_success(fixture.bootstrap(), "the login succeeds");
+  assert_success(fixture.execute<couchbase::core::operations::get_request>(3s), "get succeeds");
+  assert_eq(fixture.server.connection_count(), std::size_t{ 1 }, "the connection stays open");
+}
+
+struct expectation {
+  crafted_frame frame;
+  bool closes_connection;
+};
+
+// The frame takes the place of the answer to the first get.
+void
+check_frames_on_an_open_connection(const std::vector<expectation>& cases)
+{
+  for (const auto& [frame, closes_connection] : cases) {
+    bucket_on_server fixture{};
+    fixture.server.set_hello_features({ 0x0007 }); // xerror
+    fixture.server.set_error_map_json(
+      R"({"version":1,"revision":1,"errors":{"e9":{"name":"INVALIDATED","desc":"","attrs":["conn-state-invalidated"]}}})");
+    fixture.server.set_request_hook([&frame = frame, sent = false](std::size_t /* conn_idx */,
+                                                                   asio::ip::tcp::socket& sock,
+                                                                   std::uint8_t opcode,
+                                                                   std::uint32_t opaque) mutable {
+      if (opcode != 0x00 || sent) {
+        return false;
+      }
+      sent = true;
+      send_crafted_frame(sock, frame, opaque);
+      return true;
+    });
+    assert_success(fixture.bootstrap(), frame.name + ": bootstrap");
+
+    using get_request = couchbase::core::operations::get_request;
+    if (closes_connection) {
+      const auto session = fixture.session();
+      assert_true(session.has_value(), frame.name + ": session");
+      assert_success(fixture.execute<get_request>(3s), frame.name + ": get is retried");
+      const auto& reasons = fixture.retry_reasons();
+      assert_true(reasons.count(couchbase::retry_reason::socket_closed_while_in_flight) == 1 &&
+                    reasons.count(couchbase::retry_reason::do_not_retry) == 0,
+                  frame.name + ": retry reasons");
+      const auto config = session->config();
+      assert_true(config.has_value() && config->rev == 1, frame.name + ": configuration");
+      // More than two if an attempt to reconnect times out on a slow host.
+      assert_true(fixture.server.connection_count() >= 2, frame.name + ": reconnects");
+    } else {
+      assert_eq(fixture.execute<get_request>(300ms),
+                couchbase::errc::common::unambiguous_timeout,
+                frame.name + ": get has no answer");
+      assert_success(fixture.execute<get_request>(3s), frame.name + ": next get");
+      assert_eq(fixture.server.connection_count(), std::size_t{ 1 }, frame.name + ": connections");
+    }
+  }
+}
+
+void
+unexpected_frame_on_an_open_connection_does_not_stop_later_operations([[maybe_unused]] context& ctx)
+{
+  check_frames_on_an_open_connection({
+    { { "unknown magic", 0x00, 0x00 }, true },
+    { { "unknown opcode", 0x81, 0x7f }, true },
+    { { "opcode of hello", 0x81, 0x1f }, true },
+    { { "unknown opcode, no request", 0x81, 0x7f, {}, 0, false }, false },
+    { { "unknown server request", 0x82, 0x02 }, false },
+  });
+}
+
+// The status and the value of such a response say nothing about the session.
+void
+response_with_the_opcode_of_another_request_closes_the_connection([[maybe_unused]] context& ctx)
+{
+  // Newer than the configuration of the server, so a session that reads it applies it.
+  const std::string newer_config =
+    R"({"revEpoch":1,"rev":9,"name":"default","nodeLocator":"vbucket","nodesExt":[{"thisNode":true,"hostname":"127.0.0.1","services":{"kv":1}}],"vBucketServerMap":{"numReplicas":0,"vBucketMap":[[0]]}})";
+  check_frames_on_an_open_connection({
+    { { "upsert", 0x81, 0x01 }, true },
+    { { "get_cluster_config", 0x81, 0xb5 }, true },
+    { { "upsert, not_my_vbucket", 0x81, 0x01, newer_config, 0x0007, true, 0x01 }, true },
+    { { "get_cluster_config, success", 0x81, 0xb5, newer_config, 0, true, 0x01 }, true },
+    { { "upsert, auth_stale", 0x81, 0x01, {}, 0x001f }, true },
+    { { "get_cluster_config, auth_stale", 0x81, 0xb5, {}, 0x001f }, true },
+    // the error map calls this status conn-state-invalidated
+    { { "upsert, invalidated", 0x81, 0x01, {}, 0x00e9 }, true },
+  });
+}
+
+// The server may have applied an increment whose answer cannot be read.
+void
+increment_is_not_sent_again_after_an_unexpected_frame([[maybe_unused]] context& ctx)
+{
+  const std::vector<crafted_frame> frames{
+    { "unknown magic", 0x00, 0x05 },
+    { "opcode of upsert", 0x81, 0x01 },
+    { "unknown opcode", 0x81, 0x7f },
+    { "opcode of upsert, invalidated", 0x81, 0x01, {}, 0x00e9 },
+    { "opcode of upsert, no_bucket", 0x81, 0x01, {}, 0x0008 },
+  };
+  for (const auto& frame : frames) {
+    std::atomic<std::size_t> increments{ 0 };
+    bucket_on_server fixture{};
+    fixture.server.set_hello_features({ 0x0007 }); // xerror
+    fixture.server.set_error_map_json(
+      R"({"version":1,"revision":1,"errors":{"e9":{"name":"INVALIDATED","desc":"","attrs":["conn-state-invalidated"]}}})");
+    fixture.server.set_request_hook([&](std::size_t /* conn_idx */,
+                                        asio::ip::tcp::socket& sock,
+                                        std::uint8_t opcode,
+                                        std::uint32_t opaque) {
+      if (opcode != 0x05) {
+        return false;
+      }
+      ++increments;
+      send_crafted_frame(sock, frame, opaque);
+      return true;
+    });
+    assert_success(fixture.bootstrap(), frame.name + ": bootstrap");
+    assert_eq(fixture.execute<couchbase::core::operations::increment_request>(1s),
+              couchbase::errc::common::request_canceled,
+              frame.name + ": increment");
+    assert_eq(increments.load(), std::size_t{ 1 }, frame.name + ": increments sent");
+  }
+}
+
+// An increment without an answer shares the connection with a get that receives the frame.
+void
+increment_of_a_closed_connection_is_not_sent_again([[maybe_unused]] context& ctx)
+{
+  for (const auto& frame : std::vector<crafted_frame>{ { "unknown magic", 0x00, 0x00 },
+                                                       { "opcode of upsert", 0x81, 0x01 } }) {
+    std::atomic<std::size_t> increments{ 0 };
+    bucket_on_server fixture{};
+    fixture.server.set_request_hook([&, sent = false](std::size_t /* conn_idx */,
+                                                      asio::ip::tcp::socket& sock,
+                                                      std::uint8_t opcode,
+                                                      std::uint32_t opaque) mutable {
+      if (opcode == 0x05) {
+        ++increments;
+        return true;
+      }
+      if (opcode != 0x00 || sent) {
+        return false;
+      }
+      sent = true;
+      send_crafted_frame(sock, frame, opaque);
+      return true;
+    });
+    assert_success(fixture.bootstrap(), frame.name + ": bootstrap");
+    const auto increment = fixture.start<couchbase::core::operations::increment_request>(3s);
+    fixture.run_until([&increments] {
+      return increments.load() == 1;
+    });
+    assert_success(fixture.execute<couchbase::core::operations::get_request>(3s),
+                   frame.name + ": get is retried");
+    fixture.run_until([&increment] {
+      return increment->has_value();
+    });
+    assert_true(*increment == couchbase::errc::common::request_canceled,
+                frame.name + ": increment");
+    assert_eq(increments.load(), std::size_t{ 1 }, frame.name + ": increments sent");
+  }
+}
+
+// A persistent request, such as a range scan, stays registered after an answer.
+void
+persistent_request_with_the_opcode_of_another_is_not_sent_again([[maybe_unused]] context& ctx)
+{
+  for (const auto status : std::array<std::uint16_t, 2>{ 0x0000, 0x0008 }) { // success, no_bucket
+    std::vector<std::error_code> completions{};
+    std::atomic<std::size_t> requests{ 0 };
+    bucket_on_server fixture{};
+    fixture.server.set_request_hook([status, &requests](std::size_t /* conn_idx */,
+                                                        asio::ip::tcp::socket& sock,
+                                                        std::uint8_t opcode,
+                                                        std::uint32_t opaque) {
+      if (opcode != 0xdb) {
+        return false;
+      }
+      ++requests;
+      send_crafted_frame(sock, { "opcode of upsert", 0x81, 0x01, {}, status }, opaque);
+      return true;
+    });
+    assert_success(fixture.bootstrap(), "bootstrap");
+
+    auto request = std::make_shared<couchbase::core::mcbp::queue_request>(
+      couchbase::core::protocol::magic::client_request,
+      couchbase::core::protocol::client_opcode::range_scan_continue,
+      [&completions](const auto& /* response */, const auto& /* request */, std::error_code ec) {
+        completions.push_back(ec);
+      });
+    request->persistent_ = true;
+    request->retry_strategy_ = couchbase::make_best_effort_retry_strategy();
+    request->key_ = { std::byte{ 'k' } };
+    assert_success(fixture.dispatch(request), "dispatch");
+    fixture.run_until([&completions] {
+      return !completions.empty();
+    });
+    fixture.run_until(
+      [] {
+        return false;
+      },
+      200ms);
+    assert_eq(requests.load(), std::size_t{ 1 }, "requests sent");
+    assert_eq(completions.size(), std::size_t{ 1 }, "completions");
+    assert_eq(completions.front(), couchbase::errc::common::request_canceled, "completion");
+  }
+}
 } // namespace
 
 auto
@@ -921,6 +1406,24 @@ tests() -> test_suite
       { CASE(deferred_command_redispatches_when_topology_moves_vbucket), {}, timeout::network },
       { CASE(bucket_ping_counts_absent_kv_sessions_as_not_ready_for_online), {}, timeout::network },
       { CASE(bucketless_session_does_not_stop_on_no_bucket), {}, timeout::network },
+      { CASE(unexpected_frame_during_login_fails_the_login), {}, timeout::network },
+      { CASE(unknown_magic_during_login_opens_another_connection), {}, timeout::network },
+      { CASE(unknown_magic_on_every_login_ends_at_the_bootstrap_timeout), {}, timeout::network },
+      { CASE(unknown_magic_after_the_session_left_the_node_does_not_reconnect_twice),
+        {},
+        timeout::network },
+      { CASE(unknown_server_request_during_login_is_ignored), {}, timeout::network },
+      { CASE(unexpected_frame_on_an_open_connection_does_not_stop_later_operations),
+        {},
+        timeout::network },
+      { CASE(response_with_the_opcode_of_another_request_closes_the_connection),
+        {},
+        timeout::network },
+      { CASE(increment_is_not_sent_again_after_an_unexpected_frame), {}, timeout::network },
+      { CASE(increment_of_a_closed_connection_is_not_sent_again), {}, timeout::network },
+      { CASE(persistent_request_with_the_opcode_of_another_is_not_sent_again),
+        {},
+        timeout::network },
     },
   };
 }
