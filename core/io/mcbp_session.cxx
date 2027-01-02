@@ -89,6 +89,7 @@
 #include <atomic>
 #include <cctype>
 #include <cstring>
+#include <deque>
 #include <exception>
 #include <map>
 #include <mutex>
@@ -348,6 +349,35 @@ class mcbp_session_impl
     sasl::ClientContext sasl_;
     std::atomic_bool stopped_{ false };
     impl::bootstrap_error last_bootstrap_error_;
+    struct sent_request {
+      protocol::client_opcode opcode;
+      std::uint32_t opaque;
+    };
+    // The requests without an answer, oldest first. The server answers them in this order.
+    // Unordered execution may move only get_cluster_config, which is the last one.
+    std::deque<sent_request> unanswered_{};
+
+    template<typename Request>
+    void send(Request& request)
+    {
+      request.opaque(session_->next_opaque());
+      unanswered_.push_back({ request.opcode(), request.opaque() });
+      session_->write(request.data());
+    }
+
+    [[nodiscard]] auto answers_oldest_request(const mcbp_message& msg) -> bool
+    {
+      if (unanswered_.empty()) {
+        return false;
+      }
+      const auto [opcode, opaque] = unanswered_.front();
+      if (static_cast<protocol::client_opcode>(msg.header.opcode) != opcode ||
+          utils::network_to_host(msg.header.opaque) != opaque) {
+        return false;
+      }
+      unanswered_.pop_front();
+      return true;
+    }
 
   public:
     bootstrap_handler(const bootstrap_handler&) = delete;
@@ -395,7 +425,6 @@ class mcbp_session_impl
       if (session_->origin_.options().enable_mutation_tokens) {
         hello_req.body().enable_mutation_tokens();
       }
-      hello_req.opaque(session_->next_opaque());
       const auto& user_agent_extra = session_->origin_.options().user_agent_extra;
       auto user_agent =
         meta::user_agent_for_mcbp(session_->client_id_, session_->id_, user_agent_extra, 250);
@@ -411,19 +440,17 @@ class mcbp_session_impl
         logger::user_data_if(!user_agent_extra.empty(), user_agent),
         // protocol feature names, not a document body
         logger::not_sensitive(utils::join_strings_fmt(hello_req.body().features(), ", ")));
-      session_->write(hello_req.data());
+      send(hello_req);
 
       if (!session_->origin_.credentials().uses_certificate()) {
         protocol::client_request<protocol::sasl_list_mechs_request_body> list_req;
-        list_req.opaque(session_->next_opaque());
-        session_->write(list_req.data());
+        send(list_req);
 
         protocol::client_request<protocol::sasl_auth_request_body> auth_req;
         auto [sasl_code, sasl_payload] = sasl_.start();
-        auth_req.opaque(session_->next_opaque());
         auth_req.body().mechanism(sasl_.get_name());
         auth_req.body().sasl_data(sasl_payload);
-        session_->write(auth_req.data());
+        send(auth_req);
       }
 
       session_->flush();
@@ -457,18 +484,15 @@ class mcbp_session_impl
       }
       if (needs_error_map) {
         protocol::client_request<protocol::get_error_map_request_body> errmap_req;
-        errmap_req.opaque(session_->next_opaque());
-        session_->write(errmap_req.data());
+        send(errmap_req);
       }
       if (auto val = session_->bucket_name_; val) {
         protocol::client_request<protocol::select_bucket_request_body> sb_req;
-        sb_req.opaque(session_->next_opaque());
         sb_req.body().bucket_name(val.value());
-        session_->write(sb_req.data());
+        send(sb_req);
       }
       protocol::client_request<protocol::get_cluster_config_request_body> cfg_req;
-      cfg_req.opaque(session_->next_opaque());
-      session_->write(cfg_req.data());
+      send(cfg_req);
       session_->flush();
     }
 
@@ -481,6 +505,20 @@ class mcbp_session_impl
       switch (auto magic = static_cast<protocol::magic>(msg.header.magic)) {
         case protocol::magic::client_response:
         case protocol::magic::alt_client_response:
+          if (!answers_oldest_request(msg)) {
+            last_bootstrap_error_ = {
+              errc::network::protocol_error,
+              fmt::format(
+                "unexpected {} response: it does not match the oldest login request (opaque={})",
+                static_cast<protocol::client_opcode>(msg.header.opcode),
+                utils::network_to_host(msg.header.opaque)),
+              session_->bootstrap_hostname(),
+              session_->bootstrap_port(),
+            };
+            session_->connection_lost(errc::network::protocol_error,
+                                      last_bootstrap_error_.error_message);
+            return complete(errc::network::protocol_error);
+          }
           switch (auto status = static_cast<key_value_status_code>(msg.header.status())) {
             case key_value_status_code::rate_limited_max_commands:
             case key_value_status_code::rate_limited_max_connections:
@@ -595,10 +633,10 @@ class mcbp_session_impl
                 }
                 if (sasl_code == sasl::error::CONTINUE) {
                   protocol::client_request<protocol::sasl_step_request_body> req;
-                  req.opaque(session_->next_opaque());
                   req.body().mechanism(sasl_.get_name());
                   req.body().sasl_data(sasl_payload);
-                  session_->write_and_flush(req.data());
+                  send(req);
+                  session_->flush();
                 } else {
                   auto error_msg =
                     fmt::format("unable to authenticate: (sasl_code={}, opaque={}, context={})",

@@ -979,21 +979,6 @@ cluster_map_change_notification(std::string_view bucket, std::string_view config
   return frame;
 }
 
-// A get_cluster_config response, as a session receives one at bootstrap or when it polls.
-auto
-get_cluster_config_response(std::string_view config) -> std::vector<std::byte>
-{
-  std::vector<std::byte> frame(24 + config.size());
-  frame[0] = static_cast<std::byte>(couchbase::core::protocol::magic::client_response);
-  frame[1] = static_cast<std::byte>(couchbase::core::protocol::client_opcode::get_cluster_config);
-  frame[5] = std::byte{ 0x01 }; // JSON
-  const auto network_body_size =
-    couchbase::core::utils::host_to_network(static_cast<std::uint32_t>(config.size()));
-  std::memcpy(&frame[8], &network_body_size, sizeof(network_body_size));
-  std::memcpy(&frame[24], config.data(), config.size());
-  return frame;
-}
-
 // Bootstraps a session of bucket "default" whose stream returns this frame, and stops it once the
 // frame has been handled.
 void
@@ -1021,13 +1006,14 @@ receive_during_bootstrap(std::vector<std::byte> frame)
 }
 
 void
-assert_one_unparsable_warn(const captured_log& log, const std::string& text, std::string_view how)
+assert_one_unparsable_warn(const captured_log& log,
+                           const std::string& text,
+                           std::string_view source)
 {
   const auto lines = log.matching({ "Ignored config for bucket [", "could not be parsed" });
   assert_eq(lines.size(), std::size_t{ 1 }, "the unparsable config is logged once");
   assert_true(lines[0].lvl == level::warn, "an unparsable config is logged at WARN");
-  assert_true(lines[0].text.find(fmt::format("from 127.0.0.1:11210 ({})", how)) !=
-                std::string::npos,
+  assert_true(lines[0].text.find(fmt::format("from {}", source)) != std::string::npos,
               "the line names the sender, and whether the config was pushed");
   assert_true(lines[0].text.find(text.substr(0, 4096)) != std::string::npos,
               "the line carries the first 4096 bytes");
@@ -1041,7 +1027,7 @@ unparsable_pushed_config_logs_one_warn([[maybe_unused]] context& ctx)
   const captured_log log{};
   const auto text = unparsable_text();
   receive_during_bootstrap(cluster_map_change_notification("default", text));
-  assert_one_unparsable_warn(log, text, "push");
+  assert_one_unparsable_warn(log, text, "127.0.0.1:11210 (push)");
 }
 
 void
@@ -1078,8 +1064,26 @@ unparsable_get_cluster_config_logs_one_warn([[maybe_unused]] context& ctx)
 {
   const captured_log log{};
   const auto text = unparsable_text();
-  receive_during_bootstrap(get_cluster_config_response(text));
-  assert_one_unparsable_warn(log, text, "response");
+  utils::fake_kv_node node{};
+  node.answer(
+    static_cast<std::uint8_t>(couchbase::core::protocol::client_opcode::get_cluster_config),
+    0x00,
+    text);
+
+  asio::io_context io{};
+  couchbase::core::cluster_credentials auth{ "user", "pass" };
+  auth.allowed_sasl_mechanisms = { "PLAIN" };
+  mcbp_session session{ "client-id",
+                        "node-uuid",
+                        io,
+                        couchbase::core::origin{ auth, "127.0.0.1", node.port(), make_options() },
+                        std::make_shared<stub_bootstrap_listener>(),
+                        std::string{ "default" } };
+  session.bootstrap([session](std::error_code, const configuration&) mutable {
+    session.stop(couchbase::retry_reason::do_not_retry);
+  });
+  io.run();
+  assert_one_unparsable_warn(log, text, node.address() + " (response)");
 }
 
 void
