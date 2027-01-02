@@ -378,8 +378,10 @@ public:
   {
     if (!ended_.load(std::memory_order_relaxed)) {
       last_server_duration_us_ = server_duration_us;
-      peer_hostname_ = peer_address;
-      peer_port_ = peer_port;
+      if (!peer_address.empty() && peer_port != 0) {
+        peer_hostname_ = peer_address;
+        peer_port_ = peer_port;
+      }
       if (!is_dispatch_) {
         total_server_duration_us_ += server_duration_us;
       }

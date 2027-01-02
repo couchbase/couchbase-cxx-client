@@ -660,7 +660,7 @@ struct mcbp_command
         }
       }
       if (dispatch_span) {
-        dispatch_span->end();
+        close_dispatch_span(dispatch_span, std::nullopt);
       }
     }
     session_->write_and_subscribe(
@@ -705,9 +705,11 @@ struct mcbp_command
         // Read before the dispatch span ends: the latency excludes the time spent in the tracer.
         const auto completed = std::chrono::steady_clock::now();
         {
+          const auto parsed_duration = protocol::parse_server_duration(msg);
           const auto server_duration_us =
-            static_cast<std::uint64_t>(protocol::parse_server_duration_us(msg));
-          const std::chrono::microseconds dur{ server_duration_us };
+            parsed_duration ? std::make_optional(static_cast<std::uint64_t>(*parsed_duration))
+                            : std::nullopt;
+          const std::chrono::microseconds dur{ server_duration_us.value_or(0) };
           self->last_server_duration_ = dur;
           self->total_server_duration_ += dur;
           if (auto dispatch_span = self->take_dispatch_span(); dispatch_span) {
@@ -1155,7 +1157,12 @@ private:
       abandoned_span = std::move(dispatch_span_);
     }
     if (abandoned_span) {
-      abandoned_span->end();
+      // Read session_ only when state_published made it visible to this completion.
+      if (session_readable && session_) {
+        close_dispatch_span(abandoned_span, std::nullopt);
+      } else {
+        abandoned_span->end();
+      }
     }
     retry_backoff.close_and_cancel();
     mcbp_command_handler handler{};
@@ -1250,14 +1257,17 @@ private:
   }
 
   void close_dispatch_span(const std::shared_ptr<couchbase::tracing::request_span>& dispatch_span,
-                           const std::uint64_t server_duration_us) const
+                           const std::optional<std::uint64_t> server_duration_us) const
   {
     if (dispatch_span->uses_tags()) {
       // Prefer the typed capability so the server duration and peer socket are not string-tagged on
       // the hot path; external tracers fall back to the string tags.
       if (!dispatch_span->try_set_dispatch_result(
-            server_duration_us, session_->remote_hostname(), session_->remote_port())) {
-        dispatch_span->add_tag(tracing::attributes::dispatch::server_duration, server_duration_us);
+            server_duration_us.value_or(0), session_->remote_hostname(), session_->remote_port())) {
+        if (server_duration_us.has_value()) {
+          dispatch_span->add_tag(tracing::attributes::dispatch::server_duration,
+                                 server_duration_us.value());
+        }
         dispatch_span->add_tag(tracing::attributes::dispatch::peer_address,
                                session_->remote_hostname());
         dispatch_span->add_tag(tracing::attributes::dispatch::peer_port, session_->remote_port());

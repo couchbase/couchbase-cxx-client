@@ -486,6 +486,93 @@ threshold_tracer_releases_completed_dispatch_children_before_parent_ends(
   assert_contains(report, R"("last_operation_id":"0x3ff")", "keeps latest attempt opaque");
   assert_contains(report, R"("last_local_id":"conn-cancelled")", "keeps latest attempt local id");
 }
+
+void
+threshold_tracer_ignores_empty_peer_endpoint_on_cancelled_dispatch([[maybe_unused]] context& ctx)
+{
+  asio::io_context io{};
+  couchbase::core::tracing::threshold_logging_options opts{};
+  opts.key_value_threshold = std::chrono::milliseconds{ 0 };
+  opts.threshold_sample_size = 16;
+  auto tracer = std::make_shared<couchbase::core::tracing::threshold_logging_tracer>(io, opts);
+
+  struct incomplete_peer {
+    std::string address;
+    std::uint16_t port;
+  };
+  const incomplete_peer incomplete_peers[]{ { "", 0 }, { "0.0.0.0", 0 }, { "", 11210 } };
+
+  // An unanswered cancel on a non-bootstrapped session must not clobber a prior answered socket.
+  {
+    auto op_span = tracer->start_span("upsert", nullptr);
+    op_span->add_tag(couchbase::core::tracing::attributes::op::service,
+                     couchbase::core::tracing::service::key_value);
+
+    auto answered = tracer->start_span(couchbase::core::tracing::operation::step_dispatch, op_span);
+    (void)answered->try_set_dispatch_result(40, "node-a.example", 11210);
+    answered->end();
+
+    for (const auto& peer : incomplete_peers) {
+      auto cancelled =
+        tracer->start_span(couchbase::core::tracing::operation::step_dispatch, op_span);
+      (void)cancelled->try_set_dispatch_result(0, peer.address, peer.port);
+      cancelled->end();
+    }
+
+    wait_for_nonzero_system_clock_us();
+    op_span->end();
+
+    const auto report = tracer->flush_and_create_output().value_or(std::string{});
+    assert_contains(
+      report, R"("last_remote_socket":"node-a.example:11210")", "preserves last answered socket");
+    assert_contains(report, R"("last_server_duration_us":40)", "preserves last server duration");
+    assert_contains(report, R"("total_server_duration_us":40)", "preserves total server duration");
+  }
+
+  // A standalone unanswered cancel on a non-bootstrapped session omits last_remote_socket.
+  for (const auto& peer : incomplete_peers) {
+    auto op_span = tracer->start_span("get", nullptr);
+    op_span->add_tag(couchbase::core::tracing::attributes::op::service,
+                     couchbase::core::tracing::service::key_value);
+
+    auto cancelled =
+      tracer->start_span(couchbase::core::tracing::operation::step_dispatch, op_span);
+    (void)cancelled->try_set_dispatch_result(0, peer.address, peer.port);
+    cancelled->end();
+
+    wait_for_nonzero_system_clock_us();
+    op_span->end();
+
+    const auto report = tracer->flush_and_create_output().value_or(std::string{});
+    assert_true(report.find("last_remote_socket") == std::string::npos,
+                "omits incomplete peer endpoint from threshold report");
+  }
+
+  // A cancelled retry on a live session updates last_remote_socket while preserving prior duration.
+  {
+    auto op_span = tracer->start_span("upsert", nullptr);
+    op_span->add_tag(couchbase::core::tracing::attributes::op::service,
+                     couchbase::core::tracing::service::key_value);
+
+    auto answered = tracer->start_span(couchbase::core::tracing::operation::step_dispatch, op_span);
+    (void)answered->try_set_dispatch_result(40, "node-a.example", 11210);
+    answered->end();
+
+    auto cancelled =
+      tracer->start_span(couchbase::core::tracing::operation::step_dispatch, op_span);
+    (void)cancelled->try_set_dispatch_result(0, "node-b.example", 11210);
+    cancelled->end();
+
+    wait_for_nonzero_system_clock_us();
+    op_span->end();
+
+    const auto report = tracer->flush_and_create_output().value_or(std::string{});
+    assert_contains(
+      report, R"("last_remote_socket":"node-b.example:11210")", "updates socket to latest node");
+    assert_contains(report, R"("last_server_duration_us":40)", "preserves last server duration");
+    assert_contains(report, R"("total_server_duration_us":40)", "preserves total server duration");
+  }
+}
 } // namespace
 
 auto
@@ -503,6 +590,7 @@ tests() -> test_suite
       { CASE(threshold_tracer_handles_concurrent_child_and_parent_end_without_a_race) },
       { CASE(threshold_tracer_preserves_all_concurrent_dispatch_children) },
       { CASE(threshold_tracer_releases_completed_dispatch_children_before_parent_ends) },
+      { CASE(threshold_tracer_ignores_empty_peer_endpoint_on_cancelled_dispatch) },
 #ifndef COUCHBASE_CXX_CLIENT_BUILD_SANITIZED
       { CASE(the_typed_local_id_setter_avoids_the_tag_name_allocation) },
       { CASE(the_typed_result_setter_avoids_the_tag_name_allocations) },
