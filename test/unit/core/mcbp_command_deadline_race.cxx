@@ -905,7 +905,7 @@ a_first_lookup_answering_collection_not_found_at_the_deadline_is_unambiguous(
   command_fixture fixture{};
   upsert_request request{};
   request.id = { "default", "inventory", "route", "key" };
-  request.timeout = std::chrono::milliseconds{ 100 };
+  request.timeout = scaled_budget(std::chrono::milliseconds{ 100 });
   auto cmd = fixture.make_upsert(std::move(request), completions);
   cmd->send_to(fixture.session());
   assert_eq(fixture.written(couchbase::core::protocol::client_opcode::get_collection_id),
@@ -917,7 +917,7 @@ a_first_lookup_answering_collection_not_found_at_the_deadline_is_unambiguous(
                                        couchbase::retry_reason::do_not_retry),
               "the lookup receives its answer");
 
-  assert_eq(completions.count(), std::size_t{ 0 }, "a 100 ms budget schedules a retry");
+  assert_eq(completions.count(), std::size_t{ 0 }, "the scaled 100 ms budget schedules a retry");
   cmd->cancel(couchbase::retry_reason::do_not_retry);
 
   assert_eq(completions.count(), std::size_t{ 1 }, "the deadline ends the command");
