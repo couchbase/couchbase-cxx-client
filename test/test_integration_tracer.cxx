@@ -34,6 +34,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <mutex>
+#include <shared_mutex>
 #include <thread>
 
 class test_span : public couchbase::tracing::request_span
@@ -54,21 +56,26 @@ public:
 
   void add_tag(const std::string& name, std::uint64_t value) override
   {
+    const std::scoped_lock lock(tags_lock_);
     int_tags_[name] = value;
   }
 
   void add_tag(const std::string& name, const std::string& value) override
   {
+    const std::scoped_lock lock(tags_lock_);
     string_tags_[name] = value;
   }
 
   void end() override
   {
-    duration_ = std::chrono::duration_cast<std::chrono::nanoseconds>(
+    const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
       std::chrono::steady_clock::now() - start_);
+    // Release orders prior add_tag() writes before wait_until_ended()'s acquire load.
+    duration_.store(elapsed.count() > 0 ? elapsed : std::chrono::nanoseconds{ 1 },
+                    std::memory_order_release);
   }
 
-  // Polls, because a range_scan span may end on an I/O thread after the scan result is delivered.
+  // Polls until end() publishes a positive duration on an I/O thread.
   void wait_until_ended(std::chrono::milliseconds budget = std::chrono::seconds{ 10 }) const
   {
     const auto deadline = std::chrono::steady_clock::now() + budget;
@@ -105,17 +112,19 @@ public:
 
   auto string_tags() -> std::map<std::string, std::string>
   {
+    const std::shared_lock lock(tags_lock_);
     return string_tags_;
   }
 
   auto int_tags() -> std::map<std::string, std::uint64_t>
   {
+    const std::shared_lock lock(tags_lock_);
     return int_tags_;
   }
 
   auto duration() const -> std::chrono::nanoseconds
   {
-    return duration_.load();
+    return duration_.load(std::memory_order_acquire);
   }
 
   auto start() const -> std::chrono::time_point<std::chrono::steady_clock>
@@ -134,6 +143,7 @@ private:
   std::atomic<std::chrono::nanoseconds> duration_{ std::chrono::nanoseconds{ 0 } };
   std::map<std::string, std::string> string_tags_;
   std::map<std::string, std::uint64_t> int_tags_;
+  std::shared_mutex tags_lock_{};
   std::map<std::string, std::vector<std::weak_ptr<test_span>>> child_spans_{};
   std::shared_mutex child_spans_lock_{};
 };
@@ -222,6 +232,9 @@ assert_dispatch_span_ok(test::utils::integration_test_guard& guard,
                         const std::shared_ptr<test_span>& span,
                         std::shared_ptr<test_span> parent)
 {
+  REQUIRE(span != nullptr);
+  // A dispatch span's end() may run concurrently with or after its parent span's end().
+  span->wait_until_ended();
   assert_span_ok(guard, span, false, parent);
 
   REQUIRE("dispatch_to_server" == span->name());
@@ -308,8 +321,14 @@ assert_compound_kv_op_span_ok(test::utils::integration_test_guard& guard,
     const auto child_op_spans = span->child_spans(child_op_name);
     REQUIRE_FALSE(child_op_spans.empty());
     for (const auto& s : child_op_spans) {
+      auto child = s.lock();
+      REQUIRE(child != nullptr);
+      if (is_any_replica) {
+        // Cancelled sibling sub-operations complete asynchronously on their own strands.
+        child->wait_until_ended();
+      }
       // Get any replica sub-operations can be cancelled early, so dispatch spans may be missing
-      assert_kv_op_span_ok(guard, s.lock(), child_op_name, span, false, !is_any_replica);
+      assert_kv_op_span_ok(guard, child, child_op_name, span, false, !is_any_replica);
     }
   }
 }
