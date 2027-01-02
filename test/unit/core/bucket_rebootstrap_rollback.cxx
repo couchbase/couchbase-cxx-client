@@ -741,6 +741,28 @@ wait_for_sessions(const std::shared_ptr<couchbase::core::bucket>& bucket, std::s
     scaled_budget(3s));
 }
 
+// Closes the connections of `node` and waits until the bucket has removed the session it holds in
+// slot `index`. remove_session() records the loss in reconnect_schedule_ and erases the session
+// under one lock. The slot is empty only until the reconnect backoff expires, so the wait compares
+// session ids and does not require an empty slot.
+auto
+drop_session(const std::shared_ptr<couchbase::core::bucket>& bucket,
+             rollback_kv_node& node,
+             std::size_t index) -> bool
+{
+  const auto dropped = bucket->unit_test_api().find_session_by_index(index);
+  if (!dropped) {
+    return false;
+  }
+  node.close_active_connections();
+  return wait_until(
+    [&]() {
+      const auto current = bucket->unit_test_api().find_session_by_index(index);
+      return !current || current->id() != dropped->id();
+    },
+    scaled_budget(2s));
+}
+
 auto
 bootstrap_bucket(const std::shared_ptr<couchbase::core::bucket>& bucket) -> std::error_code
 {
@@ -1037,13 +1059,7 @@ rollback_resets_reconnect_backoff_so_reused_sibling_connects_immediately(
 
   // Drop node1's connection immediately so remove_session() records a loss in reconnect_schedule_
   // and puts node1 into reconnect backoff (50..100ms) with restart_timer_ armed.
-  node1.close_active_connections();
-  assert_true(wait_until(
-                [&]() {
-                  return !bucket->unit_test_api().find_session_by_index(1).has_value();
-                },
-                scaled_budget(2s)),
-              "pre-rollback sibling session removed and placed into reconnect backoff");
+  assert_true(drop_session(bucket, node1, 1), "pre-rollback sibling session removed");
 
   // Observe slot 1 synchronously when apply_config() notifies listeners for the (4, 1) rollback.
   // Resetting reconnect_schedule_ clears the backoff so may_connect() opens slot 1 during
@@ -1076,12 +1092,7 @@ rollback_resets_reconnect_backoff_so_reused_sibling_connects_immediately(
   // ensures may_connect() arms a replacement wait and reconnects slot 1 without external traffic.
   for (std::int64_t next_epoch = 4; next_epoch >= 1; --next_epoch) {
     if (next_epoch < 4) {
-      node1.close_active_connections();
-      assert_true(wait_until(
-                    [&]() {
-                      return !bucket->unit_test_api().find_session_by_index(1).has_value();
-                    },
-                    scaled_budget(2s)),
+      assert_true(drop_session(bucket, node1, 1),
                   "pre-rollback sibling removed before next rollback cycle");
       node0.set_config(make_bucket_config_json(next_epoch, 1, ports, 0));
       node1.set_config(make_bucket_config_json(next_epoch, 1, ports, 1));
@@ -1092,13 +1103,7 @@ rollback_resets_reconnect_backoff_so_reused_sibling_connects_immediately(
     }
 
     std::this_thread::sleep_for(15ms);
-    node1.close_active_connections();
-    assert_true(wait_until(
-                  [&]() {
-                    return !bucket->unit_test_api().find_session_by_index(1).has_value();
-                  },
-                  scaled_budget(2s)),
-                "post-rollback sibling removed");
+    assert_true(drop_session(bucket, node1, 1), "post-rollback sibling removed");
     assert_true(wait_for_sessions(bucket, 2),
                 "post-rollback sibling reconnected automatically after cancelled timer expiry");
   }
