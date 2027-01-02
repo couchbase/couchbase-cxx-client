@@ -410,7 +410,7 @@ origin::to_json() const -> std::string
           app_telemetry_endpoint_for_log(options_.app_telemetry_endpoint) },
         { "app_telemetry_ping_interval", options_.app_telemetry_ping_interval },
         { "app_telemetry_ping_timeout", options_.app_telemetry_ping_timeout },
-        { "app_telemetry_backoff_interval", options_.app_telemetry_backoff_interval },
+        { "app_telemetry_backoff_interval", options_.effective_app_telemetry_backoff_interval() },
         { "preserve_bootstrap_nodes_order", options_.preserve_bootstrap_nodes_order },
         { "allow_enterprise_analytics", options_.allow_enterprise_analytics },
         { "enable_lazy_connections", options_.enable_lazy_connections },

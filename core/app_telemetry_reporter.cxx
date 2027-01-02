@@ -741,9 +741,7 @@ public:
     , backoff_{ std::in_place, ctx }
     , exponential_backoff_calculator_{
       std::chrono::milliseconds{ 100 },
-      origin_.options().app_telemetry_backoff_interval > std::chrono::milliseconds::zero()
-        ? origin_.options().app_telemetry_backoff_interval
-        : timeout_defaults::app_telemetry_backoff_interval,
+      origin_.options().effective_app_telemetry_backoff_interval(),
       /* growth_factor */ 2.0,
       utils::jitter_window{ 0.5, 1.0 },
     }

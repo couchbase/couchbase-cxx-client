@@ -48,6 +48,15 @@ cluster_options::default_timeout_for(service_type type) const -> std::chrono::mi
   }
   throw std::runtime_error("unexpected service type");
 }
+
+auto
+cluster_options::effective_app_telemetry_backoff_interval() const -> std::chrono::milliseconds
+{
+  return app_telemetry_backoff_interval > std::chrono::milliseconds::zero()
+           ? app_telemetry_backoff_interval
+           : timeout_defaults::app_telemetry_backoff_interval;
+}
+
 void
 cluster_options::apply_profile(std::string_view profile_name)
 {
