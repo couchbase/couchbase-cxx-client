@@ -105,8 +105,9 @@ public:
    * Efficiently record the result metadata of a dispatch span (server processing time and the peer
    * socket) in a single call, without materializing tag-name strings on the hot path.
    *
-   * The default returns false so the SDK records the values as regular string tags and external
-   * tracer implementations are unaffected.
+   * The default returns false so the SDK falls back to regular string tags (omitting
+   * couchbase.server_duration when no server-duration frame arrived, in which case
+   * server_duration_us is 0) and external tracer implementations are unaffected.
    *
    * @return true if the span captured the metadata; false to request the string-tag fallback.
    */

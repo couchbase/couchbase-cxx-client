@@ -248,28 +248,36 @@ assert_dispatch_span_ok(test::utils::integration_test_guard& guard,
   REQUIRE_FALSE(span->string_tags()["couchbase.operation_id"].empty());
 }
 
-void
+auto
 assert_kv_dispatch_span_ok(test::utils::integration_test_guard& guard,
                            const std::shared_ptr<test_span>& span,
-                           const std::shared_ptr<test_span>& parent)
+                           const std::shared_ptr<test_span>& parent,
+                           bool allow_unanswered = false) -> bool
 {
   assert_dispatch_span_ok(guard, span, parent);
 
   const std::size_t expected_tag_count =
     (guard.cluster_version().supports_cluster_labels()) ? 11 : 9;
-  REQUIRE(span->string_tags().size() + span->int_tags().size() == expected_tag_count);
-
+  const auto int_tags = span->int_tags();
+  const auto tag_count = span->string_tags().size() + int_tags.size();
+  if (allow_unanswered && int_tags.count("couchbase.server_duration") == 0) {
+    REQUIRE(tag_count == expected_tag_count - 1);
+    return false;
+  }
+  REQUIRE(tag_count == expected_tag_count);
+  REQUIRE(int_tags.count("couchbase.server_duration") == 1);
   REQUIRE(static_cast<uint64_t>(span->duration().count()) >=
-          span->int_tags()["couchbase.server_duration"]);
+          int_tags.at("couchbase.server_duration"));
+  return true;
 }
 
-void
+auto
 assert_kv_op_span_ok(test::utils::integration_test_guard& guard,
                      const std::shared_ptr<test_span>& span,
                      const std::string& op,
                      const std::shared_ptr<test_span>& parent = nullptr,
                      bool is_top_level_span = true,
-                     bool must_have_dispatch_spans = true)
+                     bool must_have_dispatch_spans = true) -> bool
 {
   assert_span_ok(guard, span, is_top_level_span, parent);
 
@@ -291,9 +299,17 @@ assert_kv_op_span_ok(test::utils::integration_test_guard& guard,
     REQUIRE_FALSE(dispatch_spans.empty());
   }
 
+  bool has_answered_dispatch{ false };
   for (const auto& dispatch_span : dispatch_spans) {
-    assert_kv_dispatch_span_ok(guard, dispatch_span.lock(), span);
+    if (assert_kv_dispatch_span_ok(
+          guard, dispatch_span.lock(), span, /* allow_unanswered = */ true)) {
+      has_answered_dispatch = true;
+    }
   }
+  if (must_have_dispatch_spans) {
+    REQUIRE(has_answered_dispatch);
+  }
+  return has_answered_dispatch;
 }
 
 void
@@ -317,6 +333,7 @@ assert_compound_kv_op_span_ok(test::utils::integration_test_guard& guard,
   REQUIRE(span->string_tags()["couchbase.collection.name"] == "_default");
   REQUIRE(span->string_tags()["db.operation.name"] == op);
 
+  bool has_answered_dispatch{ false };
   for (const auto& [child_op_name, child_op_count] : child_ops) {
     const auto child_op_spans = span->child_spans(child_op_name);
     REQUIRE_FALSE(child_op_spans.empty());
@@ -327,10 +344,14 @@ assert_compound_kv_op_span_ok(test::utils::integration_test_guard& guard,
         // Cancelled sibling sub-operations complete asynchronously on their own strands.
         child->wait_until_ended();
       }
-      // Get any replica sub-operations can be cancelled early, so dispatch spans may be missing
-      assert_kv_op_span_ok(guard, child, child_op_name, span, false, !is_any_replica);
+      // Any-replica sub-operations can be cancelled early, so dispatch spans may be absent or omit
+      // server_duration.
+      if (assert_kv_op_span_ok(guard, child, child_op_name, span, false, !is_any_replica)) {
+        has_answered_dispatch = true;
+      }
     }
   }
+  REQUIRE(has_answered_dispatch);
 }
 
 void

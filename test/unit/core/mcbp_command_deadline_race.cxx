@@ -83,6 +83,7 @@
 #include <deque>
 #include <functional>
 #include <future>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -3129,6 +3130,423 @@ expired_retry_answer_reports_no_false_orphan([[maybe_unused]] context& ctx)
             "completing wire response is not falsely reported as an orphan");
 }
 
+// Captures external-tracer dispatch spans, their tags, and their end counts.
+class tag_recording_tracer : public couchbase::tracing::request_tracer
+{
+public:
+  class recorded_span : public couchbase::tracing::request_span
+  {
+  public:
+    explicit recorded_span(std::string name)
+      : request_span(std::move(name))
+    {
+    }
+
+    void add_tag(const std::string& name, std::uint64_t value) override
+    {
+      const std::scoped_lock lock(mutex_);
+      int_tags_[name] = value;
+    }
+
+    void add_tag(const std::string& name, const std::string& value) override
+    {
+      const std::scoped_lock lock(mutex_);
+      string_tags_[name] = value;
+    }
+
+    void end() override
+    {
+      const std::scoped_lock lock(mutex_);
+      ++end_count_;
+    }
+
+    [[nodiscard]] auto string_tags() const -> std::map<std::string, std::string>
+    {
+      const std::scoped_lock lock(mutex_);
+      return string_tags_;
+    }
+
+    [[nodiscard]] auto int_tags() const -> std::map<std::string, std::uint64_t>
+    {
+      const std::scoped_lock lock(mutex_);
+      return int_tags_;
+    }
+
+    [[nodiscard]] auto end_count() const -> int
+    {
+      const std::scoped_lock lock(mutex_);
+      return end_count_;
+    }
+
+  private:
+    mutable std::mutex mutex_{};
+    std::map<std::string, std::string> string_tags_{};
+    std::map<std::string, std::uint64_t> int_tags_{};
+    int end_count_{ 0 };
+  };
+
+  auto start_span(std::string name, std::shared_ptr<couchbase::tracing::request_span> /* parent */)
+    -> std::shared_ptr<couchbase::tracing::request_span> override
+  {
+    const bool is_dispatch = name == couchbase::core::tracing::operation::step_dispatch;
+    if (is_dispatch && on_dispatch_start) {
+      on_dispatch_start();
+    }
+    auto span = std::make_shared<recorded_span>(std::move(name));
+    if (is_dispatch) {
+      const std::scoped_lock lock(mutex_);
+      dispatch_spans_.push_back(span);
+    }
+    return span;
+  }
+
+  [[nodiscard]] auto dispatch_spans() const -> std::vector<std::shared_ptr<recorded_span>>
+  {
+    const std::scoped_lock lock(mutex_);
+    return dispatch_spans_;
+  }
+
+  std::function<void()> on_dispatch_start{};
+
+private:
+  mutable std::mutex mutex_{};
+  std::vector<std::shared_ptr<recorded_span>> dispatch_spans_{};
+};
+
+void
+configure_canonical_endpoint(mcbp_session& session, std::string hostname, std::uint16_t port)
+{
+  couchbase::core::topology::configuration config{};
+  couchbase::core::topology::configuration::node node{};
+  node.this_node = true;
+  node.hostname = std::move(hostname);
+  node.services_plain.key_value = port;
+  config.nodes.push_back(std::move(node));
+  session.unit_test_api().update_configuration(std::move(config));
+}
+
+void
+a_cancelled_replica_whose_wire_response_races_cancel_tags_its_dispatch_span(
+  [[maybe_unused]] context& ctx)
+{
+  completion_log completions{};
+  auto tracer = std::make_shared<tag_recording_tracer>();
+  command_fixture fixture{ tracer };
+  configure_canonical_endpoint(fixture.session(), "node1.example", 11210);
+
+  couchbase::core::impl::with_cancellation<couchbase::core::operations::get_request> request{};
+  request.id = named_collection_key();
+  auto token = request.cancel_token;
+  auto cmd = fixture.make_command(std::move(request), completions);
+  cmd->send_to(fixture.session());
+
+  // Queue cancel() onto cmd->strand_, then pop the handler via
+  // deliver_response_with_server_duration(). on_strand<true>() defers behind cancel(), so
+  // session_->cancel() returns false and complete() ends the abandoned dispatch span.
+  token->cancel();
+  assert_true(fixture.session().unit_test_api().deliver_response_with_server_duration(
+                couchbase::core::protocol::client_opcode::get,
+                static_cast<std::uint16_t>(couchbase::core::key_value_status_code::success),
+                cmd->request.opaque,
+                100),
+              "the wire response pops the subscription before cancel() runs on the strand");
+  fixture.drain();
+
+  assert_eq(completions.count(), std::size_t{ 1 }, "the command completes once");
+  assert_eq(completions.first(),
+            std::error_code{ couchbase::errc::common::request_canceled },
+            "the cancellation completes the command");
+
+  const auto spans = tracer->dispatch_spans();
+  assert_eq(spans.size(), std::size_t{ 1 }, "one dispatch span was created");
+  const auto& span = spans.front();
+  const auto string_tags = span->string_tags();
+  const auto int_tags = span->int_tags();
+  assert_eq(span->end_count(), 1, "the abandoned dispatch span ends once");
+  assert_eq(string_tags.at(couchbase::core::tracing::attributes::dispatch::peer_address),
+            fixture.session().remote_hostname(),
+            "abandoned span records network.peer.address");
+  assert_eq(int_tags.at(couchbase::core::tracing::attributes::dispatch::peer_port),
+            static_cast<std::uint64_t>(fixture.session().remote_port()),
+            "abandoned span records network.peer.port");
+  assert_eq(string_tags.at(couchbase::core::tracing::attributes::dispatch::server_address),
+            std::string{ "node1.example" },
+            "abandoned span records server.address");
+  assert_eq(int_tags.at(couchbase::core::tracing::attributes::dispatch::server_port),
+            std::uint64_t{ 11210 },
+            "abandoned span records server.port");
+  assert_eq(int_tags.count(couchbase::core::tracing::attributes::dispatch::server_duration),
+            std::size_t{ 0 },
+            "cancelled span omits couchbase.server_duration");
+}
+
+void
+a_cancelled_command_withdrawn_from_session_tags_peer_without_server_duration(
+  [[maybe_unused]] context& ctx)
+{
+  completion_log completions{};
+  auto tracer = std::make_shared<tag_recording_tracer>();
+  command_fixture fixture{ tracer };
+  configure_canonical_endpoint(fixture.session(), "node1.example", 11210);
+
+  couchbase::core::impl::with_cancellation<couchbase::core::operations::get_request> request{};
+  request.id = named_collection_key();
+  auto token = request.cancel_token;
+  auto cmd = fixture.make_command(std::move(request), completions);
+  cmd->send_to(fixture.session());
+
+  // session_->cancel() withdraws the live subscription synchronously on cmd->strand_.
+  token->cancel();
+  fixture.drain();
+
+  assert_eq(completions.count(), std::size_t{ 1 }, "the command completes once");
+  assert_eq(completions.first(),
+            std::error_code{ couchbase::errc::common::request_canceled },
+            "the cancellation completes the command");
+
+  const auto spans = tracer->dispatch_spans();
+  assert_eq(spans.size(), std::size_t{ 1 }, "one dispatch span was created");
+  const auto& span = spans.front();
+  const auto string_tags = span->string_tags();
+  const auto int_tags = span->int_tags();
+  assert_eq(span->end_count(), 1, "the withdrawn dispatch span ends once");
+  assert_eq(string_tags.at(couchbase::core::tracing::attributes::dispatch::peer_address),
+            fixture.session().remote_hostname(),
+            "withdrawn span records network.peer.address");
+  assert_eq(int_tags.at(couchbase::core::tracing::attributes::dispatch::peer_port),
+            static_cast<std::uint64_t>(fixture.session().remote_port()),
+            "withdrawn span records network.peer.port");
+  assert_eq(string_tags.at(couchbase::core::tracing::attributes::dispatch::server_address),
+            std::string{ "node1.example" },
+            "withdrawn span records server.address");
+  assert_eq(int_tags.at(couchbase::core::tracing::attributes::dispatch::server_port),
+            std::uint64_t{ 11210 },
+            "withdrawn span records server.port");
+  assert_eq(int_tags.count(couchbase::core::tracing::attributes::dispatch::server_duration),
+            std::size_t{ 0 },
+            "withdrawn span omits couchbase.server_duration");
+}
+
+void
+a_dispatch_span_created_after_completion_closes_with_peer_tags_and_no_server_duration(
+  [[maybe_unused]] context& ctx)
+{
+  completion_log completions{};
+  auto tracer = std::make_shared<tag_recording_tracer>();
+  auto gate = std::make_shared<encode_gate>();
+  tracer->on_dispatch_start = [gate] {
+    gate->enter_and_wait();
+  };
+  command_fixture fixture{ tracer };
+  configure_canonical_endpoint(fixture.session(), "node1.example", 11210);
+  auto cmd = fixture.start_upsert(completions);
+
+  std::thread dispatcher([&cmd, &fixture] {
+    cmd->send_to(fixture.session());
+  });
+  const bool entered = gate->wait_until_entered();
+  if (entered) {
+    // complete() sets dispatch_span_closed_ while send() is inside create_dispatch_span().
+    cmd->cancel(couchbase::retry_reason::do_not_retry);
+  }
+  gate->release();
+  dispatcher.join();
+  tracer->on_dispatch_start = nullptr;
+  fixture.drain();
+
+  assert_true(entered, "send() reached create_dispatch_span()");
+  assert_eq(completions.count(), std::size_t{ 1 }, "the command completes once");
+  assert_eq(completions.first(),
+            std::error_code{ couchbase::errc::common::ambiguous_timeout },
+            "the timeout completes the command");
+  const auto spans = tracer->dispatch_spans();
+  assert_eq(spans.size(), std::size_t{ 1 }, "one dispatch span was created");
+  const auto& span = spans.front();
+  const auto string_tags = span->string_tags();
+  const auto int_tags = span->int_tags();
+  assert_eq(span->end_count(), 1, "the late-closed dispatch span ends once");
+  assert_eq(string_tags.at(couchbase::core::tracing::attributes::dispatch::peer_address),
+            fixture.session().remote_hostname(),
+            "late-closed span records network.peer.address");
+  assert_eq(int_tags.at(couchbase::core::tracing::attributes::dispatch::peer_port),
+            static_cast<std::uint64_t>(fixture.session().remote_port()),
+            "late-closed span records network.peer.port");
+  assert_eq(string_tags.at(couchbase::core::tracing::attributes::dispatch::server_address),
+            std::string{ "node1.example" },
+            "late-closed span records server.address");
+  assert_eq(int_tags.at(couchbase::core::tracing::attributes::dispatch::server_port),
+            std::uint64_t{ 11210 },
+            "late-closed span records server.port");
+  assert_eq(int_tags.count(couchbase::core::tracing::attributes::dispatch::server_duration),
+            std::size_t{ 0 },
+            "late-closed span omits couchbase.server_duration");
+}
+
+void
+an_answered_command_records_peer_server_and_server_duration_tags([[maybe_unused]] context& ctx)
+{
+  completion_log completions{};
+  auto tracer = std::make_shared<tag_recording_tracer>();
+  command_fixture fixture{ tracer };
+  configure_canonical_endpoint(fixture.session(), "node1.example", 11210);
+
+  auto cmd = fixture.start_upsert(completions);
+  cmd->send_to(fixture.session());
+
+  constexpr std::uint16_t encoded_duration{ 100 };
+  assert_true(fixture.session().unit_test_api().deliver_response_with_server_duration(
+                couchbase::core::protocol::client_opcode::upsert,
+                static_cast<std::uint16_t>(couchbase::core::key_value_status_code::success),
+                cmd->request.opaque,
+                encoded_duration),
+              "the wire response completes the command");
+
+  assert_eq(completions.count(), std::size_t{ 1 }, "the command completes once");
+  assert_false(static_cast<bool>(completions.first()), "the wire response succeeds");
+  const auto expected_us = static_cast<std::uint64_t>(std::pow(encoded_duration, 1.74) / 2);
+  const auto spans = tracer->dispatch_spans();
+  assert_eq(spans.size(), std::size_t{ 1 }, "one dispatch span was created");
+  const auto& span = spans.front();
+  const auto string_tags = span->string_tags();
+  const auto int_tags = span->int_tags();
+  assert_eq(span->end_count(), 1, "the answered dispatch span ends once");
+  assert_eq(string_tags.at(couchbase::core::tracing::attributes::dispatch::peer_address),
+            fixture.session().remote_hostname(),
+            "answered span records network.peer.address");
+  assert_eq(int_tags.at(couchbase::core::tracing::attributes::dispatch::peer_port),
+            static_cast<std::uint64_t>(fixture.session().remote_port()),
+            "answered span records network.peer.port");
+  assert_eq(string_tags.at(couchbase::core::tracing::attributes::dispatch::server_address),
+            std::string{ "node1.example" },
+            "answered span records server.address");
+  assert_eq(int_tags.at(couchbase::core::tracing::attributes::dispatch::server_port),
+            std::uint64_t{ 11210 },
+            "answered span records server.port");
+  assert_eq(int_tags.at(couchbase::core::tracing::attributes::dispatch::server_duration),
+            expected_us,
+            "answered span records couchbase.server_duration");
+}
+
+void
+a_wire_reply_without_server_duration_frame_omits_server_duration([[maybe_unused]] context& ctx)
+{
+  completion_log completions{};
+  auto tracer = std::make_shared<tag_recording_tracer>();
+  command_fixture fixture{ tracer };
+  configure_canonical_endpoint(fixture.session(), "node1.example", 11210);
+
+  auto cmd = fixture.start_upsert(completions);
+  cmd->send_to(fixture.session());
+
+  // deliver_response() sends magic::client_response with no framing extras.
+  assert_true(fixture.session().unit_test_api().deliver_response(
+                couchbase::core::protocol::client_opcode::upsert,
+                static_cast<std::uint16_t>(couchbase::core::key_value_status_code::success),
+                cmd->request.opaque),
+              "the wire response completes the command");
+
+  assert_eq(completions.count(), std::size_t{ 1 }, "the command completes once");
+  assert_false(static_cast<bool>(completions.first()), "the wire response succeeds");
+  const auto spans = tracer->dispatch_spans();
+  assert_eq(spans.size(), std::size_t{ 1 }, "one dispatch span was created");
+  const auto& span = spans.front();
+  const auto string_tags = span->string_tags();
+  const auto int_tags = span->int_tags();
+  assert_eq(span->end_count(), 1, "the dispatch span ends once");
+  assert_eq(string_tags.at(couchbase::core::tracing::attributes::dispatch::peer_address),
+            fixture.session().remote_hostname(),
+            "span records network.peer.address");
+  assert_eq(int_tags.at(couchbase::core::tracing::attributes::dispatch::peer_port),
+            static_cast<std::uint64_t>(fixture.session().remote_port()),
+            "span records network.peer.port");
+  assert_eq(string_tags.at(couchbase::core::tracing::attributes::dispatch::server_address),
+            std::string{ "node1.example" },
+            "span records server.address");
+  assert_eq(int_tags.at(couchbase::core::tracing::attributes::dispatch::server_port),
+            std::uint64_t{ 11210 },
+            "span records server.port");
+  assert_eq(int_tags.count(couchbase::core::tracing::attributes::dispatch::server_duration),
+            std::size_t{ 0 },
+            "wire reply without duration frame omits couchbase.server_duration");
+}
+
+void
+a_retried_disconnect_omits_server_duration_on_first_span_only([[maybe_unused]] context& ctx)
+{
+  completion_log completions{};
+  auto tracer = std::make_shared<tag_recording_tracer>();
+  command_fixture fixture{ tracer };
+  configure_canonical_endpoint(fixture.session(), "node1.example", 11210);
+
+  couchbase::core::operations::get_request request{};
+  request.id = named_collection_key();
+  auto cmd = fixture.make_command(std::move(request), completions);
+
+  // Attempt 1 disconnects without a wire reply (empty mcbp_message), triggering a retry.
+  cmd->send_to(fixture.session());
+  assert_true(fixture.session().cancel(cmd->request.opaque,
+                                       couchbase::errc::common::request_canceled,
+                                       couchbase::retry_reason::socket_closed_while_in_flight),
+              "disconnect cancels attempt 1 subscription");
+  assert_eq(completions.count(), std::size_t{ 0 }, "idempotent get retries after disconnect");
+  assert_eq(cmd->retry_backoff.cancel(), std::size_t{ 1 }, "retry backoff was scheduled");
+
+  // Attempt 2 runs on the retry dispatch and receives a wire reply with server duration.
+  cmd->send_to(fixture.session());
+  constexpr std::uint16_t encoded_duration{ 100 };
+  assert_true(fixture.session().unit_test_api().deliver_response_with_server_duration(
+                couchbase::core::protocol::client_opcode::get,
+                static_cast<std::uint16_t>(couchbase::core::key_value_status_code::success),
+                cmd->request.opaque,
+                encoded_duration),
+              "retry receives wire response with server duration");
+
+  assert_eq(completions.count(), std::size_t{ 1 }, "retried get completes once");
+  assert_false(static_cast<bool>(completions.first()), "retried get succeeds");
+
+  const auto spans = tracer->dispatch_spans();
+  assert_eq(spans.size(), std::size_t{ 2 }, "two dispatch spans were recorded");
+
+  const auto first_str = spans[0]->string_tags();
+  const auto first_int = spans[0]->int_tags();
+  assert_eq(spans[0]->end_count(), 1, "first span ends once");
+  assert_eq(first_str.at(couchbase::core::tracing::attributes::dispatch::peer_address),
+            fixture.session().remote_hostname(),
+            "first span records network.peer.address");
+  assert_eq(first_int.at(couchbase::core::tracing::attributes::dispatch::peer_port),
+            static_cast<std::uint64_t>(fixture.session().remote_port()),
+            "first span records network.peer.port");
+  assert_eq(first_str.at(couchbase::core::tracing::attributes::dispatch::server_address),
+            std::string{ "node1.example" },
+            "first span records server.address");
+  assert_eq(first_int.at(couchbase::core::tracing::attributes::dispatch::server_port),
+            std::uint64_t{ 11210 },
+            "first span records server.port");
+  assert_eq(first_int.count(couchbase::core::tracing::attributes::dispatch::server_duration),
+            std::size_t{ 0 },
+            "disconnected first attempt omits couchbase.server_duration");
+
+  const auto expected_us = static_cast<std::uint64_t>(std::pow(encoded_duration, 1.74) / 2);
+  const auto second_str = spans[1]->string_tags();
+  const auto second_int = spans[1]->int_tags();
+  assert_eq(spans[1]->end_count(), 1, "second span ends once");
+  assert_eq(second_str.at(couchbase::core::tracing::attributes::dispatch::peer_address),
+            fixture.session().remote_hostname(),
+            "second span records network.peer.address");
+  assert_eq(second_int.at(couchbase::core::tracing::attributes::dispatch::peer_port),
+            static_cast<std::uint64_t>(fixture.session().remote_port()),
+            "second span records network.peer.port");
+  assert_eq(second_str.at(couchbase::core::tracing::attributes::dispatch::server_address),
+            std::string{ "node1.example" },
+            "second span records server.address");
+  assert_eq(second_int.at(couchbase::core::tracing::attributes::dispatch::server_port),
+            std::uint64_t{ 11210 },
+            "second span records server.port");
+  assert_eq(second_int.at(couchbase::core::tracing::attributes::dispatch::server_duration),
+            expected_us,
+            "answered retry records couchbase.server_duration");
+}
+
 } // namespace
 
 auto
@@ -3258,6 +3676,18 @@ tests() -> test_suite
         {},
         timeout::fast },
       { CASE(expired_retry_answer_reports_no_false_orphan), {}, timeout::fast },
+      { CASE(a_cancelled_replica_whose_wire_response_races_cancel_tags_its_dispatch_span),
+        {},
+        timeout::fast },
+      { CASE(a_cancelled_command_withdrawn_from_session_tags_peer_without_server_duration),
+        {},
+        timeout::fast },
+      { CASE(a_dispatch_span_created_after_completion_closes_with_peer_tags_and_no_server_duration),
+        {},
+        timeout::fast },
+      { CASE(an_answered_command_records_peer_server_and_server_duration_tags), {}, timeout::fast },
+      { CASE(a_wire_reply_without_server_duration_frame_omits_server_duration), {}, timeout::fast },
+      { CASE(a_retried_disconnect_omits_server_duration_on_first_span_only), {}, timeout::fast },
     },
   };
 }
