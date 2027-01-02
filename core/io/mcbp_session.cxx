@@ -871,13 +871,9 @@ class mcbp_session_impl
         case protocol::magic::alt_client_request:
         case protocol::magic::server_response:
         case protocol::magic::invalid:
-          CB_LOG_WARNING("{} unexpected magic: {} (opcode={:x}, opaque={}){:a}",
-                         session_->log_prefix_,
-                         magic,
-                         msg.header.opcode,
-                         utils::network_to_host(msg.header.opaque),
-                         // No need to dump the body here, CB_LOG_PROTOCOL has the raw bytes.
-                         spdlog::to_hex(msg.header_data()));
+          // The frames behind this one belong to the connection that is being closed.
+          stop();
+          session_->close_on_client_magic(magic, msg.header.opcode);
           break;
       }
     }
@@ -1131,13 +1127,7 @@ class mcbp_session_impl
         case protocol::magic::alt_client_request:
         case protocol::magic::server_response:
         case protocol::magic::invalid:
-          CB_LOG_WARNING("{} unexpected magic: {} (opcode={:x}, opaque={}){:a}",
-                         session_->log_prefix_,
-                         magic,
-                         msg.header.opcode,
-                         msg.header.opaque,
-                         // No need to dump the body here, CB_LOG_PROTOCOL has the raw bytes.
-                         spdlog::to_hex(msg.header_data()));
+          session_->close_on_client_magic(magic, msg.header.opcode);
           break;
       }
     }
@@ -2112,6 +2102,16 @@ public:
   {
     connection_lost(errc::network::protocol_error,
                     fmt::format("{} in response to {}", actual, expected));
+    stop(retry_reason::socket_closed_while_in_flight);
+  }
+
+  // Only a client may send this magic, so the rest of the stream cannot be trusted. The requests in
+  // flight are handled as after a malformed frame. During the bootstrap, the session connects
+  // again.
+  void close_on_client_magic(protocol::magic magic, std::uint8_t opcode)
+  {
+    connection_lost(errc::network::protocol_error,
+                    fmt::format("unexpected magic {} (opcode={:#x})", magic, opcode));
     stop(retry_reason::socket_closed_while_in_flight);
   }
 
