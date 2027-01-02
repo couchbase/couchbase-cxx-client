@@ -28,6 +28,7 @@
 
 #include <array>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <future>
@@ -115,6 +116,8 @@ public:
       }
     });
     io_thread_.join();
+    const std::scoped_lock lock(mutex_);
+    held_requests_.clear();
   }
 
   fake_kv_node(const fake_kv_node&) = delete;
@@ -160,7 +163,77 @@ public:
   void answer(std::uint8_t opcode, std::uint16_t status, std::string json = {})
   {
     const std::scoped_lock lock(mutex_);
-    answers_[opcode] = { status, std::move(json) };
+    const std::uint8_t datatype = json.empty() ? 0x00 : 0x01;
+    answers_[opcode] = { status, {}, std::move(json), datatype };
+  }
+
+  // Answers every later request with this opcode with raw extras and value bytes.
+  void answer_raw(std::uint8_t opcode,
+                  std::uint16_t status,
+                  std::string extras = {},
+                  std::string value = {})
+  {
+    const std::scoped_lock lock(mutex_);
+    answers_[opcode] = { status, std::move(extras), std::move(value), 0x00 };
+  }
+
+  // Holds every later request with this opcode until release_held() answers it.
+  void hold(std::uint8_t opcode)
+  {
+    const std::scoped_lock lock(mutex_);
+    held_opcodes_.insert(opcode);
+  }
+
+  [[nodiscard]] auto wait_for_held(std::uint8_t opcode,
+                                   std::size_t count,
+                                   std::chrono::milliseconds budget) -> bool
+  {
+    std::unique_lock lock(mutex_);
+    return held_cv_.wait_for(lock, budget, [this, opcode, count] {
+      const auto it = held_requests_.find(opcode);
+      return it != held_requests_.end() && it->second.size() >= count;
+    });
+  }
+
+  void release_held(std::uint8_t opcode,
+                    std::uint16_t status,
+                    std::string extras = {},
+                    std::string value = {})
+  {
+    std::vector<held_request> pending;
+    {
+      const std::scoped_lock lock(mutex_);
+      if (const auto it = held_requests_.find(opcode); it != held_requests_.end()) {
+        pending = std::move(it->second);
+        held_requests_.erase(it);
+      }
+    }
+    if (pending.empty()) {
+      return;
+    }
+    auto done = std::make_shared<std::promise<void>>();
+    auto future = done->get_future();
+    asio::post(ctx_,
+               [pending = std::move(pending),
+                status,
+                extras = std::move(extras),
+                value = std::move(value),
+                done]() mutable {
+                 for (const auto& entry : pending) {
+                   entry.conn->send_raw_response(entry.req, status, extras, value);
+                 }
+                 done->set_value();
+               });
+    future.wait();
+  }
+
+  [[nodiscard]] auto received(std::uint8_t opcode) const -> std::size_t
+  {
+    const std::scoped_lock lock(mutex_);
+    if (const auto it = received_.find(opcode); it != received_.end()) {
+      return it->second;
+    }
+    return 0;
   }
 
   // Leaves every later request with this opcode without an answer.
@@ -197,6 +270,7 @@ public:
     accepted_ = 0;
     bootstrapped_ = 0;
     hellos_.clear();
+    received_.clear();
   }
 
   [[nodiscard]] auto accepted() const -> std::size_t
@@ -251,6 +325,20 @@ public:
   }
 
 private:
+  struct raw_answer {
+    std::uint16_t status{ 0 };
+    std::string extras{};
+    std::string value{};
+    std::uint8_t datatype{ 0 };
+  };
+
+  struct frame {
+    std::string header;
+    std::uint8_t opcode{ 0 };
+    std::string key;
+    std::string value;
+  };
+
   class connection : public std::enable_shared_from_this<connection>
   {
   public:
@@ -273,15 +361,20 @@ private:
       socket_.close(ignored);
     }
 
+    void send_raw_response(const frame& req,
+                           std::uint16_t status,
+                           std::string_view extras,
+                           std::string_view value)
+    {
+      if (!socket_.is_open()) {
+        return;
+      }
+      respond(req, status, value, 0x00, extras);
+      flush();
+    }
+
   private:
     static constexpr std::size_t header_size = 24;
-
-    struct frame {
-      std::string header;
-      std::uint8_t opcode{ 0 };
-      std::string key;
-      std::string value;
-    };
 
     static auto read16(const unsigned char* p) -> std::uint16_t
     {
@@ -358,17 +451,19 @@ private:
     void respond(const frame& req,
                  std::uint16_t status,
                  std::string_view value = {},
-                 std::uint8_t datatype = 0)
+                 std::uint8_t datatype = 0,
+                 std::string_view extras = {})
     {
       output_.push_back(static_cast<char>(0x81));
       output_.push_back(static_cast<char>(req.opcode));
       put_be<std::uint16_t>(output_, 0);
-      output_.push_back(0); // extras
+      output_.push_back(static_cast<char>(extras.size())); // extras
       output_.push_back(static_cast<char>(datatype));
       put_be(output_, status);
-      put_be(output_, static_cast<std::uint32_t>(value.size()));
+      put_be(output_, static_cast<std::uint32_t>(extras.size() + value.size()));
       output_.append(req.header, 12, 4); // opaque
       put_be<std::uint64_t>(output_, 0); // cas
+      output_.append(extras);
       output_.append(value);
     }
 
@@ -378,6 +473,7 @@ private:
       bool close_after_bootstrap{ false };
       {
         const std::scoped_lock lock(node_.mutex_);
+        ++node_.received_[req.opcode];
         // HELLO: the key is {"a":"<agent>","i":"<client id>/<session id>"}
         if (req.opcode == 0x1f) {
           std::string client_id;
@@ -392,9 +488,14 @@ private:
         if (node_.stalled_ || node_.ignored_.count(req.opcode) > 0) {
           return;
         }
+        if (node_.held_opcodes_.count(req.opcode) > 0) {
+          node_.held_requests_[req.opcode].push_back({ shared_from_this(), req });
+          node_.held_cv_.notify_all();
+          return;
+        }
         if (const auto it = node_.answers_.find(req.opcode); it != node_.answers_.end()) {
-          const auto& [status, json] = it->second;
-          return respond(req, status, json, json.empty() ? 0x00 : 0x01);
+          const auto& ans = it->second;
+          return respond(req, ans.status, ans.value, ans.datatype, ans.extras);
         }
         if (req.opcode == 0xb5 && authenticated_) {
           ++node_.bootstrapped_;
@@ -504,11 +605,20 @@ private:
   std::set<std::shared_ptr<connection>> connections_{}; // touched only on the io thread
   std::thread io_thread_{};
 
+  struct held_request {
+    std::shared_ptr<connection> conn;
+    frame req;
+  };
+
   mutable std::mutex mutex_{};
+  std::condition_variable held_cv_{};
   std::chrono::milliseconds login_delay_{ 0 };
   bool stalled_{ false };
-  std::map<std::uint8_t, std::pair<std::uint16_t, std::string>> answers_{};
+  std::map<std::uint8_t, raw_answer> answers_{};
   std::set<std::uint8_t> ignored_{};
+  std::set<std::uint8_t> held_opcodes_{};
+  std::map<std::uint8_t, std::vector<held_request>> held_requests_{};
+  std::map<std::uint8_t, std::size_t> received_{};
   bool close_bucket_sessions_after_bootstrap_{ false };
   std::size_t accepted_{ 0 };
   std::size_t bootstrapped_{ 0 };
