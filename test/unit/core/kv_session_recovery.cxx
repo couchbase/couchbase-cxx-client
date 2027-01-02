@@ -1119,6 +1119,46 @@ unknown_magic_during_login_opens_another_connection([[maybe_unused]] context& ct
   }
 }
 
+// A rejected authentication follows in the same write. It belongs to the connection that the
+// session leaves, so it must not fail the login.
+void
+client_magic_during_login_opens_another_connection([[maybe_unused]] context& ctx)
+{
+  for (const auto magic : std::array<std::uint8_t, 3>{ 0x80, 0x08, 0x83 }) {
+    bucket_on_server fixture{};
+    fixture.server.set_request_hook(
+      [magic, first = std::optional<std::size_t>{}](std::size_t conn_idx,
+                                                    asio::ip::tcp::socket& sock,
+                                                    std::uint8_t opcode,
+                                                    std::uint32_t opaque) mutable {
+        if (conn_idx != first.value_or(conn_idx)) {
+          return false;
+        }
+        first = conn_idx;
+        if (opcode == 0x1f) {
+          std::array<std::uint8_t, 48> both{};
+          both[0] = magic;
+          both[1] = opcode;
+          both[24] = 0x81;
+          both[25] = 0x21; // SASL_AUTH, sent after HELLO and SASL_LIST_MECHS
+          both[31] = 0x20; // authentication error
+          for (std::size_t i = 0; i < 4; ++i) {
+            both[12 + i] = static_cast<std::uint8_t>((opaque >> (24U - 8U * i)) & 0xffU);
+            both[36 + i] = static_cast<std::uint8_t>(((opaque + 2) >> (24U - 8U * i)) & 0xffU);
+          }
+          std::error_code ec;
+          asio::write(sock, asio::buffer(both), ec);
+        }
+        return true;
+      });
+    const auto name = fmt::format("magic {:#04x}", magic);
+    assert_success(fixture.bootstrap(), name + ": the next connection completes the login");
+    assert_success(fixture.execute<couchbase::core::operations::get_request>(3s), name + ": get");
+    assert_true(fixture.server.connection_count() >= 2, name + ": the session connects again");
+    assert_eq(fixture.server.select_bucket_count(), std::size_t{ 1 }, name + ": select_bucket");
+  }
+}
+
 void
 unknown_magic_on_every_login_ends_at_the_bootstrap_timeout([[maybe_unused]] context& ctx)
 {
@@ -1245,6 +1285,9 @@ unexpected_frame_on_an_open_connection_does_not_stop_later_operations([[maybe_un
     { { "unknown magic", 0x00, 0x00 }, true },
     { { "unknown opcode", 0x81, 0x7f }, true },
     { { "opcode of hello", 0x81, 0x1f }, true },
+    { { "client request", 0x80, 0x00 }, true },
+    { { "client request with flexible framing", 0x08, 0x00 }, true },
+    { { "server response", 0x83, 0x00 }, true },
     { { "unknown opcode, no request", 0x81, 0x7f, {}, 0, false }, false },
     { { "unknown server request", 0x82, 0x02 }, false },
   });
@@ -1275,6 +1318,9 @@ increment_is_not_sent_again_after_an_unexpected_frame([[maybe_unused]] context& 
 {
   const std::vector<crafted_frame> frames{
     { "unknown magic", 0x00, 0x05 },
+    { "client request", 0x80, 0x05 },
+    { "client request with flexible framing", 0x08, 0x05 },
+    { "server response", 0x83, 0x05 },
     { "opcode of upsert", 0x81, 0x01 },
     { "unknown opcode", 0x81, 0x7f },
     { "opcode of upsert, invalidated", 0x81, 0x01, {}, 0x00e9 },
@@ -1408,6 +1454,7 @@ tests() -> test_suite
       { CASE(bucketless_session_does_not_stop_on_no_bucket), {}, timeout::network },
       { CASE(unexpected_frame_during_login_fails_the_login), {}, timeout::network },
       { CASE(unknown_magic_during_login_opens_another_connection), {}, timeout::network },
+      { CASE(client_magic_during_login_opens_another_connection), {}, timeout::network },
       { CASE(unknown_magic_on_every_login_ends_at_the_bootstrap_timeout), {}, timeout::network },
       { CASE(unknown_magic_after_the_session_left_the_node_does_not_reconnect_twice),
         {},
