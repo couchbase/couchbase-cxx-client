@@ -1,5 +1,12 @@
 [
   {
+    "id": "deb9f7e322df3af5dfcc338ad16d38d8d853bc1f-20270102T140939Z",
+    "sha": "deb9f7e322df3af5dfcc338ad16d38d8d853bc1f",
+    "date": "2027-01-02T05:10:08-08:00",
+    "run": "2027-01-02T14:09:39Z",
+    "cpu_model": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz"
+  },
+  {
     "id": "62260db9194f9fa0d22923894c75e9411c9e1a50-20270102T110946Z",
     "sha": "62260db9194f9fa0d22923894c75e9411c9e1a50",
     "date": "2027-01-01T22:59:36-08:00",
