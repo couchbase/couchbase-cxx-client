@@ -630,6 +630,49 @@ tcp_keep_alive_and_user_timeout_options_are_parsed_from_connection_string(
                "negative tcp_user_timeout keeps unset default");
   assert_eq(invalid_values.warnings.size(), std::size_t{ 4 }, "all four invalid values warn");
 }
+
+void
+app_telemetry_durations_are_parsed_from_connection_string([[maybe_unused]] context& ctx)
+{
+  couchbase::core::cluster_options configured{};
+  configured.app_telemetry_backoff_interval = std::chrono::seconds{ 70 };
+  configured.app_telemetry_ping_interval = std::chrono::seconds{ 7 };
+  configured.app_telemetry_ping_timeout = std::chrono::seconds{ 3 };
+
+  const auto custom = parse_connection_string("couchbase://127.0.0.1?app_telemetry_backoff=90s"
+                                              "&app_telemetry_ping_interval=45000"
+                                              "&app_telemetry_ping_timeout=1500ms",
+                                              configured);
+  assert_eq(custom.options.app_telemetry_backoff_interval.count(), 90'000, "backoff 90s");
+  assert_eq(custom.options.app_telemetry_ping_interval.count(), 45'000, "ping interval 45000ms");
+  assert_eq(custom.options.app_telemetry_ping_timeout.count(), 1'500, "ping timeout 1500ms");
+  assert_true(custom.warnings.empty(), "no warnings for valid values");
+
+  const auto zero = parse_connection_string("couchbase://127.0.0.1?app_telemetry_backoff=0"
+                                            "&app_telemetry_ping_interval=0s"
+                                            "&app_telemetry_ping_timeout=0ms");
+  assert_eq(zero.options.app_telemetry_backoff_interval.count(), 0, "backoff 0");
+  assert_eq(zero.options.app_telemetry_ping_interval.count(), 0, "ping interval 0");
+  assert_eq(zero.options.app_telemetry_ping_timeout.count(), 0, "ping timeout 0");
+  assert_true(zero.warnings.empty(), "no warnings for zero");
+
+  for (const std::string value : { "-5", "-5s", "10abc", "99999999999999999999999", "" }) {
+    const auto invalid = parse_connection_string(
+      "couchbase://127.0.0.1?app_telemetry_backoff=" + value +
+        "&app_telemetry_ping_interval=" + value + "&app_telemetry_ping_timeout=" + value,
+      configured);
+    assert_eq(invalid.options.app_telemetry_backoff_interval.count(),
+              70'000,
+              "backoff is kept for \"" + value + "\"");
+    assert_eq(invalid.options.app_telemetry_ping_interval.count(),
+              7'000,
+              "ping interval is kept for \"" + value + "\"");
+    assert_eq(invalid.options.app_telemetry_ping_timeout.count(),
+              3'000,
+              "ping timeout is kept for \"" + value + "\"");
+    assert_eq(invalid.warnings.size(), std::size_t{ 3 }, "each value warns: \"" + value + "\"");
+  }
+}
 } // namespace
 
 auto
@@ -661,6 +704,7 @@ tests() -> test_suite
       { CASE(a_connection_string_silent_on_log_redaction_keeps_the_configured_value) },
       { CASE(enable_orphan_reporting_is_parsed_from_the_connection_string) },
       { CASE(tcp_keep_alive_and_user_timeout_options_are_parsed_from_connection_string) },
+      { CASE(app_telemetry_durations_are_parsed_from_connection_string) },
     },
   };
 }
