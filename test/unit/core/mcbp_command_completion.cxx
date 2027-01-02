@@ -368,7 +368,7 @@ a_mutation_whose_collection_stays_unknown_until_its_deadline_is_unambiguous(
   command_fixture fixture{};
   couchbase::core::operations::upsert_request request{};
   request.id = named_collection_key();
-  request.timeout = std::chrono::milliseconds{ 100 };
+  request.timeout = scaled_budget(std::chrono::milliseconds{ 100 });
   auto cmd = fixture.make_command(std::move(request));
 
   cmd->start([&completions](std::error_code ec, std::optional<mcbp_message>&& /* msg */) {
@@ -378,7 +378,7 @@ a_mutation_whose_collection_stays_unknown_until_its_deadline_is_unambiguous(
 
   // What GetCollectionID's collection_not_found answer does; the upsert itself was never written.
   cmd->handle_unknown_collection();
-  assert_eq(completions.size(), std::size_t{ 0 }, "a 100 ms budget schedules a retry");
+  assert_eq(completions.size(), std::size_t{ 0 }, "the scaled 100 ms budget schedules a retry");
   assert_eq(cmd->request.retries.retry_attempts(), std::size_t{ 1 }, "retry attempt recorded");
 
   // The deadline expires before the collection appears.
@@ -879,7 +879,7 @@ unknown_collection_with_short_timeout_retries_and_caps_backoff([[maybe_unused]] 
     command_fixture fixture{};
     couchbase::core::operations::upsert_request request{};
     request.id = named_collection_key();
-    request.timeout = std::chrono::milliseconds{ 200 };
+    request.timeout = scaled_budget(std::chrono::milliseconds{ 200 });
     auto cmd = fixture.make_command(std::move(request));
 
     cmd->start([&completions](std::error_code ec, std::optional<mcbp_message>&& /* msg */) {
