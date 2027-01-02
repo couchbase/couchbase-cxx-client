@@ -1088,6 +1088,25 @@ the_startup_line_holds_the_default_retry_strategy([[maybe_unused]] context& ctx)
 }
 
 void
+the_startup_line_holds_the_telemetry_backoff_interval_in_effect([[maybe_unused]] context& ctx)
+{
+  for (const auto& [interval, text] :
+       std::vector<std::pair<std::chrono::milliseconds, std::string>>{
+         { -1ms, "3600000ms" },
+         { 0ms, "3600000ms" },
+         { 1ms, "1ms" },
+         { 2h, "7200000ms" },
+       }) {
+    couchbase::cluster_options options{ "user", std::string{ password } };
+    options.application_telemetry().backoff_interval(interval);
+    assert_contains(
+      core::impl::options_to_origin("couchbase://127.0.0.1", options.build()).to_json(),
+      R"("app_telemetry_backoff_interval":")" + text + R"(")",
+      "backoff_interval of " + std::to_string(interval.count()) + " ms");
+  }
+}
+
+void
 a_retry_strategy_that_fails_to_describe_itself_does_not_fail_the_open([[maybe_unused]] context& ctx)
 {
   fake_kv_node node;
@@ -1310,6 +1329,7 @@ tests() -> test_suite
       { CASE(the_startup_line_holds_the_settings_in_effect_for_couchbase2) },
       { CASE(the_startup_line_holds_the_credential_type_and_no_credential) },
       { CASE(the_startup_line_holds_the_default_retry_strategy) },
+      { CASE(the_startup_line_holds_the_telemetry_backoff_interval_in_effect) },
       { CASE(a_retry_strategy_that_fails_to_describe_itself_does_not_fail_the_open) },
       { CASE(no_line_holds_the_password), {}, timeout::fast },
       { CASE(an_accepted_password_update_logs_one_line_with_the_username), {}, timeout::fast },
