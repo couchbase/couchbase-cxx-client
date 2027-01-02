@@ -109,6 +109,12 @@ rcode_name(io::dns::response_code rcode) -> std::string
 }
 } // namespace
 
+auto
+same_nodes(const origin::node_list& lhs, const origin::node_list& rhs) -> bool
+{
+  return comparable(node_addresses(lhs)) == comparable(node_addresses(rhs));
+}
+
 dns_srv_tracker::dns_srv_tracker(asio::io_context& ctx,
                                  std::string address,
                                  io::dns::dns_config config,

@@ -230,6 +230,42 @@ bucket_rejects_mapless_configs_on_initial_open_and_forced_updates([[maybe_unused
 }
 
 void
+same_nodes_ignores_order_case_and_repeated_entries([[maybe_unused]] context& ctx)
+{
+  using couchbase::core::impl::same_nodes;
+  using node_list = couchbase::core::origin::node_list;
+
+  const node_list nodes{ { "node1.example.com", "11210" }, { "node2.example.com", "11210" } };
+  assert_true(same_nodes(nodes, nodes), "identical lists");
+  assert_true(same_nodes({}, {}), "empty lists");
+  assert_true(
+    same_nodes(nodes, { { "node2.example.com", "11210" }, { "node1.example.com", "11210" } }),
+    "another order");
+  assert_true(
+    same_nodes(nodes, { { "NODE1.EXAMPLE.COM", "11210" }, { "Node2.Example.Com", "11210" } }),
+    "another case");
+  assert_true(same_nodes(nodes,
+                         { { "node1.example.com", "11210" },
+                           { "node2.example.com", "11210" },
+                           { "NODE1.EXAMPLE.COM", "11210" } }),
+              "a repeated entry in another case");
+
+  assert_false(
+    same_nodes(nodes, { { "node1.example.com", "11210" }, { "node3.example.com", "11210" } }),
+    "another host");
+  assert_false(
+    same_nodes(nodes, { { "node1.example.com", "11210" }, { "node2.example.com", "11211" } }),
+    "another port");
+  assert_false(same_nodes(nodes, { { "node1.example.com", "11210" } }), "a removed node");
+  assert_false(same_nodes(nodes,
+                          { { "node1.example.com", "11210" },
+                            { "node2.example.com", "11210" },
+                            { "node3.example.com", "11210" } }),
+               "an added node");
+  assert_false(same_nodes(nodes, {}), "no nodes");
+}
+
+void
 dns_srv_tracker_throttles_refreshes_and_does_not_push_blank_configs([[maybe_unused]] context& ctx)
 {
   loopback_dns_srv_server dns{ "127.0.0.1", 19110 };
@@ -2663,6 +2699,7 @@ tests() -> test_suite
     {
       { CASE(make_blank_configuration_does_not_double_nodes) },
       { CASE(bucket_rejects_mapless_configs_on_initial_open_and_forced_updates) },
+      { CASE(same_nodes_ignores_order_case_and_repeated_entries), {}, timeout::instant },
       { CASE(dns_srv_tracker_throttles_refreshes_and_does_not_push_blank_configs),
         {},
         timeout::network },

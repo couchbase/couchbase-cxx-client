@@ -85,6 +85,12 @@ public:
     targets_ = { { std::move(target_host), target_port } };
   }
 
+  void set_targets(std::vector<std::pair<std::string, std::uint16_t>> targets)
+  {
+    const std::scoped_lock lock(target_mutex_);
+    targets_ = std::move(targets);
+  }
+
   void add_target(std::string target_host, std::uint16_t target_port)
   {
     const std::scoped_lock lock(target_mutex_);
