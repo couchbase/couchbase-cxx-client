@@ -95,9 +95,11 @@ make_bucket(asio::io_context& io,
             couchbase::core::tls_context_provider& tls,
             std::uint16_t seed_port,
             couchbase::core::cluster_options options,
-            std::size_t seed_count = 1) -> std::shared_ptr<couchbase::core::bucket>
+            std::size_t seed_count = 1,
+            couchbase::core::cluster_credentials credentials = make_credentials())
+  -> std::shared_ptr<couchbase::core::bucket>
 {
-  couchbase::core::origin origin{ make_credentials(), "127.0.0.1", seed_port, options };
+  couchbase::core::origin origin{ std::move(credentials), "127.0.0.1", seed_port, options };
   origin.set_nodes({ seed_count, { "127.0.0.1", std::to_string(seed_port) } });
   auto labels = std::make_shared<couchbase::core::cluster_label_listener>();
   return std::make_shared<couchbase::core::bucket>(
@@ -951,6 +953,7 @@ public:
   multi_conn_kv_server server{};
   couchbase::core::cluster_options options{ make_options() };
   std::size_t seed_count{ 1 };
+  couchbase::core::cluster_credentials credentials{ make_credentials() };
 
   bucket_on_server()
   {
@@ -978,7 +981,7 @@ public:
   {
     server.start();
     auto result = std::make_shared<std::optional<std::error_code>>();
-    bucket_ = make_bucket(io_, tls_, server.port(), options, seed_count);
+    bucket_ = make_bucket(io_, tls_, server.port(), options, seed_count, credentials);
     bucket_->bootstrap([result](std::error_code ec, const configuration& /* config */) {
       *result = ec;
     });
@@ -1083,6 +1086,96 @@ unexpected_frame_during_login_fails_the_login([[maybe_unused]] context& ctx)
     });
     assert_eq(fixture.bootstrap(), expected, frame.name);
   }
+}
+
+// An answer that does not match the oldest login request fails the login.
+void
+login_answer_out_of_order_fails_the_login([[maybe_unused]] context& ctx)
+{
+  enum class fault {
+    hello_unanswered,
+    configuration_for_hello,
+    configuration_for_sasl_auth,
+    opaque_of_no_request,
+    rate_limit_with_opaque_of_no_request,
+  };
+  struct login {
+    std::string name;
+    std::string mechanism;
+    fault kind;
+  };
+  const std::vector<login> cases{
+    { "HELLO without an answer", "PLAIN", fault::hello_unanswered },
+    { "configuration for HELLO, PLAIN", "PLAIN", fault::configuration_for_hello },
+    { "configuration for HELLO, SCRAM", "SCRAM-SHA512", fault::configuration_for_hello },
+    { "configuration for SASL_AUTH, PLAIN", "PLAIN", fault::configuration_for_sasl_auth },
+    { "configuration for SASL_AUTH, SCRAM", "SCRAM-SHA512", fault::configuration_for_sasl_auth },
+    { "opaque of no request", "PLAIN", fault::opaque_of_no_request },
+    { "rate limit, opaque of no request", "PLAIN", fault::rate_limit_with_opaque_of_no_request },
+  };
+  const std::string config =
+    R"({"revEpoch":1,"rev":1,"name":"default","nodeLocator":"vbucket","nodesExt":[{"thisNode":true,"hostname":"127.0.0.1","services":{"kv":1}}],"vBucketServerMap":{"numReplicas":0,"vBucketMap":[[0]]}})";
+  for (const auto& [name, mechanism, kind] : cases) {
+    bucket_on_server fixture{};
+    fixture.credentials.allowed_sasl_mechanisms = { mechanism };
+    fixture.server.set_request_hook([kind = kind, &config](std::size_t /* conn_idx */,
+                                                           asio::ip::tcp::socket& sock,
+                                                           std::uint8_t opcode,
+                                                           std::uint32_t opaque) {
+      const crafted_frame configuration_frame{ "configuration", 0x81, 0xb5, config, 0, true, 0x01 };
+      switch (kind) {
+        case fault::hello_unanswered:
+          return opcode == 0x1f;
+        case fault::configuration_for_hello:
+          if (opcode == 0x1f) {
+            send_crafted_frame(sock, configuration_frame, opaque);
+          }
+          return true;
+        case fault::configuration_for_sasl_auth:
+          if (opcode == 0x21) {
+            send_crafted_frame(sock, configuration_frame, opaque);
+            return true;
+          }
+          return false;
+        case fault::opaque_of_no_request:
+          if (opcode == 0x21) {
+            send_crafted_frame(sock, { "SASL_AUTH", 0x81, opcode, {}, 0, false }, opaque);
+            return true;
+          }
+          return false;
+        case fault::rate_limit_with_opaque_of_no_request:
+          if (opcode == 0x21) {
+            send_crafted_frame(sock, { "SASL_AUTH", 0x81, opcode, {}, 0x33, false }, opaque);
+            return true;
+          }
+          return false;
+      }
+      return false;
+    });
+    assert_eq(fixture.bootstrap(), couchbase::errc::network::protocol_error, name);
+    assert_eq(fixture.server.select_bucket_count(), std::size_t{ 0 }, name + ": select_bucket");
+  }
+}
+
+void
+login_with_a_certificate_sends_no_sasl_request([[maybe_unused]] context& ctx)
+{
+  std::atomic<std::size_t> sasl_requests{ 0 };
+  bucket_on_server fixture{};
+  // The cluster object reads this file, and this test does not create one.
+  fixture.credentials.certificate_path = "client.pem";
+  fixture.server.set_request_hook([&sasl_requests](std::size_t /* conn_idx */,
+                                                   asio::ip::tcp::socket& /* sock */,
+                                                   std::uint8_t opcode,
+                                                   std::uint32_t /* opaque */) {
+    if (opcode == 0x20 || opcode == 0x21) {
+      ++sasl_requests;
+    }
+    return false;
+  });
+  assert_success(fixture.bootstrap(), "the login succeeds");
+  assert_success(fixture.execute<couchbase::core::operations::get_request>(3s), "get succeeds");
+  assert_eq(sasl_requests.load(), std::size_t{ 0 }, "SASL requests");
 }
 
 void
@@ -1407,6 +1500,8 @@ tests() -> test_suite
       { CASE(bucket_ping_counts_absent_kv_sessions_as_not_ready_for_online), {}, timeout::network },
       { CASE(bucketless_session_does_not_stop_on_no_bucket), {}, timeout::network },
       { CASE(unexpected_frame_during_login_fails_the_login), {}, timeout::network },
+      { CASE(login_answer_out_of_order_fails_the_login), {}, timeout::network },
+      { CASE(login_with_a_certificate_sends_no_sasl_request), {}, timeout::network },
       { CASE(unknown_magic_during_login_opens_another_connection), {}, timeout::network },
       { CASE(unknown_magic_on_every_login_ends_at_the_bootstrap_timeout), {}, timeout::network },
       { CASE(unknown_magic_after_the_session_left_the_node_does_not_reconnect_twice),
