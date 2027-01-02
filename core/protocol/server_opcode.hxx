@@ -24,16 +24,4 @@ enum class server_opcode : std::uint8_t {
   invalid = 0xff,
 };
 
-constexpr auto
-is_valid_server_request_opcode(std::uint8_t code) -> bool
-{
-  switch (server_opcode(code)) {
-    case server_opcode::cluster_map_change_notification:
-      return true;
-    case server_opcode::invalid:
-      break;
-  }
-  return false;
-}
-
 } // namespace couchbase::core::protocol

@@ -481,7 +481,6 @@ class mcbp_session_impl
       switch (auto magic = static_cast<protocol::magic>(msg.header.magic)) {
         case protocol::magic::client_response:
         case protocol::magic::alt_client_response:
-          Expects(protocol::is_valid_client_opcode(msg.header.opcode));
           switch (auto status = static_cast<key_value_status_code>(msg.header.status())) {
             case key_value_status_code::rate_limited_max_commands:
             case key_value_status_code::rate_limited_max_connections:
@@ -520,6 +519,11 @@ class mcbp_session_impl
           switch (auto opcode = static_cast<protocol::client_opcode>(msg.header.opcode)) {
             case protocol::client_opcode::hello: {
               protocol::client_response<protocol::hello_response_body> resp(std::move(msg));
+              if (!resp.body().valid()) {
+                session_->connection_lost(errc::network::protocol_error,
+                                          "malformed HELLO response: the value has an odd size");
+                return complete(errc::network::protocol_error);
+              }
               if (resp.status() == key_value_status_code::success) {
                 {
                   const std::scoped_lock lock(session_->session_info_mutex_);
@@ -848,7 +852,6 @@ class mcbp_session_impl
           }
           break;
         case protocol::magic::server_request:
-          Expects(protocol::is_valid_server_request_opcode(msg.header.opcode));
           switch (static_cast<protocol::server_opcode>(msg.header.opcode)) {
             case protocol::server_opcode::cluster_map_change_notification:
               if (session_ != nullptr) {
@@ -919,11 +922,13 @@ class mcbp_session_impl
       switch (auto magic = static_cast<protocol::magic>(msg.header.magic)) {
         case protocol::magic::client_response:
         case protocol::magic::alt_client_response:
-          Expects(protocol::is_valid_client_opcode(msg.header.opcode));
           switch (auto opcode = static_cast<protocol::client_opcode>(msg.header.opcode)) {
             case protocol::client_opcode::get_cluster_config: {
               const std::uint16_t status = utils::network_to_host(msg.header.specific);
               const std::uint32_t opaque = utils::network_to_host(msg.header.opaque);
+              if (session_->close_if_opcode_differs(opcode, opaque)) {
+                return;
+              }
               io::mcbp_message reply_msg{};
               reply_msg.header = msg.header;
               std::shared_ptr<std::optional<topology::configuration>> fetch_slot{};
@@ -1053,6 +1058,12 @@ class mcbp_session_impl
             case protocol::client_opcode::subdoc_multi_mutation:
             case protocol::client_opcode::sasl_auth: {
               const std::uint16_t status = utils::network_to_host(msg.header.specific);
+              const std::uint32_t opaque = utils::network_to_host(msg.header.opaque);
+              if ((status == static_cast<std::uint16_t>(key_value_status_code::not_my_vbucket) ||
+                   status == static_cast<std::uint16_t>(key_value_status_code::auth_stale)) &&
+                  session_->close_if_opcode_differs(opcode, opaque)) {
+                return;
+              }
               if (status == static_cast<std::uint16_t>(key_value_status_code::not_my_vbucket)) {
                 session_->handle_not_my_vbucket(msg);
               }
@@ -1064,7 +1075,6 @@ class mcbp_session_impl
                 return;
               }
 
-              const std::uint32_t opaque = utils::network_to_host(msg.header.opaque);
               if (status != static_cast<std::uint16_t>(key_value_status_code::success) &&
                   session_->bucket_name_.has_value() &&
                   (status == static_cast<std::uint16_t>(key_value_status_code::no_bucket) ||
@@ -1094,10 +1104,14 @@ class mcbp_session_impl
                              msg.header.opaque,
                              // No need to dump the body here, CB_LOG_PROTOCOL has the raw bytes.
                              spdlog::to_hex(msg.header_data()));
+              // Closes the connection if a request with another opcode waits for this opaque.
+              session_->handle_request(opcode,
+                                       utils::network_to_host(msg.header.specific),
+                                       utils::network_to_host(msg.header.opaque),
+                                       std::move(msg));
           }
           break;
         case protocol::magic::server_request:
-          Expects(protocol::is_valid_server_request_opcode(msg.header.opcode));
           switch (static_cast<protocol::server_opcode>(msg.header.opcode)) {
             case protocol::server_opcode::cluster_map_change_notification:
               if (session_ != nullptr) {
@@ -2092,16 +2106,53 @@ public:
     return true;
   }
 
+  // A response carries the opcode of its request. If it does not, the responses on this connection
+  // can no longer be matched to requests.
+  void close_on_opcode_mismatch(protocol::client_opcode actual, protocol::client_opcode expected)
+  {
+    connection_lost(errc::network::protocol_error,
+                    fmt::format("{} in response to {}", actual, expected));
+    stop(retry_reason::socket_closed_while_in_flight);
+  }
+
+  // Call it before acting on a status that affects the whole session. stop() completes the request
+  // that waits for the opaque.
+  [[nodiscard]] auto close_if_opcode_differs(protocol::client_opcode opcode, std::uint32_t opaque)
+    -> bool
+  {
+    std::optional<protocol::client_opcode> expected{};
+    {
+      const std::scoped_lock lock(command_handlers_mutex_);
+      expected = command_handlers_.find_tag(opaque);
+    }
+    if (!expected) {
+      const std::scoped_lock lock(operations_mutex_);
+      if (auto it = operations_.find(opaque); it != operations_.end() && it->second.first) {
+        expected = it->second.first->command_;
+      }
+    }
+    if (!expected || *expected == opcode) {
+      return false;
+    }
+    close_on_opcode_mismatch(opcode, *expected);
+    return true;
+  }
+
   auto handle_request(protocol::client_opcode opcode,
                       std::uint16_t status,
                       std::uint32_t opaque,
                       mcbp_message&& msg) -> bool
   {
+    // On a mismatch the request stays registered, and stop() completes it.
+    std::optional<protocol::client_opcode> expected{};
     // handle request old style
     command_handler fun{};
     {
       const std::scoped_lock lock(command_handlers_mutex_);
-      fun = command_handlers_.take(opaque);
+      expected = command_handlers_.find_tag(opaque);
+      if (expected == opcode) {
+        fun = command_handlers_.take(opaque);
+      }
     }
 
     auto reason = status == static_cast<std::uint16_t>(key_value_status_code::not_my_vbucket)
@@ -2121,12 +2172,15 @@ public:
     {
       const std::scoped_lock lock(operations_mutex_);
       if (auto pair = operations_.find(opaque); pair != operations_.end() && pair->second.first) {
-        request = pair->second.first;
-        handler = pair->second.second;
-        if (!request->persistent_) {
-          operations_.erase(pair);
-          operation_map* expected = this;
-          request->waiting_in_.compare_exchange_strong(expected, nullptr);
+        expected = pair->second.first->command_;
+        if (expected == opcode) {
+          request = pair->second.first;
+          handler = pair->second.second;
+          if (!request->persistent_) {
+            operations_.erase(pair);
+            operation_map* expected_map = this;
+            request->waiting_in_.compare_exchange_strong(expected_map, nullptr);
+          }
         }
       }
     }
@@ -2137,6 +2191,10 @@ public:
                                reason,
                                std::move(msg),
                                decode_error_code(status));
+      return true;
+    }
+    if (expected && *expected != opcode) {
+      close_on_opcode_mismatch(opcode, *expected);
       return true;
     }
     return false;
@@ -2209,12 +2267,13 @@ public:
       before_subscribe_(opaque);
     }
     command_handler rejected{};
+    const auto request_opcode = static_cast<protocol::client_opcode>(data.at(1));
     {
       const std::scoped_lock lock(command_handlers_mutex_);
       if (stopped_.load(std::memory_order_acquire)) {
         rejected = std::move(handler);
       } else {
-        command_handlers_.insert(opaque, std::move(handler));
+        command_handlers_.insert(opaque, std::move(handler), request_opcode);
       }
     }
     if (rejected) {
@@ -2499,6 +2558,9 @@ public:
                            std::uint32_t opaque,
                            io::mcbp_message&& msg)
   {
+    if (close_if_opcode_differs(opcode, opaque)) {
+      return;
+    }
     // Extract the affected operation before stop() so stop() removes this dead session from the
     // bucket first and cancels unrelated in-flight operations with socket_closed_while_in_flight.
     // NO_BUCKET means no bucket was selected on this connection, so retrying on a fresh session is
@@ -3588,7 +3650,10 @@ private:
           case mcbp_parser::result::failure:
             tls_response_body_pool().release(std::move(msg.body));
             self->connection_lost(errc::network::protocol_error, "malformed response");
-            return self->stop(retry_reason::key_value_temporary_failure);
+            // The server may have applied the requests in flight. With this reason the
+            // non-idempotent ones are not sent again. During the bootstrap, the session connects
+            // again.
+            return self->stop(retry_reason::socket_closed_while_in_flight);
         }
       }
     };
@@ -3694,7 +3759,8 @@ private:
   utils::movable_function<void(std::error_code, const topology::configuration&)>
     bootstrap_callback_{};
   std::mutex command_handlers_mutex_{};
-  opaque_ring_table<command_handler> command_handlers_{};
+  // The tag is the opcode of the request.
+  opaque_ring_table<command_handler, protocol::client_opcode> command_handlers_{};
   std::unordered_map<std::uint32_t, std::shared_ptr<std::optional<topology::configuration>>>
     config_fetch_results_{};
   std::vector<std::shared_ptr<config_listener>> config_listeners_{};

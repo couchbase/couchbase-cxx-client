@@ -20,6 +20,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -43,7 +44,7 @@ namespace couchbase::core::io
  *
  * Not thread-safe: callers serialize access.
  */
-template<typename Handler>
+template<typename Handler, typename Tag = std::uint8_t>
 class opaque_ring_table
 {
 public:
@@ -59,7 +60,10 @@ public:
   // The handler is taken by rvalue reference and moved into storage exactly once (handlers are
   // move-only and every call site passes an rvalue), avoiding the extra move a by-value parameter
   // would add on the hot path.
-  void insert(std::uint32_t opaque, Handler&& handler);
+  void insert(std::uint32_t opaque, Handler&& handler, Tag tag = {});
+
+  // The tag stored with the handler for an opaque, or nullopt if absent.
+  [[nodiscard]] auto find_tag(std::uint32_t opaque) const -> std::optional<Tag>;
 
   // Remove and return the handler for an opaque, or a default-constructed (empty) handler if
   // absent. The returned handler is the sole owner; dropping it strands the operation, hence
@@ -79,21 +83,25 @@ private:
   struct slot {
     std::uint32_t opaque{ 0 };
     bool occupied{ false };
+    Tag tag{};
     Handler handler{};
   };
+  // With the 56-byte handler of the session, a slot takes 64 bytes.
+  static_assert(sizeof(slot) == 8 + sizeof(Handler), "the tag must fit in the padding");
 
   std::array<slot, ring_size> ring_{};
-  std::unordered_map<std::uint32_t, Handler> overflow_{};
+  std::unordered_map<std::uint32_t, std::pair<Tag, Handler>> overflow_{};
 };
 
-template<typename Handler>
+template<typename Handler, typename Tag>
 void
-opaque_ring_table<Handler>::insert(std::uint32_t opaque, Handler&& handler)
+opaque_ring_table<Handler, Tag>::insert(std::uint32_t opaque, Handler&& handler, Tag tag)
 {
   auto& s = ring_[opaque & ring_mask];
   if (!s.occupied) {
     s.opaque = opaque;
     s.occupied = true;
+    s.tag = tag;
     s.handler = std::move(handler);
     return;
   }
@@ -101,12 +109,25 @@ opaque_ring_table<Handler>::insert(std::uint32_t opaque, Handler&& handler)
     return; // keep the existing handler (not expected under the unique-opaque precondition)
   }
   // the slot is held by a different in-flight opaque (ring collision) — spill to the overflow map
-  overflow_.try_emplace(opaque, std::move(handler));
+  overflow_.try_emplace(opaque, tag, std::move(handler));
 }
 
-template<typename Handler>
+template<typename Handler, typename Tag>
 auto
-opaque_ring_table<Handler>::take(std::uint32_t opaque) -> Handler
+opaque_ring_table<Handler, Tag>::find_tag(std::uint32_t opaque) const -> std::optional<Tag>
+{
+  if (const auto& s = ring_[opaque & ring_mask]; s.occupied && s.opaque == opaque) {
+    return s.tag;
+  }
+  if (const auto it = overflow_.find(opaque); it != overflow_.end()) {
+    return it->second.first;
+  }
+  return std::nullopt;
+}
+
+template<typename Handler, typename Tag>
+auto
+opaque_ring_table<Handler, Tag>::take(std::uint32_t opaque) -> Handler
 {
   auto& s = ring_[opaque & ring_mask];
   if (s.occupied && s.opaque == opaque) {
@@ -116,16 +137,16 @@ opaque_ring_table<Handler>::take(std::uint32_t opaque) -> Handler
     return h;
   }
   if (auto it = overflow_.find(opaque); it != overflow_.end()) {
-    Handler h = std::move(it->second);
+    Handler h = std::move(it->second.second);
     overflow_.erase(it);
     return h;
   }
   return Handler{};
 }
 
-template<typename Handler>
+template<typename Handler, typename Tag>
 auto
-opaque_ring_table<Handler>::drain() -> std::vector<std::pair<std::uint32_t, Handler>>
+opaque_ring_table<Handler, Tag>::drain() -> std::vector<std::pair<std::uint32_t, Handler>>
 {
   std::vector<std::pair<std::uint32_t, Handler>> result;
   result.reserve(ring_size + overflow_.size());
@@ -136,8 +157,8 @@ opaque_ring_table<Handler>::drain() -> std::vector<std::pair<std::uint32_t, Hand
       s.occupied = false;
     }
   }
-  for (auto& [opaque, h] : overflow_) {
-    result.emplace_back(opaque, std::move(h));
+  for (auto& [opaque, entry] : overflow_) {
+    result.emplace_back(opaque, std::move(entry.second));
   }
   overflow_.clear();
   return result;

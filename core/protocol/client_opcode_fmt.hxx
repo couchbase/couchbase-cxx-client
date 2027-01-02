@@ -254,6 +254,9 @@ struct fmt::formatter<couchbase::core::protocol::client_opcode> {
         name = "range_scan_cancel (0xdc)";
         break;
     }
+    if (name == "unknown") {
+      return fmt::format_to(ctx.out(), "unknown (0x{:02x})", static_cast<std::uint8_t>(opcode));
+    }
     return fmt::format_to(ctx.out(), "{}", name);
   }
 };

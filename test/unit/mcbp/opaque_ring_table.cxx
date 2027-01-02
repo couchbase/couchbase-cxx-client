@@ -94,6 +94,23 @@ a_stored_handler_is_taken_once_and_then_gone([[maybe_unused]] context& ctx)
 }
 
 void
+find_tag_does_not_remove_the_handler([[maybe_unused]] context& ctx)
+{
+  table t{};
+  const auto noop = [](int) {
+  };
+  t.insert(7, handler{ noop }, 1);
+  t.insert(7 + ring_size, handler{ noop }, 2); // in the overflow map
+  assert_true(t.find_tag(7) == 1, "the tag in the ring");
+  assert_true(t.find_tag(7 + ring_size) == 2, "the tag in the overflow map");
+
+  for (const std::uint32_t opaque : { 7U, 7U + ring_size }) {
+    assert_true(static_cast<bool>(t.take(opaque)), "the handler is still registered");
+    assert_false(t.find_tag(opaque).has_value(), "no tag after take()");
+  }
+}
+
+void
 an_absent_opaque_yields_no_handler([[maybe_unused]] context& ctx)
 {
   table t;
@@ -200,6 +217,7 @@ tests() -> test_suite
     {
       { CASE(a_stored_handler_is_taken_once_and_then_gone) },
       { CASE(an_absent_opaque_yields_no_handler) },
+      { CASE(find_tag_does_not_remove_the_handler) },
       { CASE(ring_colliding_opaques_keep_their_own_handlers) },
       { CASE(a_duplicate_opaque_in_the_same_slot_keeps_the_first_handler) },
 #ifndef COUCHBASE_CXX_CLIENT_BUILD_SANITIZED
