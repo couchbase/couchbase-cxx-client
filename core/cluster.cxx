@@ -1269,14 +1269,10 @@ public:
   auto update_credentials(const cluster_credentials& auth) -> core::error
   {
     std::vector<io::mcbp_session> sessions_to_reauth{};
-    bool verification_turned_off{ false };
-    auto result = apply_credentials(auth, sessions_to_reauth, verification_turned_off);
+    auto result = apply_credentials(auth, sessions_to_reauth);
     if (!result.ec) {
       // Before the reauthentication, so a line about its failure follows this one.
       log_credentials_updated(auth);
-      if (verification_turned_off) {
-        warn_verification_disabled();
-      }
       for (auto& session : sessions_to_reauth) {
         session.reauthenticate();
       }
@@ -1318,11 +1314,9 @@ public:
     }
   }
 
-  // Adds the sessions that the caller must reauthenticate to `sessions_to_reauth`. Sets
-  // `verification_turned_off` when the caller must warn that verification is disabled.
+  // Adds the sessions that the caller must reauthenticate to `sessions_to_reauth`.
   auto apply_credentials(const cluster_credentials& auth,
-                         std::vector<io::mcbp_session>& sessions_to_reauth,
-                         bool& verification_turned_off) -> core::error
+                         std::vector<io::mcbp_session>& sessions_to_reauth) -> core::error
   {
     cluster_options tls_options{};
     bool capella_host{ false };
@@ -1370,7 +1364,7 @@ public:
       }
 
       tls_options = origin_.options();
-      capella_host = has_capella_host();
+      capella_host = opened_to_capella_;
     }
 
     for (;;) {
@@ -1385,9 +1379,8 @@ public:
       if (stopped_) {
         return { errc::network::cluster_closed, {} };
       }
-      if (const bool current_capella_host = has_capella_host();
-          current_capella_host != capella_host) {
-        capella_host = current_capella_host;
+      if (opened_to_capella_ != capella_host) {
+        capella_host = opened_to_capella_;
         continue;
       }
 
@@ -1412,11 +1405,6 @@ public:
       if (auth.uses_certificate()) {
         session_manager_->retire_sessions();
       }
-      // The cluster configuration can replace the Capella hostnames that do_open() saw, and the new
-      // context then does not verify.
-      verification_turned_off =
-        effective_tls_verify_mode(tls_options.tls_verify, capella_host) == tls_verify_mode::none &&
-        verification_reported_enforced_.exchange(false);
       return {};
     }
   }
@@ -2220,8 +2208,8 @@ public:
                   id_);
     }
 
+    const auto has_capella_host = this->has_capella_host();
     {
-      auto has_capella_host = this->has_capella_host();
       // Logged here, once per open and for the hosts it connects to: configure_tls_context() runs
       // again on each certificate or JWT update, and a DNS SRV lookup can replace the hosts.
       if (origin_.options().enable_tls && origin_.options().tls_verify == tls_verify_mode::none) {
@@ -2233,7 +2221,6 @@ public:
             "[{}]: TLS certificate verification cannot be disabled when connecting to Couchbase "
             "Capella; enforcing peer verification (ignoring tls_verify=none).",
             id_);
-          verification_reported_enforced_ = true;
         }
       }
 
@@ -2253,16 +2240,19 @@ public:
 
     std::optional<io::mcbp_session> initial_session{};
     if (origin_.options().enable_tls) {
-      const auto ctx = tls_.get_ctx();
       std::error_code ec{};
       {
         // configure_tls_context() reads the credentials, which a forked child's
-        // set_authenticator() can rewrite while its reopen runs.
+        // set_authenticator() can rewrite while its reopen runs. An update can already have
+        // installed a context, which is replaced and not configured a second time.
         const std::scoped_lock lock(update_credentials_mutex_);
+        opened_to_capella_ = has_capella_host;
         if (!stopped_) {
+          const auto new_ctx = std::make_shared<asio::ssl::context>(asio::ssl::context::tls_client);
           ec = configure_tls_context(
-            ctx, origin_.options(), origin_.credentials(), has_capella_host());
+            new_ctx, origin_.options(), origin_.credentials(), opened_to_capella_);
           if (!ec) {
+            tls_.set_ctx(new_ctx);
             session_ = io::mcbp_session(
               id_, {}, ctx_, tls_, origin_, dns_srv_tracker_, {}, {}, stats_collector_);
             initial_session = session_;
@@ -4329,8 +4319,7 @@ private:
                      "SDK cannot detect a man-in-the-middle. Use this for testing only.",
                      id_);
     } catch (...) { // NOLINT(bugprone-empty-catch)
-      // update_credentials() calls this after the update was applied and before its sessions
-      // reauthenticate, so a logging failure must not leave here.
+      // A logging failure must not leave this noexcept function.
     }
   }
 
@@ -4375,8 +4364,9 @@ private:
   bool consumer_dispatch_running_{ false };
   std::optional<pending_consumer_update> pending_consumer_update_{};
   std::atomic_bool open_completed_{ false };
-  // The log says that tls_verify=none is overridden.
-  std::atomic_bool verification_reported_enforced_{ false };
+  // Whether a bootstrap host was on Capella. The cluster configuration can replace those hosts, so
+  // a certificate or JWT update reads the answer here. Guarded by update_credentials_mutex_.
+  bool opened_to_capella_{ false };
   std::optional<io::mcbp_session> gcccp_connecting_session_{};
   std::atomic_bool gcccp_enabled_{ false };
   io::reconnect_schedule gcccp_reconnect_schedule_{ io::kv_reconnect_backoff,

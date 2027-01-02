@@ -26,6 +26,7 @@
 #include <asio/write.hpp>
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -52,6 +53,12 @@ RXfo5MfeeaGB3yQwDwYDVR0TAQH/BAUwAwEB/zAPBgNVHREECDAGhwR/AAABMAoG
 CCqGSM49BAMCA0kAMEYCIQDQfz5n2KEV2E0uGbkr3iivJuuWZNsX7LN6Bvg7Wljp
 8wIhAPt59K4jHEmjVXiBAEZ3rZ/4JSr6Hzj3DSPk7SqUMR2T
 -----END CERTIFICATE-----
+)" };
+  static constexpr std::string_view private_key{ R"(-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgvngbtQBqLy3U+7mn
+PZyNVpw6E3bWWWdqtXcirhIbsjKhRANCAATTS7CkDyqyJmeCLsPjwysXYxfzU1iz
+q6lWS2WzPKf2oTGDqYmB2wiS4zli9qwa/gtPzCW84K7iJ6X1M0cqr+qC
+-----END PRIVATE KEY-----
 )" };
 
   // `configure` adjusts the TLS context before the first connection is accepted. It can replace the
@@ -87,14 +94,13 @@ CCqGSM49BAMCA0kAMEYCIQDQfz5n2KEV2E0uGbkr3iivJuuWZNsX7LN6Bvg7Wljp
     return port_;
   }
 
-private:
-  static constexpr std::string_view private_key{ R"(-----BEGIN PRIVATE KEY-----
-MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgvngbtQBqLy3U+7mn
-PZyNVpw6E3bWWWdqtXcirhIbsjKhRANCAATTS7CkDyqyJmeCLsPjwysXYxfzU1iz
-q6lWS2WzPKf2oTGDqYmB2wiS4zli9qwa/gtPzCW84K7iJ6X1M0cqr+qC
------END PRIVATE KEY-----
-)" };
+  // TLS handshakes with a client that ended with an error.
+  [[nodiscard]] auto failed_handshakes() const -> std::size_t
+  {
+    return failed_handshakes_;
+  }
 
+private:
   struct link {
     link(asio::ip::tcp::socket socket, asio::ssl::context& ssl)
       : client{ std::move(socket), ssl }
@@ -118,6 +124,7 @@ q6lWS2WzPKf2oTGDqYmB2wiS4zli9qwa/gtPzCW84K7iJ6X1M0cqr+qC
       pair->client.async_handshake(
         asio::ssl::stream_base::server, [this, pair](std::error_code handshake_ec) {
           if (handshake_ec) {
+            ++failed_handshakes_;
             return;
           }
           pair->server.async_connect(target_, [pair](std::error_code connect_ec) {
@@ -164,6 +171,7 @@ q6lWS2WzPKf2oTGDqYmB2wiS4zli9qwa/gtPzCW84K7iJ6X1M0cqr+qC
   asio::ip::tcp::endpoint target_;
   asio::ip::tcp::acceptor acceptor_{ io_, { asio::ip::make_address("127.0.0.1"), 0 } };
   std::uint16_t port_{ acceptor_.local_endpoint().port() };
+  std::atomic_size_t failed_handshakes_{ 0 };
   std::thread thread_{};
 };
 
